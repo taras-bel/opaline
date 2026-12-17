@@ -58,6 +58,11 @@ pub struct App {
     forms: Vec<serde_json::Value>,
     /// Draft answers per form id and field key.
     form_answers: std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// Terminal tab: raw-ish output (ANSI stripped), input line, state.
+    terminal_open: bool,
+    terminal_text: String,
+    terminal_input: String,
+    terminal_ready: bool,
 }
 
 struct FileTab {
@@ -282,6 +287,47 @@ fn form_field_ui(
     ui.add_space(4.0);
 }
 
+/// Remove ANSI/VT escape sequences (CSI colors, OSC titles) from terminal
+/// output so it can be displayed as plain monospace text.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameters until a final byte in @..~
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: until BEL or ST (ESC \)
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || (prev == '\u{1b}' && n == '\\') {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            }
+        } else if c == '\r' {
+            // CRLF line endings: the \n that follows is enough.
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Compact token count: 999, 12.3k, 1.2M.
 fn fmt_tokens(n: u64) -> String {
     if n < 1_000 {
@@ -496,6 +542,10 @@ impl App {
             permissions: Vec::new(),
             forms: Vec::new(),
             form_answers: std::collections::HashMap::new(),
+            terminal_open: false,
+            terminal_text: String::new(),
+            terminal_input: String::new(),
+            terminal_ready: false,
         }
     }
 
@@ -642,6 +692,21 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::TerminalData(text) => {
+                    self.terminal_text.push_str(&strip_ansi(&text));
+                    // Keep the buffer bounded; the older output is scrollback.
+                    const CAP: usize = 512 * 1024;
+                    if self.terminal_text.len() > CAP {
+                        let cut = self.terminal_text.len() - CAP;
+                        let cut = self.terminal_text[cut..]
+                            .find(char::is_whitespace)
+                            .map(|i| cut + i + 1)
+                            .unwrap_or(cut);
+                        self.terminal_text.drain(..cut);
+                    }
+                }
+                Msg::TerminalReady => self.terminal_ready = true,
+                Msg::TerminalExited => self.terminal_ready = false,
                 Msg::Forms { session, forms } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         // Seed drafts for new forms from field defaults.
@@ -932,13 +997,22 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.active_tab.is_none() && !self.design_open, "Chat").clicked() {
+            if ui.selectable_label(self.active_tab.is_none() && !self.design_open && !self.terminal_open, "Chat").clicked() {
                 self.active_tab = None;
                 self.design_open = false;
+                self.terminal_open = false;
             }
             if ui.selectable_label(self.design_open, "Design").clicked() {
                 self.design_open = true;
                 self.active_tab = None;
+            }
+            if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
+                if !self.terminal_open {
+                    self.terminal_open = true;
+                    self.active_tab = None;
+                    self.design_open = false;
+                    let _ = self.worker.tx.send(Cmd::StartTerminal);
+                }
             }
             let mut close: Option<usize> = None;
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -952,6 +1026,7 @@ impl App {
                 if resp.clicked() {
                     self.active_tab = Some(i);
                     self.design_open = false;
+                    self.terminal_open = false;
                 }
                 resp.on_hover_text(&tab.path);
                 if ui.small_button("x").clicked() {
@@ -1011,6 +1086,42 @@ impl App {
             });
         } else if !close {
             self.worktree_dialog = Some(dialog);
+        }
+    }
+
+    fn terminal_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Terminal");
+            ui.small(if self.terminal_ready { "connected" } else { "connecting/exited" });
+            if ui.button("Clear").clicked() {
+                self.terminal_text.clear();
+            }
+            if ui.button("Close").clicked() {
+                let _ = self.worker.tx.send(Cmd::StopTerminal);
+                self.terminal_open = false;
+            }
+        });
+        ui.separator();
+        let height = (ui.available_height() - 32.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.monospace(&self.terminal_text);
+            });
+        ui.separator();
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.terminal_input)
+                .hint_text("command, Enter to send")
+                .desired_width(f32::INFINITY),
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            let line = format!("{}\r", self.terminal_input);
+            self.terminal_input.clear();
+            let _ = self.worker.tx.send(Cmd::TerminalInput(line));
+            resp.request_focus();
         }
     }
 
@@ -1209,6 +1320,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.terminal_open {
+                self.terminal_panel(ui);
+                return;
+            }
             if self.design_open {
                 match self.design.ui(ui) {
                     crate::design::DesignAction::None => {}
@@ -1462,6 +1577,15 @@ mod tests {
         assert_eq!(fmt_tokens(999), "999");
         assert_eq!(fmt_tokens(12_300), "12.3k");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn ansi_sequences_are_stripped() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m plain"), "red plain");
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
+        assert_eq!(strip_ansi("\u{1b}]8;;http://x\u{1b}\\link"), "link");
+        assert_eq!(strip_ansi("a\r\nb"), "a\nb");
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
     }
 
     #[test]

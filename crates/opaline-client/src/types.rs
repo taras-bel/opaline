@@ -185,6 +185,22 @@ impl FsEntry {
     }
 }
 
+/// `Pty.Info`: one pseudo-terminal session of the server.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PtyInfo {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub pid: u32,
+}
+
 /// `Permission.Request`: the agent asks whether it may run an action.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PermissionRequest {

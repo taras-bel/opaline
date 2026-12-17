@@ -419,6 +419,64 @@ impl Client {
         Ok(())
     }
 
+    /// Start a shell session (default command of the server).
+    pub fn pty_create(&self, title: Option<&str>) -> Result<crate::types::PtyInfo> {
+        let body = match title {
+            Some(t) => serde_json::json!({ "title": t }),
+            None => serde_json::json!({}),
+        };
+        let v: Value = self.post_json("/api/pty", body)?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
+            .context("decoding pty info")?)
+    }
+
+    /// Single-use WebSocket ticket for a PTY (valid ~60 s).
+    pub fn pty_ticket(&self, id: &str) -> Result<String> {
+        let resp = self
+            .request(Method::POST, &format!("/api/pty/{id}/connect-token"))
+            .header("x-opencode-ticket", "1")
+            .send()
+            .context("pty ticket request failed")?;
+        let resp = Self::check(resp)?;
+        let v: Value = resp.json().context("decoding pty ticket")?;
+        v.get("data")
+            .and_then(|d| d.get("ticket"))
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+            .context("pty ticket missing in response")
+    }
+
+    /// WebSocket URL of a PTY connection (`cursor=-1`: live output only).
+    pub fn pty_ws_url(&self, id: &str, ticket: &str) -> String {
+        let base = self.base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+        let mut url = format!("{base}/api/pty/{id}/connect?ticket={ticket}&cursor=-1");
+        if let Some(d) = &self.directory {
+            url.push_str(&format!("&location[directory]={}", percent_encode(d)));
+        }
+        url
+    }
+
+    /// Resize the terminal viewport.
+    pub fn pty_resize(&self, id: &str, cols: u32, rows: u32) -> Result<()> {
+        let resp = self
+            .request(Method::PUT, &format!("/api/pty/{id}"))
+            .json(&serde_json::json!({ "size": { "cols": cols, "rows": rows } }))
+            .send()
+            .context("pty resize request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Terminate and remove a PTY session.
+    pub fn pty_remove(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/pty/{id}"))
+            .send()
+            .context("pty remove request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -653,6 +711,20 @@ mod tests {
         // No server is contacted: the decision is validated first.
         let c = Client::new("http://127.0.0.1:1", None, None).unwrap();
         assert!(c.reply_permission("ses", "per", "maybe", None).is_err());
+    }
+
+    #[test]
+    fn live_pty_create_ticket_remove() {
+        let Some(c) = live() else { return; };
+        let p = c.pty_create(Some("opaline test")).unwrap();
+        assert!(!p.id.is_empty());
+        assert_eq!(p.status, "running");
+        let ticket = c.pty_ticket(&p.id).unwrap();
+        assert!(!ticket.is_empty());
+        let url = c.pty_ws_url(&p.id, &ticket);
+        assert!(url.starts_with("ws://"), "unexpected ws url {url}");
+        assert!(url.contains("/api/pty/") && url.contains("ticket="));
+        c.pty_remove(&p.id).unwrap();
     }
 
     #[test]

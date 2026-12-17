@@ -45,6 +45,12 @@ pub enum Cmd {
     ReplyForm { session: String, form: String, answer: serde_json::Value },
     /// Dismiss a form.
     CancelForm { session: String, form: String },
+    /// Open the terminal tab: create a PTY and connect its WebSocket.
+    StartTerminal,
+    /// Bytes typed into the terminal.
+    TerminalInput(String),
+    StopTerminal,
+    /// Close the terminal (drops the input channel; the PTY is released).
     /// Drop one queued (not yet delivered) inbox item.
     CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
@@ -75,6 +81,12 @@ pub enum Msg {
     Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
     /// Pending forms of one session (raw JSON, the field union lives in the UI).
     Forms { session: String, forms: Vec<serde_json::Value> },
+    /// Terminal output chunk (raw, may contain ANSI escapes).
+    TerminalData(String),
+    /// The terminal WebSocket is connected.
+    TerminalReady,
+    /// The terminal session ended (PTY removed).
+    TerminalExited,
     /// Pending inbox items of the open session.
     Inbox { session: String, items: Vec<InboxItem> },
     /// File contents (or a decode error) for a viewer tab.
@@ -152,6 +164,7 @@ fn run(
     msg_tx: Sender<Msg>,
 ) {
     let mut client = connect(&server, &password, &directory, &msg_tx);
+    let mut term_in: Option<mpsc::Sender<String>> = None;
     if let Some(c) = client.clone() {
         spawn_events(c, msg_tx.clone());
     }
@@ -265,6 +278,19 @@ fn run(
                         })
                         .collect();
                     let _ = msg_tx.send(Msg::Inbox { session, items });
+                }
+                Cmd::StartTerminal => {
+                    if term_in.is_none() {
+                        term_in = spawn_terminal(c.clone(), msg_tx.clone());
+                    }
+                }
+                Cmd::TerminalInput(text) => {
+                    if let Some(tx) = &term_in {
+                        let _ = tx.send(text);
+                    }
+                }
+                Cmd::StopTerminal => {
+                    term_in = None;
                 }
                 Cmd::RefreshForms(session) => {
                     let forms = c.forms(&session)?;
@@ -406,9 +432,148 @@ fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
         });
 }
 
+/// Create a PTY on the server, open its WebSocket and pump bytes both ways.
+/// The thread owns the PTY: when it ends (shell exit, socket error, or the
+/// input channel closing) it removes the PTY again.
+fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<String>> {
+    let info = match client.pty_create(Some("opaline")) {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = msg_tx.send(Msg::Error(format!("terminal: {e:#}")));
+            return None;
+        }
+    };
+    let ticket = match client.pty_ticket(&info.id) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = msg_tx.send(Msg::Error(format!("terminal: {e:#}")));
+            let _ = client.pty_remove(&info.id);
+            return None;
+        }
+    };
+    let url = client.pty_ws_url(&info.id, &ticket);
+    let id = info.id.clone();
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    // The thread owns its copies; the error path below still needs the originals.
+    let client2 = client.clone();
+    let id2 = id.clone();
+    let spawned = thread::Builder::new()
+        .name("opaline-terminal".into())
+        .spawn(move || {
+            let client = client2;
+            let id = id2;
+            let mut ws = match tungstenite::connect(url.as_str()) {
+                Ok((ws, _resp)) => ws,
+                Err(e) => {
+                    let _ = msg_tx.send(Msg::Error(format!("terminal connect: {e}")));
+                    let _ = client.pty_remove(&id);
+                    return;
+                }
+            };
+            // Poll the socket so input and output interleave on one thread.
+            if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_mut() {
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(30)));
+            }
+            let _ = msg_tx.send(Msg::TerminalReady);
+            loop {
+                let mut closed = false;
+                match ws.read() {
+                    Ok(tungstenite::Message::Text(t)) => {
+                        let _ = msg_tx.send(Msg::TerminalData(t.to_string()));
+                    }
+                    Ok(tungstenite::Message::Binary(b)) => {
+                        let _ = msg_tx.send(Msg::TerminalData(
+                            String::from_utf8_lossy(&b).to_string(),
+                        ));
+                    }
+                    Ok(tungstenite::Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(tungstenite::Error::ConnectionClosed)
+                    | Err(tungstenite::Error::AlreadyClosed) => break,
+                    Err(e) => {
+                        let _ = msg_tx.send(Msg::Error(format!("terminal: {e}")));
+                        break;
+                    }
+                }
+                loop {
+                    match in_rx.try_recv() {
+                        Ok(text) => {
+                            if ws
+                                .send(tungstenite::Message::Text(text.into()))
+                                .is_err()
+                            {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    break;
+                }
+            }
+            let _ = client.pty_remove(&id);
+            let _ = msg_tx.send(Msg::TerminalExited);
+        })
+        .ok();
+    match spawned {
+        Some(_) => Some(in_tx),
+        None => {
+            let _ = client.pty_remove(&id);
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::inbox_preview;
+    use super::{inbox_preview, spawn_terminal, Msg};
+
+    /// End-to-end PTY check against a live server (OPENCODE_SERVER set):
+    /// create, WebSocket connect, run a command, read its output, clean up.
+    #[test]
+    fn live_terminal_roundtrip() {
+        let Ok(server) = std::env::var("OPENCODE_SERVER") else { return; };
+        let password = std::env::var("OPENCODE_PASSWORD").ok();
+        let directory = std::env::var("OPENCODE_DIRECTORY").ok();
+        let client = opaline_client::Client::new(&server, password, directory).unwrap();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let input = spawn_terminal(client, msg_tx).expect("terminal spawn");
+        // Give the shell a moment to start before typing.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let marker = format!("opaline-{}", std::process::id());
+        input.send(format!("echo {marker}\r")).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut acc = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(Msg::TerminalData(t)) = msg_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                acc.push_str(&t);
+                // The PTY echoes the typed line; the command output adds a
+                // second occurrence, which proves the shell executed it.
+                if acc.matches(&marker).count() >= 2 {
+                    break;
+                }
+            }
+            if acc.matches(&marker).count() >= 2 {
+                break;
+            }
+        }
+        drop(input);
+        assert!(
+            acc.matches(&marker).count() >= 2,
+            "terminal did not run the command; output so far: {acc:?}"
+        );
+    }
 
     #[test]
     fn inbox_preview_prefers_text() {
