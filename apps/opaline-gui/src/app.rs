@@ -22,6 +22,15 @@ pub struct App {
     refresh_pending: bool,
 }
 
+/// Whether the agent is still running: the timeline ends with an `idle`
+/// marker after every completed run, so a non-idle tail means work in flight.
+fn running_from_messages(messages: &[Message]) -> bool {
+    match messages.last() {
+        Some(m) => !m.is_idle(),
+        None => false,
+    }
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -109,26 +118,28 @@ impl App {
                 }
                 Msg::Messages { session, messages } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
-                        self.running = messages.iter().any(|m| m.is_assistant() && m.time.is_some())
-                            && !messages.iter().any(|m| m.is_idle());
+                        self.running = running_from_messages(&messages);
                         self.messages = messages;
                     }
                 }
                 Msg::Event(ev) => {
-                    if ev.kind == "session.idle" {
-                        self.running = false;
-                    }
                     let mine = match (&self.selected, ev.session_id()) {
                         (Some(sel), Some(id)) => sel == &id,
                         (Some(_), None) => true,
                         _ => false,
                     };
-                    if mine
-                        && (ev.kind.starts_with("message.")
+                    if mine {
+                        if ev.kind == "session.execution.started" {
+                            self.running = true;
+                        } else if ev.kind.starts_with("session.execution.") {
+                            self.running = false;
+                        }
+                        if ev.kind.starts_with("message.")
                             || ev.kind.starts_with("session.")
-                            || ev.kind.starts_with("tool."))
-                    {
-                        self.refresh_pending = true;
+                            || ev.kind.starts_with("tool.")
+                        {
+                            self.refresh_pending = true;
+                        }
                     }
                     if ev.kind == "server.connected" {
                         self.status = "connected".into();
@@ -201,6 +212,9 @@ impl App {
                     for s in sessions {
                         let selected = self.selected.as_deref() == Some(s.id.as_str());
                         let mut label = s.title_or_id();
+                        if s.time.busy() {
+                            label = format!("• {label}");
+                        }
                         if let Some(t) = s.time.updated_millis() {
                             label = format!("{}  ·  {}", label, ago(t));
                         }
@@ -384,4 +398,23 @@ fn truncate(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &s[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opaline_client::Message;
+
+    fn msg(kind: &str) -> Message {
+        serde_json::from_value(serde_json::json!({"id": "m", "type": kind})).unwrap()
+    }
+
+    #[test]
+    fn running_state_follows_last_message() {
+        assert!(!running_from_messages(&[]));
+        assert!(running_from_messages(&[msg("user")]));
+        assert!(running_from_messages(&[msg("user"), msg("assistant")]));
+        assert!(!running_from_messages(&[msg("assistant"), msg("idle")]));
+        assert!(running_from_messages(&[msg("idle"), msg("user")]));
+    }
 }
