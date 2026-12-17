@@ -388,6 +388,37 @@ impl Client {
         Ok(())
     }
 
+    /// Pending forms of a session (structured questions for the user).
+    pub fn forms(&self, id: &str) -> Result<Vec<Value>> {
+        let v: Value = self.get_json(&format!("/api/session/{id}/form"))?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Answer a form with `{ field key: value }`.
+    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{session}/form/{form}/reply"))
+            .json(&serde_json::json!({ "answer": answer }))
+            .send()
+            .context("form reply request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Dismiss a form, optionally telling the asker why.
+    pub fn cancel_form(&self, session: &str, form: &str, message: Option<&str>) -> Result<()> {
+        let query = match message.filter(|m| !m.is_empty()) {
+            Some(m) => format!("?message={}", percent_encode(m)),
+            None => String::new(),
+        };
+        let resp = self
+            .request(Method::DELETE, &format!("/api/session/{session}/form/{form}{query}"))
+            .send()
+            .context("form cancel request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -622,6 +653,14 @@ mod tests {
         // No server is contacted: the decision is validated first.
         let c = Client::new("http://127.0.0.1:1", None, None).unwrap();
         assert!(c.reply_permission("ses", "per", "maybe", None).is_err());
+    }
+
+    #[test]
+    fn live_form_list_is_available() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(None).unwrap();
+        assert!(c.forms(&s.id).unwrap().is_empty());
+        c.delete_session(&s.id).unwrap();
     }
 
     #[test]

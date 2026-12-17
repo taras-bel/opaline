@@ -54,6 +54,10 @@ pub struct App {
     agent_pick: Option<String>,
     /// Pending permission requests of the open session (modal prompts).
     permissions: Vec<opaline_client::PermissionRequest>,
+    /// Pending forms of the open session (id -> raw form JSON).
+    forms: Vec<serde_json::Value>,
+    /// Draft answers per form id and field key.
+    form_answers: std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 struct FileTab {
@@ -132,6 +136,150 @@ fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
         });
     }
     action
+}
+
+/// Seed a form's draft answers from field defaults (and empty values).
+fn init_form_answers(fields: &[serde_json::Value]) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for f in fields {
+        let key = match f.get("key").and_then(|k| k.as_str()) {
+            Some(k) => k,
+            None => continue,
+        };
+        let value = match f.get("type").and_then(|t| t.as_str()).unwrap_or("string") {
+            "boolean" => f.get("default").cloned().unwrap_or(serde_json::Value::Bool(false)),
+            "number" | "integer" => f
+                .get("default")
+                .cloned()
+                .unwrap_or(serde_json::Value::Number(0.into())),
+            "multiselect" => f
+                .get("default")
+                .cloned()
+                .unwrap_or(serde_json::Value::Array(Vec::new())),
+            _ => f
+                .get("default")
+                .cloned()
+                .unwrap_or(serde_json::Value::String(String::new())),
+        };
+        out.insert(key.to_string(), value);
+    }
+    out
+}
+
+/// One form field: a widget per declared type.
+fn form_field_ui(
+    ui: &mut egui::Ui,
+    field: &serde_json::Value,
+    answers: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let key = match field.get("key").and_then(|k| k.as_str()) {
+        Some(k) => k,
+        None => return,
+    };
+    let kind = field.get("type").and_then(|t| t.as_str()).unwrap_or("string");
+    let label = field
+        .get("label")
+        .or_else(|| field.get("title"))
+        .and_then(|l| l.as_str())
+        .unwrap_or(key);
+    ui.label(egui::RichText::new(label).strong());
+    if let Some(d) = field.get("description").and_then(|d| d.as_str()) {
+        ui.small(d);
+    }
+    let cur = answers.get(key).cloned().unwrap_or(serde_json::Value::Null);
+    match kind {
+        "boolean" => {
+            let mut v = cur.as_bool().unwrap_or(false);
+            if ui.checkbox(&mut v, "").changed() {
+                answers.insert(key.into(), serde_json::Value::Bool(v));
+            }
+        }
+        "number" | "integer" => {
+            let mut v = cur.as_f64().unwrap_or(0.0);
+            let mut dv = egui::DragValue::new(&mut v).speed(if kind == "integer" { 1.0 } else { 0.1 });
+            if let Some(min) = field.get("minimum").and_then(|m| m.as_f64()) {
+                dv = dv.range(min..=field.get("maximum").and_then(|m| m.as_f64()).unwrap_or(f64::MAX));
+            }
+            if ui.add(dv).changed() {
+                let num = if kind == "integer" {
+                    serde_json::json!(v.round() as i64)
+                } else {
+                    serde_json::json!(v)
+                };
+                answers.insert(key.into(), num);
+            }
+        }
+        "multiselect" => {
+            let mut chosen: Vec<String> = cur
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let options = field.get("options").and_then(|o| o.as_array()).cloned().unwrap_or_default();
+            let mut changed = false;
+            for opt in options {
+                let value = opt
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| opt.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text = opt.get("label").and_then(|l| l.as_str()).unwrap_or(&value).to_string();
+                let mut on = chosen.contains(&value);
+                if ui.checkbox(&mut on, text).changed() {
+                    changed = true;
+                    if on {
+                        chosen.push(value);
+                    } else {
+                        chosen.retain(|c| c != &value);
+                    }
+                }
+            }
+            if changed {
+                answers.insert(key.into(), serde_json::json!(chosen));
+            }
+        }
+        "external" => {
+            let url = field.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            ui.label(format!("external step: {url}"));
+        }
+        _ => {
+            let mut v = cur.as_str().unwrap_or("").to_string();
+            let resp = match field.get("options").and_then(|o| o.as_array()) {
+                Some(opts) => {
+                    let mut r = None;
+                    egui::ComboBox::from_id_salt(("form-field", key))
+                        .selected_text(v.clone())
+                        .show_ui(ui, |ui| {
+                            for opt in opts {
+                                let val = opt
+                                    .get("value")
+                                    .and_then(|x| x.as_str())
+                                    .or_else(|| opt.as_str())
+                                    .unwrap_or("");
+                                let text = opt.get("label").and_then(|x| x.as_str()).unwrap_or(val);
+                                if ui.selectable_value(&mut v, val.to_string(), text).clicked() {
+                                    r = Some(());
+                                }
+                            }
+                        });
+                    r
+                }
+                None => {
+                    let hint = field.get("placeholder").and_then(|p| p.as_str()).unwrap_or("");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut v)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.changed() { Some(()) } else { None }
+                }
+            };
+            if resp.is_some() {
+                answers.insert(key.into(), serde_json::Value::String(v));
+            }
+        }
+    }
+    ui.add_space(4.0);
 }
 
 /// Compact token count: 999, 12.3k, 1.2M.
@@ -346,6 +494,8 @@ impl App {
             model_pick: None,
             agent_pick: None,
             permissions: Vec::new(),
+            forms: Vec::new(),
+            form_answers: std::collections::HashMap::new(),
         }
     }
 
@@ -378,7 +528,10 @@ impl App {
         self.context_usage = None;
         self.inbox.clear();
         self.permissions.clear();
+        self.forms.clear();
+        self.form_answers.clear();
         let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
+        let _ = self.worker.tx.send(Cmd::RefreshForms(id.clone()));
         let _ = self.worker.tx.send(Cmd::OpenSession(id));
     }
 
@@ -450,6 +603,11 @@ impl App {
                         }
                         // Streaming assistant content is applied in place;
                         // anything not understood falls back to a refetch.
+                        if ev.kind.starts_with("form.") {
+                            if let Some(id) = &self.selected {
+                                let _ = self.worker.tx.send(Cmd::RefreshForms(id.clone()));
+                            }
+                        }
                         if ev.kind.starts_with("permission.") {
                             if let Some(id) = &self.selected {
                                 let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
@@ -484,6 +642,24 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::Forms { session, forms } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        // Seed drafts for new forms from field defaults.
+                        for f in &forms {
+                            let id = f.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                            self.form_answers.entry(id).or_insert_with(|| {
+                                let fields = f.get("fields").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                                init_form_answers(&fields)
+                            });
+                        }
+                        let live: std::collections::HashSet<String> = forms
+                            .iter()
+                            .filter_map(|f| f.get("id").and_then(|i| i.as_str()).map(String::from))
+                            .collect();
+                        self.form_answers.retain(|k, _| live.contains(k));
+                        self.forms = forms;
+                    }
+                }
                 Msg::Permissions { session, requests } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.permissions = requests;
@@ -838,6 +1014,47 @@ impl App {
         }
     }
 
+    fn form_window(&mut self, root: &mut egui::Ui) {
+        if self.forms.is_empty() {
+            return;
+        }
+        let forms = self.forms.clone();
+        let mut submit: Option<(String, serde_json::Value)> = None;
+        let mut cancel: Option<String> = None;
+        for form in &forms {
+            let id = form.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            let title = form.get("title").and_then(|t| t.as_str()).unwrap_or("Question from the agent");
+            let fields = form.get("fields").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::unique(("form", &id)))
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut open)
+                .show(root.ctx(), |ui| {
+                    let answers = self.form_answers.entry(id.clone()).or_default();
+                    for f in &fields {
+                        form_field_ui(ui, f, answers);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Submit").clicked() {
+                            submit = Some((id.clone(), serde_json::Value::Object(answers.clone())));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            cancel = Some(id.clone());
+                        }
+                    });
+                });
+        }
+        if let (Some((form, answer)), Some(session)) = (submit, self.selected.clone()) {
+            let _ = self.worker.tx.send(Cmd::ReplyForm { session, form, answer });
+        }
+        if let (Some(form), Some(session)) = (cancel, self.selected.clone()) {
+            let _ = self.worker.tx.send(Cmd::CancelForm { session, form });
+        }
+    }
+
     fn permission_window(&mut self, root: &mut egui::Ui) {
         if self.permissions.is_empty() {
             return;
@@ -1079,6 +1296,7 @@ impl eframe::App for App {
         self.worktree_window(ui);
         self.rename_window(ui);
         self.permission_window(ui);
+        self.form_window(ui);
         self.composer(ui);
         self.transcript(ui);
         // Events arrive on another thread: poll periodically.
@@ -1244,6 +1462,26 @@ mod tests {
         assert_eq!(fmt_tokens(999), "999");
         assert_eq!(fmt_tokens(12_300), "12.3k");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn form_defaults_seed_answers() {
+        let fields: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"type":"string","key":"name","default":"abc"},
+                {"type":"boolean","key":"ok","default":true},
+                {"type":"integer","key":"n"},
+                {"type":"multiselect","key":"tags","options":[{"value":"a"}],"default":["a"]},
+                {"type":"external","key":"auth","url":"https://x"},
+                {"type":"string","label":"no key"}]"#,
+        )
+        .unwrap();
+        let a = init_form_answers(&fields);
+        assert_eq!(a.len(), 5);
+        assert_eq!(a.get("name"), Some(&serde_json::json!("abc")));
+        assert_eq!(a.get("ok"), Some(&serde_json::json!(true)));
+        assert_eq!(a.get("n"), Some(&serde_json::json!(0)));
+        assert_eq!(a.get("tags"), Some(&serde_json::json!(["a"])));
+        assert!(a.contains_key("auth"));
     }
 
     #[test]

@@ -39,6 +39,12 @@ pub enum Cmd {
     RefreshPermissions(String),
     /// Answer a permission request.
     ReplyPermission { session: String, request: String, decision: String },
+    /// Re-read pending forms of a session.
+    RefreshForms(String),
+    /// Answer a form with its field values.
+    ReplyForm { session: String, form: String, answer: serde_json::Value },
+    /// Dismiss a form.
+    CancelForm { session: String, form: String },
     /// Drop one queued (not yet delivered) inbox item.
     CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
@@ -67,6 +73,8 @@ pub enum Msg {
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
     /// Pending permission requests of one session.
     Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
+    /// Pending forms of one session (raw JSON, the field union lives in the UI).
+    Forms { session: String, forms: Vec<serde_json::Value> },
     /// Pending inbox items of the open session.
     Inbox { session: String, items: Vec<InboxItem> },
     /// File contents (or a decode error) for a viewer tab.
@@ -257,6 +265,20 @@ fn run(
                         })
                         .collect();
                     let _ = msg_tx.send(Msg::Inbox { session, items });
+                }
+                Cmd::RefreshForms(session) => {
+                    let forms = c.forms(&session)?;
+                    let _ = msg_tx.send(Msg::Forms { session, forms });
+                }
+                Cmd::ReplyForm { session, form, answer } => {
+                    c.reply_form(&session, &form, answer)?;
+                    let forms = c.forms(&session)?;
+                    let _ = msg_tx.send(Msg::Forms { session, forms });
+                }
+                Cmd::CancelForm { session, form } => {
+                    c.cancel_form(&session, &form, Some("dismissed by user"))?;
+                    let forms = c.forms(&session)?;
+                    let _ = msg_tx.send(Msg::Forms { session, forms });
                 }
                 Cmd::RefreshPermissions(session) => {
                     let requests = c.permission_requests(&session)?;
