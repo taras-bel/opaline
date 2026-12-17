@@ -60,7 +60,7 @@ pub struct App {
     form_answers: std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>,
     /// Terminal tab: raw-ish output (ANSI stripped), input line, state.
     terminal_open: bool,
-    terminal_text: String,
+    terminal: crate::vt::Vt,
     terminal_input: String,
     terminal_ready: bool,
     /// Spatial session canvas (OpenCove-style).
@@ -302,47 +302,6 @@ fn form_field_ui(
         }
     }
     ui.add_space(4.0);
-}
-
-/// Remove ANSI/VT escape sequences (CSI colors, OSC titles) from terminal
-/// output so it can be displayed as plain monospace text.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    // CSI: parameters until a final byte in @..~
-                    for n in chars.by_ref() {
-                        if ('@'..='~').contains(&n) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    // OSC: until BEL or ST (ESC \)
-                    let mut prev = '\0';
-                    for n in chars.by_ref() {
-                        if n == '\u{7}' || (prev == '\u{1b}' && n == '\\') {
-                            break;
-                        }
-                        prev = n;
-                    }
-                }
-                _ => {
-                    chars.next();
-                }
-            }
-        } else if c == '\r' {
-            // CRLF line endings: the \n that follows is enough.
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Compact token count: 999, 12.3k, 1.2M.
@@ -647,7 +606,7 @@ impl App {
             forms: Vec::new(),
             form_answers: std::collections::HashMap::new(),
             terminal_open: false,
-            terminal_text: String::new(),
+            terminal: crate::vt::Vt::new(40, 120),
             terminal_input: String::new(),
             terminal_ready: false,
             canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
@@ -812,17 +771,9 @@ impl App {
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
                 Msg::TerminalData(text) => {
-                    self.terminal_text.push_str(&strip_ansi(&text));
-                    // Keep the buffer bounded; the older output is scrollback.
-                    const CAP: usize = 512 * 1024;
-                    if self.terminal_text.len() > CAP {
-                        let cut = self.terminal_text.len() - CAP;
-                        let cut = self.terminal_text[cut..]
-                            .find(char::is_whitespace)
-                            .map(|i| cut + i + 1)
-                            .unwrap_or(cut);
-                        self.terminal_text.drain(..cut);
-                    }
+                    // The VT grid handles control sequences itself and
+                    // bounds its scrollback, so no ANSI stripping here.
+                    self.terminal.feed(&text);
                 }
                 Msg::TerminalReady => self.terminal_ready = true,
                 Msg::TerminalExited => self.terminal_ready = false,
@@ -1398,7 +1349,7 @@ impl App {
             ui.strong("Terminal");
             ui.small(if self.terminal_ready { "connected" } else { "connecting/exited" });
             if ui.button("Clear").clicked() {
-                self.terminal_text.clear();
+                self.terminal = crate::vt::Vt::new(40, 120);
             }
             if ui.button("Close").clicked() {
                 let _ = self.worker.tx.send(Cmd::StopTerminal);
@@ -1412,7 +1363,7 @@ impl App {
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.monospace(&self.terminal_text);
+                terminal_ui(ui, &self.terminal);
             });
         ui.separator();
         let resp = ui.add(
@@ -1769,6 +1720,44 @@ fn card<R>(ui: &mut egui::Ui, fill: egui::Color32, add: impl FnOnce(&mut egui::U
         .inner
 }
 
+/// Render a VT screen: one fixed-height monospace row per grid line, with the
+/// cursor cell highlighted in the accent color.
+pub fn terminal_ui(ui: &mut egui::Ui, vt: &crate::vt::Vt) {
+    let font = egui::FontId::monospace(13.0);
+    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+    let char_w = ui
+        .painter()
+        .layout_no_wrap("M".into(), font.clone(), egui::Color32::WHITE)
+        .size()
+        .x;
+    let (cur_row, cur_col) = vt.cursor();
+    let text_color = ui.visuals().text_color();
+    for r in 0..vt.rows() {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(char_w), row_h),
+            egui::Sense::hover(),
+        );
+        if r == cur_row {
+            let x = rect.min.x + cur_col as f32 * char_w;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(char_w, row_h)),
+                egui::CornerRadius::same(2),
+                ACCENT.gamma_multiply(0.6),
+            );
+        }
+        let line = vt.line(r);
+        if !line.is_empty() {
+            ui.painter().text(
+                rect.min,
+                egui::Align2::LEFT_TOP,
+                line,
+                font.clone(),
+                text_color,
+            );
+        }
+    }
+}
+
 pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
     match m.kind.as_str() {
         "user" => {
@@ -1929,15 +1918,6 @@ mod tests {
         assert_eq!(fmt_tokens(999), "999");
         assert_eq!(fmt_tokens(12_300), "12.3k");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
-    }
-
-    #[test]
-    fn ansi_sequences_are_stripped() {
-        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m plain"), "red plain");
-        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
-        assert_eq!(strip_ansi("\u{1b}]8;;http://x\u{1b}\\link"), "link");
-        assert_eq!(strip_ansi("a\r\nb"), "a\nb");
-        assert_eq!(strip_ansi("no escapes"), "no escapes");
     }
 
     #[test]

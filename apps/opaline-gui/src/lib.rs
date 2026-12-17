@@ -5,4 +5,5 @@
 pub mod app;
 pub mod canvas;
 pub mod design;
+pub mod vt;
 pub mod worker;

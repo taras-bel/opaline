@@ -81,6 +81,22 @@ fn canvas_snapshot() {
 }
 
 #[test]
+fn terminal_snapshot() {
+    if skip() {
+        return;
+    }
+    let mut vt = opaline_gui::vt::Vt::new(20, 90);
+    vt.feed("PS D:\\rust_projects\\opaline> cargo test --workspace\r\n");
+    vt.feed("\u{1b}[32mrunning 67 tests\u{1b}[0m\r\n");
+    vt.feed("test result: ok. 67 passed; 0 failed\r\n");
+    vt.feed("PS D:\\rust_projects\\opaline> ");
+    let mut h = harness(egui::vec2(1000.0, 480.0), move |ui| {
+        app::terminal_ui(ui, &vt);
+    });
+    h.snapshot("terminal");
+}
+
+#[test]
 fn message_cards_snapshot() {
     if skip() {
         return;
