@@ -46,7 +46,7 @@ git, approvals, заметки и несколько параллельных с
 | Inbox-очередь | `/api/session/:id/inbox` | клиент есть, UI нет | OpenCode |
 | Формы агента | `/api/session/:id/form` | след. | OpenCode |
 | Модели/агенты/команды | `/api/model`, `/api/agent`, `/api/command` | след. | OpenCode desktop |
-| Терминал | `/api/pty` + WebSocket | позже | CodeWhale, Helmor |
+| Терминал | `/api/pty` + WebSocket | PTY+WS вкладка есть (plain-text, ANSI stripped); VT-эмуляция след. | CodeWhale, Helmor |
 | MCP-серверы | `/api/mcp` | позже | OpenCode |
 | Diff-ревью | `/api/session/:id/diff` | след. | gstack, OpenCode |
 | Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | MVP есть | OpenDesign |
