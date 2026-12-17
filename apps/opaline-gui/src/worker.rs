@@ -13,6 +13,7 @@ pub enum Cmd {
     Prompt { session: String, text: String },
     Interrupt(String),
     NewSession,
+    RenameSession { session: String, title: String },
     DeleteSession(String),
     /// Reconnect with new connection settings.
     Reconnect {
@@ -119,6 +120,11 @@ fn run(
                 Cmd::NewSession => {
                     let s = c.create_session(None)?;
                     let _ = msg_tx.send(Msg::Created(s));
+                }
+                Cmd::RenameSession { session, title } => {
+                    c.rename_session(&session, &title)?;
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
                 }
                 Cmd::DeleteSession(id) => {
                     c.delete_session(&id)?;

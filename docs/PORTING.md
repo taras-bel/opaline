@@ -77,8 +77,11 @@ ARCHITECTURE.md граница), но они тянутся из Rune-воркс
   блокирующий клиент (сессии/сообщения/prompt/interrupt/SSE), окно egui с
   сайдбаром сессий, таймлайном, composer, Stop/New/Delete/Connect,
   headless `--probe`, 10 юнит-тестов клиента.
-- **M2**: инкрементальный рендер потока событий (без полного refetch),
-  статусы busy/idle, permissions/forms.
+- **M2 (частично сделано)**: инкрементальный рендер потока событий:
+  \session.message.content.updated\ применяется к таймлайну на месте
+  (fallback на refetch для неизвестных сообщений/битых payload), статусы
+  busy/idle по \session.execution.*\, переименование сессии (PATCH).
+  Осталось: permissions/forms диалоги, inbox-очередь.
 - **M3**: markdown, подсветка кода, diff-виджет.
 - **M4**: дерево файлов и открытие файлов в сессии.
 - **M5**: терминал (conpty + эмуляция VT).

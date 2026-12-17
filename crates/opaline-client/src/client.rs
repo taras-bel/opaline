@@ -131,6 +131,17 @@ impl Client {
         Ok(e.data)
     }
 
+    /// Update mutable session properties (only the title is exposed here).
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<()> {
+        let resp = self
+            .request(Method::PATCH, &format!("/api/session/{id}"))
+            .json(&serde_json::json!({ "title": title }))
+            .send()
+            .context("PATCH request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let resp = self
             .request(Method::DELETE, &format!("/api/session/{id}"))
@@ -263,5 +274,36 @@ mod tests {
     #[test]
     fn client_rejects_empty_url() {
         assert!(Client::new("  ", None, None).is_err());
+    }
+
+    /// Live server from the environment; skipped when none is configured.
+    /// `OPENCODE_SERVER` (and optional `OPENCODE_PASSWORD`, `OPENCODE_DIRECTORY`)
+    /// point the tests at a running V2 server.
+    fn live() -> Option<Client> {
+        let server = std::env::var("OPENCODE_SERVER").ok()?;
+        let password = std::env::var("OPENCODE_PASSWORD").ok();
+        let directory = std::env::var("OPENCODE_DIRECTORY").ok();
+        Client::new(&server, password, directory).ok()
+    }
+
+    #[test]
+    fn live_session_roundtrip() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline integration test")).unwrap();
+        let list = c.sessions(Some(50)).unwrap();
+        assert!(list.iter().any(|x| x.id == s.id), "created session missing from list");
+        assert!(c.messages(&s.id, Some(10)).unwrap().is_empty());
+        c.rename_session(&s.id, "opaline renamed").unwrap();
+        assert_eq!(c.session(&s.id).unwrap().title.as_deref(), Some("opaline renamed"));
+        c.delete_session(&s.id).unwrap();
+        assert!(c.messages(&s.id, None).is_err(), "deleted session still readable");
+    }
+
+    #[test]
+    fn live_event_stream_connects() {
+        let Some(c) = live() else { return; };
+        let mut stream = c.events().unwrap();
+        let first = stream.next_event().expect("stream ended immediately").unwrap();
+        assert_eq!(first.kind, "server.connected");
     }
 }

@@ -22,6 +22,28 @@ pub struct App {
     refresh_pending: bool,
 }
 
+/// Apply a `session.message.content.updated` payload: replace the content
+/// parts of one message in place. Returns false when the message is not in the
+/// timeline yet, so the caller refetches instead of dropping the update.
+fn apply_content_update(messages: &mut [Message], data: &serde_json::Value) -> bool {
+    let Some(id) = data.get("messageID").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(content) = data.get("content") else {
+        return false;
+    };
+    let Ok(parts) = serde_json::from_value::<Vec<ContentPart>>(content.clone()) else {
+        return false;
+    };
+    match messages.iter_mut().find(|m| m.id == id) {
+        Some(m) => {
+            m.content = parts;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Whether the agent is still running: the timeline ends with an `idle`
 /// marker after every completed run, so a non-idle tail means work in flight.
 fn running_from_messages(messages: &[Message]) -> bool {
@@ -134,9 +156,14 @@ impl App {
                         } else if ev.kind.starts_with("session.execution.") {
                             self.running = false;
                         }
-                        if ev.kind.starts_with("message.")
-                            || ev.kind.starts_with("session.")
-                            || ev.kind.starts_with("tool.")
+                        // Streaming assistant content is applied in place;
+                        // anything not understood falls back to a refetch.
+                        let applied = ev.kind == "session.message.content.updated"
+                            && apply_content_update(&mut self.messages, &ev.data);
+                        if !applied
+                            && (ev.kind.starts_with("message.")
+                                || ev.kind.starts_with("session.")
+                                || ev.kind.starts_with("tool."))
                         {
                             self.refresh_pending = true;
                         }
@@ -223,6 +250,12 @@ impl App {
                             self.open(s.id.clone());
                         }
                         resp.context_menu(|ui| {
+                            if ui.button("Rename to 'renamed'").clicked() {
+                                let _ = self.worker.tx.send(Cmd::RenameSession {
+                                    session: s.id.clone(),
+                                    title: "renamed".into(),
+                                });
+                            }
                             if ui.button("Delete session").clicked() {
                                 let _ = self.worker.tx.send(Cmd::DeleteSession(s.id.clone()));
                                 ui.close();
@@ -407,6 +440,29 @@ mod tests {
 
     fn msg(kind: &str) -> Message {
         serde_json::from_value(serde_json::json!({"id": "m", "type": kind})).unwrap()
+    }
+
+    #[test]
+    fn content_updates_apply_in_place() {
+        let mut msgs = vec![
+            serde_json::from_value::<Message>(
+                serde_json::json!({"id": "m1", "type": "assistant", "content": []}),
+            )
+            .unwrap(),
+        ];
+        let data = serde_json::json!({
+            "messageID": "m1",
+            "content": [{"type": "text", "text": "hello"}, {"type": "tool", "tool": "bash",
+                         "state": {"status": "running"}}]
+        });
+        assert!(apply_content_update(&mut msgs, &data));
+        assert_eq!(msgs[0].content.len(), 2);
+        assert_eq!(msgs[0].content[0].text.as_deref(), Some("hello"));
+        // Unknown message: the caller has to refetch.
+        let other = serde_json::json!({"messageID": "m9", "content": []});
+        assert!(!apply_content_update(&mut msgs, &other));
+        // Malformed payload: also a refetch, never a panic.
+        assert!(!apply_content_update(&mut msgs, &serde_json::json!({"messageID": "m1", "content": 5})));
     }
 
     #[test]
