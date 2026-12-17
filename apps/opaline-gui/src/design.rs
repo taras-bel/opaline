@@ -344,6 +344,8 @@ pub fn parse_color(v: &str) -> Option<egui::Color32> {
 /// What the design panel asks the shell to do.
 pub enum DesignAction {
     None,
+    /// Fetch a page and import its design tokens.
+    FetchUrl(String),
     /// Put a prompt (with the exported artifact) into the composer.
     InsertPrompt(String),
     /// Save an artifact next to the session files.
@@ -356,6 +358,8 @@ pub struct DesignState {
     pub selected: Option<u32>,
     next_id: u32,
     pub tokens_path: String,
+    /// URL of a page whose design tokens are imported.
+    pub import_url: String,
     drag_last: Option<egui::Pos2>,
 }
 
@@ -367,6 +371,7 @@ impl Default for DesignState {
             selected: None,
             next_id: 1,
             tokens_path: String::new(),
+            import_url: String::new(),
             drag_last: None,
         }
     }
@@ -393,6 +398,15 @@ impl DesignState {
             radius: if kind == ElementKind::Rect { 8.0 } else { 0.0 },
         });
         self.selected = Some(id);
+    }
+
+    /// Replace the design system with the tokens found in a fetched page.
+    /// Returns the number of tokens imported.
+    pub fn apply_html(&mut self, html: &str) -> usize {
+        let sys = tokens_from_html(html);
+        let n = sys.tokens.len();
+        self.system = sys;
+        n
     }
 
     pub fn load_tokens(&mut self) -> Result<(), String> {
@@ -563,6 +577,22 @@ impl DesignState {
                             ui.label(egui::RichText::new(err).color(ui.visuals().error_fg_color));
                         }
                     }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.import_url)
+                            .hint_text("https://site.example (import tokens)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Import from page").clicked() {
+                        let url = self.import_url.trim().to_string();
+                        if url.is_empty() {
+                            ui.label(
+                                egui::RichText::new("enter a URL")
+                                    .color(ui.visuals().error_fg_color),
+                            );
+                        } else {
+                            action = DesignAction::FetchUrl(url);
+                        }
+                    }
                     if !self.system.name.is_empty() || !self.system.tokens.is_empty() {
                         ui.label(format!("{} ({} tokens)", self.system.name, self.system.tokens.len()));
                         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
@@ -590,6 +620,70 @@ impl DesignState {
         });
         action
     }
+}
+
+/// Extract a design system from a page: CSS custom properties from inline
+/// `<style>` blocks and `style="..."` attributes, plus every hex color.
+/// Linked stylesheets are not fetched (that would need a second request per
+/// URL); the page's inline tokens and colors are usually enough for a first
+/// import and the design system can also be loaded from a local file.
+pub fn tokens_from_html(html: &str) -> DesignSystem {
+    let lower = html.to_ascii_lowercase();
+    let mut sys = DesignSystem {
+        name: "imported".into(),
+        tokens: Vec::new(),
+    };
+    let push_unique = |sys: &mut DesignSystem, tok: Token| {
+        if sys.tokens.len() >= 512 {
+            return;
+        }
+        if sys.tokens.iter().any(|t| t.name == tok.name) {
+            return;
+        }
+        sys.tokens.push(tok);
+    };
+    // <style> blocks
+    let mut i = 0;
+    while let Some(start) = lower[i..].find("<style") {
+        let start = i + start;
+        let Some(gt) = html[start..].find('>') else { break };
+        let body_start = start + gt + 1;
+        let Some(end) = lower[body_start..].find("</style>") else { break };
+        let css = &html[body_start..body_start + end];
+        for tok in DesignSystem::from_css(css).tokens {
+            push_unique(&mut sys, tok);
+        }
+        i = body_start + end + 8;
+    }
+    // style="..." attributes
+    let mut i = 0;
+    while let Some(start) = lower[i..].find("style=\"") {
+        let start = i + start + 7;
+        let Some(end) = html[start..].find('"') else { break };
+        for tok in DesignSystem::from_css(&html[start..start + end]).tokens {
+            push_unique(&mut sys, tok);
+        }
+        i = start + end;
+    }
+    // hex colors anywhere in the document
+    let bytes = html.as_bytes();
+    let mut j = 0;
+    while j + 7 <= bytes.len() {
+        if bytes[j] == b'#' {
+            let hex = &html[j + 1..j + 7];
+            if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                let value = format!("#{}", hex.to_ascii_lowercase());
+                if !sys.tokens.iter().any(|t| t.value == value) {
+                    let name = format!("--color-{}", sys.tokens.len() + 1);
+                    push_unique(&mut sys, Token { name, value, kind: "color".into() });
+                }
+                j += 7;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    sys
 }
 
 /// Prompt that hands the exported artifact to the coding agent.
@@ -633,6 +727,40 @@ mod tests {
         let fonts: Vec<&str> = sys.fonts().map(|t| t.value.as_str()).collect();
         assert!(fonts.contains(&"Playfair Display"));
         assert!(fonts.contains(&"JetBrains Mono"));
+    }
+
+    #[test]
+    fn html_imports_css_variables_and_colors() {
+        let html = r##"<html><head><style>
+            :root { --bg: #101010; --accent: #ff5701; --gap: 8px; }
+            .btn { color: var(--accent); }
+        </style>
+        <link rel="stylesheet" href="/app.css">
+        </head><body>
+        <div style="--card: #ffffff; padding: 4px">hi</div>
+        <p data-color="#ABCDEF">x</p>
+        </body></html>"##;
+        let sys = tokens_from_html(html);
+        let names: Vec<&str> = sys.tokens.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"--bg"));
+        assert!(names.contains(&"--accent"));
+        assert!(names.contains(&"--gap"));
+        assert!(names.contains(&"--card"));
+        // inline #ABCDEF is normalized and deduplicated against #ffffff etc.
+        assert!(sys.tokens.iter().any(|t| t.value == "#abcdef"));
+        // no duplicates by name or by color value
+        let mut vals: Vec<&str> = sys.tokens.iter().map(|t| t.value.as_str()).collect();
+        let n = vals.len();
+        vals.sort();
+        vals.dedup();
+        assert_eq!(vals.len(), n.min(sys.tokens.len()));
+        assert!(sys.tokens.len() <= 512);
+    }
+
+    #[test]
+    fn html_without_tokens_is_empty() {
+        assert!(tokens_from_html("<p>plain</p>").tokens.is_empty());
+        assert!(tokens_from_html("").tokens.is_empty());
     }
 
     #[test]

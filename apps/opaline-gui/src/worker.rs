@@ -31,6 +31,8 @@ pub enum Cmd {
     GitStatus,
     /// Fetch the model and agent catalogs.
     LoadCatalog,
+    /// Fetch a page for design-token import.
+    FetchDesign(String),
     /// Switch the session model (`provider` + model id).
     SwitchModel { session: String, provider: String, model: String },
     /// Switch the session agent.
@@ -79,6 +81,8 @@ pub enum Msg {
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// Models and agents the server offers.
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
+    /// Fetched page content for the design panel.
+    DesignHtml { url: String, html: String },
     /// Pending permission requests of one session.
     Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
     /// Pending forms of one session (raw JSON, the field union lives in the UI).
@@ -328,6 +332,10 @@ fn run(
                     let requests = c.permission_requests(&session)?;
                     let _ = msg_tx.send(Msg::Permissions { session, requests });
                     let _ = msg_tx.send(Msg::Status(format!("permission {decision}")));
+                }
+                Cmd::FetchDesign(url) => {
+                    let html = opaline_client::fetch_text(&url)?;
+                    let _ = msg_tx.send(Msg::DesignHtml { url, html });
                 }
                 Cmd::LoadCatalog => {
                     let models = c.models()?;

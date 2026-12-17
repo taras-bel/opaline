@@ -749,6 +749,10 @@ impl App {
                         self.permissions = requests;
                     }
                 }
+                Msg::DesignHtml { url, html } => {
+                    let n = self.design.apply_html(&html);
+                    self.status = format!("imported {n} design tokens from {url}");
+                }
                 Msg::Catalog { models, agents } => {
                     self.catalog_models = models;
                     self.catalog_agents = agents;
@@ -1410,6 +1414,10 @@ impl App {
                     }
                     crate::design::DesignAction::SaveFile { path, text } => {
                         let _ = self.worker.tx.send(Cmd::WriteFile { path, text });
+                    }
+                    crate::design::DesignAction::FetchUrl(url) => {
+                        self.status = format!("fetching {url}...");
+                        let _ = self.worker.tx.send(Cmd::FetchDesign(url));
                     }
                 }
                 return;

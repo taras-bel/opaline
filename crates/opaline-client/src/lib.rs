@@ -11,7 +11,7 @@ pub mod event;
 pub mod media;
 pub mod types;
 
-pub use client::Client;
+pub use client::{fetch_text, Client};
 pub use event::{Event, EventStream};
 pub use media::{mime_for, PromptFile, MAX_ATTACHMENT_BYTES};
 pub use types::{

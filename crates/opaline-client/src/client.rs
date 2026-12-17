@@ -567,6 +567,28 @@ impl Client {
     }
 }
 
+/// Fetch a text resource from an arbitrary URL (not the OpenCode server),
+/// capped at 4 MiB. Used to import design systems from web pages.
+pub fn fetch_text(url: &str) -> Result<String> {
+    use std::io::Read;
+    let http = HttpClient::builder()
+        .user_agent(concat!("opaline/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("building HTTP client")?;
+    let resp = http
+        .get(url)
+        .send()
+        .with_context(|| format!("fetching {url}"))?
+        .error_for_status()
+        .with_context(|| format!("fetching {url}"))?;
+    let mut bytes = Vec::new();
+    resp.take(4 << 20)
+        .read_to_end(&mut bytes)
+        .context("reading response body")?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
 /// Percent-encode for a URL path/query: unreserved characters and `/` stay,
 /// everything else (spaces, backslashes, non-ASCII) becomes %XX.
 pub fn percent_encode(s: &str) -> String {
@@ -652,6 +674,12 @@ mod tests {
         let m: Message = serde_json::from_str(r#"{"id":"msg_3","type":"future-thing","extra":1}"#).unwrap();
         assert_eq!(m.kind, "future-thing");
         assert_eq!(m.id, "msg_3");
+    }
+
+    #[test]
+    fn fetch_rejects_invalid_url() {
+        // No network: an invalid URL fails while building the request.
+        assert!(super::fetch_text("not a url").is_err());
     }
 
     #[test]
