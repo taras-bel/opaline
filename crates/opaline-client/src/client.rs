@@ -248,6 +248,13 @@ impl Client {
         Ok(EventStream::new(Box::new(resp)))
     }
 
+    /// Context occupancy of a session (experimental endpoint).
+    pub fn context_usage(&self, id: &str) -> Result<crate::types::ContextUsage> {
+        let e: Envelope<crate::types::ContextUsage> =
+            self.get_json(&format!("/api/experimental/session/{id}/context/usage"))?;
+        Ok(e.data)
+    }
+
     /// Server info: version and capabilities (`/api/info`).
     pub fn info(&self) -> Result<Value> {
         self.get_json("/api/info")
@@ -360,6 +367,21 @@ mod tests {
         let mut stream = c.events().unwrap();
         let first = stream.next_event().expect("stream ended immediately").unwrap();
         assert_eq!(first.kind, "server.connected");
+    }
+
+    #[test]
+    fn context_usage_prefers_measured_window() {
+        use crate::types::ContextUsage;
+        let u: ContextUsage = serde_json::from_str(
+            r#"{"estimatedTotal": 267, "window": {"measured": 1024, "limit": 131072,
+                "lastOutput": 20, "lastReasoning": 3}, "buckets": []}"#,
+        )
+        .unwrap();
+        assert_eq!(u.used(), 1024);
+        assert_eq!(u.window.limit, 131072);
+        let e: ContextUsage =
+            serde_json::from_str(r#"{"estimatedTotal": 267, "window": {"measured": 0, "limit": 0}}"#).unwrap();
+        assert_eq!(e.used(), 267);
     }
 
     #[test]

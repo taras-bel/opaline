@@ -175,6 +175,43 @@ impl Message {
     }
 }
 
+/// Context occupancy of one session (`session.contextUsage`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContextUsage {
+    /// Token estimate over the whole prompt when no provider measurement
+    /// exists yet.
+    #[serde(default, rename = "estimatedTotal")]
+    pub estimated_total: u64,
+    #[serde(default)]
+    pub window: ContextWindow,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContextWindow {
+    /// Tokens measured by the provider at the last step.
+    #[serde(default)]
+    pub measured: u64,
+    /// Model context window; zero when the session has no model yet.
+    #[serde(default)]
+    pub limit: u64,
+    #[serde(default)]
+    pub last_output: u64,
+    #[serde(default)]
+    pub last_reasoning: u64,
+}
+
+impl ContextUsage {
+    /// Occupied tokens: the provider measurement when present, else the
+    /// prompt estimate.
+    pub fn used(&self) -> u64 {
+        if self.window.measured > 0 {
+            self.window.measured
+        } else {
+            self.estimated_total
+        }
+    }
+}
+
 /// `Project.Info`: one project the server knows about.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectInfo {

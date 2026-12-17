@@ -1,7 +1,7 @@
 //! Background worker: owns the blocking OpenCode client, runs commands from
 //! the GUI thread, and forwards server events back through one channel.
 
-use opaline_client::{Client, Event, Message, SessionInfo};
+use opaline_client::{Client, ContextUsage, Event, Message, SessionInfo};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -32,6 +32,8 @@ pub enum Msg {
     Messages { session: String, messages: Vec<Message> },
     Event(Event),
     Created(SessionInfo),
+    /// Context occupancy of the open session.
+    ContextUsage { session: String, usage: ContextUsage },
     Status(String),
     Error(String),
 }
@@ -104,7 +106,11 @@ fn run(
                 }
                 Cmd::OpenSession(id) => {
                     let messages = c.messages(&id, Some(200))?;
-                    let _ = msg_tx.send(Msg::Messages { session: id, messages });
+                    let _ = msg_tx.send(Msg::Messages { session: id.clone(), messages });
+                    // Experimental endpoint: absent on older servers.
+                    if let Ok(usage) = c.context_usage(&id) {
+                        let _ = msg_tx.send(Msg::ContextUsage { session: id, usage });
+                    }
                 }
                 Cmd::Prompt { session, text } => {
                     let _ = msg_tx.send(Msg::Status("sending prompt...".into()));

@@ -2,7 +2,7 @@
 
 use crate::worker::{Cmd, Msg, Worker};
 use eframe::egui;
-use opaline_client::{ContentPart, Message, SessionInfo};
+use opaline_client::{ContentPart, ContextUsage, Message, SessionInfo};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
@@ -22,6 +22,133 @@ pub struct App {
     refresh_pending: bool,
     /// Open "new session in worktree" dialog: (name, branch).
     worktree_dialog: Option<(String, String)>,
+    /// Open rename dialog: (session id, title).
+    rename_dialog: Option<(String, String)>,
+    /// Sidebar filter (title substring).
+    search: String,
+    /// Context occupancy of the open session.
+    context_usage: Option<ContextUsage>,
+}
+
+/// Compact token count: 999, 12.3k, 1.2M.
+fn fmt_tokens(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
+    }
+}
+
+#[derive(Debug)]
+enum SessionAction {
+    Open(String),
+    Rename(String, String),
+    Delete(String),
+}
+
+#[derive(Debug, PartialEq)]
+struct SessionRow {
+    id: String,
+    depth: usize,
+}
+
+/// Depth-first order of sessions: children follow their parent, orphans and
+/// cycles are rendered as roots (depth capped) so nothing disappears.
+fn session_order(sessions: &[SessionInfo]) -> Vec<SessionRow> {
+    let ids: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    fn push_branch(
+        sessions: &[SessionInfo],
+        s: &SessionInfo,
+        depth: usize,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<SessionRow>,
+    ) {
+        if depth > 8 || !visited.insert(s.id.clone()) {
+            return;
+        }
+        out.push(SessionRow { id: s.id.clone(), depth });
+        for c in sessions.iter().filter(|c| c.parent_id.as_deref() == Some(s.id.as_str())) {
+            push_branch(sessions, c, depth + 1, visited, out);
+        }
+    }
+    for s in sessions {
+        let root = match s.parent_id.as_deref() {
+            None => true,
+            Some(pid) => !ids.contains(pid),
+        };
+        if root {
+            push_branch(sessions, s, 0, &mut visited, &mut out);
+        }
+    }
+    for s in sessions {
+        if !visited.contains(s.id.as_str()) {
+            push_branch(sessions, s, 0, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+fn session_row(
+    ui: &mut egui::Ui,
+    s: &SessionInfo,
+    depth: usize,
+    selected: Option<&str>,
+    actions: &mut Vec<SessionAction>,
+) {
+    let mut label = s.title_or_id();
+    if s.time.busy() {
+        label = format!("• {label}");
+    }
+    if let Some(t) = s.time.updated_millis() {
+        label = format!("{}  ·  {}", label, ago(t));
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * 14.0);
+        let resp = ui
+            .selectable_label(selected == Some(s.id.as_str()), label)
+            .on_hover_text(&s.id);
+        if resp.clicked() {
+            actions.push(SessionAction::Open(s.id.clone()));
+        }
+        resp.context_menu(|ui| {
+            if ui.button("Rename...").clicked() {
+                actions.push(SessionAction::Rename(s.id.clone(), s.title_or_id()));
+                ui.close();
+            }
+            if ui.button("Delete session").clicked() {
+                actions.push(SessionAction::Delete(s.id.clone()));
+                ui.close();
+            }
+        });
+    });
+}
+
+fn session_list_ui(
+    ui: &mut egui::Ui,
+    sessions: &[SessionInfo],
+    selected: Option<&str>,
+    filter: &str,
+    actions: &mut Vec<SessionAction>,
+) {
+    let needle = filter.trim().to_lowercase();
+    if !needle.is_empty() {
+        for s in sessions
+            .iter()
+            .filter(|s| s.title_or_id().to_lowercase().contains(&needle))
+        {
+            session_row(ui, s, 0, selected, actions);
+        }
+        return;
+    }
+    for row in session_order(sessions) {
+        if let Some(s) = sessions.iter().find(|s| s.id == row.id) {
+            session_row(ui, s, row.depth, selected, actions);
+        }
+    }
 }
 
 /// Apply a `session.message.content.updated` payload: replace the content
@@ -94,6 +221,9 @@ impl App {
             last_refresh: Instant::now() - Duration::from_secs(1),
             refresh_pending: false,
             worktree_dialog: None,
+            rename_dialog: None,
+            search: String::new(),
+            context_usage: None,
         }
     }
 
@@ -111,6 +241,7 @@ impl App {
     fn open(&mut self, id: String) {
         self.selected = Some(id.clone());
         self.messages.clear();
+        self.context_usage = None;
         let _ = self.worker.tx.send(Cmd::OpenSession(id));
     }
 
@@ -175,6 +306,11 @@ impl App {
                         self.status = "connected".into();
                     }
                 }
+                Msg::ContextUsage { session, usage } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.context_usage = Some(usage);
+                    }
+                }
                 Msg::Created(s) => {
                     self.status = format!("created {}", s.id);
                     let _ = self.worker.tx.send(Cmd::RefreshSessions);
@@ -225,7 +361,7 @@ impl App {
     fn sidebar(&mut self, root: &mut egui::Ui) {
         egui::Panel::left("sessions")
             .resizable(true)
-            .default_size(280.0)
+            .default_size(300.0)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Sessions");
@@ -235,41 +371,65 @@ impl App {
                     if ui.button("+ Worktree").clicked() {
                         self.worktree_dialog = Some((String::new(), String::new()));
                     }
+                });
+                ui.horizontal(|ui| {
                     if ui.button("Refresh").clicked() {
                         let _ = self.worker.tx.send(Cmd::RefreshSessions);
                     }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("search")
+                            .desired_width(160.0),
+                    );
                 });
                 ui.separator();
+                let sessions = self.sessions.clone();
+                let selected = self.selected.clone();
+                let search = self.search.clone();
+                let mut actions = Vec::new();
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let sessions = self.sessions.clone();
-                    for s in sessions {
-                        let selected = self.selected.as_deref() == Some(s.id.as_str());
-                        let mut label = s.title_or_id();
-                        if s.time.busy() {
-                            label = format!("• {label}");
+                    session_list_ui(ui, &sessions, selected.as_deref(), &search, &mut actions);
+                });
+                for a in actions {
+                    match a {
+                        SessionAction::Open(id) => self.open(id),
+                        SessionAction::Rename(id, title) => self.rename_dialog = Some((id, title)),
+                        SessionAction::Delete(id) => {
+                            let _ = self.worker.tx.send(Cmd::DeleteSession(id));
                         }
-                        if let Some(t) = s.time.updated_millis() {
-                            label = format!("{}  ·  {}", label, ago(t));
-                        }
-                        let resp = ui.selectable_label(selected, label);
-                        if resp.clicked() {
-                            self.open(s.id.clone());
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Rename to 'renamed'").clicked() {
-                                let _ = self.worker.tx.send(Cmd::RenameSession {
-                                    session: s.id.clone(),
-                                    title: "renamed".into(),
-                                });
-                            }
-                            if ui.button("Delete session").clicked() {
-                                let _ = self.worker.tx.send(Cmd::DeleteSession(s.id.clone()));
-                                ui.close();
-                            }
-                        });
+                    }
+                }
+            });
+    }
+
+    fn rename_window(&mut self, root: &mut egui::Ui) {
+        let Some(mut dialog) = self.rename_dialog.take() else {
+            return;
+        };
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("Rename session")
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                ui.text_edit_singleline(&mut dialog.1);
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
                     }
                 });
             });
+        if apply {
+            let _ = self.worker.tx.send(Cmd::RenameSession {
+                session: dialog.0,
+                title: dialog.1,
+            });
+        } else if !close {
+            self.rename_dialog = Some(dialog);
+        }
     }
 
     fn worktree_window(&mut self, root: &mut egui::Ui) {
@@ -363,6 +523,24 @@ impl App {
                         .unwrap_or(sel.clone()),
                 );
                 ui.small("(timeline)");
+                if let Some(u) = &self.context_usage {
+                    ui.separator();
+                    let used = u.used();
+                    if u.window.limit > 0 {
+                        let frac = used as f32 / u.window.limit as f32;
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(140.0)
+                                .text(format!(
+                                    "{} / {}",
+                                    fmt_tokens(used),
+                                    fmt_tokens(u.window.limit)
+                                )),
+                        );
+                    } else {
+                        ui.small(format!("context ~{} tokens", fmt_tokens(used)));
+                    }
+                }
             });
             ui.separator();
             egui::ScrollArea::vertical()
@@ -383,6 +561,7 @@ impl eframe::App for App {
         self.top_bar(ui);
         self.sidebar(ui);
         self.worktree_window(ui);
+        self.rename_window(ui);
         self.composer(ui);
         self.transcript(ui);
         // Events arrive on another thread: poll periodically.
@@ -488,6 +667,54 @@ mod tests {
 
     fn msg(kind: &str) -> Message {
         serde_json::from_value(serde_json::json!({"id": "m", "type": kind})).unwrap()
+    }
+
+    fn sess(id: &str, parent: Option<&str>) -> SessionInfo {
+        let mut v = serde_json::json!({"id": id});
+        if let Some(p) = parent {
+            v["parentID"] = serde_json::json!(p);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn session_tree_orders_children_after_parents() {
+        let list = vec![
+            sess("root", None),
+            sess("child", Some("root")),
+            sess("grand", Some("child")),
+            sess("other", None),
+        ];
+        let order = session_order(&list);
+        let pos = |id: &str| order.iter().position(|r| r.id == id).unwrap();
+        assert!(pos("root") < pos("child"));
+        assert!(pos("child") < pos("grand"));
+        assert_eq!(order[pos("child")].depth, 1);
+        assert_eq!(order[pos("grand")].depth, 2);
+        assert_eq!(order[pos("other")].depth, 0);
+        assert_eq!(order.len(), 4);
+    }
+
+    #[test]
+    fn session_tree_handles_orphans_and_cycles() {
+        let list = vec![
+            sess("orphan", Some("missing")),
+            sess("a", Some("b")),
+            sess("b", Some("a")),
+        ];
+        let order = session_order(&list);
+        // Every session appears exactly once, even inside a parent cycle.
+        assert_eq!(order.len(), 3);
+        let ids: std::collections::HashSet<&str> = order.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(order.iter().all(|r| r.depth <= 1));
+    }
+
+    #[test]
+    fn token_counts_are_compact() {
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(12_300), "12.3k");
+        assert_eq!(fmt_tokens(1_250_000), "1.2M");
     }
 
     #[test]
