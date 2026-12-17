@@ -269,6 +269,31 @@ impl PermissionRequest {
 /// Decisions the server accepts for a permission request.
 pub const PERMISSION_DECISIONS: [&str; 3] = ["once", "always", "reject"];
 
+/// `Mcp.Server`: one configured MCP server.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: McpStatus,
+}
+
+/// `Mcp.Status`: connected / pending / disabled / failed / needs_auth.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct McpStatus {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl McpServer {
+    pub fn label(&self) -> String {
+        self.title.clone().unwrap_or_else(|| self.name.clone())
+    }
+}
+
 /// `Model.Info`: one model the server can run.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelInfo {

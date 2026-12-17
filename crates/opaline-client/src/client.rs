@@ -498,6 +498,51 @@ impl Client {
         Ok(v.get("data").cloned().unwrap_or(Value::Null))
     }
 
+    /// Configured MCP servers and their status.
+    pub fn mcp_servers(&self) -> Result<Vec<crate::types::McpServer>> {
+        let v: Value = self.get_json("/api/mcp")?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding mcp servers")?)
+    }
+
+    /// Connect or disconnect one MCP server.
+    pub fn mcp_set_connected(&self, name: &str, connected: bool) -> Result<()> {
+        let verb = if connected { "connect" } else { "disconnect" };
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/experimental/mcp/{}/{}", percent_encode(name), verb),
+            )
+            .json(&serde_json::json!({}))
+            .send()
+            .context("mcp connect request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Watch one file of the location: the server publishes
+    /// `filesystem.changed` when it changes (24 h).
+    pub fn fs_watch(&self, path: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, "/api/experimental/fs/watch")
+            .json(&serde_json::json!({ "path": path }))
+            .send()
+            .context("fs.watch request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Stop watching a file.
+    pub fn fs_unwatch(&self, path: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, "/api/experimental/fs/watch")
+            .json(&serde_json::json!({ "path": path }))
+            .send()
+            .context("fs.unwatch request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -841,6 +886,21 @@ mod tests {
         );
         // An empty result is fine, but the call must not fail.
         let _ = c.fs_find("zzz-no-such-name-4711", 5).unwrap();
+    }
+
+    #[test]
+    fn live_mcp_list_and_file_watch() {
+        let Some(c) = live() else { return; };
+        // Both calls must succeed whether or not servers are configured.
+        let servers = c.mcp_servers().unwrap();
+        for s in &servers {
+            assert!(!s.name.is_empty());
+        }
+        let entries = c.fs_list(None).unwrap();
+        if let Some(f) = entries.iter().find(|e| !e.is_dir()) {
+            c.fs_watch(&f.path).unwrap();
+            c.fs_unwatch(&f.path).unwrap();
+        }
     }
 
     #[test]

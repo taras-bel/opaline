@@ -27,6 +27,12 @@ pub enum Cmd {
     ReadFile(String),
     /// Ranked file search for quick open.
     FindFiles(String),
+    /// Load MCP servers and their status.
+    LoadMcp,
+    /// Connect or disconnect one MCP server.
+    McpSet { name: String, connected: bool },
+    /// Watch an opened file so the server reports external edits.
+    WatchFile(String),
     /// Write a file of the location (design artifacts).
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
@@ -91,6 +97,8 @@ pub enum Msg {
     DirEntries { path: String, entries: Vec<FsEntry> },
     /// Quick-open search results.
     FoundFiles(Vec<FsEntry>),
+    /// MCP servers and their status.
+    McpServers(Vec<opaline_client::McpServer>),
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// Working-tree diffs for the review view.
@@ -452,6 +460,19 @@ fn run(
                 Cmd::WriteFile { path, text } => {
                     let resolved = c.fs_write(&path, text.as_bytes())?;
                     let _ = msg_tx.send(Msg::Status(format!("wrote {resolved}")));
+                }
+                Cmd::LoadMcp => {
+                    let servers = c.mcp_servers()?;
+                    let _ = msg_tx.send(Msg::McpServers(servers));
+                }
+                Cmd::McpSet { name, connected } => {
+                    c.mcp_set_connected(&name, connected)?;
+                    let servers = c.mcp_servers()?;
+                    let _ = msg_tx.send(Msg::McpServers(servers));
+                }
+                Cmd::WatchFile(path) => {
+                    // Best effort: older servers lack the watch endpoint.
+                    let _ = c.fs_watch(&path);
                 }
                 Cmd::FindFiles(query) => {
                     let entries = c.fs_find(&query, 30)?;

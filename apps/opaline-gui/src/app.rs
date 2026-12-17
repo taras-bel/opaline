@@ -95,6 +95,11 @@ pub struct App {
     settings: crate::settings::Settings,
     /// Global "needs you" items aggregated from the event stream.
     attention: Vec<crate::attention::AttentionItem>,
+    /// MCP servers window and its data.
+    mcp_open: bool,
+    mcp_servers: Vec<opaline_client::McpServer>,
+    /// Files already registered with the server's watcher.
+    watched: std::collections::HashSet<String>,
     /// Short-lived notification: (shown at, text).
     toast: Option<(Instant, String)>,
     /// Quick open (Ctrl+P): query buffer, results and debounce state.
@@ -751,6 +756,9 @@ impl App {
             settings,
             attention: Vec::new(),
             toast: None,
+            mcp_open: false,
+            mcp_servers: Vec::new(),
+            watched: std::collections::HashSet::new(),
         };
         app.files_open = files_open;
         if let Some(last) = last_session {
@@ -874,6 +882,25 @@ impl App {
                 }
                 Msg::Event(ev) => {
                     push_bounded(&mut self.events, event_line(&ev, now_millis()), EVENT_LOG_MAX);
+                    if ev.kind == "filesystem.changed" {
+                        if let Some(file) = ev.data.get("file").and_then(|f| f.as_str()) {
+                            let file = opaline_client::normalize_path(file);
+                            let reload: Vec<String> = self
+                                .tabs
+                                .iter()
+                                .filter(|t| {
+                                    !t.editing
+                                        && !t.loading
+                                        && !t.path.starts_with("diff: ")
+                                        && opaline_client::normalize_path(&t.path) == file
+                                })
+                                .map(|t| t.path.clone())
+                                .collect();
+                            for path in reload {
+                                let _ = self.worker.tx.send(Cmd::ReadFile(path));
+                            }
+                        }
+                    }
                     if let Some(change) =
                         crate::attention::change_from_event(&ev.kind, &ev.data, now_millis())
                     {
@@ -941,6 +968,7 @@ impl App {
                     self.open(s.id);
                 }
                 Msg::FoundFiles(entries) => self.quick_results = entries,
+                Msg::McpServers(servers) => self.mcp_servers = servers,
                 Msg::DirEntries { path, entries } => {
                     self.files_dir = path;
                     self.files_entries = entries;
@@ -1045,6 +1073,16 @@ impl App {
                     .clicked()
                 {
                     self.conn_open = !self.conn_open;
+                }
+                if ui
+                    .selectable_label(self.mcp_open, "Tools")
+                    .on_hover_text("MCP servers")
+                    .clicked()
+                {
+                    self.mcp_open = !self.mcp_open;
+                    if self.mcp_open {
+                        let _ = self.worker.tx.send(Cmd::LoadMcp);
+                    }
                 }
                 ui.separator();
                 ui.label(&self.server_input);
@@ -1182,6 +1220,9 @@ impl App {
         });
         self.active_tab = Some(self.tabs.len() - 1);
         self.select_view(View::File);
+        if self.watched.insert(path.clone()) {
+            let _ = self.worker.tx.send(Cmd::WatchFile(path.clone()));
+        }
         let _ = self.worker.tx.send(Cmd::ReadFile(path));
     }
 
@@ -1856,6 +1897,54 @@ impl App {
         }
     }
 
+    fn mcp_window(&mut self, root: &mut egui::Ui) {
+        if !self.mcp_open {
+            return;
+        }
+        let servers = self.mcp_servers.clone();
+        let mut close = false;
+        let mut toggle: Option<(String, bool)> = None;
+        egui::Window::new("MCP servers")
+            .id(egui::Id::unique("mcp-window"))
+            .collapsible(false)
+            .resizable(true)
+            .open(&mut self.mcp_open)
+            .show(root.ctx(), |ui| {
+                if servers.is_empty() {
+                    ui.small("No MCP servers are configured on the server.");
+                }
+                for s in &servers {
+                    ui.horizontal(|ui| {
+                        let connected = s.status.status == "connected";
+                        ui.label(if connected { "●" } else { "○" });
+                        ui.strong(s.label());
+                        ui.small(&s.status.status);
+                        if let Some(err) = &s.status.error {
+                            ui.small(egui::RichText::new(err).color(ui.visuals().error_fg_color));
+                        }
+                        if ui
+                            .button(if connected { "Disconnect" } else { "Connect" })
+                            .clicked()
+                        {
+                            toggle = Some((s.name.clone(), !connected));
+                        }
+                    });
+                }
+                if ui.button("Refresh").clicked() {
+                    let _ = self.worker.tx.send(Cmd::LoadMcp);
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if let Some((name, connected)) = toggle {
+            let _ = self.worker.tx.send(Cmd::McpSet { name, connected });
+        }
+        if close {
+            self.mcp_open = false;
+        }
+    }
+
     fn permission_window(&mut self, root: &mut egui::Ui) {
         if self.permissions.is_empty() {
             return;
@@ -2151,6 +2240,7 @@ impl eframe::App for App {
         self.rename_window(ui);
         self.permission_window(ui);
         self.form_window(ui);
+        self.mcp_window(ui);
         self.composer(ui);
         self.transcript(ui);
         self.toast_ui(ui);
@@ -2276,6 +2366,9 @@ pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
                     ui.label(text);
                 }
                 for f in &m.files {
+                    if f.mime.as_deref().map(|m| m.starts_with("image/")).unwrap_or(false) {
+                        image_preview(ui, f);
+                    }
                     ui.small(egui::RichText::new(format!("file: {}", f.label())).color(MUTED));
                 }
             });
@@ -2311,6 +2404,33 @@ pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
         }
     }
     ui.add_space(4.0);
+}
+
+/// Inline thumbnail of an image attachment (decoded once, cached in the
+/// egui context memory as a texture).
+fn image_preview(ui: &mut egui::Ui, f: &opaline_client::MessageFile) {
+    let Some(uri) = &f.uri else { return };
+    if !uri.starts_with("data:") {
+        return;
+    }
+    let id = egui::Id::unique(("attachment-image", uri));
+    let cached = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = match cached {
+        Some(t) => t,
+        None => {
+            let Some((_, bytes)) = opaline_client::decode_data_url(uri) else { return };
+            let Ok(img) = image::load_from_memory(&bytes) else { return };
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ui
+                .ctx()
+                .load_texture("attachment", color, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        }
+    };
+    ui.add(egui::Image::new(&tex).max_width(320.0).max_height(240.0));
 }
 
 fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {

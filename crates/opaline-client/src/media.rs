@@ -66,6 +66,14 @@ pub fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+/// Split an inline `data:<mime>;base64,<payload>` URL.
+pub fn decode_data_url(uri: &str) -> Option<(String, Vec<u8>)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (mime, payload) = rest.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    Some((mime.to_string(), bytes))
+}
+
 impl PromptFile {
     /// Read a local file into an inline attachment. Fails for files above the
     /// server's 20 MB limit rather than letting the request be rejected later.
@@ -131,6 +139,16 @@ mod tests {
         assert_eq!(f.bytes, 2);
         assert_eq!(f.uri, "data:text/plain;base64,aGk=");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn data_urls_decode() {
+        let (mime, bytes) = decode_data_url("data:text/plain;base64,aGk=").unwrap();
+        assert_eq!(mime, "text/plain");
+        assert_eq!(bytes, b"hi");
+        assert!(decode_data_url("file:///x").is_none());
+        assert!(decode_data_url("data:text/plain,plain").is_none());
+        assert!(decode_data_url("data:text/plain;base64,!!!").is_none());
     }
 
     #[test]
