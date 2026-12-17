@@ -102,6 +102,38 @@ pub fn decode_step(engine: &mut Engine, rows: &[BatchRow]) -> Result<Vec<Vec<f32
 }
 
 #[test]
+fn markdown_snapshot() {
+    if skip() {
+        return;
+    }
+    let md = r#"# Fixing the parser
+
+The parser failed on **nested** lists. I changed three things:
+
+- the tokenizer keeps `*` inside strings
+- the stack is rebuilt after a mismatch
+- tests cover the empty input
+
+## Code
+
+```rust
+fn parse(input: &str) -> Vec<Token> {
+    // ...
+    tokenize(input)
+}
+```
+
+> Note: the old behavior is preserved for ASCII input.
+
+---
+Apply the same fix to the formatter."#;
+    let mut h = harness(egui::vec2(900.0, 640.0), move |ui| {
+        opaline_gui::markdown::markdown_ui(ui, md);
+    });
+    h.snapshot("markdown");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

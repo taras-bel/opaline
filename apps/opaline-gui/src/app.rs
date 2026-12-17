@@ -529,7 +529,7 @@ const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x1d, 0x24);
 const CARD: egui::Color32 = egui::Color32::from_rgb(0x22, 0x26, 0x2f);
 const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x24, 0x1f);
 const TEXT: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xdb, 0xe2);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x90, 0x9c);
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x90, 0x9c);
 
 /// One coherent dark theme: warm accent, soft panels, rounded controls.
 pub fn apply_theme(ctx: &egui::Context) {
@@ -2003,7 +2003,7 @@ fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
     match part.kind.as_str() {
         "text" => {
             if let Some(t) = &part.text {
-                ui.label(t);
+                crate::markdown::markdown_ui(ui, t);
             }
         }
         "reasoning" => {
