@@ -25,3 +25,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["default_fo
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "android-game-activity"] }
+
+[dev-dependencies]
+# Headless UI harness: renders real widgets and compares snapshots.
+egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

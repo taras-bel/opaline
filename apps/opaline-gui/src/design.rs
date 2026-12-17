@@ -457,10 +457,19 @@ impl DesignState {
                 };
             }
             ui.separator();
-            ui.label("canvas");
-            ui.add(egui::DragValue::new(&mut self.doc.width).range(200.0..=4096.0).speed(2.0));
-            ui.label("x");
-            ui.add(egui::DragValue::new(&mut self.doc.height).range(200.0..=4096.0).speed(2.0));
+            // Prefixes double as accessible names for the spin buttons.
+            ui.add(
+                egui::DragValue::new(&mut self.doc.width)
+                    .range(200.0..=4096.0)
+                    .speed(2.0)
+                    .prefix("w "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.doc.height)
+                    .range(200.0..=4096.0)
+                    .speed(2.0)
+                    .prefix("h "),
+            );
             ui.color_edit_button_srgba(&mut self.doc.background);
         });
         ui.separator();

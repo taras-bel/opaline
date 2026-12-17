@@ -34,6 +34,23 @@ Options (also read from the environment):
 | `--password PW` | `OPENCODE_PASSWORD` | Basic-auth password (user `opencode`) |
 | `--probe` | | Headless smoke test: list sessions and exit |
 
+## Tests
+
+```powershell
+cargo test --workspace
+```
+
+- unit tests of the client (wire types, SSE parser, URL encoding) and of the
+  GUI logic (session tree, form seeding, running state, canvas math...);
+- **frontend snapshot tests** (`apps/opaline-gui/tests/ui_snapshots.rs`):
+  real widgets are rendered headlessly with `egui_kittest`/wgpu and compared
+  against committed PNGs in `tests/snapshots/`. Regenerate after an
+  intentional visual change with `UPDATE_SNAPSHOTS=1`; skip on machines
+  without a GPU adapter with `OPALINE_SKIP_UI_SNAPSHOTS=1`;
+- live tests against a running OpenCode V2 server when `OPENCODE_SERVER`
+  (and optionally `OPENCODE_PASSWORD`/`OPENCODE_DIRECTORY`) are set; they are
+  skipped otherwise.
+
 ## Status
 
 Milestone 1: the client (sessions, messages, prompt, interrupt, event SSE) and

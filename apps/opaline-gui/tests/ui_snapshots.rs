@@ -1,0 +1,104 @@
+//! Frontend tests: real widgets rendered headlessly through egui_kittest and
+//! compared against committed PNG snapshots (tests/snapshots).
+//!
+//! Snapshots render through wgpu, so a machine without a usable GPU adapter
+//! can skip them with OPALINE_SKIP_UI_SNAPSHOTS=1. Regenerate after an
+//! intentional visual change with UPDATE_SNAPSHOTS=1.
+
+use egui::Vec2;
+use opaline_client::{Message, SessionInfo};
+use opaline_gui::{app, canvas::CanvasState, design::DesignState};
+
+fn harness(size: Vec2, draw: impl FnMut(&mut egui::Ui) + 'static) -> egui_kittest::Harness<'static> {
+    let mut draw = draw;
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .wgpu()
+        .build_ui(move |ui| {
+            app::apply_theme(ui.ctx());
+            draw(ui);
+        });
+    h.run();
+    h
+}
+
+fn skip() -> bool {
+    std::env::var("OPALINE_SKIP_UI_SNAPSHOTS").is_ok()
+}
+
+#[test]
+fn design_panel_snapshot() {
+    if skip() {
+        return;
+    }
+    let mut design = DesignState::default();
+    design.doc.elements.push(opaline_gui::design::Element {
+        id: 1,
+        kind: opaline_gui::design::ElementKind::Rect,
+        x: 40.0,
+        y: 40.0,
+        w: 240.0,
+        h: 120.0,
+        fill: egui::Color32::from_rgb(0x2f, 0x6f, 0xed),
+        text: String::new(),
+        font_size: 14.0,
+        radius: 8.0,
+    });
+    design.doc.elements.push(opaline_gui::design::Element {
+        id: 2,
+        kind: opaline_gui::design::ElementKind::Text,
+        x: 60.0,
+        y: 180.0,
+        w: 260.0,
+        h: 40.0,
+        fill: egui::Color32::WHITE,
+        text: "Hello design".into(),
+        font_size: 20.0,
+        radius: 0.0,
+    });
+    let mut h = harness(egui::vec2(1000.0, 700.0), move |ui| {
+        let _ = design.ui(ui);
+    });
+    h.snapshot("design_panel");
+}
+
+#[test]
+fn canvas_snapshot() {
+    if skip() {
+        return;
+    }
+    let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
+        {"id": "ses_1", "title": "Fix parser bug", "time": {"created": 1, "updated": 2}},
+        {"id": "ses_2", "title": "Write memory docs", "time": {"created": 1, "updated": 3}},
+        {"id": "ses_3", "title": "Review git diff", "time": {"created": 1, "updated": 4}}
+    ]))
+    .unwrap();
+    let mut canvas = CanvasState::default();
+    let mut h = harness(egui::vec2(1000.0, 700.0), move |ui| {
+        let _ = canvas.ui(ui, &sessions, Some("ses_1"));
+    });
+    h.snapshot("canvas");
+}
+
+#[test]
+fn message_cards_snapshot() {
+    if skip() {
+        return;
+    }
+    let msgs: Vec<Message> = serde_json::from_value(serde_json::json!([
+        {"id": "m1", "type": "user", "text": "Add a test for the parser"},
+        {"id": "m2", "type": "assistant", "agent": "build", "content": [
+            {"type": "text", "text": "I added the test and it passes."},
+            {"type": "tool", "tool": "bash", "state": {"status": "completed", "output": "cargo test\nok"}},
+            {"type": "reasoning", "text": "internal reasoning"}
+        ]},
+        {"id": "m3", "type": "idle"}
+    ]))
+    .unwrap();
+    let mut h = harness(egui::vec2(900.0, 600.0), move |ui| {
+        for m in &msgs {
+            app::message_ui(ui, m);
+        }
+    });
+    h.snapshot("message_cards");
+}

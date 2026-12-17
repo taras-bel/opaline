@@ -521,7 +521,7 @@ const TEXT: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xdb, 0xe2);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x90, 0x9c);
 
 /// One coherent dark theme: warm accent, soft panels, rounded controls.
-fn apply_theme(ctx: &egui::Context) {
+pub fn apply_theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL;
     v.window_fill = PANEL;
@@ -1769,7 +1769,7 @@ fn card<R>(ui: &mut egui::Ui, fill: egui::Color32, add: impl FnOnce(&mut egui::U
         .inner
 }
 
-fn message_ui(ui: &mut egui::Ui, m: &Message) {
+pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
     match m.kind.as_str() {
         "user" => {
             ui.add_space(8.0);

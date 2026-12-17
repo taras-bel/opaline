@@ -1,0 +1,8 @@
+//! Opaline GUI library: the shell, panels and worker behind the `opaline`
+//! binary. Split from `main.rs` so frontend widgets can be exercised headless
+//! by integration tests (egui_kittest snapshots).
+
+pub mod app;
+pub mod canvas;
+pub mod design;
+pub mod worker;

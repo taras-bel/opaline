@@ -4,12 +4,8 @@
 //! (egui/eframe) without the upstream Rune framework. The OpenCode server
 //! keeps doing the agent work; this binary is the client.
 
-mod app;
-mod canvas;
-mod design;
-mod worker;
-
 use opaline_client::Client;
+use opaline_gui::app;
 
 struct Args {
     server: String,
