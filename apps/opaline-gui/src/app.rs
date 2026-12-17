@@ -52,6 +52,8 @@ pub struct App {
     catalog_agents: Vec<AgentInfo>,
     model_pick: Option<String>,
     agent_pick: Option<String>,
+    /// Pending permission requests of the open session (modal prompts).
+    permissions: Vec<opaline_client::PermissionRequest>,
 }
 
 struct FileTab {
@@ -343,6 +345,7 @@ impl App {
             catalog_agents: Vec::new(),
             model_pick: None,
             agent_pick: None,
+            permissions: Vec::new(),
         }
     }
 
@@ -374,6 +377,8 @@ impl App {
         self.messages.clear();
         self.context_usage = None;
         self.inbox.clear();
+        self.permissions.clear();
+        let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
         let _ = self.worker.tx.send(Cmd::OpenSession(id));
     }
 
@@ -445,6 +450,11 @@ impl App {
                         }
                         // Streaming assistant content is applied in place;
                         // anything not understood falls back to a refetch.
+                        if ev.kind.starts_with("permission.") {
+                            if let Some(id) = &self.selected {
+                                let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
+                            }
+                        }
                         let applied = ev.kind == "session.message.content.updated"
                             && apply_content_update(&mut self.messages, &ev.data);
                         if !applied
@@ -474,6 +484,11 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::Permissions { session, requests } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.permissions = requests;
+                    }
+                }
                 Msg::Catalog { models, agents } => {
                     self.catalog_models = models;
                     self.catalog_agents = agents;
@@ -823,6 +838,46 @@ impl App {
         }
     }
 
+    fn permission_window(&mut self, root: &mut egui::Ui) {
+        if self.permissions.is_empty() {
+            return;
+        }
+        let requests = self.permissions.clone();
+        let mut reply: Option<(String, String)> = None;
+        egui::Window::new("Permission required")
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                for r in &requests {
+                    ui.label(egui::RichText::new(r.summary()).strong());
+                    if let Some(m) = &r.message {
+                        ui.small(m);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Allow once").clicked() {
+                            reply = Some((r.id.clone(), "once".into()));
+                        }
+                        if ui.button("Always").clicked() {
+                            reply = Some((r.id.clone(), "always".into()));
+                        }
+                        if ui.button("Reject").clicked() {
+                            reply = Some((r.id.clone(), "reject".into()));
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+        if let (Some((request, decision)), Some(session)) = (reply, self.selected.clone()) {
+            let _ = self.worker.tx.send(Cmd::ReplyPermission {
+                session,
+                request: request.clone(),
+                decision,
+            });
+            // Hide the answered prompt until the refreshed list arrives.
+            self.permissions.retain(|r| r.id != request);
+        }
+    }
+
     fn composer(&mut self, root: &mut egui::Ui) {
         egui::Panel::bottom("composer").show(root, |ui| {
             ui.add_space(4.0);
@@ -1023,6 +1078,7 @@ impl eframe::App for App {
         self.files_panel(ui);
         self.worktree_window(ui);
         self.rename_window(ui);
+        self.permission_window(ui);
         self.composer(ui);
         self.transcript(ui);
         // Events arrive on another thread: poll periodically.

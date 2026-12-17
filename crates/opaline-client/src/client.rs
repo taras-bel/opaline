@@ -353,6 +353,41 @@ impl Client {
         })
     }
 
+    /// Pending permission requests of a session.
+    pub fn permission_requests(&self, id: &str) -> Result<Vec<crate::types::PermissionRequest>> {
+        let v: Value = self.get_json(&format!("/api/session/{id}/permission"))?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding permission requests")?)
+    }
+
+    /// Answer a permission request: once, always or reject.
+    pub fn reply_permission(
+        &self,
+        session: &str,
+        request: &str,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<()> {
+        if !crate::types::PERMISSION_DECISIONS.contains(&decision) {
+            bail!("invalid permission decision {decision}");
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("decision".into(), Value::String(decision.to_string()));
+        if let Some(m) = message.filter(|m| !m.is_empty()) {
+            body.insert("message".into(), Value::String(m.to_string()));
+        }
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/session/{session}/permission/{request}/reply"),
+            )
+            .json(&Value::Object(body))
+            .send()
+            .context("permission reply request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -569,6 +604,33 @@ mod tests {
         let e: ContextUsage =
             serde_json::from_str(r#"{"estimatedTotal": 267, "window": {"measured": 0, "limit": 0}}"#).unwrap();
         assert_eq!(e.used(), 267);
+    }
+
+    #[test]
+    fn permission_request_parses_and_summarizes() {
+        let raw = r#"{"id":"per_1","sessionID":"ses_1","action":"bash",
+            "resources":["git status","ls -la"],"message":"may I run this?","source":"user"}"#;
+        let r: crate::types::PermissionRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(r.id, "per_1");
+        assert_eq!(r.action, "bash");
+        assert_eq!(r.summary(), "bash: git status, ls -la");
+        assert_eq!(r.message.as_deref(), Some("may I run this?"));
+    }
+
+    #[test]
+    fn reply_rejects_unknown_decision_before_any_request() {
+        // No server is contacted: the decision is validated first.
+        let c = Client::new("http://127.0.0.1:1", None, None).unwrap();
+        assert!(c.reply_permission("ses", "per", "maybe", None).is_err());
+    }
+
+    #[test]
+    fn live_permission_list_is_available() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(None).unwrap();
+        // A fresh session has nothing pending; the call must still succeed.
+        assert!(c.permission_requests(&s.id).unwrap().is_empty());
+        c.delete_session(&s.id).unwrap();
     }
 
     #[test]

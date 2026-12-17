@@ -185,6 +185,35 @@ impl FsEntry {
     }
 }
 
+/// `Permission.Request`: the agent asks whether it may run an action.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PermissionRequest {
+    pub id: String,
+    #[serde(default, rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl PermissionRequest {
+    /// One-line description for the prompt dialog.
+    pub fn summary(&self) -> String {
+        let res = self.resources.join(", ");
+        if res.is_empty() {
+            format!("{}: (no resources)", self.action)
+        } else {
+            format!("{}: {res}", self.action)
+        }
+    }
+}
+
+/// Decisions the server accepts for a permission request.
+pub const PERMISSION_DECISIONS: [&str; 3] = ["once", "always", "reject"];
+
 /// `Model.Info`: one model the server can run.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelInfo {

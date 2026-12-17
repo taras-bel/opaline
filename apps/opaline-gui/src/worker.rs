@@ -35,6 +35,10 @@ pub enum Cmd {
     SwitchModel { session: String, provider: String, model: String },
     /// Switch the session agent.
     SwitchAgent { session: String, agent: String },
+    /// Re-read pending permission requests of a session.
+    RefreshPermissions(String),
+    /// Answer a permission request.
+    ReplyPermission { session: String, request: String, decision: String },
     /// Drop one queued (not yet delivered) inbox item.
     CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
@@ -61,6 +65,8 @@ pub enum Msg {
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// Models and agents the server offers.
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
+    /// Pending permission requests of one session.
+    Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
     /// Pending inbox items of the open session.
     Inbox { session: String, items: Vec<InboxItem> },
     /// File contents (or a decode error) for a viewer tab.
@@ -251,6 +257,16 @@ fn run(
                         })
                         .collect();
                     let _ = msg_tx.send(Msg::Inbox { session, items });
+                }
+                Cmd::RefreshPermissions(session) => {
+                    let requests = c.permission_requests(&session)?;
+                    let _ = msg_tx.send(Msg::Permissions { session, requests });
+                }
+                Cmd::ReplyPermission { session, request, decision } => {
+                    c.reply_permission(&session, &request, &decision, None)?;
+                    let requests = c.permission_requests(&session)?;
+                    let _ = msg_tx.send(Msg::Permissions { session, requests });
+                    let _ = msg_tx.send(Msg::Status(format!("permission {decision}")));
                 }
                 Cmd::LoadCatalog => {
                     let models = c.models()?;
