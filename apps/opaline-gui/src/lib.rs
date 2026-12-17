@@ -3,6 +3,7 @@
 //! by integration tests (egui_kittest snapshots).
 
 pub mod app;
+pub mod attention;
 pub mod canvas;
 pub mod design;
 pub mod diff;

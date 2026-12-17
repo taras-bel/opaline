@@ -80,6 +80,8 @@ pub struct App {
     compare_open: bool,
     compare_right: Option<String>,
     compare_right_msgs: Vec<Message>,
+    /// Attention tab: global list of requests from every session.
+    attention_open: bool,
     /// Review tab: working-tree diffs with per-hunk decisions and comments.
     review_open: bool,
     review_diffs: Vec<opaline_client::FileDiff>,
@@ -91,6 +93,10 @@ pub struct App {
     events: std::collections::VecDeque<String>,
     /// Persisted settings (connection, last session, panel state).
     settings: crate::settings::Settings,
+    /// Global "needs you" items aggregated from the event stream.
+    attention: Vec<crate::attention::AttentionItem>,
+    /// Short-lived notification: (shown at, text).
+    toast: Option<(Instant, String)>,
     /// Quick open (Ctrl+P): query buffer, results and debounce state.
     quick_query: Option<String>,
     quick_results: Vec<FsEntry>,
@@ -653,6 +659,7 @@ enum View {
     Terminal,
     Compare,
     Review,
+    Attention,
     Log,
     File,
 }
@@ -729,6 +736,7 @@ impl App {
             compare_open: false,
             compare_right: None,
             compare_right_msgs: Vec::new(),
+            attention_open: false,
             review_open: false,
             review_diffs: Vec::new(),
             review_selected: 0,
@@ -741,6 +749,8 @@ impl App {
             quick_dirty: false,
             quick_edited: Instant::now(),
             settings,
+            attention: Vec::new(),
+            toast: None,
         };
         app.files_open = files_open;
         if let Some(last) = last_session {
@@ -864,6 +874,25 @@ impl App {
                 }
                 Msg::Event(ev) => {
                     push_bounded(&mut self.events, event_line(&ev, now_millis()), EVENT_LOG_MAX);
+                    if let Some(change) =
+                        crate::attention::change_from_event(&ev.kind, &ev.data, now_millis())
+                    {
+                        match change {
+                            crate::attention::AttentionChange::Add(item) => {
+                                let text = format!(
+                                    "{} in {}: {}",
+                                    item.kind.label(),
+                                    item.session,
+                                    item.summary
+                                );
+                                crate::attention::upsert(&mut self.attention, item);
+                                self.toast = Some((Instant::now(), text));
+                            }
+                            crate::attention::AttentionChange::Remove { session, kind } => {
+                                crate::attention::remove(&mut self.attention, &session, kind);
+                            }
+                        }
+                    }
                     let mine = match (&self.selected, ev.session_id()) {
                         (Some(sel), Some(id)) => sel == &id,
                         (Some(_), None) => true,
@@ -1282,6 +1311,8 @@ impl App {
             View::Compare
         } else if self.review_open {
             View::Review
+        } else if self.attention_open {
+            View::Attention
         } else if self.log_open {
             View::Log
         } else {
@@ -1298,6 +1329,7 @@ impl App {
         self.compare_open = v == View::Compare;
         self.log_open = v == View::Log;
         self.review_open = v == View::Review;
+        self.attention_open = v == View::Attention;
         if v != View::File {
             self.active_tab = None;
         }
@@ -1307,17 +1339,23 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let current = self.current_view();
             let mut want: Option<View> = None;
+            let attention_label = if self.attention.is_empty() {
+                "Attention".to_string()
+            } else {
+                format!("Attention ({})", self.attention.len())
+            };
             for (v, name) in [
-                (View::Chat, "Chat"),
-                (View::Design, "Design"),
-                (View::Notes, "Notes"),
-                (View::Canvas, "Canvas"),
-                (View::Terminal, "Terminal"),
-                (View::Compare, "Compare"),
-                (View::Review, "Review"),
-                (View::Log, "Log"),
+                (View::Chat, "Chat".to_string()),
+                (View::Design, "Design".to_string()),
+                (View::Notes, "Notes".to_string()),
+                (View::Canvas, "Canvas".to_string()),
+                (View::Terminal, "Terminal".to_string()),
+                (View::Compare, "Compare".to_string()),
+                (View::Review, "Review".to_string()),
+                (View::Attention, attention_label),
+                (View::Log, "Log".to_string()),
             ] {
-                if ui.selectable_label(current == v, name).clicked() {
+                if ui.selectable_label(current == v, &name).clicked() {
                     want = Some(v);
                 }
             }
@@ -1543,6 +1581,78 @@ impl App {
                 }
             });
         });
+    }
+
+    fn attention_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Needs attention");
+            ui.small(format!("{} item(s)", self.attention.len()));
+            if ui.button("Clear").clicked() {
+                self.attention.clear();
+            }
+        });
+        ui.separator();
+        if self.attention.is_empty() {
+            ui.small("Nothing is waiting. Permissions and questions from every session appear here.");
+            return;
+        }
+        let items = self.attention.clone();
+        let mut open: Option<String> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for it in &items {
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == it.session)
+                    .map(|s| s.title_or_id())
+                    .unwrap_or_else(|| it.session.clone());
+                egui::Frame::new()
+                    .fill(CARD)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(it.kind.label()).strong().color(ACCENT));
+                            ui.label(&title);
+                            ui.small(&it.summary);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Open").clicked() {
+                                    open = Some(it.session.clone());
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(id) = open {
+            self.select_view(View::Chat);
+            self.open(id);
+        }
+    }
+
+    /// Floating notification in the top-right corner for a few seconds.
+    fn toast_ui(&mut self, root: &mut egui::Ui) {
+        let Some((shown, text)) = &self.toast else { return };
+        if shown.elapsed() > Duration::from_secs(4) {
+            self.toast = None;
+            return;
+        }
+        let text = text.clone();
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+            .order(egui::Order::Foreground)
+            .show(root.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(1.0, ACCENT))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(text).color(TEXT));
+                    });
+            });
+        root.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
     fn review_panel(&mut self, ui: &mut egui::Ui) {
@@ -1906,6 +2016,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.attention_open {
+                self.attention_panel(ui);
+                return;
+            }
             if self.review_open {
                 self.review_panel(ui);
                 return;
@@ -2039,6 +2153,7 @@ impl eframe::App for App {
         self.form_window(ui);
         self.composer(ui);
         self.transcript(ui);
+        self.toast_ui(ui);
         // Events arrive on another thread: poll periodically.
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if self.running { 100 } else { 400 }));
