@@ -75,6 +75,11 @@ pub struct App {
     notes_open: bool,
     notes_text: String,
     notes_session: Option<String>,
+    /// Compare tab: the right-hand session and its timeline (left is the
+    /// selected session).
+    compare_open: bool,
+    compare_right: Option<String>,
+    compare_right_msgs: Vec<Message>,
 }
 
 struct FileTab {
@@ -574,6 +579,18 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Main views of the shell; exactly one is visible at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Chat,
+    Design,
+    Notes,
+    Canvas,
+    Terminal,
+    Compare,
+    File,
+}
+
 pub(crate) fn ago(millis: i64) -> String {
     let secs = ((now_millis() - millis) / 1000).max(0);
     if secs < 60 {
@@ -640,6 +657,9 @@ impl App {
             notes_open: false,
             notes_text: String::new(),
             notes_session: None,
+            compare_open: false,
+            compare_right: None,
+            compare_right_msgs: Vec::new(),
         }
     }
 
@@ -829,6 +849,11 @@ impl App {
                         self.permissions = requests;
                     }
                 }
+                Msg::SideMessages { slot, session, messages } => {
+                    if slot == 1 && self.compare_right.as_deref() == Some(session.as_str()) {
+                        self.compare_right_msgs = messages;
+                    }
+                }
                 Msg::Notes { session, text } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.notes_text = text;
@@ -1006,7 +1031,7 @@ impl App {
     fn open_file(&mut self, path: String) {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active_tab = Some(i);
-            self.design_open = false;
+            self.select_view(View::File);
             return;
         }
         self.tabs.push(FileTab {
@@ -1018,7 +1043,7 @@ impl App {
             editing: false,
         });
         self.active_tab = Some(self.tabs.len() - 1);
-        self.design_open = false;
+        self.select_view(View::File);
         let _ = self.worker.tx.send(Cmd::ReadFile(path));
     }
 
@@ -1116,7 +1141,7 @@ impl App {
         let tab = format!("diff: {file}");
         if let Some(i) = self.tabs.iter().position(|t| t.path == tab) {
             self.active_tab = Some(i);
-            self.design_open = false;
+            self.select_view(View::File);
             return;
         }
         self.tabs.push(FileTab {
@@ -1128,63 +1153,59 @@ impl App {
             editing: false,
         });
         self.active_tab = Some(self.tabs.len() - 1);
-        self.design_open = false;
+        self.select_view(View::File);
         let _ = self.worker.tx.send(Cmd::GitDiff { file, tab });
+    }
+
+    /// Which main view is showing (exactly one at a time).
+    fn current_view(&self) -> View {
+        if self.active_tab.is_some() {
+            View::File
+        } else if self.design_open {
+            View::Design
+        } else if self.notes_open {
+            View::Notes
+        } else if self.canvas_open {
+            View::Canvas
+        } else if self.terminal_open {
+            View::Terminal
+        } else if self.compare_open {
+            View::Compare
+        } else {
+            View::Chat
+        }
+    }
+
+    /// Switch the main view; file tabs are closed unless `v` is `File`.
+    fn select_view(&mut self, v: View) {
+        self.design_open = v == View::Design;
+        self.notes_open = v == View::Notes;
+        self.canvas_open = v == View::Canvas;
+        self.terminal_open = v == View::Terminal;
+        self.compare_open = v == View::Compare;
+        if v != View::File {
+            self.active_tab = None;
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(
-                self.active_tab.is_none()
-                    && !self.design_open
-                    && !self.terminal_open
-                    && !self.canvas_open
-                    && !self.notes_open,
-                "Chat",
-            ).clicked() {
-                self.active_tab = None;
-                self.design_open = false;
-                self.terminal_open = false;
-                self.canvas_open = false;
-                self.notes_open = false;
-            }
-            if ui.selectable_label(self.design_open, "Design").clicked() {
-                self.design_open = true;
-                self.active_tab = None;
-                self.canvas_open = false;
-                self.notes_open = false;
-            }
-            if ui.selectable_label(self.notes_open, "Notes").clicked() {
-                self.notes_open = true;
-                self.canvas_open = false;
-                self.terminal_open = false;
-                self.design_open = false;
-                self.active_tab = None;
-                if let Some(id) = &self.selected {
-                    if self.notes_session.as_deref() != Some(id.as_str()) {
-                        self.notes_text.clear();
-                        let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
-                    }
-                }
-            }
-            if ui.selectable_label(self.canvas_open, "Canvas").clicked() {
-                self.canvas_open = true;
-                self.terminal_open = false;
-                self.design_open = false;
-                self.notes_open = false;
-                self.active_tab = None;
-            }
-            if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
-                if !self.terminal_open {
-                    self.terminal_open = true;
-                    self.active_tab = None;
-                    self.design_open = false;
-                    self.canvas_open = false;
-                    self.notes_open = false;
-                    let _ = self.worker.tx.send(Cmd::StartTerminal);
+            let current = self.current_view();
+            let mut want: Option<View> = None;
+            for (v, name) in [
+                (View::Chat, "Chat"),
+                (View::Design, "Design"),
+                (View::Notes, "Notes"),
+                (View::Canvas, "Canvas"),
+                (View::Terminal, "Terminal"),
+                (View::Compare, "Compare"),
+            ] {
+                if ui.selectable_label(current == v, name).clicked() {
+                    want = Some(v);
                 }
             }
             let mut close: Option<usize> = None;
+            let mut open_tab: Option<usize> = None;
             for (i, tab) in self.tabs.iter().enumerate() {
                 let name = tab
                     .path
@@ -1194,16 +1215,17 @@ impl App {
                     .to_string();
                 let resp = ui.selectable_label(self.active_tab == Some(i), name);
                 if resp.clicked() {
-                    self.active_tab = Some(i);
-                    self.design_open = false;
-                    self.terminal_open = false;
-                    self.canvas_open = false;
-                    self.notes_open = false;
+                    open_tab = Some(i);
+                    want = None;
                 }
                 resp.on_hover_text(&tab.path);
                 if ui.small_button("x").clicked() {
                     close = Some(i);
                 }
+            }
+            if let Some(i) = open_tab {
+                self.active_tab = Some(i);
+                self.select_view(View::File);
             }
             if let Some(i) = close {
                 self.tabs.remove(i);
@@ -1212,6 +1234,23 @@ impl App {
                     Some(a) if a > i => Some(a - 1),
                     other => other,
                 };
+            }
+            if let Some(v) = want {
+                match v {
+                    View::Terminal if !self.terminal_open => {
+                        let _ = self.worker.tx.send(Cmd::StartTerminal);
+                    }
+                    View::Notes => {
+                        if let Some(id) = &self.selected {
+                            if self.notes_session.as_deref() != Some(id.as_str()) {
+                                self.notes_text.clear();
+                                let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.select_view(v);
             }
             ui.separator();
             if ui.selectable_label(self.files_open, "Files").clicked() {
@@ -1259,6 +1298,65 @@ impl App {
         } else if !close {
             self.worktree_dialog = Some(dialog);
         }
+    }
+
+    fn compare_panel(&mut self, ui: &mut egui::Ui) {
+        let left = self.selected.clone();
+        let mut pick: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.strong("Compare");
+            ui.label(left.as_deref().unwrap_or("(left: select a session)"));
+            ui.label("vs");
+            egui::ComboBox::from_id_salt("compare_right")
+                .selected_text(
+                    self.compare_right
+                        .as_deref()
+                        .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                        .map(|s| s.title_or_id())
+                        .unwrap_or_else(|| "(right)".into()),
+                )
+                .show_ui(ui, |ui| {
+                    let sessions = self.sessions.clone();
+                    for s in &sessions {
+                        if Some(&s.id) == left.as_ref() {
+                            continue;
+                        }
+                        if ui
+                            .selectable_label(self.compare_right.as_deref() == Some(s.id.as_str()), s.title_or_id())
+                            .clicked()
+                        {
+                            pick = Some(s.id.clone());
+                        }
+                    }
+                });
+            if ui.button("Refresh").clicked() {
+                if let Some(r) = &self.compare_right {
+                    let _ = self.worker.tx.send(Cmd::LoadMessagesFor { session: r.clone(), slot: 1 });
+                }
+            }
+        });
+        if let Some(p) = pick {
+            self.compare_right = Some(p.clone());
+            self.compare_right_msgs.clear();
+            let _ = self.worker.tx.send(Cmd::LoadMessagesFor { session: p, slot: 1 });
+        }
+        ui.separator();
+        let left_msgs = self.messages.clone();
+        let right_msgs = self.compare_right_msgs.clone();
+        ui.columns(2, |cols| {
+            cols[0].strong("left");
+            egui::ScrollArea::vertical().id_salt("cmp_left").auto_shrink([false, false]).show(&mut cols[0], |ui| {
+                for m in &left_msgs {
+                    message_ui(ui, m);
+                }
+            });
+            cols[1].strong("right");
+            egui::ScrollArea::vertical().id_salt("cmp_right").auto_shrink([false, false]).show(&mut cols[1], |ui| {
+                for m in &right_msgs {
+                    message_ui(ui, m);
+                }
+            });
+        });
     }
 
     fn notes_panel(&mut self, ui: &mut egui::Ui) {
@@ -1532,6 +1630,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.compare_open {
+                self.compare_panel(ui);
+                return;
+            }
             if self.notes_open {
                 self.notes_panel(ui);
                 return;

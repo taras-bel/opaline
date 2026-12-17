@@ -33,6 +33,8 @@ pub enum Cmd {
     LoadCatalog,
     /// Fetch a page for design-token import.
     FetchDesign(String),
+    /// Load one session's messages into a comparison slot (0 left, 1 right).
+    LoadMessagesFor { session: String, slot: u8 },
     /// Load the session notes from the workspace.
     LoadNotes(String),
     /// Save the session notes to the workspace.
@@ -89,6 +91,8 @@ pub enum Msg {
     DesignHtml { url: String, html: String },
     /// Notes of one session (empty when nothing was saved yet).
     Notes { session: String, text: String },
+    /// Messages loaded for one comparison slot.
+    SideMessages { slot: u8, session: String, messages: Vec<Message> },
     /// Pending permission requests of one session.
     Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
     /// Pending forms of one session (raw JSON, the field union lives in the UI).
@@ -343,6 +347,10 @@ fn run(
                     let requests = c.permission_requests(&session)?;
                     let _ = msg_tx.send(Msg::Permissions { session, requests });
                     let _ = msg_tx.send(Msg::Status(format!("permission {decision}")));
+                }
+                Cmd::LoadMessagesFor { session, slot } => {
+                    let messages = c.messages(&session, Some(200))?;
+                    let _ = msg_tx.send(Msg::SideMessages { slot, session, messages });
                 }
                 Cmd::LoadNotes(session) => {
                     let path = notes_path(&session);
