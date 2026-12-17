@@ -477,6 +477,16 @@ impl Client {
         Ok(())
     }
 
+    /// Export a complete projected transcript (`{ info, messages }`).
+    /// `sanitize` redacts titles, text, file data, paths and metadata.
+    pub fn session_export(&self, id: &str, sanitize: bool) -> Result<Value> {
+        let v: Value = self.get_json(&format!(
+            "/api/experimental/session/{id}/export?sanitize={}",
+            if sanitize { "true" } else { "false" }
+        ))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -711,6 +721,24 @@ mod tests {
         // No server is contacted: the decision is validated first.
         let c = Client::new("http://127.0.0.1:1", None, None).unwrap();
         assert!(c.reply_permission("ses", "per", "maybe", None).is_err());
+    }
+
+    #[test]
+    fn live_session_export() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline export test")).unwrap();
+        let export = c.session_export(&s.id, false).unwrap();
+        assert_eq!(
+            export.get("info").and_then(|i| i.get("id")).and_then(|i| i.as_str()),
+            Some(s.id.as_str())
+        );
+        assert!(export.get("messages").and_then(|m| m.as_array()).is_some());
+        let redacted = c.session_export(&s.id, true).unwrap();
+        assert_eq!(
+            redacted.get("info").and_then(|i| i.get("id")).and_then(|i| i.as_str()),
+            Some(s.id.as_str())
+        );
+        c.delete_session(&s.id).unwrap();
     }
 
     #[test]

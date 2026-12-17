@@ -50,6 +50,8 @@ pub enum Cmd {
     /// Bytes typed into the terminal.
     TerminalInput(String),
     StopTerminal,
+    /// Export a session as JSON or as a reusable skill document.
+    ExportSession { session: String, sanitize: bool, skill: bool },
     /// Close the terminal (drops the input channel; the PTY is released).
     /// Drop one queued (not yet delivered) inbox item.
     CancelInbox { session: String, inbox: String },
@@ -279,6 +281,17 @@ fn run(
                         .collect();
                     let _ = msg_tx.send(Msg::Inbox { session, items });
                 }
+                Cmd::ExportSession { session, sanitize, skill } => {
+                    let export = c.session_export(&session, sanitize)?;
+                    let (name, text) = if skill {
+                        (format!("opaline-skills/{session}.md"), session_to_skill(&export))
+                    } else {
+                        (format!("opaline-exports/{session}.json"),
+                         serde_json::to_string_pretty(&export).unwrap_or_default())
+                    };
+                    let resolved = c.fs_write(&name, text.as_bytes())?;
+                    let _ = msg_tx.send(Msg::Status(format!("exported {resolved}")));
+                }
                 Cmd::StartTerminal => {
                     if term_in.is_none() {
                         term_in = spawn_terminal(c.clone(), msg_tx.clone());
@@ -432,6 +445,66 @@ fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
         });
 }
 
+/// Turn an exported session into a reusable skill document: the prompts the
+/// user gave and the final assistant replies, as instructions a later agent
+/// can follow. Pure so it can be unit-tested on a fixture.
+pub fn session_to_skill(export: &serde_json::Value) -> String {
+    let title = export
+        .get("info")
+        .and_then(|i| i.get("title"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("session");
+    let mut out = String::new();
+    out.push_str(&format!("# Skill: {title}\n\n"));
+    out.push_str("Reusable workflow distilled from an OpenCode session.\n\n");
+    let mut steps: Vec<(String, String)> = Vec::new();
+    if let Some(msgs) = export.get("messages").and_then(|m| m.as_array()) {
+        let mut pending_user = String::new();
+        for m in msgs {
+            match m.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "user" => {
+                    if !pending_user.is_empty() {
+                        steps.push((std::mem::take(&mut pending_user), String::new()));
+                    }
+                    pending_user = m.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+                }
+                "assistant" => {
+                    let mut texts: Vec<String> = Vec::new();
+                    if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
+                        for p in parts {
+                            if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                                    if !t.trim().is_empty() {
+                                        texts.push(t.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !texts.is_empty() && !pending_user.is_empty() {
+                        steps.push((std::mem::take(&mut pending_user), texts.join("\n")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !pending_user.is_empty() {
+            steps.push((pending_user, String::new()));
+        }
+    }
+    if steps.is_empty() {
+        out.push_str("(No user/assistant exchange was recorded in this session.)\n");
+    }
+    for (i, (ask, answer)) in steps.iter().enumerate() {
+        out.push_str(&format!("## Step {}\n\n**Task**\n\n{ask}\n\n", i + 1));
+        if !answer.is_empty() {
+            out.push_str(&format!("**Approach**\n\n{answer}\n\n"));
+        }
+    }
+    out.push_str("---\n\nApply the same steps to a new task, adapting paths and names.\n");
+    out
+}
+
 /// Create a PTY on the server, open its WebSocket and pump bytes both ways.
 /// The thread owns the PTY: when it ends (shell exit, socket error, or the
 /// input channel closing) it removes the PTY again.
@@ -537,7 +610,40 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
 
 #[cfg(test)]
 mod tests {
-    use super::{inbox_preview, spawn_terminal, Msg};
+    use super::{inbox_preview, session_to_skill, spawn_terminal, Msg};
+
+    #[test]
+    fn skill_document_pairs_prompts_with_replies() {
+        let export = serde_json::json!({
+            "info": {"id": "ses_1", "title": "Fix parser"},
+            "messages": [
+                {"id": "m1", "type": "user", "text": "add a test"},
+                {"id": "m2", "type": "assistant", "content": [
+                    {"type": "reasoning", "text": "think"},
+                    {"type": "text", "text": "I added the test."}
+                ]},
+                {"id": "m3", "type": "user", "text": "now run it"},
+                {"id": "m4", "type": "assistant", "content": [
+                    {"type": "tool", "tool": "bash", "state": {"status": "completed"}}
+                ]},
+                {"id": "m5", "type": "idle"}
+            ]
+        });
+        let md = session_to_skill(&export);
+        assert!(md.starts_with("# Skill: Fix parser"));
+        assert!(md.contains("## Step 1"));
+        assert!(md.contains("**Task**\n\nadd a test"));
+        assert!(md.contains("**Approach**\n\nI added the test."));
+        // The second prompt has no assistant text (only a tool call): kept as a task.
+        assert!(md.contains("**Task**\n\nnow run it"));
+        assert!(!md.contains("think"), "reasoning must not leak into the skill");
+    }
+
+    #[test]
+    fn skill_document_for_empty_session() {
+        let md = session_to_skill(&serde_json::json!({"info": {"title": "Empty"}, "messages": []}));
+        assert!(md.contains("No user/assistant exchange"));
+    }
 
     /// End-to-end PTY check against a live server (OPENCODE_SERVER set):
     /// create, WebSocket connect, run a command, read its output, clean up.

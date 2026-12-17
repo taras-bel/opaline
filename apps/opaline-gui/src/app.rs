@@ -347,6 +347,8 @@ enum SessionAction {
     Open(String),
     Rename(String, String),
     Delete(String),
+    ExportJson(String),
+    ExportSkill(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -418,6 +420,14 @@ fn session_row(
         resp.context_menu(|ui| {
             if ui.button("Rename...").clicked() {
                 actions.push(SessionAction::Rename(s.id.clone(), s.title_or_id()));
+                ui.close();
+            }
+            if ui.button("Export session JSON").clicked() {
+                actions.push(SessionAction::ExportJson(s.id.clone()));
+                ui.close();
+            }
+            if ui.button("Export as skill").clicked() {
+                actions.push(SessionAction::ExportSkill(s.id.clone()));
                 ui.close();
             }
             if ui.button("Delete session").clicked() {
@@ -835,6 +845,20 @@ impl App {
                         SessionAction::Rename(id, title) => self.rename_dialog = Some((id, title)),
                         SessionAction::Delete(id) => {
                             let _ = self.worker.tx.send(Cmd::DeleteSession(id));
+                        }
+                        SessionAction::ExportJson(id) => {
+                            let _ = self.worker.tx.send(Cmd::ExportSession {
+                                session: id,
+                                sanitize: false,
+                                skill: false,
+                            });
+                        }
+                        SessionAction::ExportSkill(id) => {
+                            let _ = self.worker.tx.send(Cmd::ExportSession {
+                                session: id,
+                                sanitize: true,
+                                skill: true,
+                            });
                         }
                     }
                 }
