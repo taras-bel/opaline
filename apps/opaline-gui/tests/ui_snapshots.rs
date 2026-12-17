@@ -81,6 +81,27 @@ fn canvas_snapshot() {
 }
 
 #[test]
+fn highlighted_code_snapshot() {
+    if skip() {
+        return;
+    }
+    let code = r#"// Batch decode over paged KV
+pub fn decode_step(engine: &mut Engine, rows: &[BatchRow]) -> Result<Vec<Vec<f32>>> {
+    let logits = engine.forward_mixed(rows, &[0, 1])?;
+    let used = rows.iter().map(|r| r.pos + 1).sum::<usize>();
+    if used > engine.ctx {
+        return Err(anyhow!("context exhausted: {used} > {}", engine.ctx));
+    }
+    Ok(logits)
+}
+"#;
+    let mut h = harness(egui::vec2(1000.0, 380.0), move |ui| {
+        opaline_gui::app::highlighted_text(ui, "decode.rs", code);
+    });
+    h.snapshot("highlighted_code");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

@@ -110,6 +110,7 @@ enum FileAction {
 
 fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
     let is_diff = tab.path.starts_with("diff: ");
+    let path = tab.path.clone();
     let mut action = None;
     ui.horizontal(|ui| {
         ui.strong(&tab.path);
@@ -157,10 +158,53 @@ fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
         });
     } else {
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.monospace(&*text);
+            highlighted_text(ui, &path, text);
         });
     }
     action
+}
+
+/// Token colors for the file viewer on the current (dark) theme.
+fn token_color(kind: crate::highlight::Kind, base: egui::Color32) -> egui::Color32 {
+    use crate::highlight::Kind;
+    match kind {
+        Kind::Keyword => egui::Color32::from_rgb(0xff, 0x8a, 0x4d),
+        Kind::Str => egui::Color32::from_rgb(0x9e, 0xd1, 0x7a),
+        Kind::Comment => egui::Color32::from_rgb(0x7a, 0x82, 0x90),
+        Kind::Number => egui::Color32::from_rgb(0x7c, 0xc4, 0xe8),
+        Kind::Punct => base.gamma_multiply(0.75),
+        Kind::Text => base,
+    }
+}
+
+/// Render file text with syntax highlighting when the language is known and
+/// the file is small enough; plain monospace otherwise.
+pub fn highlighted_text(ui: &mut egui::Ui, path: &str, text: &str) {
+    use crate::highlight::{highlight_lines, lang_for_path, Lang};
+    let lang = lang_for_path(path);
+    let too_big = text.len() > 512 * 1024 || text.lines().count() > 8000;
+    if lang == Lang::Plain || too_big {
+        ui.monospace(text);
+        return;
+    }
+    let font = egui::FontId::monospace(13.0);
+    let base = ui.visuals().text_color();
+    for spans in highlight_lines(text, lang, 8000) {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        for s in spans {
+            job.append(
+                &s.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: token_color(s.kind, base),
+                    ..Default::default()
+                },
+            );
+        }
+        ui.label(job);
+    }
 }
 
 /// Seed a form's draft answers from field defaults (and empty values).
