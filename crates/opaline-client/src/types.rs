@@ -1,0 +1,217 @@
+//! Wire types for the OpenCode V2 server API.
+//!
+//! Only the fields the GUI renders are modelled. Everything else is ignored
+//! by serde, so a server that grows new fields keeps working, and optional
+//! fields stay optional.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Every successful API response wraps its payload in `data`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Envelope<T> {
+    pub data: T,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Cursor {
+    #[serde(default)]
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionsPage {
+    #[serde(default)]
+    pub data: Vec<SessionInfo>,
+    #[serde(default)]
+    pub cursor: Cursor,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MessagesPage {
+    #[serde(default)]
+    pub data: Vec<Message>,
+    #[serde(default)]
+    pub cursor: Cursor,
+}
+
+/// `Location.PublicRef`: the directory a session belongs to.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LocationRef {
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default, rename = "projectID")]
+    pub project_id: Option<String>,
+}
+
+/// Timestamps are epoch milliseconds on the wire; older or newer servers may
+/// send them as strings, so they are kept as JSON and parsed lazily.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTime {
+    #[serde(default)]
+    pub created: Option<Value>,
+    #[serde(default)]
+    pub updated: Option<Value>,
+    #[serde(default)]
+    pub busy: Option<Value>,
+    #[serde(default)]
+    pub idle: Option<Value>,
+    #[serde(default)]
+    pub viewed: Option<Value>,
+    #[serde(default)]
+    pub archived: Option<Value>,
+}
+
+impl SessionTime {
+    pub fn created_millis(&self) -> Option<i64> {
+        millis(self.created.as_ref())
+    }
+    pub fn updated_millis(&self) -> Option<i64> {
+        millis(self.updated.as_ref()).or_else(|| self.created_millis())
+    }
+    pub fn busy(&self) -> bool {
+        self.busy.is_some() && self.idle.is_none()
+    }
+}
+
+/// A timestamp in milliseconds from a JSON number or numeric string.
+pub fn millis(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    #[serde(default, rename = "parentID")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub location: LocationRef,
+    #[serde(default)]
+    pub time: SessionTime,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<Value>,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub tokens: Option<Value>,
+}
+
+impl SessionInfo {
+    pub fn title_or_id(&self) -> String {
+        match &self.title {
+            Some(t) if !t.trim().is_empty() => t.clone(),
+            _ => self.id.clone(),
+        }
+    }
+    pub fn directory(&self) -> Option<&str> {
+        self.location.directory.as_deref()
+    }
+    pub fn sort_key(&self) -> i64 {
+        self.time.updated_millis().unwrap_or(0)
+    }
+}
+
+/// One entry of the session timeline. `type` decides which of the optional
+/// fields is meaningful, so it stays a flat lenient struct rather than a
+/// tagged enum that would reject a message type it does not know yet.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// Plain text of user, synthetic, system and skill messages.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Short human-readable label (system updates, synthetic messages).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Assistant content parts (text, reasoning, tool calls).
+    #[serde(default)]
+    pub content: Vec<ContentPart>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<Value>,
+    #[serde(default)]
+    pub time: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// Shell command messages.
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub exit: Option<i32>,
+}
+
+impl Message {
+    pub fn created_millis(&self) -> Option<i64> {
+        let t = self.time.as_ref()?;
+        millis(t.get("created"))
+    }
+    /// True for messages the user wrote.
+    pub fn is_user(&self) -> bool {
+        self.kind == "user"
+    }
+    pub fn is_assistant(&self) -> bool {
+        self.kind == "assistant"
+    }
+    pub fn is_idle(&self) -> bool {
+        self.kind == "idle"
+    }
+}
+
+/// One assistant content part.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContentPart {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Tool name for tool parts.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Tool state: streaming / running / completed / error with input/output.
+    #[serde(default)]
+    pub state: Option<Value>,
+}
+
+impl ContentPart {
+    /// Short one-line status for a tool part (`completed`, `running`, ...).
+    pub fn tool_status(&self) -> &str {
+        self.state
+            .as_ref()
+            .and_then(|s| s.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    /// Tool input or output text, when the tool part carries one.
+    pub fn tool_detail(&self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        for key in ["output", "input", "error"] {
+            if let Some(v) = state.get(key) {
+                match v {
+                    Value::String(s) => return Some(s.clone()),
+                    Value::Null => {}
+                    other => return Some(other.to_string()),
+                }
+            }
+        }
+        None
+    }
+}

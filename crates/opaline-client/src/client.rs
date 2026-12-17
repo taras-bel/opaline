@@ -1,0 +1,267 @@
+//! Blocking HTTP client for one OpenCode server.
+//!
+//! The GUI runs every call on a worker thread, so a blocking client keeps the
+//! event loop free of an async runtime. Requests carry the optional Basic
+//! credentials (`opencode` user) and the optional `x-opencode-directory`
+//! header that selects the location of a request.
+
+use crate::event::EventStream;
+use crate::types::{Envelope, Message, MessagesPage, SessionInfo, SessionsPage};
+use anyhow::{bail, Context, Result};
+use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
+use reqwest::Method;
+use serde_json::Value;
+
+const MAX_ERROR_BODY: usize = 600;
+
+#[derive(Clone)]
+pub struct Client {
+    base: String,
+    http: HttpClient,
+    password: Option<String>,
+    directory: Option<String>,
+}
+
+impl Client {
+    /// `base` is like `http://127.0.0.1:4096` (no trailing slash required).
+    pub fn new(base: &str, password: Option<String>, directory: Option<String>) -> Result<Self> {
+        let base = base.trim().trim_end_matches('/').to_string();
+        if base.is_empty() {
+            bail!("empty server URL");
+        }
+        let http = HttpClient::builder()
+            .user_agent(concat!("opaline/", env!("CARGO_PKG_VERSION")))
+            // Local servers answer immediately; do not hang a worker forever.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            base,
+            http,
+            password,
+            directory,
+        })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn directory(&self) -> Option<&str> {
+        self.directory.as_deref()
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http") {
+            path.to_string()
+        } else {
+            format!("{}{}", self.base, path)
+        }
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut r = self.http.request(method, self.url(path));
+        if let Some(p) = &self.password {
+            r = r.basic_auth("opencode", Some(p));
+        }
+        if let Some(d) = &self.directory {
+            r = r.header("x-opencode-directory", d);
+        }
+        r
+    }
+
+    fn check(resp: Response) -> Result<Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().unwrap_or_default();
+        let body = body.trim();
+        let body = if body.len() > MAX_ERROR_BODY {
+            &body[..MAX_ERROR_BODY]
+        } else {
+            body
+        };
+        if body.is_empty() {
+            bail!("server returned HTTP {status}");
+        }
+        bail!("server returned HTTP {status}: {body}");
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self.request(Method::GET, path).send().context("GET request failed")?;
+        let resp = Self::check(resp)?;
+        resp.json::<T>().context("decoding response")
+    }
+
+    fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        let resp = self
+            .request(Method::POST, path)
+            .json(&body)
+            .send()
+            .context("POST request failed")?;
+        let resp = Self::check(resp)?;
+        resp.json::<T>().context("decoding response")
+    }
+
+    /// Newest sessions first.
+    pub fn sessions(&self, limit: Option<usize>) -> Result<Vec<SessionInfo>> {
+        let path = match limit {
+            Some(n) => format!("/api/session?limit={n}"),
+            None => "/api/session".to_string(),
+        };
+        let page: SessionsPage = self.get_json(&path)?;
+        let mut sessions = page.data;
+        sessions.sort_by(|a, b| b.sort_key().cmp(&a.sort_key()));
+        Ok(sessions)
+    }
+
+    pub fn session(&self, id: &str) -> Result<SessionInfo> {
+        let e: Envelope<SessionInfo> = self.get_json(&format!("/api/session/{id}"))?;
+        Ok(e.data)
+    }
+
+    pub fn create_session(&self, title: Option<&str>) -> Result<SessionInfo> {
+        let body = match title {
+            Some(t) => serde_json::json!({ "title": t }),
+            None => serde_json::json!({}),
+        };
+        let e: Envelope<SessionInfo> = self.post_json("/api/session", body)?;
+        Ok(e.data)
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/session/{id}"))
+            .send()
+            .context("DELETE request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Full timeline of a session, oldest first (the server pages newest
+    /// first by default; the GUI wants chronological order).
+    pub fn messages(&self, id: &str, limit: Option<usize>) -> Result<Vec<Message>> {
+        let mut path = format!("/api/session/{id}/message");
+        let mut query = Vec::new();
+        if let Some(n) = limit {
+            query.push(format!("limit={n}"));
+        }
+        query.push("order=asc".to_string());
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let page: MessagesPage = self.get_json(&path)?;
+        Ok(page.data)
+    }
+
+    /// Queue a user message; returns once it is queued, not when the agent
+    /// finishes. `resume` starts the agent (default on the server).
+    pub fn prompt(&self, id: &str, text: &str) -> Result<()> {
+        let body = serde_json::json!({ "text": text });
+        let _: Value = self.post_json(&format!("/api/session/{id}/prompt"), body)?;
+        Ok(())
+    }
+
+    /// Stop the session's agent if it runs in this server process.
+    pub fn interrupt(&self, id: &str) -> Result<bool> {
+        let v: Value = self.post_json(&format!("/api/session/{id}/interrupt"), Value::Null)?;
+        Ok(v.get("interrupted").and_then(|b| b.as_bool()).unwrap_or(false))
+    }
+
+    /// SSE stream of server events (all types unless filtered server-side).
+    pub fn events(&self) -> Result<EventStream> {
+        let resp = self
+            .request(Method::GET, "/api/event")
+            .header("accept", "text/event-stream")
+            .send()
+            .context("opening event stream")?;
+        let resp = Self::check(resp)?;
+        Ok(EventStream::new(Box::new(resp)))
+    }
+
+    /// Server info: version and capabilities (`/api/info`).
+    pub fn info(&self) -> Result<Value> {
+        self.get_json("/api/info")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{millis, SessionInfo};
+
+    #[test]
+    fn session_info_parses_real_shape() {
+        // Subset of a Session.Info response, including unknown fields.
+        let raw = r#"{
+            "id": "ses_123",
+            "parentID": null,
+            "projectID": "prj_1",
+            "title": "Fix the build",
+            "location": {"directory": "D:/work/project", "workspaceID": null},
+            "time": {"created": 1700000000000, "updated": 1700000001000},
+            "cost": 0.25,
+            "tokens": {"input": 10, "output": 4},
+            "newField": "ignored"
+        }"#;
+        let s: SessionInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.id, "ses_123");
+        assert_eq!(s.title_or_id(), "Fix the build");
+        assert_eq!(s.directory(), Some("D:/work/project"));
+        assert_eq!(s.time.updated_millis(), Some(1700000001000));
+        assert!(!s.time.busy());
+    }
+
+    #[test]
+    fn session_title_falls_back_to_id() {
+        let s: SessionInfo = serde_json::from_str(r#"{"id":"ses_9"}"#).unwrap();
+        assert_eq!(s.title_or_id(), "ses_9");
+        assert_eq!(s.sort_key(), 0);
+    }
+
+    #[test]
+    fn timestamps_accept_numbers_and_strings() {
+        assert_eq!(millis(Some(&serde_json::json!(1700000000000i64))), Some(1700000000000));
+        assert_eq!(millis(Some(&serde_json::json!("1700000000000"))), Some(1700000000000));
+        assert_eq!(millis(Some(&serde_json::json!(null))), None);
+        assert_eq!(millis(None), None);
+    }
+
+    #[test]
+    fn message_and_parts_parse() {
+        let raw = r#"{
+            "id": "msg_2",
+            "type": "assistant",
+            "agent": "build",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {"type": "reasoning", "text": "thinking"},
+                {"type": "tool", "tool": "bash", "state": {"status": "completed", "input": {"command": "ls"}, "output": "a b"}}
+            ],
+            "time": {"created": 1700000000000}
+        }"#;
+        let m: Message = serde_json::from_str(raw).unwrap();
+        assert!(m.is_assistant());
+        assert_eq!(m.content.len(), 3);
+        assert_eq!(m.content[1].text.as_deref(), Some("thinking"));
+        assert_eq!(m.content[2].tool.as_deref(), Some("bash"));
+        assert_eq!(m.content[2].tool_status(), "completed");
+        assert_eq!(m.content[2].tool_detail().as_deref(), Some("a b"));
+        assert_eq!(m.created_millis(), Some(1700000000000));
+    }
+
+    #[test]
+    fn unknown_message_type_is_kept() {
+        let m: Message = serde_json::from_str(r#"{"id":"msg_3","type":"future-thing","extra":1}"#).unwrap();
+        assert_eq!(m.kind, "future-thing");
+        assert_eq!(m.id, "msg_3");
+    }
+
+    #[test]
+    fn client_rejects_empty_url() {
+        assert!(Client::new("  ", None, None).is_err());
+    }
+}

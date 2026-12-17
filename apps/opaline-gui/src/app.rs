@@ -1,0 +1,387 @@
+//! The Opaline window: session sidebar, transcript, composer.
+
+use crate::worker::{Cmd, Msg, Worker};
+use eframe::egui;
+use opaline_client::{ContentPart, Message, SessionInfo};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct App {
+    server_input: String,
+    directory_input: String,
+    password_input: String,
+    worker: Worker,
+    sessions: Vec<SessionInfo>,
+    selected: Option<String>,
+    messages: Vec<Message>,
+    composer: String,
+    status: String,
+    error: Option<String>,
+    running: bool,
+    /// Last event that asked for a transcript refresh (throttled).
+    last_refresh: Instant,
+    refresh_pending: bool,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn ago(millis: i64) -> String {
+    let secs = ((now_millis() - millis) / 1000).max(0);
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+impl App {
+    pub fn new(server: String, directory: Option<String>, password: Option<String>) -> Self {
+        let worker = Worker::spawn(server.clone(), password.clone(), directory.clone());
+        let _ = worker.tx.send(Cmd::RefreshSessions);
+        Self {
+            server_input: server,
+            directory_input: directory.unwrap_or_default(),
+            password_input: password.unwrap_or_default(),
+            worker,
+            sessions: Vec::new(),
+            selected: None,
+            messages: Vec::new(),
+            composer: String::new(),
+            status: "connecting...".into(),
+            error: None,
+            running: false,
+            last_refresh: Instant::now() - Duration::from_secs(1),
+            refresh_pending: false,
+        }
+    }
+
+    fn reconnect(&mut self) {
+        let dir = self.directory_input.trim();
+        let pwd = self.password_input.trim();
+        let _ = self.worker.tx.send(Cmd::Reconnect {
+            server: self.server_input.trim().to_string(),
+            password: if pwd.is_empty() { None } else { Some(pwd.to_string()) },
+            directory: if dir.is_empty() { None } else { Some(dir.to_string()) },
+        });
+        self.status = "reconnecting...".into();
+    }
+
+    fn open(&mut self, id: String) {
+        self.selected = Some(id.clone());
+        self.messages.clear();
+        let _ = self.worker.tx.send(Cmd::OpenSession(id));
+    }
+
+    fn send(&mut self) {
+        let text = self.composer.trim().to_string();
+        let Some(session) = self.selected.clone() else {
+            self.error = Some("select a session first".into());
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.composer.clear();
+        self.running = true;
+        let _ = self.worker.tx.send(Cmd::Prompt { session, text });
+    }
+
+    fn drain(&mut self) {
+        while let Ok(msg) = self.worker.rx.try_recv() {
+            match msg {
+                Msg::Sessions(s) => {
+                    if let Some(sel) = &self.selected {
+                        if !s.iter().any(|x| &x.id == sel) {
+                            self.selected = None;
+                            self.messages.clear();
+                        }
+                    }
+                    self.sessions = s;
+                    self.error = None;
+                }
+                Msg::Messages { session, messages } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.running = messages.iter().any(|m| m.is_assistant() && m.time.is_some())
+                            && !messages.iter().any(|m| m.is_idle());
+                        self.messages = messages;
+                    }
+                }
+                Msg::Event(ev) => {
+                    if ev.kind == "session.idle" {
+                        self.running = false;
+                    }
+                    let mine = match (&self.selected, ev.session_id()) {
+                        (Some(sel), Some(id)) => sel == &id,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if mine
+                        && (ev.kind.starts_with("message.")
+                            || ev.kind.starts_with("session.")
+                            || ev.kind.starts_with("tool."))
+                    {
+                        self.refresh_pending = true;
+                    }
+                    if ev.kind == "server.connected" {
+                        self.status = "connected".into();
+                    }
+                }
+                Msg::Created(s) => {
+                    self.status = format!("created {}", s.id);
+                    let _ = self.worker.tx.send(Cmd::RefreshSessions);
+                    self.open(s.id);
+                }
+                Msg::Status(s) => self.status = s,
+                Msg::Error(e) => self.error = Some(e),
+            }
+        }
+        if self.refresh_pending && self.last_refresh.elapsed() > Duration::from_millis(300) {
+            if let Some(id) = &self.selected {
+                let _ = self.worker.tx.send(Cmd::OpenSession(id.clone()));
+            }
+            self.refresh_pending = false;
+            self.last_refresh = Instant::now();
+        }
+    }
+
+    fn top_bar(&mut self, root: &mut egui::Ui) {
+        egui::Panel::top("top").show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("server");
+                ui.add(egui::TextEdit::singleline(&mut self.server_input).desired_width(220.0));
+                ui.label("dir");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.directory_input)
+                        .hint_text("(server default)")
+                        .desired_width(180.0),
+                );
+                ui.label("password");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.password_input)
+                        .password(true)
+                        .desired_width(110.0),
+                );
+                if ui.button("Connect").clicked() {
+                    self.reconnect();
+                }
+                ui.separator();
+                ui.label(&self.status);
+            });
+            if let Some(err) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+        });
+    }
+
+    fn sidebar(&mut self, root: &mut egui::Ui) {
+        egui::Panel::left("sessions")
+            .resizable(true)
+            .default_size(280.0)
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Sessions");
+                    if ui.button("+ New").clicked() {
+                        let _ = self.worker.tx.send(Cmd::NewSession);
+                    }
+                    if ui.button("Refresh").clicked() {
+                        let _ = self.worker.tx.send(Cmd::RefreshSessions);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let sessions = self.sessions.clone();
+                    for s in sessions {
+                        let selected = self.selected.as_deref() == Some(s.id.as_str());
+                        let mut label = s.title_or_id();
+                        if let Some(t) = s.time.updated_millis() {
+                            label = format!("{}  ·  {}", label, ago(t));
+                        }
+                        let resp = ui.selectable_label(selected, label);
+                        if resp.clicked() {
+                            self.open(s.id.clone());
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Delete session").clicked() {
+                                let _ = self.worker.tx.send(Cmd::DeleteSession(s.id.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn composer(&mut self, root: &mut egui::Ui) {
+        egui::Panel::bottom("composer").show(root, |ui| {
+            ui.add_space(4.0);
+            let send_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let enabled = self.selected.is_some() && !self.composer.trim().is_empty();
+                if ui.add_enabled(enabled, egui::Button::new("Send (Ctrl+Enter)")).clicked() {
+                    self.send();
+                }
+                if ui.button("Stop").clicked() {
+                    if let Some(id) = &self.selected {
+                        let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
+                    }
+                }
+                if self.running {
+                    ui.spinner();
+                    ui.label("agent running");
+                }
+            });
+            let style = ui.style_mut();
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                egui::FontId::proportional(14.0),
+            );
+            let edit = egui::TextEdit::multiline(&mut self.composer)
+                .desired_rows(3)
+                .hint_text("Prompt...")
+                .desired_width(f32::INFINITY);
+            ui.add(edit);
+            if send_shortcut {
+                self.send();
+            }
+        });
+    }
+
+    fn transcript(&mut self, root: &mut egui::Ui) {
+        egui::CentralPanel::default().show(root, |ui| {
+            let Some(sel) = self.selected.clone() else {
+                ui.centered_and_justified(|ui| ui.label("Select a session on the left."));
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.heading(
+                    self.sessions
+                        .iter()
+                        .find(|s| s.id == sel)
+                        .map(|s| s.title_or_id())
+                        .unwrap_or(sel.clone()),
+                );
+                ui.small("(timeline)");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for m in &self.messages {
+                        message_ui(ui, m);
+                    }
+                });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain();
+        self.top_bar(ui);
+        self.sidebar(ui);
+        self.composer(ui);
+        self.transcript(ui);
+        // Events arrive on another thread: poll periodically.
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if self.running { 100 } else { 400 }));
+    }
+}
+
+fn message_ui(ui: &mut egui::Ui, m: &Message) {
+    match m.kind.as_str() {
+        "user" => {
+            ui.add_space(6.0);
+            ui.strong("You");
+            if let Some(text) = &m.text {
+                ui.label(text);
+            }
+        }
+        "assistant" => {
+            ui.add_space(6.0);
+            let who = m.agent.as_deref().unwrap_or("assistant");
+            ui.strong(who);
+            for part in &m.content {
+                part_ui(ui, part);
+            }
+        }
+        "idle" => {
+            ui.add_space(2.0);
+            ui.separator();
+        }
+        "system" | "synthetic" | "skill" | "agent-switched" | "model-switched" => {
+            let text = m
+                .description
+                .clone()
+                .or_else(|| m.text.clone())
+                .unwrap_or_else(|| m.kind.clone());
+            ui.small(egui::RichText::new(text).weak());
+        }
+        "shell" => {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
+                .show(ui, |ui| {
+                    ui.monospace(m.output.clone().unwrap_or_default());
+                });
+        }
+        other => {
+            ui.small(egui::RichText::new(other.to_string()).weak());
+        }
+    }
+    ui.add_space(2.0);
+}
+
+fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
+    match part.kind.as_str() {
+        "text" => {
+            if let Some(t) = &part.text {
+                ui.label(t);
+            }
+        }
+        "reasoning" => {
+            egui::CollapsingHeader::new("reasoning")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small(egui::RichText::new(part.text.clone().unwrap_or_default()).weak());
+                });
+        }
+        "tool" => {
+            let name = part.tool.clone().unwrap_or_else(|| "tool".into());
+            let status = part.tool_status();
+            let title = if status.is_empty() {
+                format!("tool: {name}")
+            } else {
+                format!("tool: {name} [{status}]")
+            };
+            egui::CollapsingHeader::new(title)
+                .default_open(status == "running" || status == "streaming")
+                .show(ui, |ui| {
+                    if let Some(d) = part.tool_detail() {
+                        ui.monospace(truncate(&d, 4000));
+                    }
+                });
+        }
+        other => {
+            ui.small(egui::RichText::new(format!("[{other}]")).weak());
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}

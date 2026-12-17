@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/opaline-client", "apps/opaline-gui"]
+# The upstream clone is a reference checkout with its own workspaces.
+exclude = ["opencode-upstream"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"

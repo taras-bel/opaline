@@ -1,0 +1,166 @@
+//! Background worker: owns the blocking OpenCode client, runs commands from
+//! the GUI thread, and forwards server events back through one channel.
+
+use opaline_client::{Client, Event, Message, SessionInfo};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub enum Cmd {
+    RefreshSessions,
+    OpenSession(String),
+    Prompt { session: String, text: String },
+    Interrupt(String),
+    NewSession,
+    DeleteSession(String),
+    /// Reconnect with new connection settings.
+    Reconnect {
+        server: String,
+        password: Option<String>,
+        directory: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Sessions(Vec<SessionInfo>),
+    Messages { session: String, messages: Vec<Message> },
+    Event(Event),
+    Created(SessionInfo),
+    Status(String),
+    Error(String),
+}
+
+pub struct Worker {
+    pub tx: Sender<Cmd>,
+    pub rx: Receiver<Msg>,
+}
+
+impl Worker {
+    /// Start the API worker and its event subscriber.
+    pub fn spawn(server: String, password: Option<String>, directory: Option<String>) -> Worker {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
+        thread::Builder::new()
+            .name("opaline-api".into())
+            .spawn(move || run(server, password, directory, cmd_rx, msg_tx))
+            .expect("spawning API worker");
+        Worker { tx: cmd_tx, rx: msg_rx }
+    }
+}
+
+fn connect(
+    server: &str,
+    password: &Option<String>,
+    directory: &Option<String>,
+    msg_tx: &Sender<Msg>,
+) -> Option<Client> {
+    match Client::new(server, password.clone(), directory.clone()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            let _ = msg_tx.send(Msg::Error(format!("connect: {e}")));
+            None
+        }
+    }
+}
+
+fn run(
+    mut server: String,
+    mut password: Option<String>,
+    mut directory: Option<String>,
+    cmd_rx: Receiver<Cmd>,
+    msg_tx: Sender<Msg>,
+) {
+    let mut client = connect(&server, &password, &directory, &msg_tx);
+    if let Some(c) = client.clone() {
+        spawn_events(c, msg_tx.clone());
+    }
+    while let Ok(cmd) = cmd_rx.recv() {
+        if let Cmd::Reconnect { server: s, password: p, directory: d } = cmd {
+            server = s;
+            password = p;
+            directory = d;
+            client = connect(&server, &password, &directory, &msg_tx);
+            if let Some(c) = client.clone() {
+                spawn_events(c, msg_tx.clone());
+            }
+            let _ = msg_tx.send(Msg::Status(format!("connected to {server}")));
+            continue;
+        }
+        let Some(c) = client.as_ref() else {
+            let _ = msg_tx.send(Msg::Error("not connected".into()));
+            continue;
+        };
+        let result: anyhow::Result<()> = (|| {
+            match cmd {
+                Cmd::RefreshSessions => {
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::OpenSession(id) => {
+                    let messages = c.messages(&id, Some(200))?;
+                    let _ = msg_tx.send(Msg::Messages { session: id, messages });
+                }
+                Cmd::Prompt { session, text } => {
+                    let _ = msg_tx.send(Msg::Status("sending prompt...".into()));
+                    c.prompt(&session, &text)?;
+                    let messages = c.messages(&session, Some(200))?;
+                    let _ = msg_tx.send(Msg::Messages { session, messages });
+                }
+                Cmd::Interrupt(id) => {
+                    let stopped = c.interrupt(&id)?;
+                    let _ = msg_tx.send(Msg::Status(if stopped {
+                        "interrupted".into()
+                    } else {
+                        "nothing was running".into()
+                    }));
+                }
+                Cmd::NewSession => {
+                    let s = c.create_session(None)?;
+                    let _ = msg_tx.send(Msg::Created(s));
+                }
+                Cmd::DeleteSession(id) => {
+                    c.delete_session(&id)?;
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::Reconnect { .. } => unreachable!("handled above"),
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = msg_tx.send(Msg::Error(format!("{e}")));
+        }
+    }
+}
+
+/// Subscribe to `/api/event`; reconnect with a delay, since the stream is
+/// volatile and may be dropped by the server under load.
+fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
+    let _ = thread::Builder::new()
+        .name("opaline-events".into())
+        .spawn(move || loop {
+            match client.events() {
+                Ok(mut stream) => {
+                    while let Some(ev) = stream.next_event() {
+                        match ev {
+                            Ok(e) => {
+                                if msg_tx.send(Msg::Event(e)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = msg_tx.send(Msg::Error(format!("event stream: {e}")));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(Msg::Error(format!("event stream: {e}")));
+                }
+            }
+            thread::sleep(Duration::from_secs(2));
+        });
+}
