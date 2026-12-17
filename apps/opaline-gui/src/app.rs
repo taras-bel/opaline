@@ -559,7 +559,7 @@ impl App {
             terminal_text: String::new(),
             terminal_input: String::new(),
             terminal_ready: false,
-            canvas: crate::canvas::CanvasState::default(),
+            canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
             canvas_open: false,
         }
     }
@@ -1364,6 +1364,13 @@ impl App {
             ui.separator();
             if self.canvas_open {
                 let clicked = self.canvas.ui(ui, &self.sessions, self.selected.as_deref());
+                if self.canvas.dirty {
+                    // Layout (pan/zoom/card positions) survives restarts.
+                    if let Err(e) = self.canvas.save() {
+                        self.error = Some(format!("saving canvas layout: {e}"));
+                    }
+                    self.canvas.dirty = false;
+                }
                 if let Some(id) = clicked {
                     self.open(id);
                 }
