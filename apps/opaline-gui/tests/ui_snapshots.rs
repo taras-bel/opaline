@@ -26,11 +26,20 @@ fn skip() -> bool {
     std::env::var("OPALINE_SKIP_UI_SNAPSHOTS").is_ok()
 }
 
+static SNAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One wgpu harness at a time: several snapshot contexts in parallel are a
+/// known source of driver crashes on this machine.
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    SNAP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn design_panel_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let mut design = DesignState::default();
     design.doc.elements.push(opaline_gui::design::Element {
         id: 1,
@@ -67,6 +76,7 @@ fn canvas_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
         {"id": "ses_1", "title": "Fix parser bug", "time": {"created": 1, "updated": 2}},
         {"id": "ses_2", "title": "Write memory docs", "time": {"created": 1, "updated": 3}},
@@ -85,6 +95,7 @@ fn highlighted_code_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let code = r#"// Batch decode over paged KV
 pub fn decode_step(engine: &mut Engine, rows: &[BatchRow]) -> Result<Vec<Vec<f32>>> {
     let logits = engine.forward_mixed(rows, &[0, 1])?;
@@ -106,6 +117,7 @@ fn markdown_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let md = r#"# Fixing the parser
 
 The parser failed on **nested** lists. I changed three things:
@@ -138,6 +150,7 @@ fn event_log_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let lines: Vec<String> = vec![
         "01:02:03  server.connected                                {}",
         "01:02:04  session.created (ses_1)                         {\"info\":{\"id\":\"ses_1\",\"title\":\"Fix parser\"}}",
@@ -159,6 +172,7 @@ fn terminal_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let mut vt = opaline_gui::vt::Vt::new(20, 90);
     vt.feed("PS D:\\rust_projects\\opaline> cargo test --workspace\r\n");
     vt.feed("\u{1b}[32mrunning 67 tests\u{1b}[0m\r\n");
@@ -175,6 +189,7 @@ fn message_cards_snapshot() {
     if skip() {
         return;
     }
+    let _g = lock();
     let msgs: Vec<Message> = serde_json::from_value(serde_json::json!([
         {"id": "m1", "type": "user", "text": "Add a test for the parser"},
         {"id": "m2", "type": "assistant", "agent": "build", "content": [

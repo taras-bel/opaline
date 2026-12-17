@@ -80,6 +80,12 @@ pub struct App {
     compare_open: bool,
     compare_right: Option<String>,
     compare_right_msgs: Vec<Message>,
+    /// Review tab: working-tree diffs with per-hunk decisions and comments.
+    review_open: bool,
+    review_diffs: Vec<opaline_client::FileDiff>,
+    review_selected: usize,
+    review_accept: std::collections::HashMap<String, Vec<bool>>,
+    review_comments: std::collections::HashMap<String, String>,
     /// Event log tab: recent server events, oldest first, bounded.
     log_open: bool,
     events: std::collections::VecDeque<String>,
@@ -356,6 +362,51 @@ fn form_field_ui(
     ui.add_space(4.0);
 }
 
+/// Prompt built from the review: rejected hunks and comments per file.
+pub fn review_prompt(
+    diffs: &[opaline_client::FileDiff],
+    accept: &std::collections::HashMap<String, Vec<bool>>,
+    comments: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut s = String::from("Review of my uncommitted changes:\n");
+    let mut any = false;
+    for d in diffs {
+        let patch = crate::diff::parse_patch(&d.file, &d.patch);
+        let rejected: Vec<usize> = accept
+            .get(&d.file)
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .filter(|(i, ok)| !**ok && *i < patch.hunks.len())
+                    .map(|(i, _)| i + 1)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let comment = comments.get(&d.file).map(|c| c.trim()).unwrap_or("");
+        if rejected.is_empty() && comment.is_empty() {
+            continue;
+        }
+        any = true;
+        s.push_str(&format!("- {}", d.file));
+        if !rejected.is_empty() {
+            s.push_str(&format!(
+                ": revert hunk(s) {}",
+                rejected.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !comment.is_empty() {
+            s.push_str(&format!(": {comment}"));
+        }
+        s.push('\n');
+    }
+    if any {
+        s.push_str("Please address these points.\n");
+        s
+    } else {
+        String::new()
+    }
+}
+
 /// Compact token count: 999, 12.3k, 1.2M.
 fn fmt_tokens(n: u64) -> String {
     if n < 1_000 {
@@ -599,6 +650,7 @@ enum View {
     Canvas,
     Terminal,
     Compare,
+    Review,
     Log,
     File,
 }
@@ -672,6 +724,11 @@ impl App {
             compare_open: false,
             compare_right: None,
             compare_right_msgs: Vec::new(),
+            review_open: false,
+            review_diffs: Vec::new(),
+            review_selected: 0,
+            review_accept: std::collections::HashMap::new(),
+            review_comments: std::collections::HashMap::new(),
             log_open: false,
             events: std::collections::VecDeque::new(),
             quick_query: None,
@@ -831,6 +888,17 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::ReviewDiffs(diffs) => {
+                    for d in &diffs {
+                        self.review_accept
+                            .entry(d.file.clone())
+                            .or_insert_with(|| vec![true; crate::diff::parse_patch(&d.file, &d.patch).hunks.len()]);
+                    }
+                    self.review_diffs = diffs;
+                    if self.review_selected >= self.review_diffs.len() {
+                        self.review_selected = 0;
+                    }
+                }
                 Msg::TerminalData(text) => {
                     // The VT grid handles control sequences itself and
                     // bounds its scrollback, so no ANSI stripping here.
@@ -1183,6 +1251,8 @@ impl App {
             View::Terminal
         } else if self.compare_open {
             View::Compare
+        } else if self.review_open {
+            View::Review
         } else if self.log_open {
             View::Log
         } else {
@@ -1198,6 +1268,7 @@ impl App {
         self.terminal_open = v == View::Terminal;
         self.compare_open = v == View::Compare;
         self.log_open = v == View::Log;
+        self.review_open = v == View::Review;
         if v != View::File {
             self.active_tab = None;
         }
@@ -1214,6 +1285,7 @@ impl App {
                 (View::Canvas, "Canvas"),
                 (View::Terminal, "Terminal"),
                 (View::Compare, "Compare"),
+                (View::Review, "Review"),
                 (View::Log, "Log"),
             ] {
                 if ui.selectable_label(current == v, name).clicked() {
@@ -1253,6 +1325,9 @@ impl App {
             }
             if let Some(v) = want {
                 match v {
+                    View::Review if !self.review_open => {
+                        let _ = self.worker.tx.send(Cmd::LoadReview);
+                    }
                     View::Terminal if !self.terminal_open => {
                         let _ = self.worker.tx.send(Cmd::StartTerminal);
                     }
@@ -1437,6 +1512,96 @@ impl App {
                     message_ui(ui, m);
                 }
             });
+        });
+    }
+
+    fn review_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Review");
+            ui.small(format!("{} changed files", self.review_diffs.len()));
+            if ui.button("Refresh").clicked() {
+                let _ = self.worker.tx.send(Cmd::LoadReview);
+            }
+            if ui.button("Send comments to agent").clicked() {
+                if let Some(id) = &self.selected {
+                    let text = review_prompt(&self.review_diffs, &self.review_accept, &self.review_comments);
+                    if text.trim().is_empty() {
+                        self.status = "no comments or rejections to send".into();
+                    } else {
+                        let _ = self.worker.tx.send(Cmd::Prompt {
+                            session: id.clone(),
+                            text,
+                            files: Vec::new(),
+                        });
+                    }
+                } else {
+                    self.error = Some("select a session to send the review to".into());
+                }
+            }
+        });
+        ui.separator();
+        if self.review_diffs.is_empty() {
+            ui.small("No working-tree changes.");
+            return;
+        }
+        ui.horizontal_top(|ui| {
+            egui::Panel::left("review-files")
+                .resizable(true)
+                .default_size(240.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (i, d) in self.review_diffs.iter().enumerate() {
+                            let label = format!("{}  +{} -{}", d.file, d.additions, d.deletions);
+                            if ui.selectable_label(self.review_selected == i, label).clicked() {
+                                self.review_selected = i;
+                            }
+                        }
+                    });
+                });
+            let idx = self.review_selected.min(self.review_diffs.len() - 1);
+            let file = self.review_diffs[idx].file.clone();
+            let patch = crate::diff::parse_patch(&file, &self.review_diffs[idx].patch);
+            let decisions = self.review_accept.entry(file.clone()).or_insert_with(|| vec![true; patch.hunks.len()]);
+            let mut apply = false;
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(&file);
+                    if ui.button("Apply decisions").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Open as file").clicked() {
+                        let _ = self.worker.tx.send(Cmd::ReadFile(file.clone()));
+                    }
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for (hi, h) in patch.hunks.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let checked = decisions.get_mut(hi);
+                            if let Some(checked) = checked {
+                                ui.checkbox(checked, format!("hunk {}", hi + 1));
+                            }
+                            ui.small(h.header.clone());
+                        });
+                        for l in &h.lines {
+                            let (color, prefix) = match l.kind {
+                                '+' => (egui::Color32::from_rgb(0x7f, 0xb0, 0x5f), "+"),
+                                '-' => (egui::Color32::from_rgb(0xc0, 0x5f, 0x5f), "-"),
+                                _ => (MUTED, " "),
+                            };
+                            ui.monospace(egui::RichText::new(format!("{prefix}{}", l.text)).color(color));
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.separator();
+                let comment = self.review_comments.entry(file.clone()).or_default();
+                ui.label("Comment for the agent");
+                ui.add(egui::TextEdit::multiline(comment).desired_rows(2).desired_width(f32::INFINITY));
+            });
+            if apply {
+                let accepted = decisions.clone();
+                let _ = self.worker.tx.send(Cmd::ApplyReview { file: file.clone(), accepted });
+            }
         });
     }
 
@@ -1711,6 +1876,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.review_open {
+                self.review_panel(ui);
+                return;
+            }
             if self.log_open {
                 log_ui(ui, &self.events.make_contiguous().to_vec());
                 return;
@@ -2105,6 +2274,26 @@ mod tests {
         assert_eq!(parent_rel("src/main.rs"), "src");
         assert_eq!(parent_rel("src\\deep\\x.rs"), "src\\deep");
         assert_eq!(parent_rel("sub/"), "");
+    }
+
+    #[test]
+    fn review_prompt_lists_rejections_and_comments() {
+        let diffs = vec![opaline_client::FileDiff {
+            file: "a.rs".into(),
+            patch: "@@ -1 +1 @@\n-x\n+y\n@@ -5 +5 @@\n-a\n+b\n".into(),
+            additions: 2,
+            deletions: 2,
+            status: "modified".into(),
+        }];
+        let mut accept = std::collections::HashMap::new();
+        accept.insert("a.rs".to_string(), vec![true, false]);
+        let mut comments = std::collections::HashMap::new();
+        comments.insert("a.rs".to_string(), "  keep the old name  ".to_string());
+        let prompt = review_prompt(&diffs, &accept, &comments);
+        assert!(prompt.contains("a.rs: revert hunk(s) 2: keep the old name"));
+        // Nothing to say -> empty prompt.
+        let all_ok = std::collections::HashMap::from([("a.rs".to_string(), vec![true, true])]);
+        assert!(review_prompt(&diffs, &all_ok, &std::collections::HashMap::new()).is_empty());
     }
 
     #[test]

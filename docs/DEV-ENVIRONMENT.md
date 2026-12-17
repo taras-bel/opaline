@@ -48,7 +48,7 @@ git, approvals, заметки и несколько параллельных с
 | Модели/агенты/команды | `/api/model`, `/api/agent`, `/api/command` | след. | OpenCode desktop |
 | Терминал | `/api/pty` + WebSocket | PTY+WS вкладка есть (plain-text, ANSI stripped); VT-эмуляция след. | CodeWhale, Helmor |
 | MCP-серверы | `/api/mcp` | позже | OpenCode |
-| Diff-ревью | `/api/session/:id/diff` | след. | gstack, OpenCode |
+| Diff-ревью | `/api/session/:id/diff`, `/api/vcs/diff` | working-tree review: per-hunk accept/reject, применение через fs.write, комментарии агенту | gstack, OpenCode |
 | Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | MVP есть | OpenDesign |
 | Сравнение сессий | (свои данные) | позже | Helmor |
 | Canvas-воркспейс | локальный layout | 2D-холст с карточками сессий, pan/zoom/drag, клик открывает сессию (есть); persist layout след. | OpenCove |

@@ -2,8 +2,8 @@
 //! the GUI thread, and forwards server events back through one channel.
 
 use opaline_client::{
-    AgentInfo, Client, ContextUsage, Event, FsEntry, Message, ModelInfo, PromptFile, SessionInfo,
-    VcsFileStatus, VcsInfo,
+    AgentInfo, Client, ContextUsage, Event, FileDiff, FsEntry, Message, ModelInfo, PromptFile,
+    SessionInfo, VcsFileStatus, VcsInfo,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -67,6 +67,10 @@ pub enum Cmd {
     CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
     GitDiff { file: String, tab: String },
+    /// Load working-tree diffs for the review view.
+    LoadReview,
+    /// Apply per-hunk decisions of one file (rejected hunks are undone).
+    ApplyReview { file: String, accepted: Vec<bool> },
     /// Reconnect with new connection settings.
     Reconnect {
         server: String,
@@ -89,6 +93,8 @@ pub enum Msg {
     FoundFiles(Vec<FsEntry>),
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
+    /// Working-tree diffs for the review view.
+    ReviewDiffs(Vec<FileDiff>),
     /// Models and agents the server offers.
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
     /// Fetched page content for the design panel.
@@ -394,6 +400,39 @@ fn run(
                 Cmd::GitStatus => {
                     let info = c.vcs_info()?;
                     let files = c.vcs_status()?;
+                    let _ = msg_tx.send(Msg::GitStatus { info, files });
+                }
+                Cmd::LoadReview => {
+                    let diffs = c.vcs_diff("working")?;
+                    let _ = msg_tx.send(Msg::ReviewDiffs(diffs));
+                }
+                Cmd::ApplyReview { file, accepted } => {
+                    let patch = c.vcs_diff("working")?;
+                    let entry_patch = patch
+                        .iter()
+                        .find(|d| d.file == file)
+                        .map(|d| d.patch.clone());
+                    if entry_patch.is_none() {
+                        let _ = msg_tx.send(Msg::Error(format!("{file} has no working-tree diff")));
+                    } else if accepted.iter().all(|a| *a) {
+                        let _ = msg_tx.send(Msg::Status(format!("{file}: nothing rejected")));
+                    } else {
+                        let current = String::from_utf8_lossy(&c.fs_read(&file)?).to_string();
+                        let parsed = crate::diff::parse_patch(&file, entry_patch.as_deref().unwrap_or(""));
+                        match crate::diff::apply_review(&current, &parsed, &accepted) {
+                            Ok(reviewed) => {
+                                let resolved = c.fs_write(&file, reviewed.as_bytes())?;
+                                let _ = msg_tx.send(Msg::Status(format!("reviewed {resolved}")));
+                            }
+                            Err(e) => {
+                                let _ = msg_tx.send(Msg::Error(format!("{file}: {e}")));
+                            }
+                        }
+                    }
+                    let diffs = c.vcs_diff("working")?;
+                    let _ = msg_tx.send(Msg::ReviewDiffs(diffs));
+                    let files = c.vcs_status()?;
+                    let info = c.vcs_info()?;
                     let _ = msg_tx.send(Msg::GitStatus { info, files });
                 }
                 Cmd::GitDiff { file, tab } => {
