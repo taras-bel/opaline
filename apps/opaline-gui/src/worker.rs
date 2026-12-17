@@ -1,7 +1,9 @@
 //! Background worker: owns the blocking OpenCode client, runs commands from
 //! the GUI thread, and forwards server events back through one channel.
 
-use opaline_client::{Client, ContextUsage, Event, FsEntry, Message, PromptFile, SessionInfo};
+use opaline_client::{
+    Client, ContextUsage, Event, FsEntry, Message, PromptFile, SessionInfo, VcsFileStatus, VcsInfo,
+};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -24,6 +26,10 @@ pub enum Cmd {
     ReadFile(String),
     /// Write a file of the location (design artifacts).
     WriteFile { path: String, text: String },
+    /// Fetch git branch + changed files of the location.
+    GitStatus,
+    /// Fetch the unified diff of one file into the tab named `tab`.
+    GitDiff { file: String, tab: String },
     /// Reconnect with new connection settings.
     Reconnect {
         server: String,
@@ -42,6 +48,8 @@ pub enum Msg {
     ContextUsage { session: String, usage: ContextUsage },
     /// Directory listing for the files panel.
     DirEntries { path: String, entries: Vec<FsEntry> },
+    /// Git summary for the files panel.
+    GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// File contents (or a decode error) for a viewer tab.
     FileContent {
         path: String,
@@ -172,6 +180,25 @@ fn run(
                     c.rename_session(&session, &title)?;
                     let sessions = c.sessions(Some(100))?;
                     let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::GitStatus => {
+                    let info = c.vcs_info()?;
+                    let files = c.vcs_status()?;
+                    let _ = msg_tx.send(Msg::GitStatus { info, files });
+                }
+                Cmd::GitDiff { file, tab } => {
+                    let diffs = c.vcs_diff("working")?;
+                    let patch = diffs
+                        .iter()
+                        .find(|d| d.file == file)
+                        .map(|d| d.patch.clone())
+                        .unwrap_or_else(|| format!("(no working-tree diff for {file})"));
+                    let _ = msg_tx.send(Msg::FileContent {
+                        path: tab,
+                        bytes: patch.len(),
+                        text: Some(patch),
+                        error: None,
+                    });
                 }
                 Cmd::WriteFile { path, text } => {
                     let resolved = c.fs_write(&path, text.as_bytes())?;

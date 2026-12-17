@@ -2,7 +2,9 @@
 
 use crate::worker::{Cmd, Msg, Worker};
 use eframe::egui;
-use opaline_client::{ContentPart, ContextUsage, FsEntry, Message, PromptFile, SessionInfo};
+use opaline_client::{
+    ContentPart, ContextUsage, FsEntry, Message, PromptFile, SessionInfo, VcsFileStatus, VcsInfo,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
@@ -40,6 +42,8 @@ pub struct App {
     /// Design workspace (OpenDesign-style) shown instead of the chat.
     design: crate::design::DesignState,
     design_open: bool,
+    /// Branch and changed files of the location, when git is available.
+    git: Option<(VcsInfo, Vec<VcsFileStatus>)>,
 }
 
 struct FileTab {
@@ -261,6 +265,7 @@ impl App {
         let worker = Worker::spawn(server.clone(), password.clone(), directory.clone());
         let _ = worker.tx.send(Cmd::RefreshSessions);
         let _ = worker.tx.send(Cmd::ListDir(String::new()));
+        let _ = worker.tx.send(Cmd::GitStatus);
         Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -287,6 +292,7 @@ impl App {
             active_tab: None,
             design: crate::design::DesignState::default(),
             design_open: false,
+            git: None,
         }
     }
 
@@ -300,7 +306,9 @@ impl App {
         });
         self.status = "reconnecting...".into();
         self.files_entries.clear();
+        self.git = None;
         let _ = self.worker.tx.send(Cmd::ListDir(String::new()));
+        let _ = self.worker.tx.send(Cmd::GitStatus);
     }
 
     fn open(&mut self, id: String) {
@@ -406,6 +414,7 @@ impl App {
                     self.files_dir = path;
                     self.files_entries = entries;
                 }
+                Msg::GitStatus { info, files } => self.git = Some((info, files)),
                 Msg::FileContent { path, bytes, text, error } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
                         tab.bytes = bytes;
@@ -597,7 +606,64 @@ impl App {
                 if let Some(f) = open {
                     self.open_file(f);
                 }
+                ui.separator();
+                let mut refresh = false;
+                ui.horizontal(|ui| {
+                    ui.strong("Git");
+                    if let Some((info, files)) = &self.git {
+                        ui.small(info.branch.current.clone().unwrap_or_default());
+                        ui.small(format!("({} changed)", files.len()));
+                    }
+                    if ui.small_button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                });
+                if refresh {
+                    let _ = self.worker.tx.send(Cmd::GitStatus);
+                }
+                let mut open_diff: Option<String> = None;
+                if let Some((_, files)) = &self.git {
+                    let files = files.clone();
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for f in &files {
+                            let label = format!(
+                                "{}  +{} -{}",
+                                f.file, f.additions, f.deletions
+                            );
+                            if ui
+                                .selectable_label(false, label)
+                                .on_hover_text(&f.status)
+                                .clicked()
+                            {
+                                open_diff = Some(f.file.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(file) = open_diff {
+                    self.open_diff(file);
+                }
             });
+    }
+
+    /// Open the working-tree diff of one file in a viewer tab.
+    fn open_diff(&mut self, file: String) {
+        let tab = format!("diff: {file}");
+        if let Some(i) = self.tabs.iter().position(|t| t.path == tab) {
+            self.active_tab = Some(i);
+            self.design_open = false;
+            return;
+        }
+        self.tabs.push(FileTab {
+            path: tab.clone(),
+            bytes: 0,
+            text: None,
+            error: None,
+            loading: true,
+        });
+        self.active_tab = Some(self.tabs.len() - 1);
+        self.design_open = false;
+        let _ = self.worker.tx.send(Cmd::GitDiff { file, tab });
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {

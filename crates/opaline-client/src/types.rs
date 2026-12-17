@@ -185,6 +185,49 @@ impl FsEntry {
     }
 }
 
+/// `Vcs.Info`: version-control provider and branches.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VcsInfo {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub branch: VcsBranch,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VcsBranch {
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// `Vcs.FileStatus`: one changed file in the working tree.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VcsFileStatus {
+    pub file: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// `FileDiff.Info`: unified patch of one file.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FileDiff {
+    pub file: String,
+    #[serde(default)]
+    pub patch: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub status: String,
+}
+
 /// One attachment stored on a user message.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageFile {

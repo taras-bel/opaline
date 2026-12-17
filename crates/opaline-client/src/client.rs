@@ -347,6 +347,27 @@ impl Client {
         })
     }
 
+    /// Git/VCS summary of the location (provider, current and default branch).
+    pub fn vcs_info(&self) -> Result<crate::types::VcsInfo> {
+        let v: Value = self.get_json("/api/vcs")?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
+            .context("decoding vcs info")?)
+    }
+
+    /// Changed files of the working tree with line counts.
+    pub fn vcs_status(&self) -> Result<Vec<crate::types::VcsFileStatus>> {
+        let v: Value = self.get_json("/api/vcs/status")?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding vcs status")?)
+    }
+
+    /// Unified diffs of the working tree (`mode`: working, branch, committed).
+    pub fn vcs_diff(&self, mode: &str) -> Result<Vec<crate::types::FileDiff>> {
+        let v: Value = self.get_json(&format!("/api/vcs/diff?mode={}", percent_encode(mode)))?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding vcs diff")?)
+    }
+
     /// Context occupancy of a session (experimental endpoint).
     pub fn context_usage(&self, id: &str) -> Result<crate::types::ContextUsage> {
         let e: Envelope<crate::types::ContextUsage> =
@@ -528,6 +549,28 @@ mod tests {
         assert_eq!(std::fs::read(&abs).unwrap(), payload);
         assert_eq!(c.fs_read(&rel).unwrap(), payload);
         std::fs::remove_file(&abs).unwrap();
+    }
+
+    #[test]
+    fn live_vcs_status_and_diff() {
+        let Some(c) = live() else { return; };
+        let info = c.vcs_info().unwrap();
+        assert!(info.branch.current.is_some() || info.branch.default.is_some());
+        let status = c.vcs_status().unwrap();
+        let diff = c.vcs_diff("working").unwrap();
+        // Every status entry must have a diff entry (same working tree).
+        for s in &status {
+            assert!(
+                diff.iter().any(|d| d.file == s.file),
+                "status file without diff: {}",
+                s.file
+            );
+        }
+        for d in &diff {
+            if d.status != "deleted" {
+                assert!(d.patch.contains("diff --git"), "bad patch for {}", d.file);
+            }
+        }
     }
 
     #[test]
