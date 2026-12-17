@@ -1745,15 +1745,29 @@ pub fn terminal_ui(ui: &mut egui::Ui, vt: &crate::vt::Vt) {
                 ACCENT.gamma_multiply(0.6),
             );
         }
-        let line = vt.line(r);
-        if !line.is_empty() {
-            ui.painter().text(
-                rect.min,
-                egui::Align2::LEFT_TOP,
-                line,
-                font.clone(),
-                text_color,
-            );
+        // Paint maximal runs of equal color: SGR-colored output keeps its
+        // colors, default cells use the theme text color.
+        let cells = vt.cells(r);
+        let mut start = 0usize;
+        while start < cells.len() {
+            let fg = cells[start].fg;
+            let mut end = start;
+            let mut run = String::new();
+            while end < cells.len() && cells[end].fg == fg {
+                run.push(cells[end].ch);
+                end += 1;
+            }
+            let trimmed = run.trim_end();
+            if !trimmed.is_empty() {
+                ui.painter().text(
+                    egui::pos2(rect.min.x + start as f32 * char_w, rect.min.y),
+                    egui::Align2::LEFT_TOP,
+                    trimmed,
+                    font.clone(),
+                    fg.unwrap_or(text_color),
+                );
+            }
+            start = end;
         }
     }
 }
