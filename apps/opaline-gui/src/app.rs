@@ -44,6 +44,8 @@ pub struct App {
     design_open: bool,
     /// Branch and changed files of the location, when git is available.
     git: Option<(VcsInfo, Vec<VcsFileStatus>)>,
+    /// Queued (not yet delivered) inbox items of the open session.
+    inbox: Vec<crate::worker::InboxItem>,
 }
 
 struct FileTab {
@@ -329,6 +331,7 @@ impl App {
             design: crate::design::DesignState::default(),
             design_open: false,
             git: None,
+            inbox: Vec::new(),
         }
     }
 
@@ -351,6 +354,7 @@ impl App {
         self.selected = Some(id.clone());
         self.messages.clear();
         self.context_usage = None;
+        self.inbox.clear();
         let _ = self.worker.tx.send(Cmd::OpenSession(id));
     }
 
@@ -451,6 +455,11 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::Inbox { session, items } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.inbox = items;
+                    }
+                }
                 Msg::FileContent { path, bytes, text, error } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
                         tab.bytes = bytes;
@@ -821,6 +830,23 @@ impl App {
                 .hint_text("Prompt...  (drop images or files onto the window)")
                 .desired_width(f32::INFINITY);
             ui.add(edit);
+            if !self.inbox.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("queued ({}):", self.inbox.len()));
+                    let mut cancel = None;
+                    for it in &self.inbox {
+                        if ui
+                            .small_button(format!("{} [{}] x", it.preview, it.kind))
+                            .clicked()
+                        {
+                            cancel = Some(it.id.clone());
+                        }
+                    }
+                    if let (Some(inbox), Some(session)) = (cancel, self.selected.clone()) {
+                        let _ = self.worker.tx.send(Cmd::CancelInbox { session, inbox });
+                    }
+                });
+            }
             if !self.attachments.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     let mut remove = None;

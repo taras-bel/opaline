@@ -28,6 +28,8 @@ pub enum Cmd {
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
     GitStatus,
+    /// Drop one queued (not yet delivered) inbox item.
+    CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
     GitDiff { file: String, tab: String },
     /// Reconnect with new connection settings.
@@ -50,6 +52,8 @@ pub enum Msg {
     DirEntries { path: String, entries: Vec<FsEntry> },
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
+    /// Pending inbox items of the open session.
+    Inbox { session: String, items: Vec<InboxItem> },
     /// File contents (or a decode error) for a viewer tab.
     FileContent {
         path: String,
@@ -59,6 +63,29 @@ pub enum Msg {
     },
     Status(String),
     Error(String),
+}
+
+/// One queued message shown above the composer.
+#[derive(Debug, Clone)]
+pub struct InboxItem {
+    pub id: String,
+    pub kind: String,
+    pub preview: String,
+}
+
+/// Short human-readable preview of an inbox payload.
+pub fn inbox_preview(v: &serde_json::Value) -> String {
+    let text = v
+        .get("text")
+        .and_then(|t| t.as_str())
+        .or_else(|| v.get("payload").and_then(|p| p.get("text")).and_then(|t| t.as_str()))
+        .unwrap_or("");
+    let text = text.trim();
+    if !text.is_empty() {
+        return text.chars().take(80).collect();
+    }
+    let s = v.to_string();
+    s.chars().take(80).collect()
 }
 
 pub struct Worker {
@@ -130,6 +157,26 @@ fn run(
                 Cmd::OpenSession(id) => {
                     let messages = c.messages(&id, Some(200))?;
                     let _ = msg_tx.send(Msg::Messages { session: id.clone(), messages });
+                    match c.inbox(&id) {
+                        Ok(items) => {
+                            let items = items
+                                .iter()
+                                .filter_map(|v| {
+                                    Some(InboxItem {
+                                        id: v.get("id")?.as_str()?.to_string(),
+                                        kind: v
+                                            .get("type")
+                                            .and_then(|t| t.as_str())
+                                            .unwrap_or("item")
+                                            .to_string(),
+                                        preview: inbox_preview(v),
+                                    })
+                                })
+                                .collect();
+                            let _ = msg_tx.send(Msg::Inbox { session: id.clone(), items });
+                        }
+                        Err(_) => {}
+                    }
                     // Experimental endpoint: absent on older servers.
                     if let Ok(usage) = c.context_usage(&id) {
                         let _ = msg_tx.send(Msg::ContextUsage { session: id, usage });
@@ -180,6 +227,21 @@ fn run(
                     c.rename_session(&session, &title)?;
                     let sessions = c.sessions(Some(100))?;
                     let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::CancelInbox { session, inbox } => {
+                    c.cancel_inbox(&session, &inbox)?;
+                    let items = c.inbox(&session)?;
+                    let items = items
+                        .iter()
+                        .filter_map(|v| {
+                            Some(InboxItem {
+                                id: v.get("id")?.as_str()?.to_string(),
+                                kind: v.get("type").and_then(|t| t.as_str()).unwrap_or("item").to_string(),
+                                preview: inbox_preview(v),
+                            })
+                        })
+                        .collect();
+                    let _ = msg_tx.send(Msg::Inbox { session, items });
                 }
                 Cmd::GitStatus => {
                     let info = c.vcs_info()?;
@@ -278,4 +340,19 @@ fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
             }
             thread::sleep(Duration::from_secs(2));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inbox_preview;
+
+    #[test]
+    fn inbox_preview_prefers_text() {
+        let v = serde_json::json!({"id": "x", "type": "user", "text": "hello there"});
+        assert_eq!(inbox_preview(&v), "hello there");
+        let v = serde_json::json!({"id": "y", "type": "move", "payload": {"text": "moved"}});
+        assert_eq!(inbox_preview(&v), "moved");
+        let v = serde_json::json!({"id": "z"});
+        assert!(inbox_preview(&v).contains("\"z\""));
+    }
 }
