@@ -52,6 +52,7 @@ struct FileTab {
     text: Option<String>,
     error: Option<String>,
     loading: bool,
+    editing: bool,
 }
 
 /// Parent of a root-relative directory (`""` for the root).
@@ -63,29 +64,64 @@ fn parent_rel(dir: &str) -> String {
     }
 }
 
-fn file_view(ui: &mut egui::Ui, tab: &FileTab) {
+enum FileAction {
+    Save { path: String, text: String },
+    Reload { path: String },
+}
+
+fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
+    let is_diff = tab.path.starts_with("diff: ");
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.strong(&tab.path);
         ui.small(format!("{} bytes", tab.bytes));
+        if !is_diff && !tab.loading && tab.error.is_none() {
+            ui.separator();
+            if ui.button(if tab.editing { "Editing" } else { "Edit" }).clicked() {
+                tab.editing = !tab.editing;
+            }
+            if tab.editing {
+                let save = ui.button("Save").clicked()
+                    || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+                if save {
+                    if let Some(text) = &tab.text {
+                        action = Some(FileAction::Save { path: tab.path.clone(), text: text.clone() });
+                    }
+                }
+                if ui.button("Reload").clicked() {
+                    action = Some(FileAction::Reload { path: tab.path.clone() });
+                }
+            }
+        }
     });
     ui.separator();
     if tab.loading {
         ui.spinner();
-        return;
+        return action;
     }
     if let Some(err) = &tab.error {
         ui.colored_label(ui.visuals().warn_fg_color, err);
-        return;
+        return action;
     }
-    let Some(text) = &tab.text else {
+    let Some(text) = &mut tab.text else {
         ui.small("(no content)");
-        return;
+        return action;
     };
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.monospace(text);
+    if tab.editing {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24),
+            );
         });
+    } else {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.monospace(&*text);
+        });
+    }
+    action
 }
 
 /// Compact token count: 999, 12.3k, 1.2M.
@@ -418,7 +454,10 @@ impl App {
                 Msg::FileContent { path, bytes, text, error } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
                         tab.bytes = bytes;
-                        tab.text = text;
+                        // A save round-trip must not clobber an edit in progress.
+                        if !tab.editing || text.is_none() {
+                            tab.text = text;
+                        }
                         tab.error = error;
                         tab.loading = false;
                     }
@@ -551,6 +590,7 @@ impl App {
             text: None,
             error: None,
             loading: true,
+            editing: false,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         self.design_open = false;
@@ -660,6 +700,7 @@ impl App {
             text: None,
             error: None,
             loading: true,
+            editing: false,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         self.design_open = false;
@@ -824,8 +865,18 @@ impl App {
                 return;
             }
             if let Some(i) = self.active_tab {
-                if let Some(tab) = self.tabs.get(i) {
-                    file_view(ui, tab);
+                if let Some(tab) = self.tabs.get_mut(i) {
+                    if let Some(action) = file_view(ui, tab) {
+                        match action {
+                            FileAction::Save { path, text } => {
+                                self.status = format!("saving {path}...");
+                                let _ = self.worker.tx.send(Cmd::WriteFile { path, text });
+                            }
+                            FileAction::Reload { path } => {
+                                let _ = self.worker.tx.send(Cmd::ReadFile(path));
+                            }
+                        }
+                    }
                     return;
                 }
             }
