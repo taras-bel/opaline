@@ -25,6 +25,8 @@ pub enum Cmd {
     ListDir(String),
     /// Read one file into a viewer tab.
     ReadFile(String),
+    /// Ranked file search for quick open.
+    FindFiles(String),
     /// Write a file of the location (design artifacts).
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
@@ -83,6 +85,8 @@ pub enum Msg {
     ContextUsage { session: String, usage: ContextUsage },
     /// Directory listing for the files panel.
     DirEntries { path: String, entries: Vec<FsEntry> },
+    /// Quick-open search results.
+    FoundFiles(Vec<FsEntry>),
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// Models and agents the server offers.
@@ -409,6 +413,10 @@ fn run(
                 Cmd::WriteFile { path, text } => {
                     let resolved = c.fs_write(&path, text.as_bytes())?;
                     let _ = msg_tx.send(Msg::Status(format!("wrote {resolved}")));
+                }
+                Cmd::FindFiles(query) => {
+                    let entries = c.fs_find(&query, 30)?;
+                    let _ = msg_tx.send(Msg::FoundFiles(entries));
                 }
                 Cmd::ListDir(path) => {
                     let entries = c.fs_list(if path.is_empty() { None } else { Some(&path) })?;

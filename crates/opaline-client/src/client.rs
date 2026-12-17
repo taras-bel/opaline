@@ -322,6 +322,17 @@ impl Client {
         Ok(serde_json::from_value(data).context("decoding fs.list")?)
     }
 
+    /// Ranked file search by name/content (`fs.find`), used by quick open.
+    pub fn fs_find(&self, query: &str, limit: usize) -> Result<Vec<crate::types::FsEntry>> {
+        let v: Value = self.get_json(&format!(
+            "/api/fs/find?query={}&limit={}",
+            percent_encode(query),
+            limit.max(1)
+        ))?;
+        let data = v.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
+        Ok(serde_json::from_value(data).context("decoding fs.find")?)
+    }
+
     /// Read one file of the location; the path is confined to it server-side.
     pub fn fs_read(&self, path: &str) -> Result<Vec<u8>> {
         let resp = self
@@ -818,6 +829,18 @@ mod tests {
         assert_eq!(percent_encode("src/main.rs"), "src/main.rs");
         assert_eq!(percent_encode("a b\\c.txt"), "a%20b%5Cc.txt");
         assert_eq!(percent_encode("файл.md"), "%D1%84%D0%B0%D0%B9%D0%BB.md");
+    }
+
+    #[test]
+    fn live_fs_find_finds_readme() {
+        let Some(c) = live() else { return; };
+        let entries = c.fs_find("README", 20).unwrap();
+        assert!(
+            entries.iter().any(|e| e.name() == "README.md"),
+            "README.md not found in {entries:?}"
+        );
+        // An empty result is fine, but the call must not fail.
+        let _ = c.fs_find("zzz-no-such-name-4711", 5).unwrap();
     }
 
     #[test]

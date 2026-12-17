@@ -83,6 +83,11 @@ pub struct App {
     /// Event log tab: recent server events, oldest first, bounded.
     log_open: bool,
     events: std::collections::VecDeque<String>,
+    /// Quick open (Ctrl+P): query buffer, results and debounce state.
+    quick_query: Option<String>,
+    quick_results: Vec<FsEntry>,
+    quick_dirty: bool,
+    quick_edited: Instant,
 }
 
 struct FileTab {
@@ -669,6 +674,10 @@ impl App {
             compare_right_msgs: Vec::new(),
             log_open: false,
             events: std::collections::VecDeque::new(),
+            quick_query: None,
+            quick_results: Vec::new(),
+            quick_dirty: false,
+            quick_edited: Instant::now(),
         }
     }
 
@@ -816,6 +825,7 @@ impl App {
                     let _ = self.worker.tx.send(Cmd::RefreshSessions);
                     self.open(s.id);
                 }
+                Msg::FoundFiles(entries) => self.quick_results = entries,
                 Msg::DirEntries { path, entries } => {
                     self.files_dir = path;
                     self.files_entries = entries;
@@ -1263,6 +1273,71 @@ impl App {
                 self.files_open = !self.files_open;
             }
         });
+    }
+
+    /// Ctrl+P palette: file search with a short debounce and Enter/click to
+    /// open the highlighted result.
+    fn quick_open_window(&mut self, root: &mut egui::Ui) {
+        // Toggle with Ctrl+P / Cmd+P.
+        if root.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
+            if self.quick_query.is_some() {
+                self.quick_query = None;
+            } else {
+                self.quick_query = Some(String::new());
+                self.quick_results.clear();
+            }
+        }
+        let Some(query) = self.quick_query.as_mut() else {
+            return;
+        };
+        if self.quick_dirty && self.quick_edited.elapsed() > Duration::from_millis(250) {
+            let q = query.clone();
+            if q.trim().len() >= 2 {
+                let _ = self.worker.tx.send(Cmd::FindFiles(q));
+            }
+            self.quick_dirty = false;
+        }
+        let mut close = false;
+        let mut open: Option<String> = None;
+        let results = self.quick_results.clone();
+        egui::Window::new("Open file")
+            .id(egui::Id::unique("quick-open"))
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(query)
+                        .hint_text("file name... (Ctrl+P)")
+                        .desired_width(420.0),
+                );
+                if resp.changed() {
+                    self.quick_dirty = true;
+                    self.quick_edited = Instant::now();
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(e) = results.iter().find(|e| !e.is_dir()) {
+                        open = Some(e.path.clone());
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for e in results.iter().filter(|e| !e.is_dir()).take(30) {
+                        if ui.selectable_label(false, &e.path).clicked() {
+                            open = Some(e.path.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(path) = open {
+            self.open_file(path);
+            close = true;
+        }
+        if close {
+            self.quick_query = None;
+        }
     }
 
     fn worktree_window(&mut self, root: &mut egui::Ui) {
@@ -1754,6 +1829,7 @@ impl eframe::App for App {
             self.styled = true;
         }
         self.drain();
+        self.quick_open_window(ui);
         self.accept_dropped_files(ui.ctx());
         self.top_bar(ui);
         self.sidebar(ui);
