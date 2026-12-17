@@ -66,6 +66,9 @@ pub struct App {
     /// Spatial session canvas (OpenCove-style).
     canvas: crate::canvas::CanvasState,
     canvas_open: bool,
+    /// Show the connection settings row (hidden by default: the server URL
+    /// and status are enough most of the time, the password even less).
+    conn_open: bool,
 }
 
 struct FileTab {
@@ -539,7 +542,7 @@ impl App {
             search: String::new(),
             context_usage: None,
             attachments: Vec::new(),
-            files_open: true,
+            files_open: false,
             files_dir: String::new(),
             files_entries: Vec::new(),
             tabs: Vec::new(),
@@ -561,6 +564,7 @@ impl App {
             terminal_ready: false,
             canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
             canvas_open: false,
+            conn_open: false,
         }
     }
 
@@ -781,26 +785,40 @@ impl App {
     fn top_bar(&mut self, root: &mut egui::Ui) {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.label("server");
-                ui.add(egui::TextEdit::singleline(&mut self.server_input).desired_width(220.0));
-                ui.label("dir");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.directory_input)
-                        .hint_text("(server default)")
-                        .desired_width(180.0),
-                );
-                ui.label("password");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.password_input)
-                        .password(true)
-                        .desired_width(110.0),
-                );
-                if ui.button("Connect").clicked() {
-                    self.reconnect();
+                ui.strong("Opaline");
+                if ui
+                    .selectable_label(self.conn_open, "Connection")
+                    .on_hover_text("server, directory and password")
+                    .clicked()
+                {
+                    self.conn_open = !self.conn_open;
                 }
+                ui.separator();
+                ui.label(&self.server_input);
                 ui.separator();
                 ui.label(&self.status);
             });
+            if self.conn_open {
+                ui.horizontal(|ui| {
+                    ui.label("server");
+                    ui.add(egui::TextEdit::singleline(&mut self.server_input).desired_width(220.0));
+                    ui.label("dir");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.directory_input)
+                            .hint_text("(server default)")
+                            .desired_width(180.0),
+                    );
+                    ui.label("password");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.password_input)
+                            .password(true)
+                            .desired_width(110.0),
+                    );
+                    if ui.button("Connect").clicked() {
+                        self.reconnect();
+                    }
+                });
+            }
             if let Some(err) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, err);
             }
