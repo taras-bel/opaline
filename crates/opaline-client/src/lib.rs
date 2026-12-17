@@ -15,6 +15,6 @@ pub use client::Client;
 pub use event::{Event, EventStream};
 pub use media::{mime_for, PromptFile, MAX_ATTACHMENT_BYTES};
 pub use types::{
-    normalize_path, ContentPart, ContextUsage, ContextWindow, Cursor, Envelope, LocationRef,
-    FileDiff, FsEntry, Message, MessageFile, MessagesPage, ProjectInfo, SessionInfo, SessionTime, SessionsPage, VcsBranch, VcsFileStatus, VcsInfo, WorktreeEntry,
+    normalize_path, AgentInfo, ContentPart, ContextUsage, ContextWindow, Cursor, Envelope, LocationRef,
+    FileDiff, FsEntry, Message, MessageFile, MessagesPage, ModelInfo, ProjectInfo, SessionInfo, SessionTime, SessionsPage, VcsBranch, VcsFileStatus, VcsInfo, WorktreeEntry,
 };

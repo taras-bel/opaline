@@ -3,7 +3,8 @@
 use crate::worker::{Cmd, Msg, Worker};
 use eframe::egui;
 use opaline_client::{
-    ContentPart, ContextUsage, FsEntry, Message, PromptFile, SessionInfo, VcsFileStatus, VcsInfo,
+    AgentInfo, ContentPart, ContextUsage, FsEntry, Message, ModelInfo, PromptFile, SessionInfo,
+    VcsFileStatus, VcsInfo,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,11 @@ pub struct App {
     git: Option<(VcsInfo, Vec<VcsFileStatus>)>,
     /// Queued (not yet delivered) inbox items of the open session.
     inbox: Vec<crate::worker::InboxItem>,
+    /// Model/agent catalogs and the picks shown for the open session.
+    catalog_models: Vec<ModelInfo>,
+    catalog_agents: Vec<AgentInfo>,
+    model_pick: Option<String>,
+    agent_pick: Option<String>,
 }
 
 struct FileTab {
@@ -304,6 +310,7 @@ impl App {
         let _ = worker.tx.send(Cmd::RefreshSessions);
         let _ = worker.tx.send(Cmd::ListDir(String::new()));
         let _ = worker.tx.send(Cmd::GitStatus);
+        let _ = worker.tx.send(Cmd::LoadCatalog);
         Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -332,6 +339,10 @@ impl App {
             design_open: false,
             git: None,
             inbox: Vec::new(),
+            catalog_models: Vec::new(),
+            catalog_agents: Vec::new(),
+            model_pick: None,
+            agent_pick: None,
         }
     }
 
@@ -348,9 +359,17 @@ impl App {
         self.git = None;
         let _ = self.worker.tx.send(Cmd::ListDir(String::new()));
         let _ = self.worker.tx.send(Cmd::GitStatus);
+        let _ = self.worker.tx.send(Cmd::LoadCatalog);
     }
 
     fn open(&mut self, id: String) {
+        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+            self.model_pick = s.model.as_ref().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(String::from);
+            self.agent_pick = s.agent.clone();
+        } else {
+            self.model_pick = None;
+            self.agent_pick = None;
+        }
         self.selected = Some(id.clone());
         self.messages.clear();
         self.context_usage = None;
@@ -455,6 +474,10 @@ impl App {
                     self.files_entries = entries;
                 }
                 Msg::GitStatus { info, files } => self.git = Some((info, files)),
+                Msg::Catalog { models, agents } => {
+                    self.catalog_models = models;
+                    self.catalog_agents = agents;
+                }
                 Msg::Inbox { session, items } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.inbox = items;
@@ -805,6 +828,46 @@ impl App {
             ui.add_space(4.0);
             let send_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
+                let models = self.catalog_models.clone();
+                let agents = self.catalog_agents.clone();
+                let mut switch_model: Option<(String, String)> = None;
+                let mut switch_agent: Option<String> = None;
+                egui::ComboBox::from_id_salt("model_pick")
+                    .selected_text(self.model_pick.clone().unwrap_or_else(|| "model".into()))
+                    .show_ui(ui, |ui| {
+                        for m in &models {
+                            if ui
+                                .selectable_label(self.model_pick.as_deref() == Some(m.id.as_str()), m.label())
+                                .clicked()
+                            {
+                                switch_model = Some((m.provider_id.clone(), m.id.clone()));
+                            }
+                        }
+                    });
+                egui::ComboBox::from_id_salt("agent_pick")
+                    .selected_text(self.agent_pick.clone().unwrap_or_else(|| "agent".into()))
+                    .show_ui(ui, |ui| {
+                        for a in &agents {
+                            if ui
+                                .selectable_label(self.agent_pick.as_deref() == Some(a.id.as_str()), &a.name)
+                                .on_hover_text(&a.description)
+                                .clicked()
+                            {
+                                switch_agent = Some(a.id.clone());
+                            }
+                        }
+                    });
+                if let Some(session) = self.selected.clone() {
+                    if let Some((provider, model)) = switch_model {
+                        self.model_pick = Some(model.clone());
+                        let _ = self.worker.tx.send(Cmd::SwitchModel { session: session.clone(), provider, model });
+                    }
+                    if let Some(agent) = switch_agent {
+                        self.agent_pick = Some(agent.clone());
+                        let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
+                    }
+                }
+                ui.separator();
                 let enabled = self.selected.is_some()
                     && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
                 if ui.add_enabled(enabled, egui::Button::new("Send (Ctrl+Enter)")).clicked() {

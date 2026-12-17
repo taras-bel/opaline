@@ -123,11 +123,17 @@ impl Client {
     }
 
     pub fn create_session(&self, title: Option<&str>) -> Result<SessionInfo> {
-        let body = match title {
-            Some(t) => serde_json::json!({ "title": t }),
-            None => serde_json::json!({}),
-        };
-        let e: Envelope<SessionInfo> = self.post_json("/api/session", body)?;
+        let mut body = serde_json::Map::new();
+        if let Some(t) = title {
+            body.insert("title".into(), serde_json::json!(t));
+        }
+        // session.create defaults to the SERVER's working directory; the
+        // x-opencode-directory header does not select its location. Send it
+        // explicitly so sessions land where this client points.
+        if let Some(d) = &self.directory {
+            body.insert("location".into(), serde_json::json!({ "directory": d }));
+        }
+        let e: Envelope<SessionInfo> = self.post_json("/api/session", Value::Object(body))?;
         Ok(e.data)
     }
 
@@ -347,6 +353,52 @@ impl Client {
         })
     }
 
+    /// Models the server can run at this location.
+    pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
+        let v: Value = self.get_json("/api/model")?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding model list")?)
+    }
+
+    /// The server's default model, if one is configured.
+    pub fn default_model(&self) -> Result<Option<crate::types::ModelInfo>> {
+        let v: Value = self.get_json("/api/model/default")?;
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        if data.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(data).ok())
+    }
+
+    /// Agents available at this location.
+    pub fn agents(&self) -> Result<Vec<crate::types::AgentInfo>> {
+        let v: Value = self.get_json("/api/agent")?;
+        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding agent list")?)
+    }
+
+    /// Switch the model the session uses from its next call on.
+    pub fn switch_model(&self, id: &str, provider_id: &str, model_id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/model"))
+            .json(&serde_json::json!({ "model": { "id": model_id, "providerID": provider_id } }))
+            .send()
+            .context("switch model request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Switch the session's agent.
+    pub fn switch_agent(&self, id: &str, agent: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/agent"))
+            .json(&serde_json::json!({ "agent": agent }))
+            .send()
+            .context("switch agent request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Git/VCS summary of the location (provider, current and default branch).
     pub fn vcs_info(&self) -> Result<crate::types::VcsInfo> {
         let v: Value = self.get_json("/api/vcs")?;
@@ -549,6 +601,40 @@ mod tests {
         assert_eq!(std::fs::read(&abs).unwrap(), payload);
         assert_eq!(c.fs_read(&rel).unwrap(), payload);
         std::fs::remove_file(&abs).unwrap();
+    }
+
+    #[test]
+    fn live_session_location_follows_client_directory() {
+        let Some(c) = live() else { return; };
+        let Some(dir) = c.directory().map(crate::types::normalize_path) else { return; };
+        let s = c.create_session(Some("opaline location test")).unwrap();
+        let got = s.location.directory.as_deref().map(crate::types::normalize_path);
+        assert_eq!(got.as_deref(), Some(dir.as_str()), "session created at the wrong location");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_model_and_agent_switch() {
+        let Some(c) = live() else { return; };
+        let models = c.models().unwrap();
+        let agents = c.agents().unwrap();
+        if models.is_empty() || agents.is_empty() {
+            return;
+        }
+        let s = c.create_session(None).unwrap();
+        let m = models.iter().find(|m| !m.id.is_empty()).unwrap();
+        c.switch_model(&s.id, &m.provider_id, &m.id).unwrap();
+        let a = &agents[0];
+        c.switch_agent(&s.id, &a.id).unwrap();
+        let fresh = c.session(&s.id).unwrap();
+        let selected = fresh
+            .model
+            .as_ref()
+            .and_then(|v| v.get("id"))
+            .and_then(|i| i.as_str());
+        assert_eq!(selected, Some(m.id.as_str()));
+        assert_eq!(fresh.agent.as_deref(), Some(a.id.as_str()));
+        c.delete_session(&s.id).unwrap();
     }
 
     #[test]

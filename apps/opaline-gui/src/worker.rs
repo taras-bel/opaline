@@ -2,7 +2,8 @@
 //! the GUI thread, and forwards server events back through one channel.
 
 use opaline_client::{
-    Client, ContextUsage, Event, FsEntry, Message, PromptFile, SessionInfo, VcsFileStatus, VcsInfo,
+    AgentInfo, Client, ContextUsage, Event, FsEntry, Message, ModelInfo, PromptFile, SessionInfo,
+    VcsFileStatus, VcsInfo,
 };
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -28,6 +29,12 @@ pub enum Cmd {
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
     GitStatus,
+    /// Fetch the model and agent catalogs.
+    LoadCatalog,
+    /// Switch the session model (`provider` + model id).
+    SwitchModel { session: String, provider: String, model: String },
+    /// Switch the session agent.
+    SwitchAgent { session: String, agent: String },
     /// Drop one queued (not yet delivered) inbox item.
     CancelInbox { session: String, inbox: String },
     /// Fetch the unified diff of one file into the tab named `tab`.
@@ -52,6 +59,8 @@ pub enum Msg {
     DirEntries { path: String, entries: Vec<FsEntry> },
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
+    /// Models and agents the server offers.
+    Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
     /// Pending inbox items of the open session.
     Inbox { session: String, items: Vec<InboxItem> },
     /// File contents (or a decode error) for a viewer tab.
@@ -242,6 +251,23 @@ fn run(
                         })
                         .collect();
                     let _ = msg_tx.send(Msg::Inbox { session, items });
+                }
+                Cmd::LoadCatalog => {
+                    let models = c.models()?;
+                    let agents = c.agents()?;
+                    let _ = msg_tx.send(Msg::Catalog { models, agents });
+                }
+                Cmd::SwitchModel { session, provider, model } => {
+                    c.switch_model(&session, &provider, &model)?;
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
+                    let _ = msg_tx.send(Msg::Status(format!("model set to {model}")));
+                }
+                Cmd::SwitchAgent { session, agent } => {
+                    c.switch_agent(&session, &agent)?;
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
+                    let _ = msg_tx.send(Msg::Status(format!("agent set to {agent}")));
                 }
                 Cmd::GitStatus => {
                     let info = c.vcs_info()?;

@@ -185,6 +185,54 @@ impl FsEntry {
     }
 }
 
+/// `Model.Info`: one model the server can run.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    #[serde(default, rename = "providerID")]
+    pub provider_id: String,
+    #[serde(default, rename = "modelID")]
+    pub model_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub capabilities: Option<Value>,
+}
+
+impl ModelInfo {
+    pub fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!("{}/{}", self.provider_id, self.id)
+        } else {
+            format!("{} ({})", self.name, self.provider_id)
+        }
+    }
+
+    /// Whether the model accepts image input (drives the attachment hint).
+    pub fn accepts_images(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|c| c.get("input"))
+            .and_then(|i| i.as_array())
+            .map(|a| a.iter().any(|v| v.as_str() == Some("image")))
+            .unwrap_or(false)
+    }
+}
+
+/// `Agent.Info`: one agent of the server.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
 /// `Vcs.Info`: version-control provider and branches.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VcsInfo {
