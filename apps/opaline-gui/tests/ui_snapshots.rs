@@ -81,6 +81,27 @@ fn canvas_snapshot() {
 }
 
 #[test]
+fn event_log_snapshot() {
+    if skip() {
+        return;
+    }
+    let lines: Vec<String> = vec![
+        "01:02:03  server.connected                                {}",
+        "01:02:04  session.created (ses_1)                         {\"info\":{\"id\":\"ses_1\",\"title\":\"Fix parser\"}}",
+        "01:02:09  session.execution.started (ses_1)               {\"sessionID\":\"ses_1\"}",
+        "01:02:12  message.updated (ses_1)                         {\"messageID\":\"msg_2\",\"role\":\"assistant\"}",
+        "01:02:20  session.execution.succeeded (ses_1)             {\"sessionID\":\"ses_1\"}",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut h = harness(egui::vec2(1100.0, 420.0), move |ui| {
+        opaline_gui::app::log_ui(ui, &lines);
+    });
+    h.snapshot("event_log");
+}
+
+#[test]
 fn terminal_snapshot() {
     if skip() {
         return;

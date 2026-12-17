@@ -80,6 +80,9 @@ pub struct App {
     compare_open: bool,
     compare_right: Option<String>,
     compare_right_msgs: Vec<Message>,
+    /// Event log tab: recent server events, oldest first, bounded.
+    log_open: bool,
+    events: std::collections::VecDeque<String>,
 }
 
 struct FileTab {
@@ -547,6 +550,7 @@ enum View {
     Canvas,
     Terminal,
     Compare,
+    Log,
     File,
 }
 
@@ -619,6 +623,8 @@ impl App {
             compare_open: false,
             compare_right: None,
             compare_right_msgs: Vec::new(),
+            log_open: false,
+            events: std::collections::VecDeque::new(),
         }
     }
 
@@ -718,6 +724,7 @@ impl App {
                     }
                 }
                 Msg::Event(ev) => {
+                    push_bounded(&mut self.events, event_line(&ev, now_millis()), EVENT_LOG_MAX);
                     let mine = match (&self.selected, ev.session_id()) {
                         (Some(sel), Some(id)) => sel == &id,
                         (Some(_), None) => true,
@@ -1122,6 +1129,8 @@ impl App {
             View::Terminal
         } else if self.compare_open {
             View::Compare
+        } else if self.log_open {
+            View::Log
         } else {
             View::Chat
         }
@@ -1134,6 +1143,7 @@ impl App {
         self.canvas_open = v == View::Canvas;
         self.terminal_open = v == View::Terminal;
         self.compare_open = v == View::Compare;
+        self.log_open = v == View::Log;
         if v != View::File {
             self.active_tab = None;
         }
@@ -1150,6 +1160,7 @@ impl App {
                 (View::Canvas, "Canvas"),
                 (View::Terminal, "Terminal"),
                 (View::Compare, "Compare"),
+                (View::Log, "Log"),
             ] {
                 if ui.selectable_label(current == v, name).clicked() {
                     want = Some(v);
@@ -1581,6 +1592,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.log_open {
+                log_ui(ui, &self.events.make_contiguous().to_vec());
+                return;
+            }
             if self.compare_open {
                 self.compare_panel(ui);
                 return;
@@ -1718,6 +1733,51 @@ fn card<R>(ui: &mut egui::Ui, fill: egui::Color32, add: impl FnOnce(&mut egui::U
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, add)
         .inner
+}
+
+/// Maximum retained event log lines.
+pub const EVENT_LOG_MAX: usize = 500;
+
+/// Append to a bounded log, dropping the oldest entries.
+pub fn push_bounded(log: &mut std::collections::VecDeque<String>, line: String, max: usize) {
+    while log.len() >= max {
+        log.pop_front();
+    }
+    log.push_back(line);
+}
+
+/// `HH:MM:SS` in UTC from epoch millis (no timezone database needed).
+pub fn clock(now_millis: i64) -> String {
+    let secs = now_millis.div_euclid(1000).rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// One log line: time, event type/session and a short payload excerpt.
+pub fn event_line(ev: &opaline_client::Event, now_millis: i64) -> String {
+    let data = ev.data.to_string();
+    let data = if data.len() > 140 {
+        format!("{}...", &data[..140])
+    } else {
+        data
+    };
+    format!("{}  {:<46}  {}", clock(now_millis), ev.summary(), data)
+}
+
+/// Render the event log panel.
+pub fn log_ui(ui: &mut egui::Ui, lines: &[String]) {
+    ui.horizontal(|ui| {
+        ui.strong("Event log");
+        ui.small(format!("{} lines", lines.len()));
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for l in lines {
+                ui.monospace(l);
+            }
+        });
 }
 
 /// Render a VT screen: one fixed-height monospace row per grid line, with the
@@ -1932,6 +1992,39 @@ mod tests {
         assert_eq!(fmt_tokens(999), "999");
         assert_eq!(fmt_tokens(12_300), "12.3k");
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn clock_is_utc_time_of_day() {
+        assert_eq!(clock(0), "00:00:00");
+        assert_eq!(clock(3_661_000), "01:01:01");
+        assert_eq!(clock(86_399_000), "23:59:59");
+        assert_eq!(clock(90_061_000), "01:01:01");
+    }
+
+    #[test]
+    fn event_log_is_bounded_and_keeps_newest() {
+        let mut log = std::collections::VecDeque::new();
+        for i in 0..10 {
+            push_bounded(&mut log, format!("e{i}"), 4);
+        }
+        assert_eq!(log.len(), 4);
+        assert_eq!(log.front().unwrap(), "e6");
+        assert_eq!(log.back().unwrap(), "e9");
+    }
+
+    #[test]
+    fn event_line_has_time_kind_and_excerpt() {
+        let ev = opaline_client::Event {
+            kind: "session.execution.started".into(),
+            data: serde_json::json!({"sessionID": "ses_1", "big": "x".repeat(400)}),
+        };
+        let line = event_line(&ev, 3_661_000);
+        assert!(line.starts_with("01:01:01"));
+        assert!(line.contains("session.execution.started"));
+        assert!(line.contains("ses_1"));
+        // payload excerpt is capped
+        assert!(line.len() < 140 + 60 + 50);
     }
 
     #[test]
