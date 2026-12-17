@@ -2,7 +2,7 @@
 
 use crate::worker::{Cmd, Msg, Worker};
 use eframe::egui;
-use opaline_client::{ContentPart, ContextUsage, Message, PromptFile, SessionInfo};
+use opaline_client::{ContentPart, ContextUsage, FsEntry, Message, PromptFile, SessionInfo};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
@@ -30,6 +30,55 @@ pub struct App {
     context_usage: Option<ContextUsage>,
     /// Files attached to the next prompt (dropped onto the window).
     attachments: Vec<PromptFile>,
+    /// Files panel (right) and its current directory (root-relative).
+    files_open: bool,
+    files_dir: String,
+    files_entries: Vec<FsEntry>,
+    /// Open file viewer tabs; `active_tab == None` shows the chat.
+    tabs: Vec<FileTab>,
+    active_tab: Option<usize>,
+}
+
+struct FileTab {
+    path: String,
+    bytes: usize,
+    text: Option<String>,
+    error: Option<String>,
+    loading: bool,
+}
+
+/// Parent of a root-relative directory (`""` for the root).
+fn parent_rel(dir: &str) -> String {
+    let d = dir.trim_end_matches(['/', '\\']);
+    match d.rfind(['/', '\\']) {
+        Some(i) => d[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+fn file_view(ui: &mut egui::Ui, tab: &FileTab) {
+    ui.horizontal(|ui| {
+        ui.strong(&tab.path);
+        ui.small(format!("{} bytes", tab.bytes));
+    });
+    ui.separator();
+    if tab.loading {
+        ui.spinner();
+        return;
+    }
+    if let Some(err) = &tab.error {
+        ui.colored_label(ui.visuals().warn_fg_color, err);
+        return;
+    }
+    let Some(text) = &tab.text else {
+        ui.small("(no content)");
+        return;
+    };
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.monospace(text);
+        });
 }
 
 /// Compact token count: 999, 12.3k, 1.2M.
@@ -208,6 +257,7 @@ impl App {
     pub fn new(server: String, directory: Option<String>, password: Option<String>) -> Self {
         let worker = Worker::spawn(server.clone(), password.clone(), directory.clone());
         let _ = worker.tx.send(Cmd::RefreshSessions);
+        let _ = worker.tx.send(Cmd::ListDir(String::new()));
         Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -227,6 +277,11 @@ impl App {
             search: String::new(),
             context_usage: None,
             attachments: Vec::new(),
+            files_open: true,
+            files_dir: String::new(),
+            files_entries: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
         }
     }
 
@@ -239,6 +294,8 @@ impl App {
             directory: if dir.is_empty() { None } else { Some(dir.to_string()) },
         });
         self.status = "reconnecting...".into();
+        self.files_entries.clear();
+        let _ = self.worker.tx.send(Cmd::ListDir(String::new()));
     }
 
     fn open(&mut self, id: String) {
@@ -339,6 +396,18 @@ impl App {
                     self.status = format!("created {}", s.id);
                     let _ = self.worker.tx.send(Cmd::RefreshSessions);
                     self.open(s.id);
+                }
+                Msg::DirEntries { path, entries } => {
+                    self.files_dir = path;
+                    self.files_entries = entries;
+                }
+                Msg::FileContent { path, bytes, text, error } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.bytes = bytes;
+                        tab.text = text;
+                        tab.error = error;
+                        tab.loading = false;
+                    }
                 }
                 Msg::Status(s) => self.status = s,
                 Msg::Error(e) => self.error = Some(e),
@@ -456,6 +525,111 @@ impl App {
         }
     }
 
+    fn open_file(&mut self, path: String) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active_tab = Some(i);
+            return;
+        }
+        self.tabs.push(FileTab {
+            path: path.clone(),
+            bytes: 0,
+            text: None,
+            error: None,
+            loading: true,
+        });
+        self.active_tab = Some(self.tabs.len() - 1);
+        let _ = self.worker.tx.send(Cmd::ReadFile(path));
+    }
+
+    fn files_panel(&mut self, root: &mut egui::Ui) {
+        if !self.files_open {
+            return;
+        }
+        egui::Panel::right("files")
+            .resizable(true)
+            .default_size(300.0)
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Files");
+                    if ui.button("Up").clicked() {
+                        let up = parent_rel(&self.files_dir);
+                        let _ = self.worker.tx.send(Cmd::ListDir(up));
+                    }
+                    if ui.button("Refresh").clicked() {
+                        let _ = self.worker.tx.send(Cmd::ListDir(self.files_dir.clone()));
+                    }
+                });
+                ui.small(if self.files_dir.is_empty() {
+                    "(location root)"
+                } else {
+                    self.files_dir.as_str()
+                });
+                ui.separator();
+                let entries = self.files_entries.clone();
+                let mut open: Option<String> = None;
+                let mut enter: Option<String> = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.small("(empty)");
+                    }
+                    for e in &entries {
+                        let name = e.name();
+                        let label = if e.is_dir() { format!("[dir] {name}") } else { name };
+                        if ui.selectable_label(false, label).on_hover_text(&e.path).clicked() {
+                            if e.is_dir() {
+                                enter = Some(e.path.clone());
+                            } else {
+                                open = Some(e.path.clone());
+                            }
+                        }
+                    }
+                });
+                if let Some(d) = enter {
+                    let _ = self.worker.tx.send(Cmd::ListDir(d));
+                }
+                if let Some(f) = open {
+                    self.open_file(f);
+                }
+            });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.active_tab.is_none(), "Chat").clicked() {
+                self.active_tab = None;
+            }
+            let mut close: Option<usize> = None;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let name = tab
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&tab.path)
+                    .to_string();
+                let resp = ui.selectable_label(self.active_tab == Some(i), name);
+                if resp.clicked() {
+                    self.active_tab = Some(i);
+                }
+                resp.on_hover_text(&tab.path);
+                if ui.small_button("x").clicked() {
+                    close = Some(i);
+                }
+            }
+            if let Some(i) = close {
+                self.tabs.remove(i);
+                self.active_tab = match self.active_tab {
+                    Some(a) if a == i => None,
+                    Some(a) if a > i => Some(a - 1),
+                    other => other,
+                };
+            }
+            ui.separator();
+            if ui.selectable_label(self.files_open, "Files").clicked() {
+                self.files_open = !self.files_open;
+            }
+        });
+    }
+
     fn worktree_window(&mut self, root: &mut egui::Ui) {
         let Some(mut dialog) = self.worktree_dialog.take() else {
             return;
@@ -552,6 +726,14 @@ impl App {
 
     fn transcript(&mut self, root: &mut egui::Ui) {
         egui::CentralPanel::default().show(root, |ui| {
+            self.tab_bar(ui);
+            ui.separator();
+            if let Some(i) = self.active_tab {
+                if let Some(tab) = self.tabs.get(i) {
+                    file_view(ui, tab);
+                    return;
+                }
+            }
             let Some(sel) = self.selected.clone() else {
                 ui.centered_and_justified(|ui| ui.label("Select a session on the left."));
                 return;
@@ -603,6 +785,7 @@ impl eframe::App for App {
         self.accept_dropped_files(ui.ctx());
         self.top_bar(ui);
         self.sidebar(ui);
+        self.files_panel(ui);
         self.worktree_window(ui);
         self.rename_window(ui);
         self.composer(ui);
@@ -754,6 +937,15 @@ mod tests {
         let ids: std::collections::HashSet<&str> = order.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.len(), 3);
         assert!(order.iter().all(|r| r.depth <= 1));
+    }
+
+    #[test]
+    fn relative_parents() {
+        assert_eq!(parent_rel(""), "");
+        assert_eq!(parent_rel("a.txt"), "");
+        assert_eq!(parent_rel("src/main.rs"), "src");
+        assert_eq!(parent_rel("src\\deep\\x.rs"), "src\\deep");
+        assert_eq!(parent_rel("sub/"), "");
     }
 
     #[test]

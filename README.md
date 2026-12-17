@@ -45,5 +45,7 @@ worktrees (`+ Worktree` creates a worktree through the server's worktree API and
 opens a session inside it), session tree/search and a context-usage meter.
 Milestone 3: multimodal input: dropping images or files onto the window attaches
 them to the next prompt as inline `data:` URLs, and user messages show their
-attachments, so a vision-capable model on the server can see them. See
-`docs/PORTING.md` and `docs/RESEARCH-INTEGRATION.md`.
+attachments, so a vision-capable model on the server can see them. The right
+panel lists the session directory and opens files in viewer tabs (Chat/Files).
+See `docs/PORTING.md`, `docs/RESEARCH-INTEGRATION.md` and
+`docs/DEV-ENVIRONMENT.md` for the roadmap to a full development environment.

@@ -1,7 +1,7 @@
 //! Background worker: owns the blocking OpenCode client, runs commands from
 //! the GUI thread, and forwards server events back through one channel.
 
-use opaline_client::{Client, ContextUsage, Event, Message, PromptFile, SessionInfo};
+use opaline_client::{Client, ContextUsage, Event, FsEntry, Message, PromptFile, SessionInfo};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +18,10 @@ pub enum Cmd {
     NewWorktreeSession { name: String, branch: String },
     RenameSession { session: String, title: String },
     DeleteSession(String),
+    /// List a directory (path relative to the location; empty = root).
+    ListDir(String),
+    /// Read one file into a viewer tab.
+    ReadFile(String),
     /// Reconnect with new connection settings.
     Reconnect {
         server: String,
@@ -34,6 +38,15 @@ pub enum Msg {
     Created(SessionInfo),
     /// Context occupancy of the open session.
     ContextUsage { session: String, usage: ContextUsage },
+    /// Directory listing for the files panel.
+    DirEntries { path: String, entries: Vec<FsEntry> },
+    /// File contents (or a decode error) for a viewer tab.
+    FileContent {
+        path: String,
+        bytes: usize,
+        text: Option<String>,
+        error: Option<String>,
+    },
     Status(String),
     Error(String),
 }
@@ -157,6 +170,37 @@ fn run(
                     c.rename_session(&session, &title)?;
                     let sessions = c.sessions(Some(100))?;
                     let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::ListDir(path) => {
+                    let entries = c.fs_list(if path.is_empty() { None } else { Some(&path) })?;
+                    let _ = msg_tx.send(Msg::DirEntries { path, entries });
+                }
+                Cmd::ReadFile(path) => {
+                    let data = c.fs_read(&path)?;
+                    let bytes = data.len();
+                    // A viewer needs text, not a multi-hundred-MB dump.
+                    let shown = data.len().min(2 * 1024 * 1024);
+                    match String::from_utf8(data[..shown].to_vec()) {
+                        Ok(mut text) => {
+                            if shown < bytes {
+                                text.push_str("\n\n[truncated at 2 MiB]");
+                            }
+                            let _ = msg_tx.send(Msg::FileContent {
+                                path,
+                                bytes,
+                                text: Some(text),
+                                error: None,
+                            });
+                        }
+                        Err(_) => {
+                            let _ = msg_tx.send(Msg::FileContent {
+                                path,
+                                bytes,
+                                text: None,
+                                error: Some("binary or non-UTF-8 file".into()),
+                            });
+                        }
+                    }
                 }
                 Cmd::DeleteSession(id) => {
                     c.delete_session(&id)?;

@@ -304,6 +304,28 @@ impl Client {
         Ok(EventStream::new(Box::new(resp)))
     }
 
+    /// List a directory of the location (`path`: absolute or relative to the
+    /// location directory, empty for the root).
+    pub fn fs_list(&self, path: Option<&str>) -> Result<Vec<crate::types::FsEntry>> {
+        let query = match path {
+            Some(p) if !p.is_empty() => format!("?path={}", percent_encode(p)),
+            _ => String::new(),
+        };
+        let v: Value = self.get_json(&format!("/api/fs/list{query}"))?;
+        let data = v.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
+        Ok(serde_json::from_value(data).context("decoding fs.list")?)
+    }
+
+    /// Read one file of the location; the path is confined to it server-side.
+    pub fn fs_read(&self, path: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .request(Method::GET, &format!("/api/fs/read/{}", percent_encode(path)))
+            .send()
+            .context("fs.read request failed")?;
+        let resp = Self::check(resp)?;
+        Ok(resp.bytes().context("reading fs.read body")?.to_vec())
+    }
+
     /// Context occupancy of a session (experimental endpoint).
     pub fn context_usage(&self, id: &str) -> Result<crate::types::ContextUsage> {
         let e: Envelope<crate::types::ContextUsage> =
@@ -315,6 +337,21 @@ impl Client {
     pub fn info(&self) -> Result<Value> {
         self.get_json("/api/info")
     }
+}
+
+/// Percent-encode for a URL path/query: unreserved characters and `/` stay,
+/// everything else (spaces, backslashes, non-ASCII) becomes %XX.
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -438,6 +475,25 @@ mod tests {
         let e: ContextUsage =
             serde_json::from_str(r#"{"estimatedTotal": 267, "window": {"measured": 0, "limit": 0}}"#).unwrap();
         assert_eq!(e.used(), 267);
+    }
+
+    #[test]
+    fn percent_encoding_keeps_paths_and_escapes_the_rest() {
+        assert_eq!(percent_encode("src/main.rs"), "src/main.rs");
+        assert_eq!(percent_encode("a b\\c.txt"), "a%20b%5Cc.txt");
+        assert_eq!(percent_encode("файл.md"), "%D1%84%D0%B0%D0%B9%D0%BB.md");
+    }
+
+    #[test]
+    fn live_fs_list_and_read() {
+        let Some(c) = live() else { return; };
+        let entries = c.fs_list(None).unwrap();
+        assert!(!entries.is_empty(), "location root is empty");
+        if let Some(e) = entries.iter().find(|e| e.name() == "README.md" && !e.is_dir()) {
+            let bytes = c.fs_read(&e.path).unwrap();
+            assert!(!bytes.is_empty());
+            assert!(String::from_utf8_lossy(&bytes).contains("opaline sandbox"));
+        }
     }
 
     #[test]

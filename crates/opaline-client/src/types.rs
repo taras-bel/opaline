@@ -161,6 +161,30 @@ pub struct Message {
     pub files: Vec<MessageFile>,
 }
 
+/// `FileSystem.Entry`: one child of a listed directory, relative to the
+/// requested location.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FsEntry {
+    pub path: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+impl FsEntry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == "directory"
+    }
+    /// Last path component without a trailing separator.
+    pub fn name(&self) -> String {
+        let trimmed = self.path.trim_end_matches(['/', '\\']);
+        trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+}
+
 /// One attachment stored on a user message.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageFile {
