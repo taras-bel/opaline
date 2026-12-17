@@ -146,6 +146,23 @@ Apply the same fix to the formatter."#;
 }
 
 #[test]
+fn diff_hunks_snapshot() {
+    if skip() {
+        return;
+    }
+    let _g = lock();
+    let patch = opaline_gui::diff::parse_patch(
+        "src/lib.rs",
+        "@@ -1,5 +1,6 @@\n fn main() {\n-    let a = 1;\n+    let a = 2;\n+    let b = 3;\n     println!(\"{a}\");\n }\n@@ -10,3 +11,3 @@ fn tail() {\n keep\n-old\n+new\n end\n",
+    );
+    let mut decisions = vec![true, false];
+    let mut h = harness(egui::vec2(900.0, 420.0), move |ui| {
+        opaline_gui::app::diff_hunks_ui(ui, &patch, &mut decisions);
+    });
+    h.snapshot("diff_hunks");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

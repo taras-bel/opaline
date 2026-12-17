@@ -1778,24 +1778,7 @@ impl App {
                     }
                 });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for (hi, h) in patch.hunks.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let checked = decisions.get_mut(hi);
-                            if let Some(checked) = checked {
-                                ui.checkbox(checked, format!("hunk {}", hi + 1));
-                            }
-                            ui.small(h.header.clone());
-                        });
-                        for l in &h.lines {
-                            let (color, prefix) = match l.kind {
-                                '+' => (egui::Color32::from_rgb(0x7f, 0xb0, 0x5f), "+"),
-                                '-' => (egui::Color32::from_rgb(0xc0, 0x5f, 0x5f), "-"),
-                                _ => (MUTED, " "),
-                            };
-                            ui.monospace(egui::RichText::new(format!("{prefix}{}", l.text)).color(color));
-                        }
-                        ui.add_space(6.0);
-                    }
+                    diff_hunks_ui(ui, &patch, decisions);
                 });
                 ui.separator();
                 let comment = self.review_comments.entry(file.clone()).or_default();
@@ -2427,6 +2410,28 @@ pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
         }
     }
     ui.add_space(4.0);
+}
+
+/// Render the hunks of one file patch: an accept checkbox per hunk and the
+/// colored +/-/context lines.
+pub fn diff_hunks_ui(ui: &mut egui::Ui, patch: &crate::diff::FilePatch, decisions: &mut [bool]) {
+    for (hi, h) in patch.hunks.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if let Some(checked) = decisions.get_mut(hi) {
+                ui.checkbox(checked, format!("hunk {}", hi + 1));
+            }
+            ui.small(h.header.clone());
+        });
+        for l in &h.lines {
+            let (color, prefix) = match l.kind {
+                '+' => (egui::Color32::from_rgb(0x7f, 0xb0, 0x5f), "+"),
+                '-' => (egui::Color32::from_rgb(0xc0, 0x5f, 0x5f), "-"),
+                _ => (MUTED, " "),
+            };
+            ui.monospace(egui::RichText::new(format!("{prefix}{}", l.text)).color(color));
+        }
+        ui.add_space(6.0);
+    }
 }
 
 /// Inline thumbnail of an image attachment (decoded once, cached in the
