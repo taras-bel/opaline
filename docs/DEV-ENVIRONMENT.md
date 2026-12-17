@@ -51,7 +51,7 @@ git, approvals, заметки и несколько параллельных с
 | Diff-ревью | `/api/session/:id/diff` | след. | gstack, OpenCode |
 | Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | MVP есть | OpenDesign |
 | Сравнение сессий | (свои данные) | позже | Helmor |
-| Canvas-воркспейс | локальный layout | позже | OpenCove |
+| Canvas-воркспейс | локальный layout | 2D-холст с карточками сессий, pan/zoom/drag, клик открывает сессию (есть); persist layout след. | OpenCove |
 | Заметки/задачи | локальный JSON | позже | Trilium, memos |
 | Итерации автономного цикла | metadata сессий | позже | gnhf |
 | Граф кода | локальный индекс | позже | Graphify |

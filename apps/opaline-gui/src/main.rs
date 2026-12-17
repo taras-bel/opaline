@@ -5,6 +5,7 @@
 //! keeps doing the agent work; this binary is the client.
 
 mod app;
+mod canvas;
 mod design;
 mod worker;
 

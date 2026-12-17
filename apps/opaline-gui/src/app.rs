@@ -63,6 +63,9 @@ pub struct App {
     terminal_text: String,
     terminal_input: String,
     terminal_ready: bool,
+    /// Spatial session canvas (OpenCove-style).
+    canvas: crate::canvas::CanvasState,
+    canvas_open: bool,
 }
 
 struct FileTab {
@@ -487,7 +490,7 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn ago(millis: i64) -> String {
+pub(crate) fn ago(millis: i64) -> String {
     let secs = ((now_millis() - millis) / 1000).max(0);
     if secs < 60 {
         format!("{secs}s ago")
@@ -546,6 +549,8 @@ impl App {
             terminal_text: String::new(),
             terminal_input: String::new(),
             terminal_ready: false,
+            canvas: crate::canvas::CanvasState::default(),
+            canvas_open: false,
         }
     }
 
@@ -997,13 +1002,24 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.active_tab.is_none() && !self.design_open && !self.terminal_open, "Chat").clicked() {
+            if ui.selectable_label(
+                self.active_tab.is_none() && !self.design_open && !self.terminal_open && !self.canvas_open,
+                "Chat",
+            ).clicked() {
                 self.active_tab = None;
                 self.design_open = false;
                 self.terminal_open = false;
+                self.canvas_open = false;
             }
             if ui.selectable_label(self.design_open, "Design").clicked() {
                 self.design_open = true;
+                self.active_tab = None;
+                self.canvas_open = false;
+            }
+            if ui.selectable_label(self.canvas_open, "Canvas").clicked() {
+                self.canvas_open = true;
+                self.terminal_open = false;
+                self.design_open = false;
                 self.active_tab = None;
             }
             if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
@@ -1011,6 +1027,7 @@ impl App {
                     self.terminal_open = true;
                     self.active_tab = None;
                     self.design_open = false;
+                    self.canvas_open = false;
                     let _ = self.worker.tx.send(Cmd::StartTerminal);
                 }
             }
@@ -1027,6 +1044,7 @@ impl App {
                     self.active_tab = Some(i);
                     self.design_open = false;
                     self.terminal_open = false;
+                    self.canvas_open = false;
                 }
                 resp.on_hover_text(&tab.path);
                 if ui.small_button("x").clicked() {
@@ -1320,6 +1338,13 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.canvas_open {
+                let clicked = self.canvas.ui(ui, &self.sessions, self.selected.as_deref());
+                if let Some(id) = clicked {
+                    self.open(id);
+                }
+                return;
+            }
             if self.terminal_open {
                 self.terminal_panel(ui);
                 return;
