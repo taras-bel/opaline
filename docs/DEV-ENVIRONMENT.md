@@ -41,7 +41,7 @@ git, approvals, заметки и несколько параллельных с
 | Context usage | `/api/experimental/session/:id/context/usage` | есть | context-mode, TokenEconomizer |
 | Файловое дерево и просмотр | `/api/fs/list`, `/api/fs/read` | есть | mistral.rs files panel |
 | Редактирование файлов | `/api/experimental/fs/write` | след. | Trilium-редактор |
-| Git status/diff/branch | `/api/vcs`, `/api/vcs/diff`, `/api/vcs/branch` | след. | Helmor, gstack review |
+| Git status/diff/branch | `/api/vcs`, `/api/vcs/diff`, `/api/vcs/branch` | статус, branch и diff есть; stage/commit след. | Helmor, gstack review |
 | Approvals/permissions | `/api/permission/request` + reply | след. | PiBot, OpenCode forms |
 | Inbox-очередь | `/api/session/:id/inbox` | клиент есть, UI нет | OpenCode |
 | Формы агента | `/api/session/:id/form` | след. | OpenCode |
