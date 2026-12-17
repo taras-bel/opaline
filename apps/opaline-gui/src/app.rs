@@ -89,6 +89,8 @@ pub struct App {
     /// Event log tab: recent server events, oldest first, bounded.
     log_open: bool,
     events: std::collections::VecDeque<String>,
+    /// Persisted settings (connection, last session, panel state).
+    settings: crate::settings::Settings,
     /// Quick open (Ctrl+P): query buffer, results and debounce state.
     quick_query: Option<String>,
     quick_results: Vec<FsEntry>,
@@ -670,12 +672,15 @@ pub(crate) fn ago(millis: i64) -> String {
 
 impl App {
     pub fn new(server: String, directory: Option<String>, password: Option<String>) -> Self {
+        let settings = crate::settings::Settings::load().unwrap_or_default();
+        let last_session = settings.last_session.clone();
+        let files_open = settings.files_open;
         let worker = Worker::spawn(server.clone(), password.clone(), directory.clone());
         let _ = worker.tx.send(Cmd::RefreshSessions);
         let _ = worker.tx.send(Cmd::ListDir(String::new()));
         let _ = worker.tx.send(Cmd::GitStatus);
         let _ = worker.tx.send(Cmd::LoadCatalog);
-        Self {
+        let mut app = Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
             password_input: password.unwrap_or_default(),
@@ -735,6 +740,28 @@ impl App {
             quick_results: Vec::new(),
             quick_dirty: false,
             quick_edited: Instant::now(),
+            settings,
+        };
+        app.files_open = files_open;
+        if let Some(last) = last_session {
+            app.open(last);
+        }
+        app.persist_settings();
+        app
+    }
+
+    /// Write the connection, last session and panel state to disk.
+    fn persist_settings(&mut self) {
+        self.settings.server = Some(self.server_input.clone());
+        self.settings.directory = if self.directory_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.directory_input.clone())
+        };
+        self.settings.last_session = self.selected.clone();
+        self.settings.files_open = self.files_open;
+        if let Err(e) = self.settings.save() {
+            self.error = Some(format!("saving settings: {e}"));
         }
     }
 
@@ -746,6 +773,7 @@ impl App {
             password: if pwd.is_empty() { None } else { Some(pwd.to_string()) },
             directory: if dir.is_empty() { None } else { Some(dir.to_string()) },
         });
+        self.persist_settings();
         self.status = "reconnecting...".into();
         self.files_entries.clear();
         self.git = None;
@@ -755,6 +783,8 @@ impl App {
     }
 
     fn open(&mut self, id: String) {
+        self.selected = Some(id.clone());
+        self.persist_settings();
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             self.model_pick = s.model.as_ref().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(String::from);
             self.agent_pick = s.agent.clone();
@@ -762,7 +792,6 @@ impl App {
             self.model_pick = None;
             self.agent_pick = None;
         }
-        self.selected = Some(id.clone());
         self.messages.clear();
         self.context_usage = None;
         self.inbox.clear();
@@ -1346,6 +1375,7 @@ impl App {
             ui.separator();
             if ui.selectable_label(self.files_open, "Files").clicked() {
                 self.files_open = !self.files_open;
+                self.persist_settings();
             }
         });
     }

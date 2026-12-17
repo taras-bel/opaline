@@ -8,5 +8,6 @@ pub mod design;
 pub mod diff;
 pub mod highlight;
 pub mod markdown;
+pub mod settings;
 pub mod vt;
 pub mod worker;

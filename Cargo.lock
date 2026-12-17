@@ -2142,6 +2142,7 @@ dependencies = [
  "egui_kittest",
  "image",
  "opaline-client",
+ "serde",
  "serde_json",
  "tungstenite",
 ]
