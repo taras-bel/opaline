@@ -71,6 +71,10 @@ pub struct App {
     conn_open: bool,
     /// Theme applied once on the first frame.
     styled: bool,
+    /// Notes tab: markdown text of the open session, saved in the workspace.
+    notes_open: bool,
+    notes_text: String,
+    notes_session: Option<String>,
 }
 
 struct FileTab {
@@ -414,6 +418,10 @@ fn session_row(
     if let Some(t) = s.time.updated_millis() {
         label = format!("{}  ·  {}", label, ago(t));
     }
+    let usage = s.usage_label();
+    if !usage.is_empty() {
+        label = format!("{label}  ·  {usage}");
+    }
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 14.0);
         let resp = ui
@@ -629,6 +637,9 @@ impl App {
             canvas_open: false,
             conn_open: false,
             styled: false,
+            notes_open: false,
+            notes_text: String::new(),
+            notes_session: None,
         }
     }
 
@@ -661,6 +672,11 @@ impl App {
         self.context_usage = None;
         self.inbox.clear();
         self.permissions.clear();
+        if self.notes_open {
+            self.notes_text.clear();
+            self.notes_session = None;
+            let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
+        }
         self.forms.clear();
         self.form_answers.clear();
         let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
@@ -811,6 +827,12 @@ impl App {
                 Msg::Permissions { session, requests } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.permissions = requests;
+                    }
+                }
+                Msg::Notes { session, text } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.notes_text = text;
+                        self.notes_session = Some(session);
                     }
                 }
                 Msg::DesignHtml { url, html } => {
@@ -1113,23 +1135,43 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(
-                self.active_tab.is_none() && !self.design_open && !self.terminal_open && !self.canvas_open,
+                self.active_tab.is_none()
+                    && !self.design_open
+                    && !self.terminal_open
+                    && !self.canvas_open
+                    && !self.notes_open,
                 "Chat",
             ).clicked() {
                 self.active_tab = None;
                 self.design_open = false;
                 self.terminal_open = false;
                 self.canvas_open = false;
+                self.notes_open = false;
             }
             if ui.selectable_label(self.design_open, "Design").clicked() {
                 self.design_open = true;
                 self.active_tab = None;
                 self.canvas_open = false;
+                self.notes_open = false;
+            }
+            if ui.selectable_label(self.notes_open, "Notes").clicked() {
+                self.notes_open = true;
+                self.canvas_open = false;
+                self.terminal_open = false;
+                self.design_open = false;
+                self.active_tab = None;
+                if let Some(id) = &self.selected {
+                    if self.notes_session.as_deref() != Some(id.as_str()) {
+                        self.notes_text.clear();
+                        let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
+                    }
+                }
             }
             if ui.selectable_label(self.canvas_open, "Canvas").clicked() {
                 self.canvas_open = true;
                 self.terminal_open = false;
                 self.design_open = false;
+                self.notes_open = false;
                 self.active_tab = None;
             }
             if ui.selectable_label(self.terminal_open, "Terminal").clicked() {
@@ -1138,6 +1180,7 @@ impl App {
                     self.active_tab = None;
                     self.design_open = false;
                     self.canvas_open = false;
+                    self.notes_open = false;
                     let _ = self.worker.tx.send(Cmd::StartTerminal);
                 }
             }
@@ -1155,6 +1198,7 @@ impl App {
                     self.design_open = false;
                     self.terminal_open = false;
                     self.canvas_open = false;
+                    self.notes_open = false;
                 }
                 resp.on_hover_text(&tab.path);
                 if ui.small_button("x").clicked() {
@@ -1215,6 +1259,40 @@ impl App {
         } else if !close {
             self.worktree_dialog = Some(dialog);
         }
+    }
+
+    fn notes_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = self.selected.clone() else {
+            ui.centered_and_justified(|ui| ui.label("Select a session to keep notes for it."));
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.strong("Notes");
+            ui.small(&session);
+            if ui.button("Save").clicked() {
+                let _ = self.worker.tx.send(Cmd::SaveNotes {
+                    session: session.clone(),
+                    text: self.notes_text.clone(),
+                });
+            }
+            if ui.button("Reload").clicked() {
+                let _ = self.worker.tx.send(Cmd::LoadNotes(session.clone()));
+            }
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text(self.notes_text.clone());
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.notes_text)
+                        .hint_text("Free-form notes for this session (saved into the workspace)...")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(30),
+                );
+            });
     }
 
     fn terminal_panel(&mut self, ui: &mut egui::Ui) {
@@ -1454,6 +1532,10 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.notes_open {
+                self.notes_panel(ui);
+                return;
+            }
             if self.canvas_open {
                 let clicked = self.canvas.ui(ui, &self.sessions, self.selected.as_deref());
                 if self.canvas.dirty {

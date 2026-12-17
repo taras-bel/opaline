@@ -119,6 +119,45 @@ impl SessionInfo {
     pub fn sort_key(&self) -> i64 {
         self.time.updated_millis().unwrap_or(0)
     }
+
+    /// Spend of the session in USD (the server reports per-session cost).
+    pub fn cost_usd(&self) -> f64 {
+        self.cost.unwrap_or(0.0)
+    }
+
+    /// Input+output+reasoning tokens, for a compact usage label.
+    pub fn token_total(&self) -> u64 {
+        let Some(t) = &self.tokens else { return 0 };
+        ["input", "output", "reasoning"]
+            .iter()
+            .filter_map(|k| t.get(*k).and_then(|v| v.as_u64()))
+            .sum()
+    }
+
+    /// `$0.0123 · 12.3k tok` (empty when nothing was used yet).
+    pub fn usage_label(&self) -> String {
+        let cost = self.cost_usd();
+        let tokens = self.token_total();
+        if cost <= 0.0 && tokens == 0 {
+            return String::new();
+        }
+        if cost > 0.0 {
+            format!("${cost:.4} · {} tok", short_count(tokens))
+        } else {
+            format!("{} tok", short_count(tokens))
+        }
+    }
+}
+
+/// 999, 12.3k, 1.2M.
+pub fn short_count(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
+    }
 }
 
 /// One entry of the session timeline. `type` decides which of the optional

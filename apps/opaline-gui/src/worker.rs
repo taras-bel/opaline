@@ -33,6 +33,10 @@ pub enum Cmd {
     LoadCatalog,
     /// Fetch a page for design-token import.
     FetchDesign(String),
+    /// Load the session notes from the workspace.
+    LoadNotes(String),
+    /// Save the session notes to the workspace.
+    SaveNotes { session: String, text: String },
     /// Switch the session model (`provider` + model id).
     SwitchModel { session: String, provider: String, model: String },
     /// Switch the session agent.
@@ -83,6 +87,8 @@ pub enum Msg {
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
     /// Fetched page content for the design panel.
     DesignHtml { url: String, html: String },
+    /// Notes of one session (empty when nothing was saved yet).
+    Notes { session: String, text: String },
     /// Pending permission requests of one session.
     Permissions { session: String, requests: Vec<opaline_client::PermissionRequest> },
     /// Pending forms of one session (raw JSON, the field union lives in the UI).
@@ -104,6 +110,11 @@ pub enum Msg {
     },
     Status(String),
     Error(String),
+}
+
+/// Workspace-relative path of a session's notes file.
+pub fn notes_path(session: &str) -> String {
+    format!("opaline-notes/{session}.md")
 }
 
 /// One queued message shown above the composer.
@@ -332,6 +343,20 @@ fn run(
                     let requests = c.permission_requests(&session)?;
                     let _ = msg_tx.send(Msg::Permissions { session, requests });
                     let _ = msg_tx.send(Msg::Status(format!("permission {decision}")));
+                }
+                Cmd::LoadNotes(session) => {
+                    let path = notes_path(&session);
+                    let text = match c.fs_read(&path) {
+                        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+                        // No notes yet (404) is the normal empty state.
+                        Err(_) => String::new(),
+                    };
+                    let _ = msg_tx.send(Msg::Notes { session, text });
+                }
+                Cmd::SaveNotes { session, text } => {
+                    let path = notes_path(&session);
+                    let resolved = c.fs_write(&path, text.as_bytes())?;
+                    let _ = msg_tx.send(Msg::Status(format!("notes saved to {resolved}")));
                 }
                 Cmd::FetchDesign(url) => {
                     let html = opaline_client::fetch_text(&url)?;
@@ -618,7 +643,7 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
 
 #[cfg(test)]
 mod tests {
-    use super::{inbox_preview, session_to_skill, spawn_terminal, Msg};
+    use super::{inbox_preview, notes_path, session_to_skill, spawn_terminal, Msg};
 
     #[test]
     fn skill_document_pairs_prompts_with_replies() {
@@ -687,6 +712,11 @@ mod tests {
             acc.matches(&marker).count() >= 2,
             "terminal did not run the command; output so far: {acc:?}"
         );
+    }
+
+    #[test]
+    fn notes_path_is_per_session() {
+        assert_eq!(notes_path("ses_abc"), "opaline-notes/ses_abc.md");
     }
 
     #[test]

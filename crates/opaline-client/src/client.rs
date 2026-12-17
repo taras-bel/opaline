@@ -632,6 +632,19 @@ mod tests {
     }
 
     #[test]
+    fn usage_label_from_cost_and_tokens() {
+        let s: SessionInfo = serde_json::from_str(
+            r#"{"id":"ses_1","cost":0.0123,"tokens":{"input":1000,"output":234,"reasoning":50,"cache":{"read":0,"write":0}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.token_total(), 1284);
+        assert_eq!(s.usage_label(), "$0.0123 · 1.3k tok");
+        let empty: SessionInfo = serde_json::from_str(r#"{"id":"ses_2"}"#).unwrap();
+        assert_eq!(empty.usage_label(), "");
+        assert_eq!(crate::types::short_count(1_250_000), "1.2M");
+    }
+
+    #[test]
     fn session_title_falls_back_to_id() {
         let s: SessionInfo = serde_json::from_str(r#"{"id":"ses_9"}"#).unwrap();
         assert_eq!(s.title_or_id(), "ses_9");
