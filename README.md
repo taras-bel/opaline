@@ -40,6 +40,10 @@ Milestone 1: the client (sessions, messages, prompt, interrupt, event SSE) and
 the window shell (session list, transcript, composer, stop, new session,
 delete, connect/reconnect).
 Milestone 2 (partial): assistant content updates streamed in place, running
-state from execution events, session rename, and parallel isolated sessions in
-git worktrees (`+ Worktree` creates a worktree through the server's worktree
-API and opens a session inside it). See `docs/PORTING.md`.
+state from execution events, session rename, parallel isolated sessions in git
+worktrees (`+ Worktree` creates a worktree through the server's worktree API and
+opens a session inside it), session tree/search and a context-usage meter.
+Milestone 3: multimodal input: dropping images or files onto the window attaches
+them to the next prompt as inline `data:` URLs, and user messages show their
+attachments, so a vision-capable model on the server can see them. See
+`docs/PORTING.md` and `docs/RESEARCH-INTEGRATION.md`.

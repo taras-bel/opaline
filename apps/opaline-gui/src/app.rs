@@ -2,7 +2,7 @@
 
 use crate::worker::{Cmd, Msg, Worker};
 use eframe::egui;
-use opaline_client::{ContentPart, ContextUsage, Message, SessionInfo};
+use opaline_client::{ContentPart, ContextUsage, Message, PromptFile, SessionInfo};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
@@ -28,6 +28,8 @@ pub struct App {
     search: String,
     /// Context occupancy of the open session.
     context_usage: Option<ContextUsage>,
+    /// Files attached to the next prompt (dropped onto the window).
+    attachments: Vec<PromptFile>,
 }
 
 /// Compact token count: 999, 12.3k, 1.2M.
@@ -224,6 +226,7 @@ impl App {
             rename_dialog: None,
             search: String::new(),
             context_usage: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -256,7 +259,28 @@ impl App {
         }
         self.composer.clear();
         self.running = true;
-        let _ = self.worker.tx.send(Cmd::Prompt { session, text });
+        let files = std::mem::take(&mut self.attachments);
+        let _ = self.worker.tx.send(Cmd::Prompt { session, text, files });
+    }
+
+    /// Files dropped onto the window become attachments of the next prompt.
+    fn accept_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            match PromptFile::from_path(&path) {
+                Ok(f) => {
+                    self.status = format!("attached {}", f.name);
+                    self.attachments.push(f);
+                }
+                Err(e) => self.error = Some(format!("attach {}: {e}", path.display())),
+            }
+        }
     }
 
     fn drain(&mut self) {
@@ -478,7 +502,8 @@ impl App {
             ui.add_space(4.0);
             let send_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
-                let enabled = self.selected.is_some() && !self.composer.trim().is_empty();
+                let enabled = self.selected.is_some()
+                    && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
                 if ui.add_enabled(enabled, egui::Button::new("Send (Ctrl+Enter)")).clicked() {
                     self.send();
                 }
@@ -499,9 +524,26 @@ impl App {
             );
             let edit = egui::TextEdit::multiline(&mut self.composer)
                 .desired_rows(3)
-                .hint_text("Prompt...")
+                .hint_text("Prompt...  (drop images or files onto the window)")
                 .desired_width(f32::INFINITY);
             ui.add(edit);
+            if !self.attachments.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    let mut remove = None;
+                    for (i, f) in self.attachments.iter().enumerate() {
+                        if ui
+                            .button(format!("{} ({} B) x", f.name, f.bytes))
+                            .on_hover_text(&f.mime)
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    }
+                    if let Some(i) = remove {
+                        self.attachments.remove(i);
+                    }
+                });
+            }
             if send_shortcut {
                 self.send();
             }
@@ -558,6 +600,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        self.accept_dropped_files(ui.ctx());
         self.top_bar(ui);
         self.sidebar(ui);
         self.worktree_window(ui);
@@ -577,6 +620,9 @@ fn message_ui(ui: &mut egui::Ui, m: &Message) {
             ui.strong("You");
             if let Some(text) = &m.text {
                 ui.label(text);
+            }
+            for f in &m.files {
+                ui.small(egui::RichText::new(format!("file: {}", f.label())).weak());
             }
         }
         "assistant" => {

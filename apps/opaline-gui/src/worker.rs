@@ -1,7 +1,7 @@
 //! Background worker: owns the blocking OpenCode client, runs commands from
 //! the GUI thread, and forwards server events back through one channel.
 
-use opaline_client::{Client, ContextUsage, Event, Message, SessionInfo};
+use opaline_client::{Client, ContextUsage, Event, Message, PromptFile, SessionInfo};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 pub enum Cmd {
     RefreshSessions,
     OpenSession(String),
-    Prompt { session: String, text: String },
+    Prompt { session: String, text: String, files: Vec<PromptFile> },
     Interrupt(String),
     NewSession,
     /// Create a git worktree of the current project and open a session in it
@@ -112,9 +112,9 @@ fn run(
                         let _ = msg_tx.send(Msg::ContextUsage { session: id, usage });
                     }
                 }
-                Cmd::Prompt { session, text } => {
+                Cmd::Prompt { session, text, files } => {
                     let _ = msg_tx.send(Msg::Status("sending prompt...".into()));
-                    c.prompt(&session, &text)?;
+                    c.prompt_with_files(&session, &text, &files)?;
                     let messages = c.messages(&session, Some(200))?;
                     let _ = msg_tx.send(Msg::Messages { session, messages });
                 }

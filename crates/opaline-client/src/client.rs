@@ -226,8 +226,64 @@ impl Client {
     /// Queue a user message; returns once it is queued, not when the agent
     /// finishes. `resume` starts the agent (default on the server).
     pub fn prompt(&self, id: &str, text: &str) -> Result<()> {
-        let body = serde_json::json!({ "text": text });
-        let _: Value = self.post_json(&format!("/api/session/{id}/prompt"), body)?;
+        self.prompt_with_files(id, text, &[])
+    }
+
+    /// Like [`Client::prompt`] but attaches local files (images, documents)
+    /// the model can read. `resume=false` keeps the message in the inbox
+    /// without starting the agent, which is useful for tests.
+    pub fn prompt_with_files(
+        &self,
+        id: &str,
+        text: &str,
+        files: &[crate::media::PromptFile],
+    ) -> Result<()> {
+        match self.prompt_files_raw(id, text, files, true) {
+            Err(e) if files.is_empty() => Err(e),
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Send a prompt with explicit `resume`; returns the queued inbox item.
+    pub fn prompt_files_raw(
+        &self,
+        id: &str,
+        text: &str,
+        files: &[crate::media::PromptFile],
+        resume: bool,
+    ) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("text".into(), serde_json::json!(text));
+        if !files.is_empty() {
+            let list: Vec<Value> = files
+                .iter()
+                .map(|f| serde_json::json!({ "uri": f.uri, "name": f.name }))
+                .collect();
+            body.insert("files".into(), Value::Array(list));
+        }
+        if !resume {
+            body.insert("resume".into(), serde_json::json!(false));
+        }
+        self.post_json(&format!("/api/session/{id}/prompt"), Value::Object(body))
+    }
+
+    /// Pending inbox items of a session (not yet delivered to the agent).
+    pub fn inbox(&self, id: &str) -> Result<Vec<Value>> {
+        let page: Value = self.get_json(&format!("/api/session/{id}/inbox"))?;
+        Ok(page
+            .get("data")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Cancel one pending inbox item.
+    pub fn cancel_inbox(&self, id: &str, inbox_id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/session/{id}/inbox/{inbox_id}"))
+            .send()
+            .context("DELETE inbox failed")?;
+        Self::check(resp)?;
         Ok(())
     }
 
@@ -390,6 +446,39 @@ mod tests {
             crate::types::normalize_path(r"D:\Work\proj\"),
             crate::types::normalize_path("D:/Work/proj")
         );
+    }
+
+    /// Attachments reach the server without running the agent: queue with
+    /// `resume=false`, check the inbox, cancel, clean up.
+    #[test]
+    fn live_attachment_inbox_roundtrip() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline attachment test")).unwrap();
+        // Canonical valid 1x1 transparent PNG.
+        use base64::Engine as _;
+        let png_1x1 = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("opaline-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dot.png");
+        std::fs::write(&path, png_1x1).unwrap();
+        let file = crate::media::PromptFile::from_path(&path).unwrap();
+        assert!(file.uri.starts_with("data:image/png;base64,"));
+        let item = c.prompt_files_raw(&s.id, "what is on this image?", &[file], false).unwrap();
+        let inbox = c.inbox(&s.id).unwrap();
+        assert_eq!(inbox.len(), 1, "attachment prompt not queued: {inbox:?}");
+        assert_eq!(inbox[0].get("type").and_then(|t| t.as_str()), Some("user"));
+        let inbox_id = item
+            .get("data")
+            .and_then(|d| d.get("id"))
+            .and_then(|i| i.as_str())
+            .unwrap()
+            .to_string();
+        c.cancel_inbox(&s.id, &inbox_id).unwrap();
+        assert!(c.inbox(&s.id).unwrap().is_empty());
+        c.delete_session(&s.id).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Create and remove a real worktree; mutates the project, so opt-in.

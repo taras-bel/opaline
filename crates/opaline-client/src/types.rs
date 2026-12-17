@@ -156,6 +156,34 @@ pub struct Message {
     pub output: Option<String>,
     #[serde(default)]
     pub exit: Option<i32>,
+    /// Attachments of a user message.
+    #[serde(default)]
+    pub files: Vec<MessageFile>,
+}
+
+/// One attachment stored on a user message.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MessageFile {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+}
+
+impl MessageFile {
+    /// Short label for the transcript.
+    pub fn label(&self) -> String {
+        let name = self.name.clone().or_else(|| self.uri.clone()).unwrap_or_default();
+        let name = if name.len() > 60 { format!("{}...", &name[..60]) } else { name };
+        match &self.mime {
+            Some(m) if !m.is_empty() => format!("{name} ({m})"),
+            _ => name,
+        }
+    }
 }
 
 impl Message {

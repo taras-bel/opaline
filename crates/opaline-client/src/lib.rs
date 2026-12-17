@@ -8,11 +8,13 @@
 
 pub mod client;
 pub mod event;
+pub mod media;
 pub mod types;
 
 pub use client::Client;
 pub use event::{Event, EventStream};
+pub use media::{mime_for, PromptFile, MAX_ATTACHMENT_BYTES};
 pub use types::{
     normalize_path, ContentPart, ContextUsage, ContextWindow, Cursor, Envelope, LocationRef,
-    Message, MessagesPage, ProjectInfo, SessionInfo, SessionTime, SessionsPage, WorktreeEntry,
+    Message, MessageFile, MessagesPage, ProjectInfo, SessionInfo, SessionTime, SessionsPage, WorktreeEntry,
 };
