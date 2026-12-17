@@ -364,6 +364,18 @@ impl Client {
         })
     }
 
+    /// Fork a session: a child session with its history before `before`
+    /// (the whole history when omitted).
+    pub fn fork_session(&self, id: &str, before: Option<&str>) -> Result<SessionInfo> {
+        let body = match before {
+            Some(m) => serde_json::json!({ "before": m }),
+            None => serde_json::json!({}),
+        };
+        let e: Envelope<SessionInfo> =
+            self.post_json(&format!("/api/session/{id}/fork"), body)?;
+        Ok(e.data)
+    }
+
     /// Pending permission requests of a session.
     pub fn permission_requests(&self, id: &str) -> Result<Vec<crate::types::PermissionRequest>> {
         let v: Value = self.get_json(&format!("/api/session/{id}/permission"))?;
@@ -935,6 +947,18 @@ mod tests {
         let s = c.create_session(Some("opaline location test")).unwrap();
         let got = s.location.directory.as_deref().map(crate::types::normalize_path);
         assert_eq!(got.as_deref(), Some(dir.as_str()), "session created at the wrong location");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_fork_requires_a_non_empty_session() {
+        // The server refuses to fork an empty session; creating a non-empty
+        // one would run a model, so the documented rejection is what is
+        // verified here (the fork request itself is the same code path).
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline fork test")).unwrap();
+        let err = c.fork_session(&s.id, None).unwrap_err().to_string();
+        assert!(err.contains("empty session"), "unexpected error: {err}");
         c.delete_session(&s.id).unwrap();
     }
 

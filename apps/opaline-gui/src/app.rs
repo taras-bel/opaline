@@ -438,6 +438,8 @@ enum SessionAction {
     Delete(String),
     ExportJson(String),
     ExportSkill(String),
+    Fork(String),
+    Handoff(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -513,6 +515,14 @@ fn session_row(
         resp.context_menu(|ui| {
             if ui.button("Rename...").clicked() {
                 actions.push(SessionAction::Rename(s.id.clone(), s.title_or_id()));
+                ui.close();
+            }
+            if ui.button("Fork session").clicked() {
+                actions.push(SessionAction::Fork(s.id.clone()));
+                ui.close();
+            }
+            if ui.button("Handoff to new session").clicked() {
+                actions.push(SessionAction::Handoff(s.id.clone()));
                 ui.close();
             }
             if ui.button("Export session JSON").clicked() {
@@ -969,6 +979,13 @@ impl App {
                 }
                 Msg::FoundFiles(entries) => self.quick_results = entries,
                 Msg::McpServers(servers) => self.mcp_servers = servers,
+                Msg::ComposerText(text) => {
+                    if !self.composer.is_empty() {
+                        self.composer.push_str("\n\n");
+                    }
+                    self.composer.push_str(&text);
+                    self.status = "handoff prompt ready in the composer".into();
+                }
                 Msg::DirEntries { path, entries } => {
                     self.files_dir = path;
                     self.files_entries = entries;
@@ -1161,6 +1178,12 @@ impl App {
                                 sanitize: false,
                                 skill: false,
                             });
+                        }
+                        SessionAction::Fork(id) => {
+                            let _ = self.worker.tx.send(Cmd::ForkSession(id));
+                        }
+                        SessionAction::Handoff(id) => {
+                            let _ = self.worker.tx.send(Cmd::Handoff(id));
                         }
                         SessionAction::ExportSkill(id) => {
                             let _ = self.worker.tx.send(Cmd::ExportSession {

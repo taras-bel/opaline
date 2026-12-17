@@ -33,6 +33,10 @@ pub enum Cmd {
     McpSet { name: String, connected: bool },
     /// Watch an opened file so the server reports external edits.
     WatchFile(String),
+    /// Fork a session (child session with the same history).
+    ForkSession(String),
+    /// Start a handoff: new session with a distilled prompt in the composer.
+    Handoff(String),
     /// Write a file of the location (design artifacts).
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
@@ -99,6 +103,8 @@ pub enum Msg {
     FoundFiles(Vec<FsEntry>),
     /// MCP servers and their status.
     McpServers(Vec<opaline_client::McpServer>),
+    /// Put text into the composer of the open session.
+    ComposerText(String),
     /// Git summary for the files panel.
     GitStatus { info: VcsInfo, files: Vec<VcsFileStatus> },
     /// Working-tree diffs for the review view.
@@ -461,6 +467,22 @@ fn run(
                     let resolved = c.fs_write(&path, text.as_bytes())?;
                     let _ = msg_tx.send(Msg::Status(format!("wrote {resolved}")));
                 }
+                Cmd::ForkSession(session) => {
+                    let forked = c.fork_session(&session, None)?;
+                    let _ = msg_tx.send(Msg::Created(forked));
+                }
+                Cmd::Handoff(session) => {
+                    let export = c.session_export(&session, false)?;
+                    let title = export
+                        .get("info")
+                        .and_then(|i| i.get("title"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("session");
+                    let new = c.create_session(Some(&format!("handoff: {title}")))?;
+                    let skill = session_to_skill(&export);
+                    let _ = msg_tx.send(Msg::Created(new));
+                    let _ = msg_tx.send(Msg::ComposerText(handoff_prompt(&skill)));
+                }
                 Cmd::LoadMcp => {
                     let servers = c.mcp_servers()?;
                     let _ = msg_tx.send(Msg::McpServers(servers));
@@ -552,6 +574,14 @@ fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
             }
             thread::sleep(Duration::from_secs(2));
         });
+}
+
+/// Prompt placed in the composer for a handoff: the distilled context plus
+/// what the new session should do first. Not sent automatically.
+pub fn handoff_prompt(skill: &str) -> String {
+    format!(
+        "Continue the work of a previous session. Here is its distilled context:\n\n{skill}\n\nFirst summarize where we are, then propose the next steps."
+    )
 }
 
 /// Turn an exported session into a reusable skill document: the prompts the
@@ -719,7 +749,9 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
 
 #[cfg(test)]
 mod tests {
-    use super::{inbox_preview, notes_path, session_to_skill, spawn_terminal, Msg};
+    use super::{
+        handoff_prompt, inbox_preview, notes_path, session_to_skill, spawn_terminal, Msg,
+    };
 
     #[test]
     fn skill_document_pairs_prompts_with_replies() {
@@ -746,6 +778,13 @@ mod tests {
         // The second prompt has no assistant text (only a tool call): kept as a task.
         assert!(md.contains("**Task**\n\nnow run it"));
         assert!(!md.contains("think"), "reasoning must not leak into the skill");
+    }
+
+    #[test]
+    fn handoff_prompt_carries_the_skill() {
+        let p = handoff_prompt("# Skill: X\nstep");
+        assert!(p.contains("# Skill: X"));
+        assert!(p.contains("summarize where we are"));
     }
 
     #[test]
