@@ -69,6 +69,8 @@ pub struct App {
     /// Show the connection settings row (hidden by default: the server URL
     /// and status are enough most of the time, the password even less).
     conn_open: bool,
+    /// Theme applied once on the first frame.
+    styled: bool,
 }
 
 struct FileTab {
@@ -496,6 +498,67 @@ fn running_from_messages(messages: &[Message]) -> bool {
     }
 }
 
+/// Opaline accent (the orange of the design systems we studied).
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xff, 0x57, 0x01);
+const BG: egui::Color32 = egui::Color32::from_rgb(0x13, 0x15, 0x1a);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x1d, 0x24);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x22, 0x26, 0x2f);
+const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x24, 0x1f);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xdb, 0xe2);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x90, 0x9c);
+
+/// One coherent dark theme: warm accent, soft panels, rounded controls.
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = BG;
+    v.faint_bg_color = egui::Color32::from_rgb(0x20, 0x24, 0x2c);
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2c, 0x31, 0x3b));
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0x24, 0x28, 0x31);
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x24, 0x28, 0x31);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2d, 0x32, 0x3d);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x2d, 0x32, 0x3d);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.widgets.active.bg_fill = ACCENT.gamma_multiply(0.6);
+    v.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.6);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::same(6);
+    }
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals(v);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 24.0;
+    use egui::{FontFamily::Proportional, FontId, TextStyle};
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(19.0, Proportional)),
+        (TextStyle::Body, FontId::new(14.0, Proportional)),
+        (TextStyle::Button, FontId::new(14.0, Proportional)),
+        (TextStyle::Small, FontId::new(11.0, Proportional)),
+        (TextStyle::Monospace, FontId::new(13.0, egui::FontFamily::Monospace)),
+    ]
+    .into();
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -565,6 +628,7 @@ impl App {
             canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
             canvas_open: false,
             conn_open: false,
+            styled: false,
         }
     }
 
@@ -789,7 +853,7 @@ impl App {
     fn top_bar(&mut self, root: &mut egui::Ui) {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Opaline");
+                ui.label(egui::RichText::new("Opaline").strong().color(ACCENT));
                 if ui
                     .selectable_label(self.conn_open, "Connection")
                     .on_hover_text("server, directory and password")
@@ -1314,32 +1378,26 @@ impl App {
                         let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
                     }
                 }
-                ui.separator();
-                let enabled = self.selected.is_some()
-                    && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
-                if ui.add_enabled(enabled, egui::Button::new("Send (Ctrl+Enter)")).clicked() {
-                    self.send();
-                }
-                if ui.button("Stop").clicked() {
-                    if let Some(id) = &self.selected {
-                        let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = self.selected.is_some()
+                        && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Send").fill(ACCENT))
+                        .clicked()
+                    {
+                        self.send();
                     }
-                }
-                if self.running {
-                    ui.spinner();
-                    ui.label("agent running");
-                }
+                    if ui.button("Stop").clicked() {
+                        if let Some(id) = &self.selected {
+                            let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
+                        }
+                    }
+                    if self.running {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("running").color(MUTED));
+                    }
+                });
             });
-            let style = ui.style_mut();
-            style.text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::proportional(14.0),
-            );
-            let edit = egui::TextEdit::multiline(&mut self.composer)
-                .desired_rows(3)
-                .hint_text("Prompt...  (drop images or files onto the window)")
-                .desired_width(f32::INFINITY);
-            ui.add(edit);
             if !self.inbox.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!("queued ({}):", self.inbox.len()));
@@ -1374,6 +1432,18 @@ impl App {
                     }
                 });
             }
+            egui::Frame::new()
+                .fill(BG)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.composer)
+                        .desired_rows(3)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Prompt...  (drop images or files onto the window)")
+                        .desired_width(f32::INFINITY);
+                    ui.add(edit);
+                });
             if send_shortcut {
                 self.send();
             }
@@ -1485,6 +1555,10 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.styled {
+            apply_theme(ui.ctx());
+            self.styled = true;
+        }
         self.drain();
         self.accept_dropped_files(ui.ctx());
         self.top_bar(ui);
@@ -1502,50 +1576,60 @@ impl eframe::App for App {
     }
 }
 
+fn card<R>(ui: &mut egui::Ui, fill: egui::Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, add)
+        .inner
+}
+
 fn message_ui(ui: &mut egui::Ui, m: &Message) {
     match m.kind.as_str() {
         "user" => {
-            ui.add_space(6.0);
-            ui.strong("You");
-            if let Some(text) = &m.text {
-                ui.label(text);
-            }
-            for f in &m.files {
-                ui.small(egui::RichText::new(format!("file: {}", f.label())).weak());
-            }
+            ui.add_space(8.0);
+            card(ui, CARD_USER, |ui| {
+                ui.label(egui::RichText::new("You").strong().color(ACCENT));
+                if let Some(text) = &m.text {
+                    ui.label(text);
+                }
+                for f in &m.files {
+                    ui.small(egui::RichText::new(format!("file: {}", f.label())).color(MUTED));
+                }
+            });
         }
         "assistant" => {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let who = m.agent.as_deref().unwrap_or("assistant");
-            ui.strong(who);
+            ui.label(egui::RichText::new(who).strong().color(ACCENT));
             for part in &m.content {
                 part_ui(ui, part);
             }
         }
-        "idle" => {
-            ui.add_space(2.0);
-            ui.separator();
-        }
+        "idle" => {}
         "system" | "synthetic" | "skill" | "agent-switched" | "model-switched" => {
             let text = m
                 .description
                 .clone()
                 .or_else(|| m.text.clone())
                 .unwrap_or_else(|| m.kind.clone());
-            ui.small(egui::RichText::new(text).weak());
+            ui.label(egui::RichText::new(text).small().color(MUTED));
         }
         "shell" => {
             ui.add_space(4.0);
-            egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
-                .show(ui, |ui| {
-                    ui.monospace(m.output.clone().unwrap_or_default());
-                });
+            card(ui, CARD, |ui| {
+                egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
+                    .show(ui, |ui| {
+                        ui.monospace(m.output.clone().unwrap_or_default());
+                    });
+            });
         }
         other => {
-            ui.small(egui::RichText::new(other.to_string()).weak());
+            ui.label(egui::RichText::new(other).small().color(MUTED));
         }
     }
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
 fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
@@ -1556,10 +1640,10 @@ fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
             }
         }
         "reasoning" => {
-            egui::CollapsingHeader::new("reasoning")
+            egui::CollapsingHeader::new(egui::RichText::new("reasoning").color(MUTED))
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.small(egui::RichText::new(part.text.clone().unwrap_or_default()).weak());
+                    ui.small(egui::RichText::new(part.text.clone().unwrap_or_default()).color(MUTED));
                 });
         }
         "tool" => {
@@ -1568,18 +1652,20 @@ fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
             let title = if status.is_empty() {
                 format!("tool: {name}")
             } else {
-                format!("tool: {name} [{status}]")
+                format!("tool: {name}  [{status}]")
             };
-            egui::CollapsingHeader::new(title)
-                .default_open(status == "running" || status == "streaming")
-                .show(ui, |ui| {
-                    if let Some(d) = part.tool_detail() {
-                        ui.monospace(truncate(&d, 4000));
-                    }
-                });
+            card(ui, CARD, |ui| {
+                egui::CollapsingHeader::new(title)
+                    .default_open(status == "running" || status == "streaming")
+                    .show(ui, |ui| {
+                        if let Some(d) = part.tool_detail() {
+                            ui.monospace(truncate(&d, 4000));
+                        }
+                    });
+            });
         }
         other => {
-            ui.small(egui::RichText::new(format!("[{other}]")).weak());
+            ui.label(egui::RichText::new(format!("[{other}]")).small().color(MUTED));
         }
     }
 }
