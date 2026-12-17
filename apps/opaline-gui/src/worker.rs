@@ -22,6 +22,8 @@ pub enum Cmd {
     ListDir(String),
     /// Read one file into a viewer tab.
     ReadFile(String),
+    /// Write a file of the location (design artifacts).
+    WriteFile { path: String, text: String },
     /// Reconnect with new connection settings.
     Reconnect {
         server: String,
@@ -170,6 +172,10 @@ fn run(
                     c.rename_session(&session, &title)?;
                     let sessions = c.sessions(Some(100))?;
                     let _ = msg_tx.send(Msg::Sessions(sessions));
+                }
+                Cmd::WriteFile { path, text } => {
+                    let resolved = c.fs_write(&path, text.as_bytes())?;
+                    let _ = msg_tx.send(Msg::Status(format!("wrote {resolved}")));
                 }
                 Cmd::ListDir(path) => {
                     let entries = c.fs_list(if path.is_empty() { None } else { Some(&path) })?;

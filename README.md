@@ -47,5 +47,8 @@ Milestone 3: multimodal input: dropping images or files onto the window attaches
 them to the next prompt as inline `data:` URLs, and user messages show their
 attachments, so a vision-capable model on the server can see them. The right
 panel lists the session directory and opens files in viewer tabs (Chat/Files).
+A Rust-native design workspace (a subset of OpenDesign) lives in the Design tab:
+design-system tokens from `design-tokens.json`/`tokens.css`/`DESIGN.md`, a
+rect/text canvas with an inspector, HTML/JSON export, and hand-off to the agent.
 See `docs/PORTING.md`, `docs/RESEARCH-INTEGRATION.md` and
 `docs/DEV-ENVIRONMENT.md` for the roadmap to a full development environment.

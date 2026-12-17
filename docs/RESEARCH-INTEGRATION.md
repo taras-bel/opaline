@@ -13,6 +13,7 @@ Corpus: 31 репозиторий из присланных ссылок, shallo
 | Дерево сессий (паренты/субагенты) | PiBot, awesome-codex-subagents, dsh-superagent | сайдбар строит иерархию по `parentID`, сироты и циклы безопасно рендерятся корнями |
 | Поиск по сессиям | Trilium, memos (поиск в списках) | фильтр по заголовку в сайдбаре |
 | Мультимодальный ввод | VisionPsy2 (QVAC), как «видеть» | drag&drop файлов и изображений в окно, inline `data:` URL вложений в prompt, чипы в composer и в user-сообщениях, live-тест через inbox без запуска агента |
+| Дизайн-воркспейс | OpenDesign (nexu-io) | Rust-версия как вкладка Design внутри Opaline: парсинг design-tokens.json / tokens.css / DESIGN.md, canvas с rect/text (перемещение, инспектор, цвета), палитра токенов, экспорт HTML/JSON, «Send to agent» и сохранение design.html/json в workspace через fs.write |
 
 ### VisionPsy2: что это и где она реально работает
 
@@ -90,3 +91,27 @@ llama.cpp**. То есть модель запускается в llama.cpp/vLLM
 3. Approvals/forms и очередь inbox (PiBot, OpenCode API).
 4. Сворачивание tool-output + локальная панель деталей (context-mode).
 5. Панель итераций автономного цикла (gnhf), граф кода (Graphify) — позже.
+
+
+## OpenDesign (добавлен позже, nexu-io/open-design)
+
+Оригинал: Apache-2.0, Electron+TS приложение с design-системами (`design-systems/<id>/`
+с `DESIGN.md`, `design-tokens.json`, `tokens.css`, `components.html`), шаблонами
+(`design-templates/<id>/SKILL.md` + `example.html`) и агентскими skills.
+Клон для изучения: `research/open-design`.
+
+Наша версия переписана на Rust и живёт внутри Opaline как вкладка **Design**
+(без отдельного названия), в `apps/opaline-gui/src/design.rs`:
+
+- модель документа: canvas, элементы rect/text (позиция, размер, цвет, радиус,
+  текст, шрифт), z-order, hit-test, перемещение с клампингом;
+- дизайн-система: разбор `design-tokens.json` (od-design-tokens/v1),
+  `tokens.css` (CSS custom properties) и `DESIGN.md` (hex-цвета + Families),
+  палитра с применением цвета к выбранному элементу;
+- экспорт: standalone HTML-артефакт и компактный JSON;
+- интеграция с агентом: «Send to agent» кладёт HTML-спецификацию в composer,
+  «Save design.html/json» пишет файл в workspace через `fs.write`.
+
+Что из оригинала пока не перенесено: их каталог из 150+ готовых design systems
+(мы читаем любую локальную систему того же формата), HTML-превью артефактов
+(нужен браузерный рендерер), Figma-импорт, совместная работа и skills.

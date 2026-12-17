@@ -326,6 +326,27 @@ impl Client {
         Ok(resp.bytes().context("reading fs.read body")?.to_vec())
     }
 
+    /// Write a file of the location (path relative to it, or absolute);
+    /// missing parent directories are created. Returns the resolved path.
+    pub fn fs_write(&self, path: &str, data: &[u8]) -> Result<String> {
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/experimental/fs/write?path={}", percent_encode(path)),
+            )
+            .header("content-type", "application/octet-stream")
+            .body(data.to_vec())
+            .send()
+            .context("fs.write request failed")?;
+        let resp = Self::check(resp)?;
+        let v: Value = resp.json().context("decoding fs.write")?;
+        Ok(match v.get("data") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        })
+    }
+
     /// Context occupancy of a session (experimental endpoint).
     pub fn context_usage(&self, id: &str) -> Result<crate::types::ContextUsage> {
         let e: Envelope<crate::types::ContextUsage> =
@@ -494,6 +515,19 @@ mod tests {
             assert!(!bytes.is_empty());
             assert!(String::from_utf8_lossy(&bytes).contains("opaline sandbox"));
         }
+    }
+
+    #[test]
+    fn live_fs_write_and_read_back() {
+        let Some(c) = live() else { return; };
+        let Some(dir) = c.directory().map(|d| d.to_string()) else { return; };
+        let rel = format!("opaline-write-{}.txt", std::process::id());
+        let abs = std::path::Path::new(&dir).join(&rel);
+        let payload = b"written through the V2 API";
+        c.fs_write(&rel, payload).unwrap();
+        assert_eq!(std::fs::read(&abs).unwrap(), payload);
+        assert_eq!(c.fs_read(&rel).unwrap(), payload);
+        std::fs::remove_file(&abs).unwrap();
     }
 
     #[test]

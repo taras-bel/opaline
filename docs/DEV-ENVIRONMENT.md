@@ -49,6 +49,7 @@ git, approvals, заметки и несколько параллельных с
 | Терминал | `/api/pty` + WebSocket | позже | CodeWhale, Helmor |
 | MCP-серверы | `/api/mcp` | позже | OpenCode |
 | Diff-ревью | `/api/session/:id/diff` | след. | gstack, OpenCode |
+| Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | MVP есть | OpenDesign |
 | Сравнение сессий | (свои данные) | позже | Helmor |
 | Canvas-воркспейс | локальный layout | позже | OpenCove |
 | Заметки/задачи | локальный JSON | позже | Trilium, memos |

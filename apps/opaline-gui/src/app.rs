@@ -37,6 +37,9 @@ pub struct App {
     /// Open file viewer tabs; `active_tab == None` shows the chat.
     tabs: Vec<FileTab>,
     active_tab: Option<usize>,
+    /// Design workspace (OpenDesign-style) shown instead of the chat.
+    design: crate::design::DesignState,
+    design_open: bool,
 }
 
 struct FileTab {
@@ -282,6 +285,8 @@ impl App {
             files_entries: Vec::new(),
             tabs: Vec::new(),
             active_tab: None,
+            design: crate::design::DesignState::default(),
+            design_open: false,
         }
     }
 
@@ -528,6 +533,7 @@ impl App {
     fn open_file(&mut self, path: String) {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active_tab = Some(i);
+            self.design_open = false;
             return;
         }
         self.tabs.push(FileTab {
@@ -538,6 +544,7 @@ impl App {
             loading: true,
         });
         self.active_tab = Some(self.tabs.len() - 1);
+        self.design_open = false;
         let _ = self.worker.tx.send(Cmd::ReadFile(path));
     }
 
@@ -595,7 +602,12 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(self.active_tab.is_none(), "Chat").clicked() {
+            if ui.selectable_label(self.active_tab.is_none() && !self.design_open, "Chat").clicked() {
+                self.active_tab = None;
+                self.design_open = false;
+            }
+            if ui.selectable_label(self.design_open, "Design").clicked() {
+                self.design_open = true;
                 self.active_tab = None;
             }
             let mut close: Option<usize> = None;
@@ -609,6 +621,7 @@ impl App {
                 let resp = ui.selectable_label(self.active_tab == Some(i), name);
                 if resp.clicked() {
                     self.active_tab = Some(i);
+                    self.design_open = false;
                 }
                 resp.on_hover_text(&tab.path);
                 if ui.small_button("x").clicked() {
@@ -728,6 +741,22 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             self.tab_bar(ui);
             ui.separator();
+            if self.design_open {
+                match self.design.ui(ui) {
+                    crate::design::DesignAction::None => {}
+                    crate::design::DesignAction::InsertPrompt(prompt) => {
+                        if !self.composer.is_empty() {
+                            self.composer.push_str("\n\n");
+                        }
+                        self.composer.push_str(&prompt);
+                        self.status = "design handed to the composer".into();
+                    }
+                    crate::design::DesignAction::SaveFile { path, text } => {
+                        let _ = self.worker.tx.send(Cmd::WriteFile { path, text });
+                    }
+                }
+                return;
+            }
             if let Some(i) = self.active_tab {
                 if let Some(tab) = self.tabs.get(i) {
                     file_view(ui, tab);
