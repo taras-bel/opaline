@@ -2,3 +2,5 @@ target/
 opencode-upstream/
 *.exe
 
+research/
+sandbox/

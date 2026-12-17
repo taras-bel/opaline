@@ -20,6 +20,8 @@ pub struct App {
     /// Last event that asked for a transcript refresh (throttled).
     last_refresh: Instant,
     refresh_pending: bool,
+    /// Open "new session in worktree" dialog: (name, branch).
+    worktree_dialog: Option<(String, String)>,
 }
 
 /// Apply a `session.message.content.updated` payload: replace the content
@@ -91,6 +93,7 @@ impl App {
             running: false,
             last_refresh: Instant::now() - Duration::from_secs(1),
             refresh_pending: false,
+            worktree_dialog: None,
         }
     }
 
@@ -229,6 +232,9 @@ impl App {
                     if ui.button("+ New").clicked() {
                         let _ = self.worker.tx.send(Cmd::NewSession);
                     }
+                    if ui.button("+ Worktree").clicked() {
+                        self.worktree_dialog = Some((String::new(), String::new()));
+                    }
                     if ui.button("Refresh").clicked() {
                         let _ = self.worker.tx.send(Cmd::RefreshSessions);
                     }
@@ -264,6 +270,47 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn worktree_window(&mut self, root: &mut egui::Ui) {
+        let Some(mut dialog) = self.worktree_dialog.take() else {
+            return;
+        };
+        let mut create = false;
+        let mut close = false;
+        egui::Window::new("New session in worktree")
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                ui.label(
+                    "Creates a git worktree of the current project and opens a session inside it, so \
+                     parallel agents work on isolated checkouts.",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("name");
+                    ui.text_edit_singleline(&mut dialog.0);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("branch");
+                    ui.text_edit_singleline(&mut dialog.1);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if create {
+            let _ = self.worker.tx.send(Cmd::NewWorktreeSession {
+                name: dialog.0,
+                branch: dialog.1,
+            });
+        } else if !close {
+            self.worktree_dialog = Some(dialog);
+        }
     }
 
     fn composer(&mut self, root: &mut egui::Ui) {
@@ -335,6 +382,7 @@ impl eframe::App for App {
         self.drain();
         self.top_bar(ui);
         self.sidebar(ui);
+        self.worktree_window(ui);
         self.composer(ui);
         self.transcript(ui);
         // Events arrive on another thread: poll periodically.

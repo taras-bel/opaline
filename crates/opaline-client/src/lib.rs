@@ -13,6 +13,6 @@ pub mod types;
 pub use client::Client;
 pub use event::{Event, EventStream};
 pub use types::{
-    ContentPart, Cursor, Envelope, LocationRef, Message, MessagesPage, SessionInfo, SessionTime,
-    SessionsPage,
+    normalize_path, ContentPart, Cursor, Envelope, LocationRef, Message, MessagesPage, ProjectInfo,
+    SessionInfo, SessionTime, SessionsPage, WorktreeEntry,
 };

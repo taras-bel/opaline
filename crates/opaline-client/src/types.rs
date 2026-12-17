@@ -175,6 +175,44 @@ impl Message {
     }
 }
 
+/// `Project.Info`: one project the server knows about.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectInfo {
+    pub id: String,
+    #[serde(default)]
+    pub canonical: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub sandboxes: Vec<String>,
+}
+
+impl ProjectInfo {
+    /// Canonical directory with normalized separators for comparisons.
+    pub fn directory(&self) -> Option<String> {
+        self.canonical.as_deref().map(normalize_path)
+    }
+}
+
+/// `Worktree.Directory`: a checkout root or linked worktree.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorktreeEntry {
+    pub directory: String,
+    #[serde(default)]
+    pub strategy: Option<String>,
+}
+
+/// Path with unified separators, for comparing Windows and server paths.
+pub fn normalize_path(p: &str) -> String {
+    let n = p.replace('\\', "/");
+    let n = n.trim_end_matches('/');
+    if cfg!(windows) {
+        n.to_lowercase()
+    } else {
+        n.to_string()
+    }
+}
+
 /// One assistant content part.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ContentPart {

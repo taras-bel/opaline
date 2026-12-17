@@ -38,4 +38,8 @@ Options (also read from the environment):
 
 Milestone 1: the client (sessions, messages, prompt, interrupt, event SSE) and
 the window shell (session list, transcript, composer, stop, new session,
-delete, connect/reconnect). See `docs/PORTING.md` for what is next.
+delete, connect/reconnect).
+Milestone 2 (partial): assistant content updates streamed in place, running
+state from execution events, session rename, and parallel isolated sessions in
+git worktrees (`+ Worktree` creates a worktree through the server's worktree
+API and opens a session inside it). See `docs/PORTING.md`.

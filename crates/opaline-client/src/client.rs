@@ -131,6 +131,61 @@ impl Client {
         Ok(e.data)
     }
 
+    /// Same client pointed at another location (directory). Used to open a
+    /// session inside a worktree without rebuilding the connection.
+    pub fn with_directory(&self, directory: Option<String>) -> Self {
+        let mut c = self.clone();
+        c.directory = directory;
+        c
+    }
+
+    /// Projects known to the server (`GET /api/project`).
+    pub fn projects(&self) -> Result<Vec<crate::types::ProjectInfo>> {
+        self.get_json("/api/project")
+    }
+
+    /// Worktrees of one project (`GET /api/worktree?projectID=`).
+    pub fn worktrees(&self, project_id: &str) -> Result<Vec<crate::types::WorktreeEntry>> {
+        self.get_json(&format!("/api/worktree?projectID={project_id}"))
+    }
+
+    /// Create a git worktree for a project; returns its directory.
+    pub fn create_worktree(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<String> {
+        let mut body = serde_json::Map::new();
+        body.insert("projectID".into(), serde_json::json!(project_id));
+        if let Some(n) = name.filter(|n| !n.is_empty()) {
+            body.insert("name".into(), serde_json::json!(n));
+        }
+        if let Some(b) = branch.filter(|b| !b.is_empty()) {
+            body.insert("branch".into(), serde_json::json!(b));
+        }
+        let info: serde_json::Value = self.post_json("/api/worktree", Value::Object(body))?;
+        info.get("directory")
+            .and_then(|d| d.as_str())
+            .map(|s| s.to_string())
+            .context("worktree.create returned no directory")
+    }
+
+    /// Remove a worktree (`force` for dirty trees).
+    pub fn remove_worktree(&self, project_id: &str, directory: &str, force: bool) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, "/api/worktree")
+            .json(&serde_json::json!({
+                "projectID": project_id,
+                "directory": directory,
+                "force": force,
+            }))
+            .send()
+            .context("DELETE worktree failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Update mutable session properties (only the title is exposed here).
     pub fn rename_session(&self, id: &str, title: &str) -> Result<()> {
         let resp = self
@@ -305,5 +360,49 @@ mod tests {
         let mut stream = c.events().unwrap();
         let first = stream.next_event().expect("stream ended immediately").unwrap();
         assert_eq!(first.kind, "server.connected");
+    }
+
+    #[test]
+    fn normalize_path_unifies_separators() {
+        assert_eq!(
+            crate::types::normalize_path(r"D:\Work\proj\"),
+            crate::types::normalize_path("D:/Work/proj")
+        );
+    }
+
+    /// Create and remove a real worktree; mutates the project, so opt-in.
+    #[test]
+    fn live_worktree_roundtrip() {
+        if std::env::var("OPENCODE_TEST_WORKTREE").is_err() {
+            return;
+        }
+        let Some(c) = live() else { return; };
+        let projects = c.projects().unwrap();
+        let here = c.directory().map(crate::types::normalize_path);
+        let project = projects
+            .iter()
+            .find(|p| match (p.directory(), &here) {
+                (Some(a), Some(b)) => &a == b,
+                _ => false,
+            })
+            .or_else(|| projects.first())
+            .expect("server knows no project");
+        let name = format!("opaline-test-{}", std::process::id());
+        let wt = c.create_worktree(&project.id, Some(&name), None).unwrap();
+        let listed = c.worktrees(&project.id).unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|w| crate::types::normalize_path(&w.directory) == crate::types::normalize_path(&wt)),
+            "created worktree not listed: {wt}"
+        );
+        c.remove_worktree(&project.id, &wt, true).unwrap();
+        let listed = c.worktrees(&project.id).unwrap();
+        assert!(
+            !listed
+                .iter()
+                .any(|w| crate::types::normalize_path(&w.directory) == crate::types::normalize_path(&wt)),
+            "removed worktree still listed: {wt}"
+        );
     }
 }

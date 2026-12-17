@@ -13,6 +13,9 @@ pub enum Cmd {
     Prompt { session: String, text: String },
     Interrupt(String),
     NewSession,
+    /// Create a git worktree of the current project and open a session in it
+    /// (parallel isolated workspaces on one server).
+    NewWorktreeSession { name: String, branch: String },
     RenameSession { session: String, title: String },
     DeleteSession(String),
     /// Reconnect with new connection settings.
@@ -119,6 +122,29 @@ fn run(
                 }
                 Cmd::NewSession => {
                     let s = c.create_session(None)?;
+                    let _ = msg_tx.send(Msg::Created(s));
+                }
+                Cmd::NewWorktreeSession { name, branch } => {
+                    let projects = c.projects()?;
+                    let here = c.directory().map(opaline_client::normalize_path);
+                    let project = projects
+                        .iter()
+                        .find(|p| match (p.directory(), &here) {
+                            (Some(a), Some(b)) => &a == b,
+                            _ => false,
+                        })
+                        .or_else(|| projects.first())
+                        .ok_or_else(|| anyhow::anyhow!("server knows no project"))?;
+                    let branch = branch.trim();
+                    let wt = c.create_worktree(
+                        &project.id,
+                        Some(name.trim()),
+                        if branch.is_empty() { None } else { Some(branch) },
+                    )?;
+                    let s = c
+                        .with_directory(Some(wt.clone()))
+                        .create_session(Some(&format!("worktree: {}", name.trim())))?;
+                    let _ = msg_tx.send(Msg::Status(format!("worktree ready at {wt}")));
                     let _ = msg_tx.send(Msg::Created(s));
                 }
                 Cmd::RenameSession { session, title } => {
