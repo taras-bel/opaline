@@ -786,6 +786,26 @@ impl Client {
         Ok(e.data)
     }
 
+    /// Wire-ordered index of everything in the session's context: system
+    /// prompt slices, tool definitions and active messages with their token
+    /// counts (experimental).
+    pub fn context_raw(&self, id: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!(
+            "/api/experimental/session/{id}/context/raw?includePrompt=true"
+        ))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// The context usage breakdown with verbatim text and the largest items
+    /// per bucket (experimental).
+    pub fn context_usage_full(&self, id: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!(
+            "/api/experimental/session/{id}/context/usage?includeText=true&topItems=50"
+        ))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+
     /// Server info: version and capabilities (`/api/info`).
     pub fn info(&self) -> Result<Value> {
         self.get_json("/api/info")
@@ -1221,6 +1241,19 @@ mod tests {
         );
         c.remove_instruction(&s.id, "opaline.test").unwrap();
         assert!(c.instruction_entries(&s.id).unwrap().is_empty());
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_context_inspector() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(None).unwrap();
+        let raw = c.context_raw(&s.id).unwrap();
+        let parts = raw.get("parts").and_then(|p| p.as_array()).expect("parts array");
+        assert!(!parts.is_empty(), "a session always has a system prompt");
+        assert!(parts.iter().any(|p| p.get("tokens").and_then(|t| t.as_u64()).unwrap_or(0) > 0));
+        let usage = c.context_usage_full(&s.id).unwrap();
+        assert!(usage.get("estimatedTotal").and_then(|e| e.as_u64()).unwrap_or(0) > 0);
         c.delete_session(&s.id).unwrap();
     }
 

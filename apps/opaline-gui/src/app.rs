@@ -118,6 +118,10 @@ pub struct App {
     instructions: Vec<serde_json::Value>,
     instruction_key: String,
     instruction_value: String,
+    /// Context inspector window and the loaded index/usage of the session.
+    context_open: bool,
+    context_raw: Option<serde_json::Value>,
+    context_usage_full: Option<serde_json::Value>,
     /// Files already registered with the server's watcher.
     watched: std::collections::HashSet<String>,
     /// Short-lived notification: (shown at, text).
@@ -863,6 +867,9 @@ impl App {
             instructions: Vec::new(),
             instruction_key: String::new(),
             instruction_value: String::new(),
+            context_open: false,
+            context_raw: None,
+            context_usage_full: None,
             watched: std::collections::HashSet::new(),
         };
         app.files_open = files_open;
@@ -938,6 +945,8 @@ impl App {
         self.messages.clear();
         self.older = None;
         self.context_usage = None;
+        self.context_raw = None;
+        self.context_usage_full = None;
         self.inbox.clear();
         self.permissions.clear();
         if self.notes_open {
@@ -1128,6 +1137,12 @@ impl App {
                     self.skills = skills;
                 }
                 Msg::References(refs) => self.references = refs,
+                Msg::ContextInfo { session, raw, usage } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.context_raw = Some(raw);
+                        self.context_usage_full = Some(usage);
+                    }
+                }
                 Msg::Instructions { session, entries } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.instructions = entries;
@@ -2350,6 +2365,86 @@ impl App {
         }
     }
 
+    /// Context inspector: the wire-ordered parts of the model context with
+    /// their token counts, plus the usage summary.
+    fn context_window(&mut self, root: &mut egui::Ui) {
+        if !self.context_open {
+            return;
+        }
+        let raw = self.context_raw.clone();
+        let usage = self.context_usage_full.clone();
+        let mut refresh = false;
+        egui::Window::new("Context inspector")
+            .id(egui::Id::unique("context-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([620.0, 520.0])
+            .open(&mut self.context_open)
+            .show(root.ctx(), |ui| {
+                if let Some(u) = &usage {
+                    let measured = u.get("window").and_then(|w| w.get("measured")).and_then(|m| m.as_u64()).unwrap_or(0);
+                    let limit = u.get("window").and_then(|w| w.get("limit")).and_then(|m| m.as_u64()).unwrap_or(0);
+                    let estimated = u.get("estimatedTotal").and_then(|e| e.as_u64()).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("{} / {}", fmt_tokens(measured.max(estimated)), fmt_tokens(limit)));
+                        ui.small(format!(
+                            "measured {} · estimated {} · compacted {}",
+                            fmt_tokens(measured),
+                            fmt_tokens(estimated),
+                            u.get("compacted").and_then(|c| c.as_bool()).unwrap_or(false)
+                        ));
+                    });
+                    let media = u.get("media");
+                    if let Some(m) = media {
+                        let count = m.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+                        let bytes = m.get("bytes").and_then(|b| b.as_u64()).unwrap_or(0);
+                        if count > 0 {
+                            ui.small(format!("media: {count} item(s), {bytes} bytes"));
+                        }
+                    }
+                }
+                ui.separator();
+                let parts = raw
+                    .as_ref()
+                    .and_then(|r| r.get("parts"))
+                    .and_then(|p| p.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if parts.is_empty() {
+                    ui.small("Nothing loaded yet. Press Refresh.");
+                }
+                let total: u64 = parts.iter().map(|p| p.get("tokens").and_then(|t| t.as_u64()).unwrap_or(0)).sum();
+                ui.small(format!("{} part(s), {} tokens", parts.len(), fmt_tokens(total)));
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("context-parts").num_columns(6).striped(true).show(ui, |ui| {
+                        for h in ["#", "slot", "category", "title", "tokens", "chars"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for p in &parts {
+                            let n = |k: &str| p.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                            ui.monospace(n("index").to_string());
+                            ui.label(p.get("slot").and_then(|s| s.as_str()).unwrap_or(""));
+                            ui.label(p.get("category").and_then(|s| s.as_str()).unwrap_or(""));
+                            let title = p.get("title").and_then(|s| s.as_str()).unwrap_or("");
+                            let text = p.get("text").and_then(|s| s.as_str()).unwrap_or("");
+                            ui.label(title).on_hover_text(truncate(text, 2000));
+                            ui.monospace(fmt_tokens(n("tokens")));
+                            ui.monospace(n("chars").to_string());
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.separator();
+                if ui.button("Refresh").clicked() {
+                    refresh = true;
+                }
+            });
+        if refresh && let Some(id) = &self.selected {
+            let _ = self.worker.tx.send(Cmd::LoadContext(id.clone()));
+        }
+    }
+
     /// Tools window: MCP servers, skills and the open session's durable
     /// memory (instruction entries), plus the references of the location.
     fn tools_window(&mut self, root: &mut egui::Ui) {
@@ -2852,6 +2947,14 @@ impl App {
                         .unwrap_or(sel.clone()),
                 );
                 ui.small("(timeline)");
+                if ui
+                    .small_button("Context")
+                    .on_hover_text("What exactly the model sees: prompt slices, tools, messages")
+                    .clicked()
+                {
+                    self.context_open = true;
+                    let _ = self.worker.tx.send(Cmd::LoadContext(sel.clone()));
+                }
                 if let Some(u) = &self.context_usage {
                     ui.separator();
                     let used = u.used();
@@ -2916,6 +3019,7 @@ impl eframe::App for App {
         self.permission_window(ui);
         self.form_window(ui);
         self.tools_window(ui);
+        self.context_window(ui);
         self.composer(ui);
         self.transcript(ui);
         self.toast_ui(ui);

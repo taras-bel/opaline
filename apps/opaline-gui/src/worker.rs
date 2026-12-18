@@ -47,6 +47,8 @@ pub enum Cmd {
     RemoveInstruction { session: String, key: String },
     /// Queue a synthetic user-visible message without starting the agent.
     InjectSynthetic { session: String, text: String },
+    /// Load the context index and usage breakdown of a session.
+    LoadContext(String),
     /// Connect or disconnect one MCP server.
     McpSet { name: String, connected: bool },
     /// Watch an opened file so the server reports external edits.
@@ -142,6 +144,8 @@ pub enum Msg {
     Instructions { session: String, entries: Vec<serde_json::Value> },
     /// One file of a skill (text or an error).
     SkillFile { id: String, file: String, text: String, error: Option<String> },
+    /// Context index and usage breakdown of one session.
+    ContextInfo { session: String, raw: serde_json::Value, usage: serde_json::Value },
     /// Put text into the composer of the open session.
     ComposerText(String),
     /// Git summary for the files panel.
@@ -624,6 +628,11 @@ fn run(
                     // nothing until the agent runs again.
                     c.synthetic(&session, &text, false)?;
                     let _ = msg_tx.send(Msg::Status("synthetic message queued".into()));
+                }
+                Cmd::LoadContext(session) => {
+                    let raw = c.context_raw(&session)?;
+                    let usage = c.context_usage_full(&session)?;
+                    let _ = msg_tx.send(Msg::ContextInfo { session, raw, usage });
                 }
                 Cmd::McpSet { name, connected } => {
                     c.mcp_set_connected(&name, connected)?;
