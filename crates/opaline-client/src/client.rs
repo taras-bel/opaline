@@ -553,6 +553,85 @@ impl Client {
             .context("decoding mcp servers")
     }
 
+    /// Skills registered on the server (disk, built-in and MCP sources).
+    pub fn skills(&self) -> Result<Vec<crate::types::SkillInfo>> {
+        let v: Value = self.get_json("/api/skill")?;
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding skills")
+    }
+
+    /// One file of a skill, `SKILL.md` when `file` is empty (the body without
+    /// frontmatter). The path may contain slashes.
+    pub fn skill_file(&self, id: &str, file: &str) -> Result<Vec<u8>> {
+        let file = if file.is_empty() { "SKILL.md" } else { file };
+        let resp = self
+            .request(
+                Method::GET,
+                &format!("/api/experimental/skill/{}/file/{}", percent_encode(id), percent_encode(file)),
+            )
+            .send()
+            .context("skill file request failed")?;
+        let resp = Self::check(resp)?;
+        Ok(resp.bytes().context("reading skill file")?.to_vec())
+    }
+
+    /// Activate a skill in a session (appends a skill message and resumes the
+    /// agent unless `resume` is false).
+    pub fn activate_skill(&self, session: &str, id: &str, resume: bool) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/experimental/session/{session}/skill"))
+            .json(&serde_json::json!({ "id": id, "resume": resume }))
+            .send()
+            .context("skill activation request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Durable instruction entries attached to a session: API-managed memory
+    /// the model sees at the next step boundary.
+    pub fn instruction_entries(&self, session: &str) -> Result<Vec<Value>> {
+        let v: Value = self.get_json(&format!(
+            "/api/experimental/session/{session}/instructions/entries"
+        ))?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Attach or replace one instruction entry (`key`: lowercase letters,
+    /// digits, `.`, `_`, `-`; the server namespaces it as `api/<key>`).
+    pub fn put_instruction(&self, session: &str, key: &str, value: Value) -> Result<()> {
+        let resp = self
+            .request(
+                Method::PUT,
+                &format!("/api/experimental/session/{session}/instructions/entries/{key}"),
+            )
+            .json(&serde_json::json!({ "value": value }))
+            .send()
+            .context("instruction put request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Remove one instruction entry.
+    pub fn remove_instruction(&self, session: &str, key: &str) -> Result<()> {
+        let resp = self
+            .request(
+                Method::DELETE,
+                &format!("/api/experimental/session/{session}/instructions/entries/{key}"),
+            )
+            .send()
+            .context("instruction remove request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// References of the location: local workspace directories and git repos
+    /// the server exposes (the personal memory workspace is one of them).
+    pub fn references(&self) -> Result<Vec<crate::types::ReferenceInfo>> {
+        let v: Value = self.get_json("/api/reference")?;
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding references")
+    }
+
     /// Connect or disconnect one MCP server.
     pub fn mcp_set_connected(&self, name: &str, connected: bool) -> Result<()> {
         let verb = if connected { "connect" } else { "disconnect" };
@@ -1114,6 +1193,34 @@ mod tests {
         let s = c.create_session(None).unwrap();
         let err = c.command(&s.id, "no-such-command-opaline", "").unwrap_err().to_string();
         assert!(err.contains("404"), "unexpected error: {err}");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_skills_references_and_instructions() {
+        let Some(c) = live() else { return; };
+        let skills = c.skills().unwrap();
+        assert!(skills.iter().all(|s| !s.id.is_empty()));
+        // At least one skill must serve its SKILL.md file.
+        let served = skills
+            .iter()
+            .filter(|s| c.skill_file(&s.id, "").map(|b| !b.is_empty()).unwrap_or(false))
+            .count();
+        assert!(served > 0, "no skill served a non-empty SKILL.md");
+        let refs = c.references().unwrap();
+        assert!(refs.iter().all(|r| !r.name.is_empty() && !r.path.is_empty()));
+        assert!(refs.iter().all(|r| ["local", "git"].contains(&r.kind().as_str())));
+        // Instruction entries roundtrip without running a model.
+        let s = c.create_session(None).unwrap();
+        assert!(c.instruction_entries(&s.id).unwrap().is_empty());
+        c.put_instruction(&s.id, "opaline.test", serde_json::json!({"n": 1})).unwrap();
+        let entries = c.instruction_entries(&s.id).unwrap();
+        assert!(
+            entries.iter().any(|e| e.get("key").and_then(|k| k.as_str()) == Some("opaline.test")),
+            "{entries:?}"
+        );
+        c.remove_instruction(&s.id, "opaline.test").unwrap();
+        assert!(c.instruction_entries(&s.id).unwrap().is_empty());
         c.delete_session(&s.id).unwrap();
     }
 

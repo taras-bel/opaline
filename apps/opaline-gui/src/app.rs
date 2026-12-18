@@ -101,9 +101,23 @@ pub struct App {
     settings: crate::settings::Settings,
     /// Global "needs you" items aggregated from the event stream.
     attention: Vec<crate::attention::AttentionItem>,
-    /// MCP servers window and its data.
+    /// Tools window (MCP, skills, session memory) and its data.
     mcp_open: bool,
     mcp_servers: Vec<opaline_client::McpServer>,
+    skills: Vec<opaline_client::SkillInfo>,
+    /// Selected skill id and its editable body.
+    skill_selected: Option<String>,
+    skill_edit: String,
+    skill_dirty: bool,
+    skill_new_name: String,
+    /// Directory new skills are written to.
+    skills_dir: String,
+    /// References of the location (the memory workspace is one of them).
+    references: Vec<opaline_client::ReferenceInfo>,
+    /// Durable instruction entries of the open session.
+    instructions: Vec<serde_json::Value>,
+    instruction_key: String,
+    instruction_value: String,
     /// Files already registered with the server's watcher.
     watched: std::collections::HashSet<String>,
     /// Short-lived notification: (shown at, text).
@@ -767,6 +781,7 @@ impl App {
         let _ = worker.tx.send(Cmd::GitStatus);
         let _ = worker.tx.send(Cmd::LoadCatalog);
         let _ = worker.tx.send(Cmd::LoadCommands);
+        let _ = worker.tx.send(Cmd::LoadReferences);
         let mut app = Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -838,6 +853,16 @@ impl App {
             toast: None,
             mcp_open: false,
             mcp_servers: Vec::new(),
+            skills: Vec::new(),
+            skill_selected: None,
+            skill_edit: String::new(),
+            skill_dirty: false,
+            skill_new_name: String::new(),
+            skills_dir: String::new(),
+            references: Vec::new(),
+            instructions: Vec::new(),
+            instruction_key: String::new(),
+            instruction_value: String::new(),
             watched: std::collections::HashSet::new(),
         };
         app.files_open = files_open;
@@ -1081,6 +1106,41 @@ impl App {
                 }
                 Msg::FoundFiles(entries) => self.quick_results = entries,
                 Msg::McpServers(servers) => self.mcp_servers = servers,
+                Msg::Skills(skills) => {
+                    if let Some(id) = &self.skill_selected
+                        && !skills.iter().any(|s| &s.id == id)
+                    {
+                        self.skill_selected = None;
+                        self.skill_edit.clear();
+                        self.skill_dirty = false;
+                    }
+                    if self.skills_dir.is_empty() {
+                        // <config>/skills/<name>/SKILL.md -> <config>/skills
+                        if let Some(s) = skills.iter().find(|s| !s.path.is_empty()) {
+                            let dir = std::path::Path::new(&s.path)
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            self.skills_dir = dir;
+                        }
+                    }
+                    self.skills = skills;
+                }
+                Msg::References(refs) => self.references = refs,
+                Msg::Instructions { session, entries } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.instructions = entries;
+                    }
+                }
+                Msg::SkillFile { id, text, error, .. } => {
+                    if self.skill_selected.as_deref() == Some(id.as_str()) && !self.skill_dirty {
+                        self.skill_edit = text;
+                    }
+                    if let Some(e) = error {
+                        self.error = Some(e);
+                    }
+                }
                 Msg::ComposerText(text) => {
                     if !self.composer.is_empty() {
                         self.composer.push_str("\n\n");
@@ -1206,6 +1266,11 @@ impl App {
                     self.mcp_open = !self.mcp_open;
                     if self.mcp_open {
                         let _ = self.worker.tx.send(Cmd::LoadMcp);
+                        let _ = self.worker.tx.send(Cmd::LoadSkills);
+                        let _ = self.worker.tx.send(Cmd::LoadReferences);
+                        if let Some(id) = &self.selected {
+                            let _ = self.worker.tx.send(Cmd::LoadInstructions(id.clone()));
+                        }
                     }
                 }
                 ui.separator();
@@ -1435,6 +1500,14 @@ impl App {
                     }
                     if ui.button("Refresh").clicked() {
                         let _ = self.worker.tx.send(Cmd::ListDir(self.files_dir.clone()));
+                    }
+                    if let Some(mem) = self.references.iter().find(|r| r.kind() == "local")
+                        && ui
+                            .button("Memory")
+                            .on_hover_text(format!("{}: {}", mem.name, mem.path))
+                            .clicked()
+                    {
+                        let _ = self.worker.tx.send(Cmd::ListDir(mem.path.clone()));
                     }
                 });
                 ui.small(if self.files_dir.is_empty() {
@@ -2277,51 +2350,260 @@ impl App {
         }
     }
 
-    fn mcp_window(&mut self, root: &mut egui::Ui) {
+    /// Tools window: MCP servers, skills and the open session's durable
+    /// memory (instruction entries), plus the references of the location.
+    fn tools_window(&mut self, root: &mut egui::Ui) {
         if !self.mcp_open {
             return;
         }
         let servers = self.mcp_servers.clone();
-        let mut close = false;
+        let skills = self.skills.clone();
+        let refs = self.references.clone();
+        let instructions = self.instructions.clone();
+        let has_session = self.selected.is_some();
+        let selected_skill = self
+            .skill_selected
+            .clone()
+            .and_then(|id| skills.iter().find(|s| s.id == id).cloned());
         let mut toggle: Option<(String, bool)> = None;
-        egui::Window::new("MCP servers")
+        let mut activate: Option<String> = None;
+        let mut save_skill: Option<(String, String)> = None;
+        let mut create_skill: Option<(String, String)> = None;
+        let mut delete_instruction: Option<String> = None;
+        let mut put_instruction: Option<(String, serde_json::Value)> = None;
+        let mut inject: Option<String> = None;
+        let mut browse: Option<String> = None;
+        egui::Window::new("Tools")
             .id(egui::Id::unique("mcp-window"))
             .collapsible(false)
             .resizable(true)
+            .default_size([600.0, 560.0])
             .open(&mut self.mcp_open)
             .show(root.ctx(), |ui| {
-                if servers.is_empty() {
-                    ui.small("No MCP servers are configured on the server.");
-                }
-                for s in &servers {
-                    ui.horizontal(|ui| {
-                        let connected = s.status.status == "connected";
-                        ui.label(if connected { "●" } else { "○" });
-                        ui.strong(s.label());
-                        ui.small(&s.status.status);
-                        if let Some(err) = &s.status.error {
-                            ui.small(egui::RichText::new(err).color(ui.visuals().error_fg_color));
-                        }
-                        if ui
-                            .button(if connected { "Disconnect" } else { "Connect" })
-                            .clicked()
-                        {
-                            toggle = Some((s.name.clone(), !connected));
-                        }
-                    });
-                }
-                if ui.button("Refresh").clicked() {
-                    let _ = self.worker.tx.send(Cmd::LoadMcp);
-                }
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // ---- MCP servers ----
+                    egui::CollapsingHeader::new(format!("MCP servers ({})", servers.len()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if servers.is_empty() {
+                                ui.small("No MCP servers are configured on the server.");
+                            }
+                            for s in &servers {
+                                ui.horizontal(|ui| {
+                                    let connected = s.status.status == "connected";
+                                    ui.label(if connected { "●" } else { "○" });
+                                    ui.strong(s.label());
+                                    ui.small(&s.status.status);
+                                    if let Some(err) = &s.status.error {
+                                        ui.small(egui::RichText::new(err).color(ui.visuals().error_fg_color));
+                                    }
+                                    if ui.button(if connected { "Disconnect" } else { "Connect" }).clicked() {
+                                        toggle = Some((s.name.clone(), !connected));
+                                    }
+                                });
+                            }
+                            if ui.button("Refresh").clicked() {
+                                let _ = self.worker.tx.send(Cmd::LoadMcp);
+                            }
+                        });
+
+                    // ---- skills ----
+                    egui::CollapsingHeader::new(format!("Skills ({})", skills.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for s in &skills {
+                                let label = format!(
+                                    "{}  ({})",
+                                    if s.name.is_empty() { s.id.clone() } else { s.name.clone() },
+                                    s.path.rsplit(['/', '\\']).next().unwrap_or(&s.path)
+                                );
+                                if ui
+                                    .selectable_label(self.skill_selected.as_deref() == Some(s.id.as_str()), label)
+                                    .on_hover_text(s.description.clone().unwrap_or_default())
+                                    .clicked()
+                                {
+                                    self.skill_selected = Some(s.id.clone());
+                                    self.skill_edit = s.content.clone();
+                                    self.skill_dirty = false;
+                                    let _ = self.worker.tx.send(Cmd::SkillFile {
+                                        id: s.id.clone(),
+                                        file: String::new(),
+                                    });
+                                }
+                            }
+                            if let Some(s) = &selected_skill {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.strong(if s.name.is_empty() { s.id.clone() } else { s.name.clone() });
+                                    ui.small(format!("autoinvoke: {}", s.autoinvoke.unwrap_or(false)));
+                                    if ui.add_enabled(has_session, egui::Button::new("Activate in session")).clicked() {
+                                        activate = Some(s.id.clone());
+                                    }
+                                    if ui.button("Save body").clicked() && self.skill_dirty {
+                                        save_skill = Some((s.path.clone(), self.skill_edit.clone()));
+                                    }
+                                });
+                                ui.small(&s.path);
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.skill_edit)
+                                        .code_editor()
+                                        .desired_rows(10)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut self.skill_edit))
+                                    .changed()
+                                {
+                                    self.skill_dirty = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("new skill");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.skill_new_name)
+                                        .hint_text("name")
+                                        .desired_width(120.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.skills_dir)
+                                        .hint_text("skills directory")
+                                        .desired_width(260.0),
+                                );
+                                let name = self.skill_new_name.trim().to_string();
+                                if ui
+                                    .add_enabled(
+                                        !name.is_empty() && !self.skills_dir.trim().is_empty(),
+                                        egui::Button::new("Create"),
+                                    )
+                                    .clicked()
+                                {
+                                    let path = std::path::Path::new(self.skills_dir.trim())
+                                        .join(&name)
+                                        .join("SKILL.md")
+                                        .display()
+                                        .to_string();
+                                    create_skill = Some((path, skill_template(&name)));
+                                }
+                            });
+                        });
+
+                    // ---- session memory ----
+                    egui::CollapsingHeader::new(format!("Session memory ({})", instructions.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            if !has_session {
+                                ui.small("Open a session to manage its instruction entries.");
+                            }
+                            for e in &instructions {
+                                let key = e.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                                let value = e.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                                ui.horizontal(|ui| {
+                                    ui.monospace(key);
+                                    ui.small(truncate(&value.to_string(), 80));
+                                    if ui.small_button("x").clicked() {
+                                        delete_instruction = Some(key.to_string());
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("key");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.instruction_key)
+                                        .hint_text("lowercase.key-1")
+                                        .desired_width(180.0),
+                                );
+                            });
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.instruction_value)
+                                    .hint_text("value (JSON or plain text)")
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.horizontal(|ui| {
+                                let key_ok = self
+                                    .instruction_key
+                                    .trim()
+                                    .chars()
+                                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+                                    && !self.instruction_key.trim().is_empty();
+                                if ui
+                                    .add_enabled(has_session && key_ok, egui::Button::new("Save entry"))
+                                    .clicked()
+                                {
+                                    let key = self.instruction_key.trim().to_string();
+                                    let raw = self.instruction_value.clone();
+                                    let value = serde_json::from_str(&raw)
+                                        .unwrap_or(serde_json::Value::String(raw));
+                                    put_instruction = Some((key, value));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        has_session && !self.instruction_value.trim().is_empty(),
+                                        egui::Button::new("Queue as synthetic message"),
+                                    )
+                                    .on_hover_text("Delivered to the agent on its next run")
+                                    .clicked()
+                                {
+                                    inject = Some(self.instruction_value.clone());
+                                }
+                            });
+                        });
+
+                    // ---- references ----
+                    egui::CollapsingHeader::new(format!("References ({})", refs.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for r in &refs {
+                                ui.horizontal(|ui| {
+                                    ui.strong(&r.name);
+                                    ui.small(r.kind());
+                                    if ui.small_button("Browse").clicked() {
+                                        browse = Some(r.path.clone());
+                                    }
+                                });
+                                ui.small(&r.path);
+                                if let Some(d) = &r.description {
+                                    ui.small(egui::RichText::new(d).color(MUTED));
+                                }
+                            }
+                            if ui.button("Refresh").clicked() {
+                                let _ = self.worker.tx.send(Cmd::LoadReferences);
+                            }
+                        });
+                });
             });
         if let Some((name, connected)) = toggle {
             let _ = self.worker.tx.send(Cmd::McpSet { name, connected });
         }
-        if close {
-            self.mcp_open = false;
+        if let Some(skill) = activate
+            && let Some(session) = self.selected.clone()
+        {
+            let _ = self.worker.tx.send(Cmd::ActivateSkill { session, skill });
+        }
+        if let Some((path, text)) = save_skill {
+            self.skill_dirty = false;
+            let _ = self.worker.tx.send(Cmd::WriteFile { path, text });
+        }
+        if let Some((path, text)) = create_skill {
+            self.skill_new_name.clear();
+            let _ = self.worker.tx.send(Cmd::WriteFile { path, text });
+            let _ = self.worker.tx.send(Cmd::LoadSkills);
+        }
+        if let Some(session) = self.selected.clone() {
+            if let Some(key) = delete_instruction {
+                let _ = self.worker.tx.send(Cmd::RemoveInstruction { session: session.clone(), key });
+            }
+            if let Some((key, value)) = put_instruction {
+                let _ = self.worker.tx.send(Cmd::PutInstruction { session: session.clone(), key, value });
+            }
+            if let Some(text) = inject {
+                let _ = self.worker.tx.send(Cmd::InjectSynthetic { session, text });
+            }
+        }
+        if let Some(path) = browse {
+            let _ = self.worker.tx.send(Cmd::ListDir(path));
         }
     }
 
@@ -2633,7 +2915,7 @@ impl eframe::App for App {
         self.confirm_window(ui);
         self.permission_window(ui);
         self.form_window(ui);
-        self.mcp_window(ui);
+        self.tools_window(ui);
         self.composer(ui);
         self.transcript(ui);
         self.toast_ui(ui);
@@ -2898,6 +3180,13 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// Starter SKILL.md written by the "new skill" form.
+pub fn skill_template(name: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: What it does and when to use it.\n---\n\n# {name}\n\n## When to use\n\n- ...\n\n## Workflow\n\n1. ...\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2995,6 +3284,13 @@ mod tests {
         assert_eq!(filter_palette(&items, "OPEN").len(), 1);
         assert_eq!(filter_palette(&items, "").len(), 2);
         assert!(filter_palette(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn skill_template_has_frontmatter_and_name() {
+        let t = skill_template("my-skill");
+        assert!(t.starts_with("---\nname: my-skill\n"));
+        assert!(t.contains("## Workflow"));
     }
 
     #[test]

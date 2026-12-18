@@ -33,6 +33,20 @@ pub enum Cmd {
     LoadOlder { session: String, cursor: String },
     /// Load MCP servers and their status.
     LoadMcp,
+    /// Load skills, references and instruction entries of the open session.
+    LoadSkills,
+    LoadReferences,
+    LoadInstructions(String),
+    /// Read one file of a skill.
+    SkillFile { id: String, file: String },
+    /// Activate a skill in a session.
+    ActivateSkill { session: String, skill: String },
+    /// Attach or replace one durable instruction entry.
+    PutInstruction { session: String, key: String, value: serde_json::Value },
+    /// Remove one instruction entry.
+    RemoveInstruction { session: String, key: String },
+    /// Queue a synthetic user-visible message without starting the agent.
+    InjectSynthetic { session: String, text: String },
     /// Connect or disconnect one MCP server.
     McpSet { name: String, connected: bool },
     /// Watch an opened file so the server reports external edits.
@@ -120,6 +134,14 @@ pub enum Msg {
     FoundFiles(Vec<FsEntry>),
     /// MCP servers and their status.
     McpServers(Vec<opaline_client::McpServer>),
+    /// Skills registered on the server.
+    Skills(Vec<opaline_client::SkillInfo>),
+    /// References of the location (memory workspace, git repos).
+    References(Vec<opaline_client::ReferenceInfo>),
+    /// Durable instruction entries of one session.
+    Instructions { session: String, entries: Vec<serde_json::Value> },
+    /// One file of a skill (text or an error).
+    SkillFile { id: String, file: String, text: String, error: Option<String> },
     /// Put text into the composer of the open session.
     ComposerText(String),
     /// Git summary for the files panel.
@@ -563,6 +585,45 @@ fn run(
                 Cmd::LoadMcp => {
                     let servers = c.mcp_servers()?;
                     let _ = msg_tx.send(Msg::McpServers(servers));
+                }
+                Cmd::LoadSkills => {
+                    let skills = c.skills()?;
+                    let _ = msg_tx.send(Msg::Skills(skills));
+                }
+                Cmd::LoadReferences => {
+                    let refs = c.references()?;
+                    let _ = msg_tx.send(Msg::References(refs));
+                }
+                Cmd::LoadInstructions(session) => {
+                    let entries = c.instruction_entries(&session)?;
+                    let _ = msg_tx.send(Msg::Instructions { session, entries });
+                }
+                Cmd::SkillFile { id, file } => {
+                    let (text, error) = match c.skill_file(&id, &file) {
+                        Ok(bytes) => (String::from_utf8_lossy(&bytes).to_string(), None),
+                        Err(e) => (String::new(), Some(format!("{e}"))),
+                    };
+                    let _ = msg_tx.send(Msg::SkillFile { id, file, text, error });
+                }
+                Cmd::ActivateSkill { session, skill } => {
+                    c.activate_skill(&session, &skill, true)?;
+                    let _ = msg_tx.send(Msg::Status(format!("skill {skill} activated")));
+                }
+                Cmd::PutInstruction { session, key, value } => {
+                    c.put_instruction(&session, &key, value)?;
+                    let entries = c.instruction_entries(&session)?;
+                    let _ = msg_tx.send(Msg::Instructions { session, entries });
+                }
+                Cmd::RemoveInstruction { session, key } => {
+                    c.remove_instruction(&session, &key)?;
+                    let entries = c.instruction_entries(&session)?;
+                    let _ = msg_tx.send(Msg::Instructions { session, entries });
+                }
+                Cmd::InjectSynthetic { session, text } => {
+                    // resume=false: the message waits in the inbox and costs
+                    // nothing until the agent runs again.
+                    c.synthetic(&session, &text, false)?;
+                    let _ = msg_tx.send(Msg::Status("synthetic message queued".into()));
                 }
                 Cmd::McpSet { name, connected } => {
                     c.mcp_set_connected(&name, connected)?;
