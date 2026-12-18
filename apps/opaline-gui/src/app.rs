@@ -170,12 +170,16 @@ pub struct App {
     quick_results: Vec<FsEntry>,
     quick_dirty: bool,
     quick_edited: Instant,
+    /// The quick-open field still needs the keyboard focus.
+    quick_focus: bool,
     /// Command palette (Ctrl+Shift+P): query and selected row.
     palette: Option<PaletteState>,
     /// Slash commands registered on the server.
     commands: Vec<opaline_client::CommandInfo>,
     /// Filter of the model picker.
     model_search: String,
+    /// The composer had the keyboard focus in the previous frame.
+    composer_focus: bool,
 }
 
 /// Quote one argument for the server's PowerShell shell
@@ -1003,9 +1007,11 @@ impl App {
             quick_results: Vec::new(),
             quick_dirty: false,
             quick_edited: Instant::now(),
+            quick_focus: false,
             palette: None,
             commands: Vec::new(),
             model_search: String::new(),
+            composer_focus: false,
             settings,
             attention: Vec::new(),
             toast: None,
@@ -1585,6 +1591,33 @@ impl App {
                         .desired_width(f32::INFINITY),
                 );
                 ui.separator();
+                let current = self.current_view();
+                let mut want: Option<View> = None;
+                egui::CollapsingHeader::new("Workspace")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for v in [
+                            View::Design,
+                            View::Notes,
+                            View::Canvas,
+                            View::Board,
+                            View::Graph,
+                            View::Terminal,
+                            View::Compare,
+                            View::Review,
+                            View::Attention,
+                            View::Log,
+                        ] {
+                            let name = view_name(v, self.attention.len());
+                            if ui.selectable_label(current == v, name).clicked() {
+                                want = Some(v);
+                            }
+                        }
+                    });
+                if let Some(v) = want {
+                    self.switch_view(v);
+                }
+                ui.separator();
                 let sessions: Vec<SessionInfo> = self
                     .sessions
                     .iter()
@@ -2062,7 +2095,7 @@ impl App {
             }
         }
         ui.menu_button(egui::RichText::new("More").color(MUTED), |ui| {
-            for v in [
+            for (n, v) in [
                 View::Design,
                 View::Notes,
                 View::Canvas,
@@ -2073,9 +2106,16 @@ impl App {
                 View::Review,
                 View::Attention,
                 View::Log,
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let name = view_name(v, self.attention.len());
-                if ui.selectable_label(current == v, name).clicked() {
+                let shortcut = if n == 9 { "Ctrl+0".to_string() } else { format!("Ctrl+{}", n + 1) };
+                if ui
+                    .selectable_label(current == v, format!("{name}   {shortcut}"))
+                    .clicked()
+                {
                     want = Some(v);
                     ui.close();
                 }
@@ -2315,6 +2355,7 @@ impl App {
             } else {
                 self.quick_query = Some(String::new());
                 self.quick_results.clear();
+                self.quick_focus = true;
             }
         }
         let Some(query) = self.quick_query.as_mut() else {
@@ -2340,11 +2381,17 @@ impl App {
                         .hint_text("file name... (Ctrl+P)")
                         .desired_width(420.0),
                 );
+                if self.quick_focus {
+                    resp.request_focus();
+                    self.quick_focus = false;
+                }
                 if resp.changed() {
                     self.quick_dirty = true;
                     self.quick_edited = Instant::now();
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                // Enter opens the first result while the field still has the
+                // focus (lost_focus never fires while typing).
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && let Some(e) = results.iter().find(|e| !e.is_dir()) {
                         open = Some(e.path.clone());
                     }
@@ -3323,7 +3370,19 @@ impl App {
 
     /// The composer card: message field, model/agent pickers, send/stop.
     fn composer_card(&mut self, ui: &mut egui::Ui) {
-        let mut has_focus = false;
+        // Enter sends, Shift+Enter inserts a newline. The key is consumed
+        // BEFORE the text field so it cannot swallow it as a newline (which
+        // made sending depend on frame timing).
+        let send_enter = self.composer_focus
+            && ui.input_mut(|i| {
+                if i.modifiers.ctrl {
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                } else if i.modifiers.shift {
+                    false
+                } else {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                }
+            });
         let mut switch_model: Option<(String, String)> = None;
         let mut switch_agent: Option<String> = None;
         let models = self.catalog_models.clone();
@@ -3344,7 +3403,7 @@ impl App {
                         .hint_text("Message Opaline...  (Enter to send, Shift+Enter for a new line)")
                         .desired_width(f32::INFINITY),
                 );
-                has_focus = resp.has_focus();
+                self.composer_focus = resp.has_focus();
                 ui.horizontal(|ui| {
                     let model_label = match &self.model_pick {
                         Some(m) => m.clone(),
@@ -3438,11 +3497,7 @@ impl App {
                 let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
             }
         }
-        // Enter sends, Shift+Enter inserts a newline (Ctrl+Enter also sends).
-        let enter = ui.input(|i| {
-            i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || !i.modifiers.shift)
-        });
-        if enter && has_focus {
+        if send_enter {
             self.send();
         }
     }
@@ -3633,28 +3688,14 @@ impl App {
                 self.hero(ui);
                 return;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(
-                    self.sessions
-                        .iter()
-                        .find(|s| s.id == sel)
-                        .map(|s| s.title_or_id())
-                        .unwrap_or(sel.clone()),
-                );
-                ui.small("(timeline)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.timeline_search)
-                        .hint_text("find")
-                        .desired_width(90.0),
-                );
-                if ui
-                    .small_button("Context")
-                    .on_hover_text("What exactly the model sees: prompt slices, tools, messages")
-                    .clicked()
-                {
-                    self.context_open = true;
-                    let _ = self.worker.tx.send(Cmd::LoadContext(sel.clone()));
-                }
+            ui.horizontal(|ui| {
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sel)
+                    .map(|s| s.title_or_id())
+                    .unwrap_or(sel.clone());
+                ui.heading(truncate(&title, 48));
                 if let Some(u) = &self.context_usage {
                     ui.separator();
                     let used = u.used();
@@ -3672,6 +3713,22 @@ impl App {
                     } else {
                         ui.small(format!("context ~{} tokens", fmt_tokens(used)));
                     }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.small("(timeline)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.timeline_search)
+                        .hint_text("find")
+                        .desired_width(110.0),
+                );
+                if ui
+                    .small_button("Context")
+                    .on_hover_text("What exactly the model sees: prompt slices, tools, messages")
+                    .clicked()
+                {
+                    self.context_open = true;
+                    let _ = self.worker.tx.send(Cmd::LoadContext(sel.clone()));
                 }
             });
             ui.separator();
@@ -3753,6 +3810,25 @@ impl App {
             self.styled = true;
         }
         self.drain();
+        // Ctrl+1..0 switch the main views (also listed in the More menu).
+        if ui.input(|i| i.modifiers.command && !i.modifiers.shift) {
+            for (key, v) in [
+                (egui::Key::Num1, View::Design),
+                (egui::Key::Num2, View::Notes),
+                (egui::Key::Num3, View::Canvas),
+                (egui::Key::Num4, View::Board),
+                (egui::Key::Num5, View::Graph),
+                (egui::Key::Num6, View::Terminal),
+                (egui::Key::Num7, View::Compare),
+                (egui::Key::Num8, View::Review),
+                (egui::Key::Num9, View::Attention),
+                (egui::Key::Num0, View::Log),
+            ] {
+                if ui.input(|i| i.key_pressed(key)) {
+                    self.switch_view(v);
+                }
+            }
+        }
         if self.attention_flash {
             // The OS flashes the taskbar/dock entry, not just an in-app toast.
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(

@@ -14,10 +14,28 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// Wait until at least `min` nodes contain `needle` (a user message and the
+/// assistant reply both carry the marker, so counting proves the reply).
+fn wait_for_count(
+    h: &mut egui_kittest::Harness<'static>,
+    needle: &str,
+    min: usize,
+    tries: usize,
+) -> bool {
+    for _ in 0..tries {
+        h.step();
+        if h.query_all_by_label_contains(needle).count() >= min {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 fn wait_for(h: &mut egui_kittest::Harness<'static>, needle: &str, tries: usize) -> bool {
     for _ in 0..tries {
         h.step();
-        if h.query_by_label_contains(needle).is_some() {
+        if h.query_all_by_label_contains(needle).count() >= 1 {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -43,24 +61,6 @@ fn composer<'a>(h: &'a egui_kittest::Harness<'static>) -> egui_kittest::Node<'a>
     }
 }
 
-/// Run one command-palette entry by typing a filter and pressing Enter.
-fn palette_run(h: &mut egui_kittest::Harness<'static>, filter: &str) {
-    h.key_press_modifiers(
-        egui::Modifiers { command: true, shift: true, ..Default::default() },
-        egui::Key::P,
-    );
-    h.step();
-    let field = h
-        .query_all_by_role(egui::Role::TextInput)
-        .find(|n| n.is_focused())
-        .expect("palette field is not focused");
-    field.type_text(filter);
-    h.step();
-    h.key_press(egui::Key::Enter);
-    h.step();
-    h.step();
-}
-
 #[test]
 fn live_ui_walkthrough() {
     let Some(server) = env("OPENCODE_SERVER") else { return };
@@ -83,6 +83,18 @@ fn live_ui_walkthrough() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
+    // Give the session a real model so the chat test talks to one (Kimi
+    // when it is connected, else the first listed model).
+    let models = client.models().unwrap();
+    let pick = models
+        .iter()
+        .find(|m| m.provider_id == "moonshotai" && m.id.to_lowercase().contains("kimi"))
+        .or_else(|| models.iter().find(|m| m.id.to_lowercase().contains("kimi")))
+        .or_else(|| models.first());
+    if let Some(m) = pick {
+        client.switch_model(&session.id, &m.provider_id, &m.id).unwrap();
+    }
+
     let mut app = App::new(server.clone(), directory.clone(), password.clone());
     let mut h = egui_kittest::Harness::builder()
         .with_size(egui::vec2(1400.0, 900.0))
@@ -95,7 +107,7 @@ fn live_ui_walkthrough() {
 
     // ---- the session is listed and opens ----
     assert!(wait_for(&mut h, &title, 100), "session {title} not in the sidebar");
-    h.get_by_label_contains(&title).click();
+    h.query_all_by_label_contains(&title).next().unwrap().click();
     h.step();
     assert!(
         wait_for(&mut h, "echo hello-from-the-ui-test", 100),
@@ -103,44 +115,107 @@ fn live_ui_walkthrough() {
     );
     shot(&mut h, "01-chat");
 
+    // ---- a real chat turn through the GUI (model on the server) ----
+    let marker = "PONG";
+    let c = composer(&h);
+    c.focus();
+    c.type_text(&format!("Reply with exactly the word {marker} and nothing else."));
+    h.step();
+    h.key_press(egui::Key::Enter);
+    h.step();
+    // The prompt contains the marker once; the assistant reply adds another.
+    if !wait_for_count(&mut h, marker, 2, 1800) {
+        // Distinguish a slow model from a GUI that drops the reply.
+        let msgs = client.messages(&session.id, Some(20)).unwrap_or_default();
+        let tail: Vec<String> = msgs
+            .iter()
+            .rev()
+            .take(3)
+            .map(|m| format!("{}: {}", m.kind, m.text.clone().unwrap_or_else(|| m.output_text())))
+            .collect();
+        panic!("no assistant reply in the GUI; server timeline tail: {tail:?}");
+    }
+    shot(&mut h, "08-chat-reply");
+    // Paging: older history can be loaded when the server has a cursor.
+    if h.query_by_label_contains("Load older messages").is_some() {
+        h.get_by_label_contains("Load older messages").click();
+        h.step();
+        h.step();
+    }
+
     // ---- every tab renders its own content ----
-    for (tab, filter, marker) in [
-        ("Design", "open design", "Inspector"),
-        ("Notes", "open notes", "Reload"),
-        ("Board", "open board", "Backlog"),
-        ("Graph", "open graph", "Knowledge graph"),
-        ("Terminal", "open terminal", "Detach"),
-        ("Compare", "open compare", "vs"),
-        ("Review", "open review", "Send comments to agent"),
-        ("Attention", "open attention", "Needs attention"),
-        ("Log", "open event log", "Event log"),
+    for (key, marker) in [
+        (egui::Key::Num1, "Inspector"),
+        (egui::Key::Num2, "Reload"),
+        (egui::Key::Num4, "Backlog"),
+        (egui::Key::Num5, "Knowledge graph"),
+        (egui::Key::Num6, "Detach"),
+        (egui::Key::Num7, "vs"),
+        (egui::Key::Num8, "Send comments to agent"),
+        (egui::Key::Num9, "Needs attention"),
+        (egui::Key::Num0, "Event log"),
     ] {
-        // Secondary views are opened through the command palette (the More
-        // menu popup is not exposed in the accessibility tree).
-        palette_run(&mut h, filter);
+        // Ctrl+<n> switches the view (the More menu shows the same mapping).
+        h.key_press_modifiers(egui::Modifiers { command: true, ..Default::default() }, key);
+        h.step();
+        h.step();
+        shot(&mut h, &format!("view-{}", marker.replace([' ', ':', '.'], "-")));
         assert!(
             h.query_by_label_contains(marker).is_some(),
-            "tab {tab}: '{marker}' is not on screen"
+            "view {key:?}: '{marker}' is not on screen"
         );
-        shot(&mut h, &format!("tab-{tab}"));
     }
     // Canvas has no textual content; it must render without panicking and
     // without leaving the previous view's marker behind.
-    palette_run(&mut h, "open canvas");
+    h.key_press_modifiers(egui::Modifiers { command: true, ..Default::default() }, egui::Key::Num3);
+    h.step();
+    h.step();
     assert!(h.query_by_label_contains("Inspector").is_none(), "design panel still visible");
     shot(&mut h, "tab-Canvas");
-    // Files panel toggles the right side.
+
+    // ---- files: open README.md from the panel, then quick open ----
     h.get_by_role_and_label(egui::Role::Button, "Files").click();
-    // The panel is drawn before the tab bar, so it appears one frame later.
     h.step();
     h.step();
     assert!(h.query_by_label_contains("location root").is_some(), "files panel did not open");
-    shot(&mut h, "files-panel");
-    h.get_by_role_and_label(egui::Role::Button, "Files").click();
+    let readme = h
+        .query_all_by_label("README.md")
+        .next()
+        .expect("README.md is not listed in the files panel");
+    readme.click();
+    h.step();
+    h.step();
+    assert!(
+        wait_for(&mut h, "opaline sandbox", 50),
+        "README.md content did not open in a viewer tab"
+    );
+    shot(&mut h, "09-file-viewer");
+    // Quick open (Ctrl+P): the README is found and reopened.
+    h.key_press_modifiers(egui::Modifiers { command: true, ..Default::default() }, egui::Key::P);
+    h.step();
+    h.step();
+    let field = h
+        .query_all_by_role(egui::Role::TextInput)
+        .find(|n| n.is_focused())
+        .expect("quick open field is not focused");
+    field.type_text("README");
+    h.step();
+    h.step();
+    assert!(
+        h.query_all_by_label_contains("README.md").count() >= 1,
+        "quick open found no README"
+    );
+    h.key_press(egui::Key::Enter);
+    h.step();
+    h.step();
+    shot(&mut h, "10-quick-open");
+    // Close the quick-open window if it is still up (empty results at Enter).
+    h.key_press(egui::Key::Escape);
     h.step();
 
     // ---- back to the chat, type a draft ----
     h.get_by_label("Chat").click();
+    h.step();
     h.step();
     let c = composer(&h);
     c.focus();
@@ -168,6 +243,7 @@ fn live_ui_walkthrough() {
     h.step();
 
     // ---- context inspector ----
+    shot(&mut h, "11-before-context");
     h.get_by_label("Context").click();
     assert!(wait_for(&mut h, "Context inspector", 50), "context window did not open");
     assert!(
@@ -181,6 +257,9 @@ fn live_ui_walkthrough() {
         egui::Modifiers { command: true, shift: true, ..Default::default() },
         egui::Key::P,
     );
+    // Two frames: the palette requests the focus in the frame it opens, and
+    // the focus takes effect on the next one (the composer may hold it).
+    h.step();
     h.step();
     assert!(h.query_by_label_contains("Command palette").is_some(), "palette did not open");
     let field = h
@@ -202,6 +281,9 @@ fn live_ui_walkthrough() {
         egui::Modifiers { command: true, shift: true, ..Default::default() },
         egui::Key::P,
     );
+    // Two frames: the palette requests the focus in the frame it opens, and
+    // the focus takes effect on the next one (the composer may hold it).
+    h.step();
     h.step();
     h.key_press(egui::Key::Escape);
     h.step();
