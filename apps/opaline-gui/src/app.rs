@@ -124,6 +124,13 @@ pub struct App {
     skills_dir: String,
     /// References of the location (the memory workspace is one of them).
     references: Vec<opaline_client::ReferenceInfo>,
+    /// Integrations (providers) and stored credentials.
+    integrations: Vec<serde_json::Value>,
+    credentials: Vec<serde_json::Value>,
+    /// Integration the API-key field belongs to, and the key itself (never
+    /// persisted; cleared as soon as it is sent).
+    provider_selected: Option<String>,
+    provider_key: String,
     /// Durable instruction entries of the open session.
     instructions: Vec<serde_json::Value>,
     instruction_key: String,
@@ -922,6 +929,10 @@ impl App {
             skill_new_name: String::new(),
             skills_dir: String::new(),
             references: Vec::new(),
+            integrations: Vec::new(),
+            credentials: Vec::new(),
+            provider_selected: None,
+            provider_key: String::new(),
             instructions: Vec::new(),
             instruction_key: String::new(),
             instruction_value: String::new(),
@@ -1231,6 +1242,10 @@ impl App {
                     self.skills = skills;
                 }
                 Msg::References(refs) => self.references = refs,
+                Msg::Integrations { integrations, credentials } => {
+                    self.integrations = integrations;
+                    self.credentials = credentials;
+                }
                 Msg::ShellOutput { command, status, output } => {
                     self.shell_result = Some((command, status, output));
                 }
@@ -1392,6 +1407,7 @@ impl App {
                         let _ = self.worker.tx.send(Cmd::LoadMcp);
                         let _ = self.worker.tx.send(Cmd::LoadSkills);
                         let _ = self.worker.tx.send(Cmd::LoadReferences);
+                        let _ = self.worker.tx.send(Cmd::LoadProviders);
                         if let Some(id) = &self.selected {
                             let _ = self.worker.tx.send(Cmd::LoadInstructions(id.clone()));
                         }
@@ -2719,6 +2735,8 @@ impl App {
         let servers = self.mcp_servers.clone();
         let skills = self.skills.clone();
         let refs = self.references.clone();
+        let integrations = self.integrations.clone();
+        let credentials = self.credentials.clone();
         let instructions = self.instructions.clone();
         let has_session = self.selected.is_some();
         let selected_skill = self
@@ -2733,6 +2751,8 @@ impl App {
         let mut put_instruction: Option<(String, serde_json::Value)> = None;
         let mut inject: Option<String> = None;
         let mut browse: Option<String> = None;
+        let mut connect: Option<(String, String)> = None;
+        let mut activate_credential: Option<String> = None;
         egui::Window::new("Tools")
             .id(egui::Id::unique("mcp-window"))
             .collapsible(false)
@@ -2911,6 +2931,79 @@ impl App {
                             });
                         });
 
+                    // ---- providers ----
+                    egui::CollapsingHeader::new(format!("Providers ({})", integrations.len()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for i in &integrations {
+                                let id = i.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                let name = i.get("name").and_then(|x| x.as_str()).unwrap_or(id);
+                                let methods: Vec<String> = i
+                                    .get("methods")
+                                    .and_then(|m| m.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|m| m.get("type").and_then(|t| t.as_str()).map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let connected = i
+                                    .get("connections")
+                                    .and_then(|c| c.as_array())
+                                    .map(|a| !a.is_empty())
+                                    .unwrap_or(false);
+                                let has_key = methods.iter().any(|m| m == "key");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(self.provider_selected.as_deref() == Some(id), name)
+                                        .clicked()
+                                    {
+                                        self.provider_selected = Some(id.to_string());
+                                    }
+                                    if connected {
+                                        ui.small(egui::RichText::new("connected").color(ACCENT));
+                                    }
+                                    ui.small(methods.join(", "));
+                                    if has_key && self.provider_selected.as_deref() == Some(id) {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.provider_key)
+                                                .password(true)
+                                                .hint_text("API key")
+                                                .desired_width(170.0),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.provider_key.trim().is_empty(),
+                                                egui::Button::new("Connect"),
+                                            )
+                                            .clicked()
+                                        {
+                                            connect = Some((id.to_string(), self.provider_key.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            ui.small(format!("Stored credentials: {}", credentials.len()));
+                            for c in &credentials {
+                                let id = c.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                let label = c
+                                    .get("label")
+                                    .and_then(|x| x.as_str())
+                                    .or_else(|| c.get("integrationID").and_then(|x| x.as_str()))
+                                    .unwrap_or(id);
+                                ui.horizontal(|ui| {
+                                    ui.label(label);
+                                    if ui.small_button("Activate").clicked() {
+                                        activate_credential = Some(id.to_string());
+                                    }
+                                });
+                            }
+                            if ui.button("Refresh").clicked() {
+                                let _ = self.worker.tx.send(Cmd::LoadProviders);
+                            }
+                        });
+
                     // ---- references ----
                     egui::CollapsingHeader::new(format!("References ({})", refs.len()))
                         .default_open(false)
@@ -2964,6 +3057,14 @@ impl App {
         }
         if let Some(path) = browse {
             let _ = self.worker.tx.send(Cmd::ListDir(path));
+        }
+        if let Some((integration, key)) = connect {
+            // The key lives only in memory until it is sent.
+            self.provider_key.clear();
+            let _ = self.worker.tx.send(Cmd::ConnectProvider { integration, key });
+        }
+        if let Some(id) = activate_credential {
+            let _ = self.worker.tx.send(Cmd::ActivateCredential(id));
         }
     }
 

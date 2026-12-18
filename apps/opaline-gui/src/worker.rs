@@ -45,6 +45,12 @@ pub enum Cmd {
     PutInstruction { session: String, key: String, value: serde_json::Value },
     /// Remove one instruction entry.
     RemoveInstruction { session: String, key: String },
+    /// Load integrations and credentials.
+    LoadProviders,
+    /// Connect one integration with an API key.
+    ConnectProvider { integration: String, key: String },
+    /// Make one stored credential active.
+    ActivateCredential(String),
     /// Queue a synthetic user-visible message without starting the agent.
     InjectSynthetic { session: String, text: String },
     /// Load the context index and usage breakdown of a session.
@@ -156,6 +162,8 @@ pub enum Msg {
     Instructions { session: String, entries: Vec<serde_json::Value> },
     /// One file of a skill (text or an error).
     SkillFile { id: String, file: String, text: String, error: Option<String> },
+    /// Integrations and stored credentials of the server.
+    Integrations { integrations: Vec<serde_json::Value>, credentials: Vec<serde_json::Value> },
     /// Context index and usage breakdown of one session.
     ContextInfo { session: String, raw: serde_json::Value, usage: serde_json::Value },
     /// A revert was staged at this message.
@@ -626,6 +634,25 @@ fn run(
                 Cmd::LoadReferences => {
                     let refs = c.references()?;
                     let _ = msg_tx.send(Msg::References(refs));
+                }
+                Cmd::LoadProviders => {
+                    let integrations = c.integrations()?;
+                    let credentials = c.credentials()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                }
+                Cmd::ConnectProvider { integration, key } => {
+                    c.connect_integration_key(&integration, &key, None)?;
+                    let integrations = c.integrations()?;
+                    let credentials = c.credentials()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                    let _ = msg_tx.send(Msg::Status(format!("connected {integration}")));
+                }
+                Cmd::ActivateCredential(id) => {
+                    c.activate_credential(&id)?;
+                    let integrations = c.integrations()?;
+                    let credentials = c.credentials()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                    let _ = msg_tx.send(Msg::Status("credential activated".into()));
                 }
                 Cmd::LoadInstructions(session) => {
                     let entries = c.instruction_entries(&session)?;

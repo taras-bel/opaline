@@ -741,6 +741,55 @@ impl Client {
             .context("decoding references")
     }
 
+    /// Integrations (model providers and other services) with their auth
+    /// methods and existing connections.
+    pub fn integrations(&self) -> Result<Vec<Value>> {
+        let v: Value = self.get_json("/api/integration")?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Stored credentials. The server includes secret values: callers must
+    /// never show or persist them.
+    pub fn credentials(&self) -> Result<Vec<Value>> {
+        let v: Value = self.get_json("/api/credential")?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Connect an integration with an API key. The key is sent once and is
+    /// not stored by this client.
+    pub fn connect_integration_key(
+        &self,
+        integration: &str,
+        key: &str,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert("key".into(), Value::String(key.to_string()));
+        if let Some(l) = label.filter(|l| !l.is_empty()) {
+            body.insert("label".into(), Value::String(l.to_string()));
+        }
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/integration/{integration}/connect/key"),
+            )
+            .json(&Value::Object(body))
+            .send()
+            .context("integration connect request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Make one stored credential the active one of its integration.
+    pub fn activate_credential(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/credential/{id}/activate"))
+            .send()
+            .context("credential activate request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Connect or disconnect one MCP server.
     pub fn mcp_set_connected(&self, name: &str, connected: bool) -> Result<()> {
         let verb = if connected { "connect" } else { "disconnect" };
@@ -1455,6 +1504,16 @@ mod tests {
         c.remove_persistent_pty(&id).unwrap();
         assert!(c.session_terminals(&s.id).unwrap().is_empty());
         c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_integrations_and_credentials_list() {
+        let Some(c) = live() else { return; };
+        let ints = c.integrations().unwrap();
+        assert!(ints.iter().all(|i| i.get("id").is_some()));
+        assert!(ints.iter().any(|i| i.get("methods").and_then(|m| m.as_array()).map(|a| !a.is_empty()).unwrap_or(false)));
+        // Listing credentials is safe; their secret values are never shown.
+        let _ = c.credentials().unwrap();
     }
 
     #[test]
