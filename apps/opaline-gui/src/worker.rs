@@ -102,12 +102,14 @@ pub enum Cmd {
     /// Dismiss a form.
     CancelForm { session: String, form: String },
     /// Open the terminal tab: create a PTY and connect its WebSocket.
-    StartTerminal,
+    StartTerminal { session: Option<String> },
     /// Bytes typed into the terminal.
     TerminalInput(String),
     /// New terminal viewport size in cells.
     TerminalResize { cols: u32, rows: u32 },
     StopTerminal,
+    /// Remove a persistent terminal and its shell.
+    KillTerminal(String),
     /// Export a session as JSON or as a reusable skill document.
     ExportSession { session: String, sanitize: bool, skill: bool },
     /// Close the terminal (drops the input channel; the PTY is released).
@@ -186,6 +188,8 @@ pub enum Msg {
     TerminalData(String),
     /// The terminal WebSocket is connected.
     TerminalReady,
+    /// The terminal backend id (persistent PTYs can be killed explicitly).
+    TerminalId(String),
     /// The terminal session ended (PTY removed).
     TerminalExited,
     /// Pending inbox items of the open session.
@@ -422,9 +426,9 @@ fn run(
                     std::fs::write(&path, text)?;
                     let _ = msg_tx.send(Msg::Status(format!("exported {}", path.display())));
                 }
-                Cmd::StartTerminal => {
+                Cmd::StartTerminal { session } => {
                     if term_in.is_none() {
-                        term_in = spawn_terminal(c.clone(), msg_tx.clone());
+                        term_in = spawn_terminal(c.clone(), session, msg_tx.clone());
                     }
                 }
                 Cmd::TerminalInput(text) => {
@@ -439,6 +443,11 @@ fn run(
                 }
                 Cmd::StopTerminal => {
                     term_in = None;
+                }
+                Cmd::KillTerminal(id) => {
+                    term_in = None;
+                    let _ = c.remove_persistent_pty(&id);
+                    let _ = msg_tx.send(Msg::Status(format!("terminal {id} removed")));
                 }
                 Cmd::RefreshForms(session) => {
                     let forms = c.forms(&session)?;
@@ -873,27 +882,70 @@ pub fn session_to_skill(export: &serde_json::Value) -> String {
     out
 }
 
-/// Create a PTY on the server, open its WebSocket and pump bytes both ways.
-/// The thread owns the PTY: when it ends (shell exit, socket error, or the
-/// input channel closing) it removes the PTY again.
-fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<TermInput>> {
-    let info = match client.pty_create(Some("opaline")) {
-        Ok(i) => i,
+/// Connect the terminal: a session-attached persistent PTY when the server has
+/// one and a session is known (it survives reconnects), else a one-shot PTY.
+/// The thread pumps bytes both ways and removes a one-shot PTY when it ends.
+fn spawn_terminal(
+    client: Client,
+    session: Option<String>,
+    msg_tx: Sender<Msg>,
+) -> Option<mpsc::Sender<TermInput>> {
+    // Decide the backend before the thread starts.
+    let mut persistent = false;
+    let mut reused = false;
+    let backend = match &session {
+        Some(sid) => match client.session_terminals(sid) {
+            Ok(list) => {
+                persistent = true;
+                let existing = list
+                    .first()
+                    .and_then(|t| t.get("id"))
+                    .and_then(|i| i.as_str())
+                    .map(|s| s.to_string());
+                let info = match existing {
+                    Some(id) => {
+                        reused = true;
+                        serde_json::json!({ "id": id })
+                    }
+                    None => match client.create_session_terminal(sid, "opaline", 120, 40) {
+                        Ok(info) => info,
+                        Err(e) => {
+                            let _ = msg_tx.send(Msg::Error(format!("terminal: {e:#}")));
+                            return None;
+                        }
+                    },
+                };
+                let id = info
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .map(|s| s.to_string());
+                match id {
+                    Some(id) => match client.persistent_pty_ticket(&id) {
+                        // cursor 0 replays the retained output into the VT grid.
+                        Ok(ticket) => {
+                            let url = client.persistent_pty_ws_url(&id, &ticket, 0);
+                            Ok((id, url))
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => Err(anyhow::anyhow!("terminal create returned no id")),
+                }
+            }
+            Err(_) => spawn_oneshot(&client),
+        },
+        None => spawn_oneshot(&client),
+    };
+    let (id, url) = match backend {
+        Ok(v) => v,
         Err(e) => {
             let _ = msg_tx.send(Msg::Error(format!("terminal: {e:#}")));
             return None;
         }
     };
-    let ticket = match client.pty_ticket(&info.id) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = msg_tx.send(Msg::Error(format!("terminal: {e:#}")));
-            let _ = client.pty_remove(&info.id);
-            return None;
-        }
-    };
-    let url = client.pty_ws_url(&info.id, &ticket);
-    let id = info.id.clone();
+    let _ = msg_tx.send(Msg::TerminalId(id.clone()));
+    if !reused && persistent {
+        let _ = msg_tx.send(Msg::Status("session terminal created".into()));
+    }
     let (in_tx, in_rx) = mpsc::channel::<TermInput>();
     // The thread owns its copies; the error path below still needs the originals.
     let client2 = client.clone();
@@ -907,7 +959,9 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<Te
                 Ok((ws, _resp)) => ws,
                 Err(e) => {
                     let _ = msg_tx.send(Msg::Error(format!("terminal connect: {e}")));
-                    let _ = client.pty_remove(&id);
+                    if !persistent {
+                        let _ = client.pty_remove(&id);
+                    }
                     return;
                 }
             };
@@ -961,7 +1015,11 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<Te
                         }
                         Ok(TermInput::Resize { cols, rows }) => {
                             // Best effort: the shell may already be gone.
-                            let _ = client.pty_resize(&id, cols, rows);
+                            let _ = if persistent {
+                                client.resize_persistent_pty(&id, cols, rows)
+                            } else {
+                                client.pty_resize(&id, cols, rows)
+                            };
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
@@ -974,17 +1032,30 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<Te
                     break;
                 }
             }
-            let _ = client.pty_remove(&id);
+            // A persistent terminal keeps running for the next connection.
+            if !persistent {
+                let _ = client.pty_remove(&id);
+            }
             let _ = msg_tx.send(Msg::TerminalExited);
         })
         .ok();
     match spawned {
         Some(_) => Some(in_tx),
         None => {
-            let _ = client.pty_remove(&id);
+            if !persistent {
+                let _ = client.pty_remove(&id);
+            }
             None
         }
     }
+}
+
+/// Create a one-shot PTY and return its id and WebSocket URL.
+fn spawn_oneshot(client: &Client) -> anyhow::Result<(String, String)> {
+    let info = client.pty_create(Some("opaline"))?;
+    let ticket = client.pty_ticket(&info.id)?;
+    let url = client.pty_ws_url(&info.id, &ticket);
+    Ok((info.id, url))
 }
 
 #[cfg(test)]
@@ -1042,7 +1113,7 @@ mod tests {
         let directory = std::env::var("OPENCODE_DIRECTORY").ok();
         let client = opaline_client::Client::new(&server, password, directory).unwrap();
         let (msg_tx, msg_rx) = std::sync::mpsc::channel();
-        let input = spawn_terminal(client, msg_tx).expect("terminal spawn");
+        let input = spawn_terminal(client, None, msg_tx).expect("terminal spawn");
         // Give the shell a moment to start before typing.
         std::thread::sleep(std::time::Duration::from_millis(800));
         let marker = format!("opaline-{}", std::process::id());

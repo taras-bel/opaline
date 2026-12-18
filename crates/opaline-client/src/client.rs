@@ -556,6 +556,85 @@ impl Client {
         Ok(())
     }
 
+    /// Terminals attached to a session (persistent PTY prototype).
+    pub fn session_terminals(&self, session: &str) -> Result<Vec<Value>> {
+        let v: Value =
+            self.get_json(&format!("/api/experimental/session/{session}/terminal"))?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Create a terminal attached to a session; returns its info.
+    pub fn create_session_terminal(
+        &self,
+        session: &str,
+        title: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<Value> {
+        let v: Value = self.post_json(
+            &format!("/api/experimental/session/{session}/terminal"),
+            serde_json::json!({
+                "args": [],
+                "env": {},
+                "title": title,
+                "size": { "cols": cols.max(1), "rows": rows.max(1) },
+            }),
+        )?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Single-use ticket for a persistent PTY WebSocket connection.
+    pub fn persistent_pty_ticket(&self, id: &str) -> Result<String> {
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/experimental/persistent-pty/{id}/connect-token"),
+            )
+            .header("x-opencode-ticket", "1")
+            .send()
+            .context("persistent pty ticket request failed")?;
+        let resp = Self::check(resp)?;
+        let v: Value = resp.json().context("decoding persistent pty ticket")?;
+        v.get("data")
+            .and_then(|d| d.get("ticket"))
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+            .context("persistent pty ticket missing in response")
+    }
+
+    /// WebSocket URL of a persistent PTY; `cursor` 0 replays the retained
+    /// output, -1 streams only new output.
+    pub fn persistent_pty_ws_url(&self, id: &str, ticket: &str, cursor: i64) -> String {
+        let base = self.base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+        let mut url =
+            format!("{base}/api/experimental/persistent-pty/{id}/connect?ticket={ticket}&cursor={cursor}");
+        if let Some(d) = &self.directory {
+            url.push_str(&format!("&location[directory]={}", percent_encode(d)));
+        }
+        url
+    }
+
+    /// Resize (and keep the user title of) a persistent PTY.
+    pub fn resize_persistent_pty(&self, id: &str, cols: u32, rows: u32) -> Result<()> {
+        let resp = self
+            .request(Method::PUT, &format!("/api/experimental/persistent-pty/{id}"))
+            .json(&serde_json::json!({ "size": { "cols": cols.max(1), "rows": rows.max(1) } }))
+            .send()
+            .context("persistent pty resize request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Remove a persistent PTY and its shell.
+    pub fn remove_persistent_pty(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/experimental/persistent-pty/{id}"))
+            .send()
+            .context("persistent pty remove request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Terminate and remove a PTY session.
     pub fn pty_remove(&self, id: &str) -> Result<()> {
         let resp = self
@@ -1358,6 +1437,23 @@ mod tests {
         let s = c.create_session(None).unwrap();
         // No turn ran, so the newest turn is empty; the call must succeed.
         assert!(c.session_diff(&s.id, None, None, Some(3)).unwrap().is_empty());
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_persistent_pty_roundtrip() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(None).unwrap();
+        let info = c.create_session_terminal(&s.id, "opaline test", 80, 24).unwrap();
+        let id = info.get("id").and_then(|i| i.as_str()).unwrap().to_string();
+        let list = c.session_terminals(&s.id).unwrap();
+        assert!(list.iter().any(|t| t.get("id").and_then(|i| i.as_str()) == Some(id.as_str())));
+        let ticket = c.persistent_pty_ticket(&id).unwrap();
+        let url = c.persistent_pty_ws_url(&id, &ticket, 0);
+        assert!(url.contains("/api/experimental/persistent-pty/") && url.contains("cursor=0"));
+        c.resize_persistent_pty(&id, 100, 30).unwrap();
+        c.remove_persistent_pty(&id).unwrap();
+        assert!(c.session_terminals(&s.id).unwrap().is_empty());
         c.delete_session(&s.id).unwrap();
     }
 

@@ -73,6 +73,8 @@ pub struct App {
     terminal: crate::vt::Vt,
     terminal_input: String,
     terminal_ready: bool,
+    /// Backend terminal id (persistent terminals can be killed).
+    terminal_id: Option<String>,
     /// Spatial session canvas (OpenCove-style).
     canvas: crate::canvas::CanvasState,
     canvas_open: bool,
@@ -881,6 +883,7 @@ impl App {
             terminal: crate::vt::Vt::new(40, 120),
             terminal_input: String::new(),
             terminal_ready: false,
+            terminal_id: None,
             canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
             canvas_open: false,
             conn_open: false,
@@ -1290,6 +1293,7 @@ impl App {
                     self.terminal.feed(&text);
                 }
                 Msg::TerminalReady => self.terminal_ready = true,
+                Msg::TerminalId(id) => self.terminal_id = Some(id),
                 Msg::TerminalExited => {
                     self.terminal_ready = false;
                     // The PTY thread is gone: let the next Start create one.
@@ -1821,7 +1825,9 @@ impl App {
                 let _ = self.worker.tx.send(Cmd::LoadReview);
             }
             View::Terminal if !self.terminal_open => {
-                let _ = self.worker.tx.send(Cmd::StartTerminal);
+                let _ = self.worker.tx.send(Cmd::StartTerminal {
+                    session: self.selected.clone(),
+                });
             }
             View::Notes => {
                 if let Some(id) = &self.selected
@@ -2499,9 +2505,15 @@ impl App {
             if ui.button("Clear").clicked() {
                 self.terminal = crate::vt::Vt::new(40, 120);
             }
-            if ui.button("Close").clicked() {
+            if ui.button("Detach").on_hover_text("Close the connection; a session terminal keeps running").clicked() {
                 let _ = self.worker.tx.send(Cmd::StopTerminal);
                 self.terminal_open = false;
+            }
+            if let Some(id) = self.terminal_id.clone() {
+                if ui.button("Kill shell").clicked() {
+                    let _ = self.worker.tx.send(Cmd::KillTerminal(id));
+                    self.terminal_open = false;
+                }
             }
         });
         ui.separator();
