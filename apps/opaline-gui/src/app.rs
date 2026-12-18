@@ -169,6 +169,8 @@ pub struct App {
     palette: Option<PaletteState>,
     /// Slash commands registered on the server.
     commands: Vec<opaline_client::CommandInfo>,
+    /// Filter of the model picker.
+    model_search: String,
 }
 
 /// Quote one argument for the server's PowerShell shell
@@ -176,6 +178,28 @@ pub struct App {
 pub fn ps_quote(s: &str) -> String {
     let flat = s.replace(['\r', '\n'], " ");
     format!("'{}'", flat.replace('\'', "''"))
+}
+
+/// Models matching `needle` in provider, id or name, grouped by provider
+/// (stable order) so the picker reads like a catalog.
+pub fn filter_models(models: &[ModelInfo], needle: &str) -> Vec<ModelInfo> {
+    let needle = needle.trim().to_lowercase();
+    let mut out: Vec<ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            needle.is_empty()
+                || m.provider_id.to_lowercase().contains(&needle)
+                || m.id.to_lowercase().contains(&needle)
+                || m.name.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        a.provider_id
+            .cmp(&b.provider_id)
+            .then_with(|| a.label().cmp(&b.label()))
+    });
+    out
 }
 
 /// Case-insensitive substring filter over palette entries.
@@ -952,6 +976,7 @@ impl App {
             quick_edited: Instant::now(),
             palette: None,
             commands: Vec::new(),
+            model_search: String::new(),
             settings,
             attention: Vec::new(),
             toast: None,
@@ -3252,14 +3277,35 @@ impl App {
                     None => "model".into(),
                 };
                 ui.menu_button(model_label, |ui| {
-                        for m in &models {
-                            if ui
-                                .selectable_label(self.model_pick.as_deref() == Some(m.id.as_str()), m.label())
-                                .clicked()
-                            {
-                                switch_model = Some((m.provider_id.clone(), m.id.clone()));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model_search)
+                                .hint_text("search models or providers")
+                                .desired_width(260.0),
+                        );
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            let shown = filter_models(&models, &self.model_search);
+                            let mut last_provider = String::new();
+                            for m in &shown {
+                                if m.provider_id != last_provider {
+                                    last_provider = m.provider_id.clone();
+                                    ui.small(egui::RichText::new(&last_provider).color(MUTED));
+                                }
+                                let label = format!(
+                                    "{}{}",
+                                    m.label(),
+                                    if m.accepts_images() { "  [img]" } else { "" }
+                                );
+                                if ui
+                                    .selectable_label(self.model_pick.as_deref() == Some(m.id.as_str()), label)
+                                    .clicked()
+                                {
+                                    switch_model = Some((m.provider_id.clone(), m.id.clone()));
+                                }
                             }
-                        }
+                            if shown.is_empty() {
+                                ui.small("no model matches");
+                            }
+                        });
                     });
                 let agent_label = match &self.agent_pick {
                     Some(a) => format!("agent: {a}"),
@@ -4016,6 +4062,28 @@ mod tests {
         assert_eq!(slash_args("/review"), "");
         assert_eq!(slash_args("no slash"), "");
         assert_eq!(slash_args("/review  spaced  args "), "spaced  args");
+    }
+
+    #[test]
+    fn model_filter_matches_provider_id_and_name() {
+        let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+            {"id": "kimi-k3.1-pro", "providerID": "moonshotai", "name": "Kimi K3.1 Pro"},
+            {"id": "glm-5.3", "providerID": "zai", "name": "GLM-5.3"},
+            {"id": "deepseek-v4-pro", "providerID": "deepseek", "name": "DeepSeek V4 Pro"},
+            {"id": "qwen-3.8-max", "providerID": "alibaba", "name": "Qwen 3.8 Max"}
+        ]))
+        .unwrap();
+        assert_eq!(filter_models(&models, "").len(), 4);
+        assert_eq!(filter_models(&models, "KIMI")[0].provider_id, "moonshotai");
+        assert_eq!(filter_models(&models, "zai")[0].id, "glm-5.3");
+        assert_eq!(filter_models(&models, "deepseek").len(), 1);
+        assert_eq!(filter_models(&models, "qwen").len(), 1);
+        assert!(filter_models(&models, "zzz").is_empty());
+        // Grouped by provider: the order is stable regardless of input order.
+        let ids: Vec<String> = filter_models(&models, "").iter().map(|m| m.provider_id.clone()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
     }
 
     #[test]

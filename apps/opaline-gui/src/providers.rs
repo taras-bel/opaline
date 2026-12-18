@@ -58,6 +58,23 @@ pub enum ProvidersAction {
 /// Poll delay of the OAuth/command attempts.
 pub const POLL: Duration = Duration::from_secs(2);
 
+/// One-click filters for the model-provider families (label, search term).
+/// The term is matched against integration ids and names.
+pub const FAMILIES: [(&str, &str); 12] = [
+    ("Kimi", "moonshot"),
+    ("GLM", "zai"),
+    ("Zhipu", "zhipu"),
+    ("DeepSeek", "deepseek"),
+    ("MiniMax", "minimax"),
+    ("MiMo", "xiaomi"),
+    ("Qwen", "alibaba"),
+    ("Doubao", "volcengine"),
+    ("Tencent", "tencent"),
+    ("SiliconFlow", "siliconflow"),
+    ("StepFun", "stepfun"),
+    ("SenseNova", "sensenova"),
+];
+
 #[derive(Debug, Default)]
 pub struct ProvidersState {
     pub search: String,
@@ -186,6 +203,16 @@ impl ProvidersState {
             );
             if ui.button("Refresh").clicked() {
                 actions.push(ProvidersAction::Refresh);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.small("families:");
+            for (label, term) in FAMILIES {
+                let on = self.search == term;
+                if ui.selectable_label(on, label).on_hover_text(format!("filter: {term}")).clicked() {
+                    // Clicking the active chip clears the filter.
+                    self.search = if on { String::new() } else { term.to_string() };
+                }
             }
         });
         if let Some(n) = &self.notice {
@@ -455,6 +482,20 @@ mod tests {
         assert!(matches("ANTH", "Anthropic", "anthropic"));
         assert!(matches("opena", "OpenAI", "openai"));
         assert!(!matches("zzz", "Anthropic", "anthropic"));
+    }
+
+    #[test]
+    fn family_presets_are_lowercase_terms() {
+        for (label, term) in FAMILIES {
+            assert!(!label.is_empty());
+            assert_eq!(term, term.to_lowercase());
+            assert!(!term.contains(' '));
+        }
+        // The terms hit the families they name.
+        assert!(matches("moonshot", "Moonshot AI", "moonshotai"));
+        assert!(matches("zai", "Z.AI", "zai"));
+        assert!(matches("xiaomi", "Xiaomi", "xiaomi-token-plan-cn"));
+        assert!(matches("alibaba", "Alibaba (China)", "alibaba-cn"));
     }
 
     #[test]
