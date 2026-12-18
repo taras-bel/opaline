@@ -673,15 +673,16 @@ fn session_row(
     if let Some(t) = s.time.updated_millis() {
         label = format!("{}  ·  {}", label, ago(t));
     }
-    let usage = s.usage_label();
-    if !usage.is_empty() {
-        label = format!("{label}  ·  {usage}");
-    }
+    // Cost and tokens are reference data: on hover, not in every row.
+    let hover = match s.usage_label() {
+        u if u.is_empty() => s.id.clone(),
+        u => format!("{}  ·  {u}", s.id),
+    };
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 14.0);
         let resp = ui
             .selectable_label(selected == Some(s.id.as_str()), label)
-            .on_hover_text(&s.id);
+            .on_hover_text(hover);
         if resp.clicked() {
             actions.push(SessionAction::Open(s.id.clone()));
         }
@@ -909,7 +910,6 @@ impl App {
     pub fn new(server: String, directory: Option<String>, password: Option<String>) -> Self {
         let settings = crate::settings::Settings::load().unwrap_or_default();
         let last_session = settings.last_session.clone();
-        let files_open = settings.files_open;
         let worker = Worker::spawn(server.clone(), password.clone(), directory.clone());
         let _ = worker.tx.send(Cmd::RefreshSessions);
         let _ = worker.tx.send(Cmd::ListDir(String::new()));
@@ -1024,7 +1024,7 @@ impl App {
             context_usage_full: None,
             watched: std::collections::HashSet::new(),
         };
-        app.files_open = files_open;
+        // The files panel starts closed: the shell opens as one conversation.
         if let Some(last) = last_session {
             app.open(last);
         }
@@ -1041,7 +1041,6 @@ impl App {
             Some(self.directory_input.clone())
         };
         self.settings.last_session = self.selected.clone();
-        self.settings.files_open = self.files_open;
         if let Err(e) = self.settings.save() {
             self.error = Some(format!("saving settings: {e}"));
         }
@@ -1482,6 +1481,8 @@ impl App {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Opaline").strong());
+                ui.separator();
+                self.view_switcher(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(&self.status).small().color(MUTED));
                     ui.separator();
@@ -2019,85 +2020,91 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let current = self.current_view();
-            let mut want: Option<View> = None;
-            // Chat is the home view; a secondary view shows as one chip while
-            // it is active instead of a row of ten tabs.
-            if ui.selectable_label(current == View::Chat, "Chat").clicked() {
+    /// Borderless view switcher (Chat, More, Files) shown in the top bar.
+    fn view_switcher(&mut self, ui: &mut egui::Ui) {
+        let current = self.current_view();
+        let mut want: Option<View> = None;
+        let text = |ui: &mut egui::Ui, on: bool, name: String| {
+            ui.add(egui::Button::new(
+                egui::RichText::new(name).color(if on {
+                    ui.visuals().strong_text_color()
+                } else {
+                    MUTED
+                }),
+            )
+            .frame(false))
+            .clicked()
+        };
+        if text(ui, current == View::Chat, "Chat".into()) {
+            want = Some(View::Chat);
+        }
+        if !matches!(current, View::Chat | View::File) {
+            let name = view_name(current, self.attention.len());
+            if text(ui, true, name) {
                 want = Some(View::Chat);
             }
-            if !matches!(current, View::Chat | View::File) {
-                let name = view_name(current, self.attention.len());
-                if ui.selectable_label(true, name).clicked() {
-                    want = Some(View::Chat);
+        }
+        ui.menu_button(egui::RichText::new("More").color(MUTED), |ui| {
+            for v in [
+                View::Design,
+                View::Notes,
+                View::Canvas,
+                View::Board,
+                View::Graph,
+                View::Terminal,
+                View::Compare,
+                View::Review,
+                View::Attention,
+                View::Log,
+            ] {
+                let name = view_name(v, self.attention.len());
+                if ui.selectable_label(current == v, name).clicked() {
+                    want = Some(v);
+                    ui.close();
                 }
-            }
-            ui.menu_button("More", |ui| {
-                for v in [
-                    View::Design,
-                    View::Notes,
-                    View::Canvas,
-                    View::Board,
-                    View::Graph,
-                    View::Terminal,
-                    View::Compare,
-                    View::Review,
-                    View::Attention,
-                    View::Log,
-                ] {
-                    let name = view_name(v, self.attention.len());
-                    if ui.selectable_label(current == v, name).clicked() {
-                        want = Some(v);
-                        ui.close();
-                    }
-                }
-            });
-            let mut close: Option<usize> = None;
-            let mut open_tab: Option<usize> = None;
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let name = tab
-                    .path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&tab.path)
-                    .to_string();
-                let resp = ui.selectable_label(self.active_tab == Some(i), name);
-                if resp.clicked() {
-                    open_tab = Some(i);
-                    want = None;
-                }
-                resp.on_hover_text(&tab.path);
-                if ui.small_button("x").clicked() {
-                    close = Some(i);
-                }
-            }
-            if let Some(i) = open_tab {
-                self.active_tab = Some(i);
-                self.select_view(View::File);
-            }
-            if let Some(i) = close {
-                if self.tabs.get(i).map(|t| t.editing).unwrap_or(false) {
-                    self.confirm = Some(Confirm::CloseTab(i));
-                } else {
-                    self.tabs.remove(i);
-                    self.active_tab = match self.active_tab {
-                        Some(a) if a == i => None,
-                        Some(a) if a > i => Some(a - 1),
-                        other => other,
-                    };
-                }
-            }
-            if let Some(v) = want {
-                self.switch_view(v);
-            }
-            ui.separator();
-            if ui.selectable_label(self.files_open, "Files").clicked() {
-                self.files_open = !self.files_open;
-                self.persist_settings();
             }
         });
+        let mut close: Option<usize> = None;
+        let mut open_tab: Option<usize> = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let name = tab
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&tab.path)
+                .to_string();
+            let resp = ui.selectable_label(self.active_tab == Some(i), name);
+            if resp.clicked() {
+                open_tab = Some(i);
+                want = None;
+            }
+            resp.on_hover_text(&tab.path);
+            if ui.small_button("x").clicked() {
+                close = Some(i);
+            }
+        }
+        if let Some(i) = open_tab {
+            self.active_tab = Some(i);
+            self.select_view(View::File);
+        }
+        if let Some(i) = close {
+            if self.tabs.get(i).map(|t| t.editing).unwrap_or(false) {
+                self.confirm = Some(Confirm::CloseTab(i));
+            } else {
+                self.tabs.remove(i);
+                self.active_tab = match self.active_tab {
+                    Some(a) if a == i => None,
+                    Some(a) if a > i => Some(a - 1),
+                    other => other,
+                };
+            }
+        }
+        if let Some(v) = want {
+            self.switch_view(v);
+        }
+        if text(ui, self.files_open, "Files".into()) {
+            self.files_open = !self.files_open;
+        }
     }
 
     /// Every palette entry for the current state, with its action.
@@ -3426,15 +3433,15 @@ impl App {
     /// Greeting plus the composer, centered like a fresh chat in Kimi or
     /// ChatGPT (shown when there is nothing to read yet).
     fn hero(&mut self, ui: &mut egui::Ui) {
-        ui.add_space((ui.available_height() * 0.18).max(20.0));
+        ui.add_space((ui.available_height() * 0.2).max(24.0));
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("Opaline").size(34.0).strong());
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("What are we building today?").color(MUTED));
-            ui.add_space(22.0);
+            ui.label(egui::RichText::new("Opaline").size(46.0).strong());
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("What are we building today?").size(15.0).color(MUTED));
+            ui.add_space(28.0);
         });
-        chat_column(ui, |ui| self.composer_card(ui));
-        ui.add_space(10.0);
+        chat_column_width(ui, 760.0, |ui| self.composer_card(ui));
+        ui.add_space(12.0);
     }
 
     fn composer(&mut self, root: &mut egui::Ui) {
@@ -3485,8 +3492,7 @@ impl App {
 
     fn transcript(&mut self, root: &mut egui::Ui) {
         egui::CentralPanel::default().show(root, |ui| {
-            self.tab_bar(ui);
-            ui.separator();
+            ui.add_space(2.0);
             if self.attention_open {
                 self.attention_panel(ui);
                 return;
@@ -3770,11 +3776,16 @@ pub const CHAT_WIDTH: f32 = 860.0;
 
 /// Run `add` inside a centered column (ChatGPT-like reading width).
 pub fn chat_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let pad = ((ui.available_width() - CHAT_WIDTH) / 2.0).max(8.0);
+    chat_column_width(ui, CHAT_WIDTH, add)
+}
+
+/// Like [`chat_column`] with an explicit width.
+pub fn chat_column_width<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let pad = ((ui.available_width() - width) / 2.0).max(8.0);
     ui.horizontal_top(|ui| {
         ui.add_space(pad);
         ui.vertical(|ui| {
-            ui.set_max_width(CHAT_WIDTH);
+            ui.set_max_width(width);
             add(ui)
         })
         .inner
