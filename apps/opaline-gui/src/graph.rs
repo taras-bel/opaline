@@ -327,19 +327,37 @@ pub fn force_layout(n: usize, edges: &[(usize, usize)], area: egui::Vec2, iterat
     // deterministically so every node stays visible.
     for i in 0..n {
         for j in 0..i {
-            if pos[i].distance(pos[j]) < 10.0 {
+            if pos[i].distance(pos[j]) < 14.0 {
                 let a = (i * 47 % 360) as f32 * std::f32::consts::TAU / 360.0;
-                pos[i] += egui::vec2(a.cos(), a.sin()) * 16.0;
-                pos[i].x = pos[i].x.clamp(0.0, area.x);
-                pos[i].y = pos[i].y.clamp(0.0, area.y);
+                pos[i] += egui::vec2(a.cos(), a.sin()) * 18.0;
             }
         }
+    }
+    // Normalize: the simulation often clusters in a corner, but the drawing
+    // should fill the canvas evenly (this is what makes it read as a graph).
+    if n > 1 {
+        let mut min = pos[0];
+        let mut max = pos[0];
+        for p in &pos {
+            min = min.min(*p);
+            max = max.max(*p);
+        }
+        let span = (max - min).max(egui::vec2(1.0, 1.0));
+        let margin = 36.0;
+        let scale = ((area.x - 2.0 * margin) / span.x)
+            .min((area.y - 2.0 * margin) / span.y)
+            .clamp(0.1, 4.0);
+        for p in &mut pos {
+            *p = egui::pos2(margin, margin) + (*p - min) * scale;
+        }
+    } else if n == 1 {
+        pos[0] = egui::pos2(area.x / 2.0, area.y / 2.0);
     }
     pos
 }
 
-/// Interactive state of the Graph view.
-#[derive(Debug, Default)]
+/// Interactive state of the Graph view: layout, view transform and drag.
+#[derive(Debug)]
 pub struct GraphState {
     pub selected: Option<String>,
     pub search: String,
@@ -348,10 +366,58 @@ pub struct GraphState {
     layout_key: usize,
     /// Node hovered under the pointer.
     hovered: Option<String>,
+    /// View transform of the world (pan in screen pixels, zoom factor).
+    offset: egui::Vec2,
+    zoom: f32,
+    /// Fit the layout to the view once it is known.
+    fit_pending: bool,
+    drag_node: Option<String>,
+    drag_background: bool,
+}
+
+impl Default for GraphState {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            search: String::new(),
+            positions: HashMap::new(),
+            layout_key: 0,
+            hovered: None,
+            offset: egui::Vec2::ZERO,
+            zoom: 1.0,
+            fit_pending: true,
+            drag_node: None,
+            drag_background: false,
+        }
+    }
+}
+
+impl GraphState {
+    fn to_screen(&self, rect: egui::Rect, p: egui::Pos2) -> egui::Pos2 {
+        rect.min + p.to_vec2() * self.zoom + self.offset
+    }
+
+    fn screen_to_world(&self, rect: egui::Rect, p: egui::Pos2) -> egui::Pos2 {
+        ((p - rect.min - self.offset) / self.zoom).to_pos2()
+    }
+
+    /// Node under a screen point, if any (closest within a radius).
+    fn node_at(&self, rect: egui::Rect, p: egui::Pos2) -> Option<String> {
+        let mut best: Option<(f32, String)> = None;
+        for (id, pos) in &self.positions {
+            let d = self.to_screen(rect, *pos).distance(p);
+            if d < 14.0 && best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                best = Some((d, id.clone()));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
 }
 
 impl GraphState {
     /// Draw the graph and return the session id to open when the user asks.
+    /// Pan by dragging the background, zoom with the wheel, drag a node to
+    /// pin it, hover to highlight its neighbourhood.
     pub fn ui(&mut self, ui: &mut egui::Ui, graph: &Graph) -> Option<String> {
         let mut open: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
@@ -395,8 +461,8 @@ impl GraphState {
                 .map(|(id, p)| (id.clone(), p))
                 .collect();
             self.layout_key = key;
+            self.fit_pending = true;
         }
-        let idx = graph.index();
         let matches: std::collections::HashSet<String> =
             graph.search(&self.search).into_iter().map(|n| n.id.clone()).collect();
 
@@ -404,51 +470,123 @@ impl GraphState {
             let avail = ui.available_size();
             let (rect, resp) = ui.allocate_exact_size(
                 egui::vec2((avail.x - 300.0).max(320.0), avail.y),
-                egui::Sense::click(),
+                egui::Sense::click_and_drag(),
             );
+            if self.fit_pending && rect.width() > 50.0 {
+                // Fit the world (900x620) into the canvas once.
+                self.zoom = (rect.width() / 900.0).min(rect.height() / 620.0).clamp(0.2, 2.0);
+                self.offset = egui::vec2(
+                    (rect.width() - 900.0 * self.zoom) / 2.0,
+                    (rect.height() - 620.0 * self.zoom) / 2.0,
+                );
+                self.fit_pending = false;
+            }
+            // Zoom around the pointer.
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    let old = self.zoom;
+                    self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.15, 4.0);
+                    if let Some(ptr) = resp.hover_pos() {
+                        let world = self.screen_to_world(rect, ptr);
+                        self.offset = ptr - rect.min - world.to_vec2() * self.zoom;
+                    }
+                    let _ = old;
+                }
+            }
+            // Drag a node or the background.
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if resp.drag_started() {
+                    self.drag_node = self.node_at(rect, pos);
+                    self.drag_background = self.drag_node.is_none();
+                } else if resp.dragged() {
+                    let delta = resp.drag_delta();
+                    if let Some(id) = &self.drag_node {
+                        if let Some(p) = self.positions.get_mut(id) {
+                            *p += delta / self.zoom;
+                        }
+                    } else if self.drag_background {
+                        self.offset += delta;
+                    }
+                } else if resp.clicked()
+                    && let Some(id) = self.node_at(rect, pos)
+                {
+                    self.selected = Some(id);
+                }
+            }
+            if resp.drag_stopped() {
+                self.drag_node = None;
+                self.drag_background = false;
+            }
+            self.hovered = resp
+                .hover_pos()
+                .and_then(|p| self.node_at(rect, p));
+
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0, ui.visuals().extreme_bg_color);
-            let area = egui::vec2(900.0, 620.0);
-            let scale = (rect.width() / area.x).min(rect.height() / area.y);
-            let to_screen = |p: egui::Pos2| rect.min + p.to_vec2() * scale + egui::vec2(8.0, 8.0);
             let dim = !self.search.trim().is_empty();
+            // Hovering lights a node's neighbourhood; a selection alone
+            // does not dim the rest.
+            let focus = self.hovered.clone();
+            let neighbourhood: std::collections::HashSet<String> = match &focus {
+                Some(f) => graph
+                    .neighbors(f)
+                    .into_iter()
+                    .map(|(n, _)| n.id.clone())
+                    .chain(std::iter::once(f.clone()))
+                    .collect(),
+                None => std::collections::HashSet::new(),
+            };
+            let lit = |id: &str| focus.is_none() || neighbourhood.contains(id);
             for e in &graph.edges {
                 let (Some(a), Some(b)) = (self.positions.get(&e.from), self.positions.get(&e.to)) else {
                     continue;
                 };
-                let visible = !dim || matches.contains(&e.from) || matches.contains(&e.to);
-                let alpha = if visible { if e.confidence == Confidence::Extracted { 110 } else { 55 } } else { 16 };
+                let incident = focus.as_deref() == Some(e.from.as_str())
+                    || focus.as_deref() == Some(e.to.as_str());
+                let alpha = if !lit(&e.from) && !lit(&e.to) {
+                    14
+                } else if incident {
+                    200
+                } else if e.confidence == Confidence::Extracted {
+                    110
+                } else {
+                    55
+                };
                 painter.line_segment(
-                    [to_screen(*a), to_screen(*b)],
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(120).gamma_multiply(alpha as f32 / 255.0)),
+                    [self.to_screen(rect, *a), self.to_screen(rect, *b)],
+                    egui::Stroke::new(
+                        if incident { 1.6 } else { 1.0 },
+                        egui::Color32::from_gray(130).gamma_multiply(alpha as f32 / 255.0),
+                    ),
                 );
             }
-            let mut hovered: Option<String> = None;
-            // Circles first, labels in a second pass: a node drawn later must
-            // not paint over the label of one at the same spot.
+            // Circles first, labels in a second pass (no overpainting).
             let mut labels: Vec<(egui::Pos2, String)> = Vec::new();
             for (id, node) in &graph.nodes {
                 let Some(p) = self.positions.get(id) else { continue };
-                let sp = to_screen(*p);
+                let sp = self.to_screen(rect, *p);
+                if !rect.expand(20.0).contains(sp) {
+                    continue;
+                }
                 let selected = self.selected.as_deref() == Some(id.as_str());
+                let hovered = self.hovered.as_deref() == Some(id.as_str());
                 let matched = !dim || matches.contains(id);
-                let r = if selected { 8.0 } else { 5.5 };
-                let color = if matched { node.kind.color() } else { node.kind.color().gamma_multiply(0.25) };
+                let r = if selected || hovered { 8.0 } else { 5.5 };
+                let color = if matched && lit(id) {
+                    node.kind.color()
+                } else {
+                    node.kind.color().gamma_multiply(0.25)
+                };
                 painter.circle_filled(sp, r, color);
                 if selected {
                     painter.circle_stroke(sp, r + 3.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
                 }
-                let near = resp.hover_pos().map(|h| h.distance(sp) < 10.0).unwrap_or(false);
-                if near {
-                    hovered = Some(id.clone());
-                }
-                if (selected || near || graph.nodes.len() <= 30) && matched {
+                if (selected || hovered || graph.nodes.len() <= 40) && matched {
                     labels.push((sp, node.label.clone()));
                 }
             }
             for (sp, label) in labels {
-                // Near the right edge the text goes to the left of the node;
-                // at the top edge it is pushed down inside the canvas.
                 let (anchor, align) = if sp.x > rect.right() - 170.0 {
                     (egui::pos2(sp.x - 8.0, sp.y - 6.0), egui::Align2::RIGHT_BOTTOM)
                 } else {
@@ -466,33 +604,21 @@ impl GraphState {
                     egui::Color32::from_gray(210),
                 );
             }
-            self.hovered = hovered.clone();
-            if resp.clicked()
-                && let Some(pos) = resp.interact_pointer_pos()
-            {
-                // Nearest node within a click radius.
-                let mut best: Option<(f32, String)> = None;
-                for (id, p) in &self.positions {
-                    let d = to_screen(*p).distance(pos);
-                    if d < 14.0 && best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
-                        best = Some((d, id.clone()));
-                    }
-                }
-                if let Some((_, id)) = best {
-                    self.selected = Some(id);
-                }
-            }
-            let _ = idx;
+            // Legend and help in the corner.
+            painter.text(
+                rect.left_bottom() + egui::vec2(10.0, -10.0),
+                egui::Align2::LEFT_BOTTOM,
+                "drag: pan or move a node · wheel: zoom · hover: neighbours",
+                egui::FontId::proportional(10.5),
+                egui::Color32::from_gray(120),
+            );
 
             // ---- details ----
             egui::Panel::right("graph-details")
                 .resizable(false)
                 .default_size(290.0)
                 .show(ui, |ui| {
-                    let show = self
-                        .selected
-                        .clone()
-                        .or_else(|| self.hovered.clone());
+                    let show = self.selected.clone().or_else(|| self.hovered.clone());
                     let Some(id) = show else {
                         ui.small("Click a node to inspect it.");
                         return;
