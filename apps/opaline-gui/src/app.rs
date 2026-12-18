@@ -787,13 +787,15 @@ pub fn message_matches(m: &Message, needle: &str) -> bool {
 }
 
 /// Opaline accent (the orange of the design systems we studied).
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xff, 0x57, 0x01);
-const BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x15, 0x18);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(0x19, 0x1a, 0x1e);
-const CARD: egui::Color32 = egui::Color32::from_rgb(0x22, 0x24, 0x29);
-const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x2b, 0x2e, 0x34);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe4, 0xe6, 0xea);
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x90, 0x9a);
+/// The brand accent, used only for small live markers (attention, agent
+/// names). The shell itself is monochrome like the chat apps it imitates.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xe9, 0xec);
+const BG: egui::Color32 = egui::Color32::from_rgb(0x0e, 0x0f, 0x10);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x13, 0x14, 0x15);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x1c, 0x1d, 0x20);
+const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x24, 0x26, 0x2a);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xe9, 0xec);
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x8e, 0x93);
 
 /// One coherent dark theme: warm accent, soft panels, rounded controls.
 pub fn apply_theme(ctx: &egui::Context) {
@@ -803,9 +805,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.extreme_bg_color = BG;
     v.faint_bg_color = egui::Color32::from_rgb(0x20, 0x24, 0x2c);
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = egui::Color32::from_gray(70);
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(200));
+    v.hyperlink_color = egui::Color32::from_rgb(0x9d, 0xb4, 0xff);
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2c, 0x31, 0x3b));
     v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
@@ -815,8 +817,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2d, 0x32, 0x3d);
     v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x2d, 0x32, 0x3d);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    v.widgets.active.bg_fill = ACCENT.gamma_multiply(0.6);
-    v.widgets.active.weak_bg_fill = ACCENT.gamma_multiply(0.6);
+    v.widgets.active.bg_fill = egui::Color32::from_gray(90);
+    v.widgets.active.weak_bg_fill = egui::Color32::from_gray(90);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     for w in [
         &mut v.widgets.noninteractive,
@@ -1479,37 +1481,34 @@ impl App {
     fn top_bar(&mut self, root: &mut egui::Ui) {
         egui::Panel::top("top").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Opaline").strong().color(ACCENT));
-                if ui
-                    .selectable_label(self.conn_open, "Connection")
-                    .on_hover_text("server, directory and password")
-                    .clicked()
-                {
-                    self.conn_open = !self.conn_open;
-                }
-                if ui
-                    .selectable_label(self.mcp_open, "Tools")
-                    .on_hover_text("MCP servers")
-                    .clicked()
-                {
-                    self.mcp_open = !self.mcp_open;
-                    if self.mcp_open {
-                        let _ = self.worker.tx.send(Cmd::LoadMcp);
-                        let _ = self.worker.tx.send(Cmd::LoadSkills);
-                        let _ = self.worker.tx.send(Cmd::LoadReferences);
-                        let _ = self.worker.tx.send(Cmd::LoadProviders);
-                        if let Some(id) = &self.selected {
-                            let _ = self.worker.tx.send(Cmd::LoadInstructions(id.clone()));
+                ui.label(egui::RichText::new("Opaline").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(&self.status).small().color(MUTED));
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.mcp_open, "Tools")
+                        .on_hover_text("MCP servers, skills, memory and providers")
+                        .clicked()
+                    {
+                        self.mcp_open = !self.mcp_open;
+                        if self.mcp_open {
+                            let _ = self.worker.tx.send(Cmd::LoadMcp);
+                            let _ = self.worker.tx.send(Cmd::LoadSkills);
+                            let _ = self.worker.tx.send(Cmd::LoadReferences);
+                            let _ = self.worker.tx.send(Cmd::LoadProviders);
+                            if let Some(id) = &self.selected {
+                                let _ = self.worker.tx.send(Cmd::LoadInstructions(id.clone()));
+                            }
                         }
                     }
-                }
-                ui.separator();
-                ui.label(&self.server_input);
-                if !self.directory_input.is_empty() {
-                    ui.small(egui::RichText::new(truncate(&self.directory_input, 48)).color(MUTED));
-                }
-                ui.separator();
-                ui.label(&self.status);
+                    if ui
+                        .selectable_label(self.conn_open, "Connection")
+                        .on_hover_text("server, directory and password")
+                        .clicked()
+                    {
+                        self.conn_open = !self.conn_open;
+                    }
+                });
             });
             if self.conn_open {
                 ui.horizontal(|ui| {
@@ -1543,26 +1542,30 @@ impl App {
             .resizable(true)
             .default_size(300.0)
             .show(root, |ui| {
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::Button::new(egui::RichText::new("+ New chat").strong())
+                            .fill(ui.visuals().widgets.inactive.bg_fill),
+                    )
+                    .clicked()
+                {
+                    let _ = self.worker.tx.send(Cmd::NewSession);
+                }
                 ui.horizontal(|ui| {
-                    ui.heading("Sessions");
-                    if ui.button("+ New").clicked() {
-                        let _ = self.worker.tx.send(Cmd::NewSession);
-                    }
-                    if ui.button("+ Worktree").clicked() {
+                    if ui.small_button("Worktree").on_hover_text("New session in an isolated git worktree").clicked() {
                         self.worktree_dialog = Some((String::new(), String::new()));
                     }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    if ui.small_button("Refresh").clicked() {
                         let _ = self.worker.tx.send(Cmd::RefreshSessions);
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("search")
-                            .desired_width(160.0),
-                    );
                     ui.checkbox(&mut self.show_archived, "archived");
                 });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search chats")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.separator();
                 let sessions: Vec<SessionInfo> = self
                     .sessions
@@ -3294,7 +3297,151 @@ impl App {
         }
     }
 
+    /// The composer card: message field, model/agent pickers, send/stop.
+    fn composer_card(&mut self, ui: &mut egui::Ui) {
+        let mut has_focus = false;
+        let mut switch_model: Option<(String, String)> = None;
+        let mut switch_agent: Option<String> = None;
+        let models = self.catalog_models.clone();
+        let agents = self.catalog_agents.clone();
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(egui::Stroke::new(
+                1.0,
+                ui.visuals().widgets.noninteractive.bg_stroke.color,
+            ))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.composer)
+                        .desired_rows(2)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Message Opaline...  (Enter to send, Shift+Enter for a new line)")
+                        .desired_width(f32::INFINITY),
+                );
+                has_focus = resp.has_focus();
+                ui.horizontal(|ui| {
+                    let model_label = match &self.model_pick {
+                        Some(m) => m.clone(),
+                        None => "model".into(),
+                    };
+                    ui.menu_button(egui::RichText::new(model_label).small(), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model_search)
+                                .hint_text("search models or providers")
+                                .desired_width(260.0),
+                        );
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            let shown = filter_models(&models, &self.model_search);
+                            let mut last_provider = String::new();
+                            for m in &shown {
+                                if m.provider_id != last_provider {
+                                    last_provider = m.provider_id.clone();
+                                    ui.small(egui::RichText::new(&last_provider).color(MUTED));
+                                }
+                                let label = format!(
+                                    "{}{}",
+                                    m.label(),
+                                    if m.accepts_images() { "  [img]" } else { "" }
+                                );
+                                if ui
+                                    .selectable_label(
+                                        self.model_pick.as_deref() == Some(m.id.as_str()),
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    switch_model = Some((m.provider_id.clone(), m.id.clone()));
+                                }
+                            }
+                            if shown.is_empty() {
+                                ui.small("no model matches");
+                            }
+                        });
+                    });
+                    let agent_label = match &self.agent_pick {
+                        Some(a) => a.clone(),
+                        None => "agent".into(),
+                    };
+                    ui.menu_button(egui::RichText::new(agent_label).small(), |ui| {
+                        for a in &agents {
+                            if ui
+                                .selectable_label(
+                                    self.agent_pick.as_deref() == Some(a.id.as_str()),
+                                    &a.name,
+                                )
+                                .on_hover_text(&a.description)
+                                .clicked()
+                            {
+                                switch_agent = Some(a.id.clone());
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enabled = self.selected.is_some()
+                            && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(
+                                    egui::RichText::new("Send").color(egui::Color32::BLACK),
+                                )
+                                .fill(egui::Color32::from_gray(230)),
+                            )
+                            .clicked()
+                        {
+                            self.send();
+                        }
+                        if self.running {
+                            if ui.button("Stop").clicked()
+                                && let Some(id) = &self.selected
+                            {
+                                let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
+                            }
+                            ui.spinner();
+                        }
+                    });
+                });
+            });
+        if let Some(session) = self.selected.clone() {
+            if let Some((provider, model)) = switch_model {
+                self.model_pick = Some(model.clone());
+                let _ = self.worker.tx.send(Cmd::SwitchModel { session: session.clone(), provider, model });
+            }
+            if let Some(agent) = switch_agent {
+                self.agent_pick = Some(agent.clone());
+                let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
+            }
+        }
+        // Enter sends, Shift+Enter inserts a newline (Ctrl+Enter also sends).
+        let enter = ui.input(|i| {
+            i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || !i.modifiers.shift)
+        });
+        if enter && has_focus {
+            self.send();
+        }
+    }
+
+    /// Greeting plus the composer, centered like a fresh chat in Kimi or
+    /// ChatGPT (shown when there is nothing to read yet).
+    fn hero(&mut self, ui: &mut egui::Ui) {
+        ui.add_space((ui.available_height() * 0.18).max(20.0));
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("Opaline").size(34.0).strong());
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("What are we building today?").color(MUTED));
+            ui.add_space(22.0);
+        });
+        chat_column(ui, |ui| self.composer_card(ui));
+        ui.add_space(10.0);
+    }
+
     fn composer(&mut self, root: &mut egui::Ui) {
+        // An empty conversation shows the composer in the middle (hero).
+        if self.selected.is_none() || self.messages.is_empty() {
+            return;
+        }
         egui::Panel::bottom("composer").show(root, |ui| {
             ui.add_space(6.0);
             if !self.inbox.is_empty() {
@@ -3331,127 +3478,7 @@ impl App {
                     }
                 });
             }
-            let mut has_focus = false;
-            let mut switch_model: Option<(String, String)> = None;
-            let mut switch_agent: Option<String> = None;
-            let models = self.catalog_models.clone();
-            let agents = self.catalog_agents.clone();
-            chat_column(ui, |ui| {
-                egui::Frame::new()
-                    .fill(CARD)
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    ))
-                    .corner_radius(egui::CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.composer)
-                                .desired_rows(2)
-                                .frame(egui::Frame::NONE)
-                                .hint_text("Message Opaline...  (Enter to send, Shift+Enter for a new line)")
-                                .desired_width(f32::INFINITY),
-                        );
-                        has_focus = resp.has_focus();
-                        ui.horizontal(|ui| {
-                            let model_label = match &self.model_pick {
-                                Some(m) => format!("model: {m}"),
-                                None => "model".into(),
-                            };
-                            ui.menu_button(model_label, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.model_search)
-                                        .hint_text("search models or providers")
-                                        .desired_width(260.0),
-                                );
-                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                                    let shown = filter_models(&models, &self.model_search);
-                                    let mut last_provider = String::new();
-                                    for m in &shown {
-                                        if m.provider_id != last_provider {
-                                            last_provider = m.provider_id.clone();
-                                            ui.small(egui::RichText::new(&last_provider).color(MUTED));
-                                        }
-                                        let label = format!(
-                                            "{}{}",
-                                            m.label(),
-                                            if m.accepts_images() { "  [img]" } else { "" }
-                                        );
-                                        if ui
-                                            .selectable_label(
-                                                self.model_pick.as_deref() == Some(m.id.as_str()),
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            switch_model = Some((m.provider_id.clone(), m.id.clone()));
-                                        }
-                                    }
-                                    if shown.is_empty() {
-                                        ui.small("no model matches");
-                                    }
-                                });
-                            });
-                            let agent_label = match &self.agent_pick {
-                                Some(a) => format!("agent: {a}"),
-                                None => "agent".into(),
-                            };
-                            ui.menu_button(agent_label, |ui| {
-                                for a in &agents {
-                                    if ui
-                                        .selectable_label(
-                                            self.agent_pick.as_deref() == Some(a.id.as_str()),
-                                            &a.name,
-                                        )
-                                        .on_hover_text(&a.description)
-                                        .clicked()
-                                    {
-                                        switch_agent = Some(a.id.clone());
-                                    }
-                                }
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let enabled = self.selected.is_some()
-                                    && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
-                                if ui
-                                    .add_enabled(
-                                        enabled,
-                                        egui::Button::new("Send").fill(ACCENT),
-                                    )
-                                    .clicked()
-                                {
-                                    self.send();
-                                }
-                                if self.running {
-                                    if ui.button("Stop").clicked()
-                                        && let Some(id) = &self.selected
-                                    {
-                                        let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
-                                    }
-                                    ui.spinner();
-                                }
-                            });
-                        });
-                    });
-            });
-            if let Some(session) = self.selected.clone() {
-                if let Some((provider, model)) = switch_model {
-                    self.model_pick = Some(model.clone());
-                    let _ = self.worker.tx.send(Cmd::SwitchModel { session: session.clone(), provider, model });
-                }
-                if let Some(agent) = switch_agent {
-                    self.agent_pick = Some(agent.clone());
-                    let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
-                }
-            }
-            // Enter sends, Shift+Enter inserts a newline (Ctrl+Enter also sends).
-            let enter = ui.input(|i| {
-                i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || !i.modifiers.shift)
-            });
-            if enter && has_focus {
-                self.send();
-            }
+            chat_column(ui, |ui| self.composer_card(ui));
             ui.add_space(8.0);
         });
     }
@@ -3561,13 +3588,13 @@ impl App {
                     return;
                 }
             let Some(sel) = self.selected.clone() else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading(egui::RichText::new("Opaline").color(ACCENT));
-                    ui.small("Pick a session on the left, or start a new one with + New.");
-                });
+                self.hero(ui);
                 return;
             };
+            if self.messages.is_empty() {
+                self.hero(ui);
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.heading(
                     self.sessions
