@@ -693,6 +693,41 @@ impl Client {
         Ok(())
     }
 
+    /// Stage a revert boundary at a message: the session is rewound to it
+    /// (optionally restoring the affected files). A staged revert is applied
+    /// with [`Client::revert_commit`] or dropped with [`Client::revert_clear`].
+    pub fn revert_stage(&self, id: &str, message: &str, files: bool) -> Result<Value> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/revert/stage"))
+            .json(&serde_json::json!({ "messageID": message, "files": files }))
+            .send()
+            .context("revert stage request failed")?;
+        let resp = Self::check(resp)?;
+        let v: Value = resp.json().context("decoding revert stage")?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Drop a staged revert.
+    pub fn revert_clear(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/session/{id}/revert"))
+            .send()
+            .context("revert clear request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Apply a staged revert.
+    pub fn revert_commit(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/revert/commit"))
+            .json(&serde_json::json!({}))
+            .send()
+            .context("revert commit request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -1254,6 +1289,28 @@ mod tests {
         assert!(parts.iter().any(|p| p.get("tokens").and_then(|t| t.as_u64()).unwrap_or(0) > 0));
         let usage = c.context_usage_full(&s.id).unwrap();
         assert!(usage.get("estimatedTotal").and_then(|e| e.as_u64()).unwrap_or(0) > 0);
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_revert_stage_and_clear() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline revert test")).unwrap();
+        c.shell(&s.id, "echo revert-me").unwrap();
+        // Wait for the shell message to land in the timeline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut first = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(m) = c.messages(&s.id, Some(5)).unwrap().first() {
+                first = Some(m.id.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let message = first.expect("shell message did not arrive");
+        let staged = c.revert_stage(&s.id, &message, false).unwrap();
+        assert_eq!(staged.get("messageID").and_then(|m| m.as_str()), Some(message.as_str()));
+        c.revert_clear(&s.id).unwrap();
         c.delete_session(&s.id).unwrap();
     }
 

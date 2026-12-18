@@ -49,6 +49,11 @@ pub enum Cmd {
     InjectSynthetic { session: String, text: String },
     /// Load the context index and usage breakdown of a session.
     LoadContext(String),
+    /// Stage a revert at one message of a session.
+    RevertStage { session: String, message: String },
+    /// Apply or drop a staged revert.
+    RevertCommit(String),
+    RevertClear(String),
     /// Connect or disconnect one MCP server.
     McpSet { name: String, connected: bool },
     /// Watch an opened file so the server reports external edits.
@@ -146,6 +151,10 @@ pub enum Msg {
     SkillFile { id: String, file: String, text: String, error: Option<String> },
     /// Context index and usage breakdown of one session.
     ContextInfo { session: String, raw: serde_json::Value, usage: serde_json::Value },
+    /// A revert was staged at this message.
+    RevertStaged { session: String, message: String },
+    /// The staged revert was applied or dropped.
+    RevertDone { session: String, applied: bool },
     /// Put text into the composer of the open session.
     ComposerText(String),
     /// Git summary for the files panel.
@@ -633,6 +642,26 @@ fn run(
                     let raw = c.context_raw(&session)?;
                     let usage = c.context_usage_full(&session)?;
                     let _ = msg_tx.send(Msg::ContextInfo { session, raw, usage });
+                }
+                Cmd::RevertStage { session, message } => {
+                    c.revert_stage(&session, &message, false)?;
+                    let _ = msg_tx.send(Msg::RevertStaged { session: session.clone(), message });
+                    let mut page = c.messages_page(&session, Some(200), None)?;
+                    page.data.reverse();
+                    let older = page.cursor.next.clone();
+                    let _ = msg_tx.send(Msg::Messages { session, messages: page.data, older });
+                }
+                Cmd::RevertCommit(session) => {
+                    c.revert_commit(&session)?;
+                    let _ = msg_tx.send(Msg::RevertDone { session: session.clone(), applied: true });
+                    let mut page = c.messages_page(&session, Some(200), None)?;
+                    page.data.reverse();
+                    let older = page.cursor.next.clone();
+                    let _ = msg_tx.send(Msg::Messages { session, messages: page.data, older });
+                }
+                Cmd::RevertClear(session) => {
+                    c.revert_clear(&session)?;
+                    let _ = msg_tx.send(Msg::RevertDone { session, applied: false });
                 }
                 Cmd::McpSet { name, connected } => {
                     c.mcp_set_connected(&name, connected)?;

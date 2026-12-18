@@ -118,6 +118,8 @@ pub struct App {
     instructions: Vec<serde_json::Value>,
     instruction_key: String,
     instruction_value: String,
+    /// Message a revert is staged at (shown as a banner over the timeline).
+    revert: Option<String>,
     /// Context inspector window and the loaded index/usage of the session.
     context_open: bool,
     context_raw: Option<serde_json::Value>,
@@ -213,6 +215,8 @@ enum Confirm {
     DeleteSession(String),
     CloseTab(usize),
     ApplyReview(String),
+    /// Stage a revert at this message id.
+    Revert(String),
 }
 
 fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
@@ -867,6 +871,7 @@ impl App {
             instructions: Vec::new(),
             instruction_key: String::new(),
             instruction_value: String::new(),
+            revert: None,
             context_open: false,
             context_raw: None,
             context_usage_full: None,
@@ -947,6 +952,7 @@ impl App {
         self.context_usage = None;
         self.context_raw = None;
         self.context_usage_full = None;
+        self.revert = None;
         self.inbox.clear();
         self.permissions.clear();
         if self.notes_open {
@@ -1137,6 +1143,17 @@ impl App {
                     self.skills = skills;
                 }
                 Msg::References(refs) => self.references = refs,
+                Msg::RevertStaged { session, message } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.revert = Some(message);
+                    }
+                }
+                Msg::RevertDone { session, applied } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        self.revert = None;
+                        self.status = if applied { "revert applied".into() } else { "revert cancelled".into() };
+                    }
+                }
                 Msg::ContextInfo { session, raw, usage } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.context_raw = Some(raw);
@@ -1398,6 +1415,12 @@ impl App {
                 "Apply review",
                 format!("Overwrite {file} with the accepted hunks? The current content is backed up first."),
             ),
+            Confirm::Revert(message) => (
+                "Stage revert",
+                format!(
+                    "Rewind the session to message {message}? The timeline is staged first; it is applied only with 'Apply', and files are not touched."
+                ),
+            ),
         };
         let mut yes = false;
         let mut no = false;
@@ -1440,6 +1463,11 @@ impl App {
                 Confirm::ApplyReview(file) => {
                     let accepted = self.review_accept.get(&file).cloned().unwrap_or_default();
                     let _ = self.worker.tx.send(Cmd::ApplyReview { file, accepted });
+                }
+                Confirm::Revert(message) => {
+                    if let Some(session) = self.selected.clone() {
+                        let _ = self.worker.tx.send(Cmd::RevertStage { session, message });
+                    }
                 }
             }
         } else if no {
@@ -2975,6 +3003,18 @@ impl App {
                 }
             });
             ui.separator();
+            if let Some(message) = self.revert.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("revert staged at {message}")).color(ACCENT));
+                    if ui.button("Apply").clicked() {
+                        let _ = self.worker.tx.send(Cmd::RevertCommit(sel.clone()));
+                    }
+                    if ui.button("Cancel revert").clicked() {
+                        let _ = self.worker.tx.send(Cmd::RevertClear(sel.clone()));
+                    }
+                });
+                ui.separator();
+            }
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
@@ -2992,8 +3032,23 @@ impl App {
                         }
                         ui.separator();
                     }
+                    let mut revert: Option<String> = None;
                     for m in &self.messages {
                         message_ui(ui, m);
+                        if m.is_user() && !m.id.is_empty() {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("revert to here")
+                                    .on_hover_text("Rewind the session to this message (staged first)")
+                                    .clicked()
+                                {
+                                    revert = Some(m.id.clone());
+                                }
+                            });
+                        }
+                    }
+                    if let Some(message) = revert {
+                        self.confirm = Some(Confirm::Revert(message));
                     }
                 });
         });
