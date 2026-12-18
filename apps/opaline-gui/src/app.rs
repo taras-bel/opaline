@@ -86,6 +86,11 @@ pub struct App {
     /// Knowledge graph view (sessions, projects, skills, memory, attention).
     graph: crate::graph::GraphState,
     graph_open: bool,
+    /// Project files shown on the canvas and the inferred links between them.
+    project_files: Vec<String>,
+    project_links: Vec<(String, String)>,
+    /// When the project index was last requested (throttles event storms).
+    project_indexed: Instant,
     /// Show the connection settings row (hidden by default: the server URL
     /// and status are enough most of the time, the password even less).
     conn_open: bool,
@@ -970,6 +975,9 @@ impl App {
             board_open: false,
             graph: crate::graph::GraphState::default(),
             graph_open: false,
+            project_files: Vec::new(),
+            project_links: Vec::new(),
+            project_indexed: Instant::now() - Duration::from_secs(10),
             conn_open: false,
             styled: false,
             notes_open: false,
@@ -1265,6 +1273,11 @@ impl App {
                         "reference.updated" => {
                             let _ = self.worker.tx.send(Cmd::LoadReferences);
                         }
+                        "filesystem.changed"
+                            if self.canvas_open && self.project_indexed.elapsed() > Duration::from_secs(2) => {
+                                self.project_indexed = Instant::now();
+                                let _ = self.worker.tx.send(Cmd::IndexProject);
+                            }
                         "vcs.branch.updated" => {
                             let _ = self.worker.tx.send(Cmd::GitStatus);
                         }
@@ -1322,6 +1335,10 @@ impl App {
                     self.skills = skills;
                 }
                 Msg::References(refs) => self.references = refs,
+                Msg::ProjectIndex { files, links } => {
+                    self.project_files = files;
+                    self.project_links = links;
+                }
                 Msg::Integrations { integrations, credentials, providers } => {
                     self.providers.set_integrations(integrations, credentials, providers);
                 }
@@ -3541,7 +3558,19 @@ impl App {
                 return;
             }
             if self.canvas_open {
-                let clicked = self.canvas.ui(ui, &self.sessions, self.selected.as_deref());
+                if self.project_files.is_empty() && self.project_indexed.elapsed() > Duration::from_secs(2) {
+                    self.project_indexed = Instant::now();
+                    let _ = self.worker.tx.send(Cmd::IndexProject);
+                }
+                let files = self.project_files.clone();
+                let links = self.project_links.clone();
+                let clicked = self.canvas.ui(
+                    ui,
+                    &self.sessions,
+                    self.selected.as_deref(),
+                    &files,
+                    &links,
+                );
                 if self.canvas.dirty {
                     // Layout (pan/zoom/card positions) survives restarts.
                     if let Err(e) = self.canvas.save() {
@@ -3549,8 +3578,11 @@ impl App {
                     }
                     self.canvas.dirty = false;
                 }
-                if let Some(id) = clicked {
-                    self.open(id);
+                if let Some(click) = clicked {
+                    match click {
+                        crate::canvas::CanvasClick::Session(id) => self.open(id),
+                        crate::canvas::CanvasClick::File(path) => self.open_file(path),
+                    }
                 }
                 return;
             }
@@ -4093,7 +4125,7 @@ fn part_ui(ui: &mut egui::Ui, part: &ContentPart) {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }

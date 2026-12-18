@@ -73,6 +73,8 @@ pub enum Cmd {
     InjectSynthetic { session: String, text: String },
     /// Load the context index and usage breakdown of a session.
     LoadContext(String),
+    /// Walk the project and infer links between its files (canvas).
+    IndexProject,
     /// Stage a revert at one message of a session.
     RevertStage { session: String, message: String },
     /// Apply or drop a staged revert.
@@ -182,6 +184,8 @@ pub enum Msg {
     Instructions { session: String, entries: Vec<serde_json::Value> },
     /// One file of a skill (text or an error).
     SkillFile { id: String, file: String, text: String, error: Option<String> },
+    /// Project files and inferred file-to-file links.
+    ProjectIndex { files: Vec<String>, links: Vec<(String, String)> },
     /// Integrations, stored credentials and configured providers.
     Integrations {
         integrations: Vec<serde_json::Value>,
@@ -796,6 +800,10 @@ fn run(
                     c.synthetic(&session, &text, false)?;
                     let _ = msg_tx.send(Msg::Status("synthetic message queued".into()));
                 }
+                Cmd::IndexProject => {
+                    let (files, links) = index_project(c)?;
+                    let _ = msg_tx.send(Msg::ProjectIndex { files, links });
+                }
                 Cmd::LoadContext(session) => {
                     let raw = c.context_raw(&session)?;
                     let usage = c.context_usage_full(&session)?;
@@ -914,6 +922,73 @@ fn run(
             let _ = msg_tx.send(Msg::Error(format!("{e}")));
         }
     }
+}
+
+/// Files of the project and the inferred links between them.
+pub type ProjectIndex = (Vec<String>, Vec<(String, String)>);
+
+/// Extensions small enough to read as text for link inference.
+const TEXT_EXTENSIONS: [&str; 24] = [
+    "rs", "ts", "tsx", "js", "jsx", "py", "md", "json", "toml", "c", "h", "cpp", "hpp", "cs",
+    "fs", "go", "java", "kt", "swift", "sh", "ps1", "yaml", "yml", "html",
+];
+
+/// Walk the project (bounded) and infer links between its files. Only small
+/// text files are read; the result feeds the canvas.
+pub fn index_project(c: &Client) -> anyhow::Result<ProjectIndex> {
+    const MAX_FILES: usize = 1500;
+    const MAX_READ: usize = 120;
+    const MAX_BYTES: usize = 64 * 1024;
+    let mut files: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = vec![String::new()];
+    while let Some(dir) = queue.pop() {
+        if files.len() >= MAX_FILES {
+            break;
+        }
+        let entries = match c.fs_list(if dir.is_empty() { None } else { Some(&dir) }) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for e in entries {
+            if files.len() >= MAX_FILES {
+                break;
+            }
+            let name = e.name();
+            if e.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | "node_modules" | "target" | "dist" | "build" | ".venv" | "__pycache__" | ".next"
+                ) {
+                    continue;
+                }
+                // Depth limit keeps the walk cheap on deep trees.
+                if e.path.matches(['/', '\\']).count() < 6 {
+                    queue.push(e.path.clone());
+                }
+            } else {
+                files.push(e.path.clone());
+            }
+        }
+    }
+    files.sort();
+    let mut texts: Vec<(String, String)> = Vec::new();
+    for path in &files {
+        if texts.len() >= MAX_READ {
+            break;
+        }
+        let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        if !TEXT_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        if let Ok(bytes) = c.fs_read(path)
+            && bytes.len() <= MAX_BYTES
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            texts.push((path.clone(), text));
+        }
+    }
+    let links = crate::canvas::file_links(&texts);
+    Ok((files, links))
 }
 
 /// Subscribe to `/api/event`; reconnect with a delay, since the stream is

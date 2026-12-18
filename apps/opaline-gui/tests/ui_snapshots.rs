@@ -86,8 +86,17 @@ fn canvas_snapshot() {
     ]))
     .unwrap();
     let mut canvas = CanvasState::default();
+    let files: Vec<String> = vec![
+        "src/main.rs".into(),
+        "src/app.rs".into(),
+        "src/canvas.rs".into(),
+    ];
+    let links = vec![
+        ("src/main.rs".to_string(), "src/app.rs".to_string()),
+        ("src/app.rs".to_string(), "src/canvas.rs".to_string()),
+    ];
     let mut h = harness(egui::vec2(1000.0, 700.0), move |ui| {
-        let _ = canvas.ui(ui, &sessions, Some("ses_1"));
+        let _ = canvas.ui(ui, &sessions, Some("ses_1"), &files, &links);
     });
     h.snapshot("canvas");
 }
