@@ -51,6 +51,24 @@ pub enum Cmd {
     ConnectProvider { integration: String, key: String },
     /// Make one stored credential active.
     ActivateCredential(String),
+    /// Remove one stored credential.
+    RemoveCredential(String),
+    /// Connect an integration through an external credential source.
+    ConnectExternal { integration: String, method: String },
+    /// Start an OAuth attempt.
+    OauthStart { integration: String, method: String },
+    /// Poll an OAuth attempt.
+    OauthPoll { integration: String, attempt: String },
+    /// Finish a code-based OAuth attempt.
+    OauthComplete { integration: String, attempt: String, code: Option<String> },
+    /// Cancel an OAuth attempt.
+    OauthCancel { integration: String, attempt: String },
+    /// Start a command login attempt.
+    CommandStart { integration: String, method: String },
+    /// Poll a command attempt.
+    CommandPoll { integration: String, attempt: String },
+    /// Cancel a command attempt.
+    CommandCancel { integration: String, attempt: String },
     /// Queue a synthetic user-visible message without starting the agent.
     InjectSynthetic { session: String, text: String },
     /// Load the context index and usage breakdown of a session.
@@ -164,8 +182,20 @@ pub enum Msg {
     Instructions { session: String, entries: Vec<serde_json::Value> },
     /// One file of a skill (text or an error).
     SkillFile { id: String, file: String, text: String, error: Option<String> },
-    /// Integrations and stored credentials of the server.
-    Integrations { integrations: Vec<serde_json::Value>, credentials: Vec<serde_json::Value> },
+    /// Integrations, stored credentials and configured providers.
+    Integrations {
+        integrations: Vec<serde_json::Value>,
+        credentials: Vec<serde_json::Value>,
+        providers: Vec<serde_json::Value>,
+    },
+    /// An OAuth attempt was started (url, instructions, mode...).
+    OauthStarted { integration: String, info: serde_json::Value },
+    /// Status of the running OAuth attempt.
+    OauthStatus { status: String, message: Option<String> },
+    /// A command login attempt was started.
+    CommandStarted { integration: String, info: serde_json::Value },
+    /// Status of the running command attempt.
+    CommandStatus { status: String, message: Option<String> },
     /// Context index and usage breakdown of one session.
     ContextInfo { session: String, raw: serde_json::Value, usage: serde_json::Value },
     /// A revert was staged at this message.
@@ -647,20 +677,92 @@ fn run(
                 Cmd::LoadProviders => {
                     let integrations = c.integrations()?;
                     let credentials = c.credentials()?;
-                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                    let providers = c.providers()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
+                }
+                Cmd::RemoveCredential(id) => {
+                    c.remove_credential(&id)?;
+                    let integrations = c.integrations()?;
+                    let credentials = c.credentials()?;
+                    let providers = c.providers()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
+                    let _ = msg_tx.send(Msg::Status("credential removed".into()));
+                }
+                Cmd::ConnectExternal { integration, method } => {
+                    c.connect_integration_external(&integration, &method)?;
+                    let integrations = c.integrations()?;
+                    let credentials = c.credentials()?;
+                    let providers = c.providers()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
+                    let _ = msg_tx.send(Msg::Status(format!("connected {integration}")));
+                }
+                Cmd::OauthStart { integration, method } => {
+                    let info = c.oauth_start(&integration, &method)?;
+                    let _ = msg_tx.send(Msg::OauthStarted { integration, info });
+                }
+                Cmd::OauthPoll { integration, attempt } => {
+                    let st = c.oauth_status(&integration, &attempt)?;
+                    let status = st.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    let message = st.get("message").and_then(|m| m.as_str()).map(String::from);
+                    let _ = msg_tx.send(Msg::OauthStatus { status: status.clone(), message });
+                    if status == "complete" {
+                        let integrations = c.integrations()?;
+                        let credentials = c.credentials()?;
+                        let providers = c.providers()?;
+                        let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
+                    }
+                }
+                Cmd::OauthComplete { integration, attempt, code } => {
+                    c.oauth_complete(&integration, &attempt, code.as_deref())?;
+                    let _ = msg_tx.send(Msg::OauthStatus {
+                        status: "pending".into(),
+                        message: Some("code submitted".into()),
+                    });
+                }
+                Cmd::OauthCancel { integration, attempt } => {
+                    c.oauth_cancel(&integration, &attempt)?;
+                    let _ = msg_tx.send(Msg::OauthStatus {
+                        status: "cancelled".into(),
+                        message: None,
+                    });
+                }
+                Cmd::CommandStart { integration, method } => {
+                    let info = c.command_start(&integration, &method)?;
+                    let _ = msg_tx.send(Msg::CommandStarted { integration, info });
+                }
+                Cmd::CommandPoll { integration, attempt } => {
+                    let st = c.command_status(&integration, &attempt)?;
+                    let status = st.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    let message = st.get("message").and_then(|m| m.as_str()).map(String::from);
+                    let _ = msg_tx.send(Msg::CommandStatus { status: status.clone(), message });
+                    if status == "complete" {
+                        let integrations = c.integrations()?;
+                        let credentials = c.credentials()?;
+                        let providers = c.providers()?;
+                        let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
+                    }
+                }
+                Cmd::CommandCancel { integration, attempt } => {
+                    c.command_cancel(&integration, &attempt)?;
+                    let _ = msg_tx.send(Msg::CommandStatus {
+                        status: "cancelled".into(),
+                        message: None,
+                    });
                 }
                 Cmd::ConnectProvider { integration, key } => {
                     c.connect_integration_key(&integration, &key, None)?;
                     let integrations = c.integrations()?;
                     let credentials = c.credentials()?;
-                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                    let providers = c.providers()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
                     let _ = msg_tx.send(Msg::Status(format!("connected {integration}")));
                 }
                 Cmd::ActivateCredential(id) => {
                     c.activate_credential(&id)?;
                     let integrations = c.integrations()?;
                     let credentials = c.credentials()?;
-                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials });
+                    let providers = c.providers()?;
+                    let _ = msg_tx.send(Msg::Integrations { integrations, credentials, providers });
                     let _ = msg_tx.send(Msg::Status("credential activated".into()));
                 }
                 Cmd::LoadInstructions(session) => {

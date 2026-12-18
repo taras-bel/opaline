@@ -141,7 +141,7 @@ fn live_ui_walkthrough() {
     // ---- Tools window: MCP, skills, providers, references ----
     h.get_by_role_and_label(egui::Role::Button, "Tools").click();
     assert!(wait_for(&mut h, "MCP servers", 50), "tools window did not open");
-    for marker in ["Skills", "Providers", "References", "Session memory"] {
+    for marker in ["Skills", "Manage providers", "References", "Session memory"] {
         assert!(
             h.query_by_label_contains(marker).is_some(),
             "tools window misses '{marker}'"
@@ -201,6 +201,24 @@ fn live_ui_walkthrough() {
     let per_frame = start.elapsed().as_secs_f64() * 1000.0 / 120.0;
     println!("frame time: {per_frame:.2} ms (120 frames, wgpu harness)");
     assert!(per_frame < 250.0, "frames are too slow: {per_frame:.1} ms");
+
+    // ---- providers window (last: it floats over everything) ----
+    h.get_by_role_and_label(egui::Role::Button, "Tools").click();
+    h.step();
+    h.get_by_label_contains("Manage providers").click();
+    h.step();
+    h.step();
+    assert!(
+        wait_for(&mut h, "Configured providers", 100),
+        "providers window did not load"
+    );
+    for marker in ["Stored credentials", "Integrations", "Configured providers"] {
+        assert!(
+            h.query_by_label_contains(marker).is_some(),
+            "providers window misses '{marker}'"
+        );
+    }
+    shot(&mut h, "06-providers");
 
     client.delete_session(&session.id).unwrap();
     let _ = std::fs::remove_dir_all(&appdata);

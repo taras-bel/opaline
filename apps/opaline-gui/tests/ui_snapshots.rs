@@ -219,6 +219,38 @@ fn graph_snapshot() {
 }
 
 #[test]
+fn providers_snapshot() {
+    if skip() {
+        return;
+    }
+    let _g = lock();
+    let mut st = opaline_gui::providers::ProvidersState::default();
+    st.set_integrations(
+        vec![
+            serde_json::json!({"id": "anthropic", "name": "Anthropic",
+                "methods": [{"type": "key"}, {"type": "oauth", "id": "m1", "label": "Claude Pro"}],
+                "connections": []}),
+            serde_json::json!({"id": "openai", "name": "OpenAI",
+                "methods": [{"type": "key"}, {"type": "env", "names": ["OPENAI_API_KEY"]}],
+                "connections": [{"id": "conn_1"}]}),
+            serde_json::json!({"id": "opencode", "name": "OpenCode",
+                "methods": [{"type": "key"}], "connections": []}),
+        ],
+        vec![serde_json::json!({"id": "cred_1", "integrationID": "openai", "label": "work",
+            "active": true, "value": {"type": "key", "key": "sk-not-shown"}})],
+        vec![
+            serde_json::json!({"id": "opencode", "name": "OpenCode", "activation": "enabled"}),
+            serde_json::json!({"id": "llamacpp", "name": "llama.cpp", "activation": "auto"}),
+        ],
+    );
+    st.selected = Some("anthropic".into());
+    let mut h = harness(egui::vec2(1000.0, 720.0), move |ui| {
+        let _ = st.ui(ui);
+    });
+    h.snapshot("providers");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

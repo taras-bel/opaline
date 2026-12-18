@@ -53,7 +53,7 @@ git, approvals, заметки и несколько параллельных с
 | Навыки | `/api/skill`, `/experimental/skill/:id/file/*`, `session.skill` | список, просмотр/правка, активация, создание | home-memory |
 | Память сессии | instruction entries | добавление/удаление, synthetic-сообщение | atomic-agent |
 | Личное workspace памяти | `/api/reference` + fs | кнопка Memory в файлах | home-memory |
-| Провайдеры/ключи | `/api/integration`, `/api/credential` | подключение по ключу, активация | OpenCode |
+| Провайдеры/ключи | `/api/integration`, `/api/credential`, `/api/provider` | браузер всех интеграций сервера с поиском, подключение по ключу, OAuth-поток, login-команда, external-источник, активация и удаление ключей | OpenCode |
 | Инспектор контекста | `context/raw`, `context/usage?includeText` | таблица частей контекста с токенами | context-mode |
 | Diff-ревью | `/api/session/:id/diff`, `/api/vcs/diff` | working-tree review: per-hunk accept/reject, применение через fs.write с бэкапом, комментарии агенту | gstack, OpenCode |
 | Needs-attention центр | события | глобальный список + toast | Exegol, Alethe |

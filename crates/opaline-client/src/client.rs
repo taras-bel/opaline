@@ -808,6 +808,122 @@ impl Client {
         Ok(())
     }
 
+    /// Remove one stored credential.
+    pub fn remove_credential(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/credential/{id}"))
+            .send()
+            .context("credential remove request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Configured providers of the server (id, name, activation, integration).
+    pub fn providers(&self) -> Result<Vec<Value>> {
+        let v: Value = self.get_json("/api/provider")?;
+        Ok(v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// One integration with its auth methods and connections.
+    pub fn integration(&self, id: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!("/api/integration/{id}"))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Connect an integration through an external credential source.
+    pub fn connect_integration_external(&self, integration: &str, method: &str) -> Result<()> {
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/integration/{integration}/connect/external"),
+            )
+            .json(&serde_json::json!({ "methodID": method }))
+            .send()
+            .context("integration external connect failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Begin an OAuth attempt; the result has `attemptID`, `url`, `instructions`,
+    /// `mode` (auto/code), optionally `paste` and `notice`.
+    pub fn oauth_start(&self, integration: &str, method: &str) -> Result<Value> {
+        let v: Value = self.post_json(
+            &format!("/api/integration/{integration}/connect/oauth"),
+            serde_json::json!({ "methodID": method }),
+        )?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Current status of an OAuth attempt: `{status: pending|complete|failed|expired, message?, time}`.
+    pub fn oauth_status(&self, integration: &str, attempt: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!(
+            "/api/integration/{integration}/connect/oauth/{attempt}"
+        ))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Finish a code-based attempt (or paste the redirect URL for an `auto`
+    /// attempt that also accepts `paste`).
+    pub fn oauth_complete(&self, integration: &str, attempt: &str, code: Option<&str>) -> Result<()> {
+        let body = match code {
+            Some(c) => serde_json::json!({ "code": c }),
+            None => serde_json::json!({}),
+        };
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/integration/{integration}/connect/oauth/{attempt}/complete"),
+            )
+            .json(&body)
+            .send()
+            .context("oauth complete request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Cancel an OAuth attempt.
+    pub fn oauth_cancel(&self, integration: &str, attempt: &str) -> Result<()> {
+        let resp = self
+            .request(
+                Method::DELETE,
+                &format!("/api/integration/{integration}/connect/oauth/{attempt}"),
+            )
+            .send()
+            .context("oauth cancel request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Begin a command-based auth attempt; returns `{attemptID, time}`.
+    pub fn command_start(&self, integration: &str, method: &str) -> Result<Value> {
+        let v: Value = self.post_json(
+            &format!("/api/integration/{integration}/connect/command"),
+            serde_json::json!({ "methodID": method }),
+        )?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Poll a command attempt: `{status: pending|complete|failed|expired, message?, time}`.
+    pub fn command_status(&self, integration: &str, attempt: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!(
+            "/api/integration/{integration}/connect/command/{attempt}"
+        ))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Cancel a command attempt (kills its process).
+    pub fn command_cancel(&self, integration: &str, attempt: &str) -> Result<()> {
+        let resp = self
+            .request(
+                Method::DELETE,
+                &format!("/api/integration/{integration}/connect/command/{attempt}"),
+            )
+            .send()
+            .context("command cancel request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Connect or disconnect one MCP server.
     pub fn mcp_set_connected(&self, name: &str, connected: bool) -> Result<()> {
         let verb = if connected { "connect" } else { "disconnect" };
@@ -1532,6 +1648,32 @@ mod tests {
         assert!(ints.iter().any(|i| i.get("methods").and_then(|m| m.as_array()).map(|a| !a.is_empty()).unwrap_or(false)));
         // Listing credentials is safe; their secret values are never shown.
         let _ = c.credentials().unwrap();
+    }
+
+    #[test]
+    fn live_providers_list() {
+        let Some(c) = live() else { return; };
+        let providers = c.providers().unwrap();
+        assert!(!providers.is_empty(), "the server always exposes at least opencode");
+        for p in &providers {
+            assert!(p.get("id").and_then(|i| i.as_str()).is_some_and(|i| !i.is_empty()));
+            assert!(p.get("activation").and_then(|a| a.as_str()).is_some());
+        }
+        // One provider by id resolves through the integration endpoint too.
+        if let Some(id) = providers[0].get("integrationID").and_then(|i| i.as_str()) {
+            let info = c.integration(id).unwrap();
+            assert_eq!(info.get("id").and_then(|i| i.as_str()), Some(id));
+        }
+    }
+
+    #[test]
+    fn oauth_and_command_on_unknown_integration_fail_cleanly() {
+        let Some(c) = live() else { return; };
+        // Unknown integrations are rejected before anything starts, so this
+        // exercises the request/error path without opening a login.
+        assert!(c.oauth_start("no-such-integration-opaline", "m").is_err());
+        assert!(c.command_start("no-such-integration-opaline", "m").is_err());
+        assert!(c.connect_integration_external("no-such-integration-opaline", "m").is_err());
     }
 
     #[test]

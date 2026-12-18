@@ -11,6 +11,7 @@ pub mod diff;
 pub mod graph;
 pub mod highlight;
 pub mod markdown;
+pub mod providers;
 pub mod settings;
 pub mod vt;
 pub mod worker;
