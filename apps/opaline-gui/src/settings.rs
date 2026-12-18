@@ -19,8 +19,9 @@ pub struct Settings {
     pub files_open: bool,
 }
 
-/// `%APPDATA%\opaline\settings.json` on Windows, XDG config elsewhere.
-pub fn path() -> PathBuf {
+/// `%APPDATA%\opaline` on Windows, XDG config elsewhere: settings, backups,
+/// notes and exports live here, never inside the user's repository.
+pub fn data_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -28,7 +29,30 @@ pub fn path() -> PathBuf {
     }
     .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
     .unwrap_or_else(std::env::temp_dir);
-    base.join("opaline").join("settings.json")
+    base.join("opaline")
+}
+
+/// `%APPDATA%\opaline\settings.json` on Windows, XDG config elsewhere.
+pub fn path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+/// Save a copy of `content` before a file is overwritten by a review; returns
+/// the backup path. The file name is sanitized, the timestamp keeps versions.
+pub fn backup_file(file: &str, content: &str) -> std::io::Result<PathBuf> {
+    let safe: String = file
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let dir = data_dir().join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let p = dir.join(format!("{safe}.{stamp}.bak"));
+    std::fs::write(&p, content)?;
+    Ok(p)
 }
 
 impl Settings {
@@ -95,5 +119,16 @@ mod tests {
     #[test]
     fn path_is_under_opaline() {
         assert!(path().ends_with(std::path::Path::new("opaline").join("settings.json")));
+        assert!(data_dir().ends_with("opaline"));
+    }
+
+    #[test]
+    fn backups_are_sanitized_and_versioned() {
+        let p = backup_file(r"src\a b/lib.rs", "old").unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("src_a_b_lib.rs."), "{name}");
+        assert!(name.ends_with(".bak"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -87,7 +87,7 @@ impl DesignDoc {
             self.width, self.height, css_color(self.background)
         ));
         s.push_str(".el { position: absolute; box-sizing: border-box; }\n</style>\n</head>\n<body>\n");
-        s.push_str(&format!("<div class=\"canvas\">\n"));
+        s.push_str("<div class=\"canvas\">\n");
         for e in &self.elements {
             let radius = if e.radius > 0.0 {
                 format!("border-radius: {}px; ", e.radius)
@@ -285,7 +285,7 @@ impl DesignSystem {
         for line in text.lines() {
             if let Some(rest) = line.trim().strip_prefix("- **Families:**") {
                 for part in rest.split(',') {
-                    let fam = part.split('=').last().unwrap_or(part).trim();
+                    let fam = part.split('=').next_back().unwrap_or(part).trim();
                     if !fam.is_empty() {
                         tokens.push(Token {
                             name: format!("--font-{}", tokens.len() + 1),
@@ -435,11 +435,10 @@ impl DesignState {
             if ui.button("+ Text").clicked() {
                 self.add(ElementKind::Text);
             }
-            if ui.button("Delete").clicked() {
-                if let Some(id) = self.selected.take() {
+            if ui.button("Delete").clicked()
+                && let Some(id) = self.selected.take() {
                     self.doc.remove(id);
                 }
-            }
             ui.separator();
             if ui.button("Send to agent").clicked() {
                 action = DesignAction::InsertPrompt(agent_prompt(&self.doc));
@@ -581,11 +580,10 @@ impl DesignState {
                             .hint_text(r"path to design system dir or tokens file")
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("Load tokens").clicked() {
-                        if let Err(err) = self.load_tokens() {
+                    if ui.button("Load tokens").clicked()
+                        && let Err(err) = self.load_tokens() {
                             ui.label(egui::RichText::new(err).color(ui.visuals().error_fg_color));
                         }
-                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.import_url)
                             .hint_text("https://site.example (import tokens)")
@@ -615,11 +613,10 @@ impl DesignState {
                                     }
                                 });
                             }
-                            if let (Some(c), Some(id)) = (apply, self.selected) {
-                                if let Some(e) = self.doc.element_mut(id) {
+                            if let (Some(c), Some(id)) = (apply, self.selected)
+                                && let Some(e) = self.doc.element_mut(id) {
                                     e.fill = c;
                                 }
-                            }
                             for f in self.system.fonts() {
                                 ui.small(format!("{}: {}", f.name, f.value));
                             }

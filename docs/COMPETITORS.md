@@ -42,45 +42,47 @@ Forest), плюс ранее скачанные Helmor / OpenCove / OpenDesign. 
 
 ## 3. Чего не хватает (ранжировано)
 
+Состояние на 18.12.2026 (подробный разбор — `REVIEW-2026-12.md`):
+
 Высокая ценность, серверный API уже есть:
 
-1. **Diff review с принятием/отклонением правок.** Сделано: вкладка Review
+1. **Diff review с принятием/отклонением правок.** Есть: вкладка Review
    с per-hunk чекбоксами, применением решений к файлу через `fs.write`
-   (отклонённые хунки откатываются), комментариями и отправкой их агенту.
-   Осталось: комментарии к строкам и per-file revert через git.
+   (отклонённые хунки откатываются, перед записью делается локальный бэкап),
+   комментариями и отправкой их агенту. Осталось: комментарии к строкам и
+   per-file revert через git.
 2. **Git-действия из UI.** Сервер отдаёт статус/diff/ветки, но не stage/commit.
-   Stage/commit/push можно выполнять через `session.shell` (или наш PTY) с
-   подтверждением команды и показом вывода. Плюс «AI commit message» через
-   агента.
+   Подтверждено живым probe: `/api/shell` может выполнить команду и отдать
+   вывод. Осталось: диалог stage/commit/push с подтверждением и показом вывода,
+   плюс «AI commit message» через агента.
 3. **Kanban-доска сессий.** Локальная доска (Backlog/Ready/Running/Waiting/
-   Review/Done) поверх статусов `session.execution.*`; drag&drop, сохранение
-   в `%APPDATA%\opaline\board.json`, клик открывает сессию. Даёт обзор,
-   которого сейчас нет.
-4. **Needs-attention / inbox центр.** Сейчас inbox только у открытой сессии;
-   нужен глобальный список «ждёт ответа» (permissions, forms, inbox) по всем
-   сессиям с переходом в одну.
-5. **Уведомления.** События `permission.asked`/`form.created`/execution end →
-   звук/тост/бейдж (Windows taskbar, macOS dock). Просто и очень заметно.
-6. **Session lifecycle.** Fork, revert stage/commit, compact, archive,
-   resume-after-restart (запомнить последнюю сессию и сервер в настройках).
-7. **MCP-панель.** `/api/mcp`: список серверов, connect/disconnect, ресурсы.
-8. **Live-обновление файлов.** `fs.watch` + событие `filesystem.changed`
-   вместо ручного Refresh; перечитывать открытую вкладку.
-9. **Image preview в транскрипте.** Вложения показываются как чипы, но не
-   как картинки (`image` crate + текстура egui).
-10. **Command palette** (Ctrl+Shift+P) с командами приложения, а не только
-    поиском файлов; persistent layout/настройки в JSON.
+   Review/Done) поверх статусов `session.execution.*`, drag&drop, сохранение
+   в `%APPDATA%\opaline`, клик открывает сессию.
+4. ~~**Needs-attention / inbox центр.**~~ Есть: глобальный список из событий
+   `permission.asked`/`form.created` с переходом в сессию и toast. Точнее станет
+   с `GET /api/permission/request` и `GET /api/form` при старте.
+5. **Уведомления ОС.** Toast есть; звука/бейджа taskbar/dock нет.
+6. **Session lifecycle.** Fork и handoff есть; revert stage/commit, compact,
+   archive, resume-after-restart (частично: последняя сессия восстанавливается)
+   ещё нет.
+7. ~~**MCP-панель.**~~ Есть: список, статус, connect/disconnect.
+8. ~~**Live-обновление файлов.**~~ Есть: `fs.watch` + `filesystem.changed`,
+   открытая вкладка перечитывается, кроме редактируемой.
+9. ~~**Image preview в транскрипте.**~~ Есть: `data:` URL декодируется в
+   egui-текстуру с кэшем.
+10. **Command palette** (Ctrl+Shift+P) с командами приложения; persistent
+    настройки уже есть.
 
 Средняя ценность:
 
-11. Handoff: создать новую сессию с промптом, собранным из контекста текущей
-    (у нас уже есть экспорт навыка).
+11. ~~Handoff~~ Есть (новая сессия с дистиллированным промптом).
 12. Compare mode на несколько сессий (сейчас две) и «арена»: один промпт
     нескольким моделям.
 13. Задачи: локальный `tasks.md` на сессию, который агент правит через обычные
     файлы (взамен отдельного трекера).
 14. Subagent-дерево с realtime статусами на canvas/доске.
-15. Provider connect (модели и ключи) через `/api/provider`/`/api/credential`.
+15. Provider connect (модели и ключи) через `/api/integration`/`/api/credential`.
+16. Панели навыков и памяти (`/api/skill`, instruction entries, Reference).
 
 Низкая ценность или вне слоя клиента:
 
@@ -94,11 +96,10 @@ Forest), плюс ранее скачанные Helmor / OpenCove / OpenDesign. 
 
 ## 4. Рекомендуемый порядок
 
-1. Diff review (accept/reject + комментарии) — закрывает главный цикл.
-2. Kanban-доска + notifications + глобальный needs-attention.
-3. Git stage/commit через shell с подтверждением.
-4. MCP-панель, live-файлы, image preview.
-5. Command palette, persistent settings, handoff/arena.
-
-Каждый шаг делается против живого V2 сервера там, где это серверное, или
-snapshot/юнит-тестами для чистого UI.
+1. ~~Diff review (accept/reject + комментарии)~~ — сделано.
+2. ~~Notifications/needs-attention~~ (toast есть; ОС-уведомления позже).
+3. Kanban-доска и command palette.
+4. Git stage/commit через shell с подтверждением.
+5. ~~MCP-панель, live-файлы, image preview~~ — сделано.
+6. Skills/Memory панели, session lifecycle (compact/revert/archive).
+7. Граф знаний (см. `REVIEW-2026-12.md` §6).

@@ -16,7 +16,13 @@ pub struct App {
     sessions: Vec<SessionInfo>,
     selected: Option<String>,
     messages: Vec<Message>,
+    /// Cursor of the next older timeline page (None: the whole history is loaded).
+    older: Option<String>,
     composer: String,
+    /// Unsent composer text per session, restored when switching back.
+    drafts: std::collections::HashMap<String, String>,
+    /// Destructive action waiting for a yes/no confirmation.
+    confirm: Option<Confirm>,
     status: String,
     error: Option<String>,
     running: bool,
@@ -132,6 +138,14 @@ enum FileAction {
     Reload { path: String },
 }
 
+/// Destructive actions that must be confirmed first.
+#[derive(Debug, Clone)]
+enum Confirm {
+    DeleteSession(String),
+    CloseTab(usize),
+    ApplyReview(String),
+}
+
 fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
     let is_diff = tab.path.starts_with("diff: ");
     let path = tab.path.clone();
@@ -147,11 +161,10 @@ fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
             if tab.editing {
                 let save = ui.button("Save").clicked()
                     || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
-                if save {
-                    if let Some(text) = &tab.text {
+                if save
+                    && let Some(text) = &tab.text {
                         action = Some(FileAction::Save { path: tab.path.clone(), text: text.clone() });
                     }
-                }
                 if ui.button("Reload").clicked() {
                     action = Some(FileAction::Reload { path: tab.path.clone() });
                 }
@@ -710,7 +723,10 @@ impl App {
             sessions: Vec::new(),
             selected: None,
             messages: Vec::new(),
+            older: None,
             composer: String::new(),
+            drafts: std::collections::HashMap::new(),
+            confirm: None,
             status: "connecting...".into(),
             error: None,
             running: false,
@@ -805,12 +821,31 @@ impl App {
         self.status = "reconnecting...".into();
         self.files_entries.clear();
         self.git = None;
+        // Watches belong to the old server connection: register the open
+        // files with the new one (the tab contents are reloaded as well).
+        self.watched.clear();
+        let open_tabs: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.path.starts_with("diff: "))
+            .map(|t| t.path.clone())
+            .collect();
+        for path in open_tabs {
+            self.watched.insert(path.clone());
+            let _ = self.worker.tx.send(Cmd::WatchFile(path.clone()));
+            let _ = self.worker.tx.send(Cmd::ReadFile(path));
+        }
         let _ = self.worker.tx.send(Cmd::ListDir(String::new()));
         let _ = self.worker.tx.send(Cmd::GitStatus);
         let _ = self.worker.tx.send(Cmd::LoadCatalog);
     }
 
     fn open(&mut self, id: String) {
+        // The composer is one widget but the draft belongs to the session.
+        if let Some(old) = &self.selected {
+            self.drafts.insert(old.clone(), self.composer.clone());
+        }
+        self.composer = self.drafts.get(&id).cloned().unwrap_or_default();
         self.selected = Some(id.clone());
         self.persist_settings();
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
@@ -821,6 +856,7 @@ impl App {
             self.agent_pick = None;
         }
         self.messages.clear();
+        self.older = None;
         self.context_usage = None;
         self.inbox.clear();
         self.permissions.clear();
@@ -846,6 +882,7 @@ impl App {
             return;
         }
         self.composer.clear();
+        self.drafts.remove(&session);
         self.running = true;
         let files = std::mem::take(&mut self.attachments);
         let _ = self.worker.tx.send(Cmd::Prompt { session, text, files });
@@ -875,25 +912,33 @@ impl App {
         while let Ok(msg) = self.worker.rx.try_recv() {
             match msg {
                 Msg::Sessions(s) => {
-                    if let Some(sel) = &self.selected {
-                        if !s.iter().any(|x| &x.id == sel) {
+                    if let Some(sel) = &self.selected
+                        && !s.iter().any(|x| &x.id == sel) {
                             self.selected = None;
                             self.messages.clear();
                         }
-                    }
                     self.sessions = s;
                     self.error = None;
                 }
-                Msg::Messages { session, messages } => {
+                Msg::Messages { session, messages, older } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.running = running_from_messages(&messages);
                         self.messages = messages;
+                        self.older = older;
+                    }
+                }
+                Msg::OlderMessages { session, messages, older } => {
+                    if self.selected.as_deref() == Some(session.as_str()) {
+                        let mut merged = messages;
+                        merged.append(&mut self.messages);
+                        self.messages = merged;
+                        self.older = older;
                     }
                 }
                 Msg::Event(ev) => {
                     push_bounded(&mut self.events, event_line(&ev, now_millis()), EVENT_LOG_MAX);
-                    if ev.kind == "filesystem.changed" {
-                        if let Some(file) = ev.data.get("file").and_then(|f| f.as_str()) {
+                    if ev.kind == "filesystem.changed"
+                        && let Some(file) = ev.data.get("file").and_then(|f| f.as_str()) {
                             let file = opaline_client::normalize_path(file);
                             let reload: Vec<String> = self
                                 .tabs
@@ -910,7 +955,6 @@ impl App {
                                 let _ = self.worker.tx.send(Cmd::ReadFile(path));
                             }
                         }
-                    }
                     if let Some(change) =
                         crate::attention::change_from_event(&ev.kind, &ev.data, now_millis())
                     {
@@ -943,16 +987,14 @@ impl App {
                         }
                         // Streaming assistant content is applied in place;
                         // anything not understood falls back to a refetch.
-                        if ev.kind.starts_with("form.") {
-                            if let Some(id) = &self.selected {
+                        if ev.kind.starts_with("form.")
+                            && let Some(id) = &self.selected {
                                 let _ = self.worker.tx.send(Cmd::RefreshForms(id.clone()));
                             }
-                        }
-                        if ev.kind.starts_with("permission.") {
-                            if let Some(id) = &self.selected {
+                        if ev.kind.starts_with("permission.")
+                            && let Some(id) = &self.selected {
                                 let _ = self.worker.tx.send(Cmd::RefreshPermissions(id.clone()));
                             }
-                        }
                         let applied = ev.kind == "session.message.content.updated"
                             && apply_content_update(&mut self.messages, &ev.data);
                         if !applied
@@ -965,6 +1007,11 @@ impl App {
                     }
                     if ev.kind == "server.connected" {
                         self.status = "connected".into();
+                        // The stream is volatile: anything may have been missed
+                        // while it was down, so reload the open session.
+                        if let Some(id) = &self.selected {
+                            let _ = self.worker.tx.send(Cmd::OpenSession(id.clone()));
+                        }
                     }
                 }
                 Msg::ContextUsage { session, usage } => {
@@ -1008,7 +1055,11 @@ impl App {
                     self.terminal.feed(&text);
                 }
                 Msg::TerminalReady => self.terminal_ready = true,
-                Msg::TerminalExited => self.terminal_ready = false,
+                Msg::TerminalExited => {
+                    self.terminal_ready = false;
+                    // The PTY thread is gone: let the next Start create one.
+                    let _ = self.worker.tx.send(Cmd::StopTerminal);
+                }
                 Msg::Forms { session, forms } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         // Seed drafts for new forms from field defaults.
@@ -1170,7 +1221,7 @@ impl App {
                         SessionAction::Open(id) => self.open(id),
                         SessionAction::Rename(id, title) => self.rename_dialog = Some((id, title)),
                         SessionAction::Delete(id) => {
-                            let _ = self.worker.tx.send(Cmd::DeleteSession(id));
+                            self.confirm = Some(Confirm::DeleteSession(id));
                         }
                         SessionAction::ExportJson(id) => {
                             let _ = self.worker.tx.send(Cmd::ExportSession {
@@ -1195,6 +1246,69 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// Yes/no dialog in front of destructive actions (delete, close an edited
+    /// tab, overwrite a file with review decisions).
+    fn confirm_window(&mut self, root: &mut egui::Ui) {
+        let Some(action) = self.confirm.clone() else { return };
+        let (title, text) = match &action {
+            Confirm::DeleteSession(id) => ("Delete session", format!("Delete session {id} and its child sessions? This cannot be undone.")),
+            Confirm::CloseTab(i) => {
+                let path = self.tabs.get(*i).map(|t| t.path.clone()).unwrap_or_default();
+                ("Close tab", format!("{path} has unsaved edits. Close it and lose them?"))
+            }
+            Confirm::ApplyReview(file) => (
+                "Apply review",
+                format!("Overwrite {file} with the accepted hunks? The current content is backed up first."),
+            ),
+        };
+        let mut yes = false;
+        let mut no = false;
+        egui::Window::new(title)
+            .id(egui::Id::unique("opaline-confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Confirm").fill(ACCENT)).clicked() {
+                        yes = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        no = true;
+                    }
+                });
+            });
+        if yes {
+            self.confirm = None;
+            match action {
+                Confirm::DeleteSession(id) => {
+                    let _ = self.worker.tx.send(Cmd::DeleteSession(id.clone()));
+                    if self.selected.as_deref() == Some(id.as_str()) {
+                        self.selected = None;
+                        self.messages.clear();
+                        self.older = None;
+                    }
+                }
+                Confirm::CloseTab(i) => {
+                    if i < self.tabs.len() {
+                        self.tabs.remove(i);
+                        self.active_tab = match self.active_tab {
+                            Some(a) if a == i => None,
+                            Some(a) if a > i => Some(a - 1),
+                            other => other,
+                        };
+                    }
+                }
+                Confirm::ApplyReview(file) => {
+                    let accepted = self.review_accept.get(&file).cloned().unwrap_or_default();
+                    let _ = self.worker.tx.send(Cmd::ApplyReview { file, accepted });
+                }
+            }
+        } else if no {
+            self.confirm = None;
+        }
     }
 
     fn rename_window(&mut self, root: &mut egui::Ui) {
@@ -1447,12 +1561,16 @@ impl App {
                 self.select_view(View::File);
             }
             if let Some(i) = close {
-                self.tabs.remove(i);
-                self.active_tab = match self.active_tab {
-                    Some(a) if a == i => None,
-                    Some(a) if a > i => Some(a - 1),
-                    other => other,
-                };
+                if self.tabs.get(i).map(|t| t.editing).unwrap_or(false) {
+                    self.confirm = Some(Confirm::CloseTab(i));
+                } else {
+                    self.tabs.remove(i);
+                    self.active_tab = match self.active_tab {
+                        Some(a) if a == i => None,
+                        Some(a) if a > i => Some(a - 1),
+                        other => other,
+                    };
+                }
             }
             if let Some(v) = want {
                 match v {
@@ -1463,12 +1581,11 @@ impl App {
                         let _ = self.worker.tx.send(Cmd::StartTerminal);
                     }
                     View::Notes => {
-                        if let Some(id) = &self.selected {
-                            if self.notes_session.as_deref() != Some(id.as_str()) {
+                        if let Some(id) = &self.selected
+                            && self.notes_session.as_deref() != Some(id.as_str()) {
                                 self.notes_text.clear();
                                 let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
                             }
-                        }
                     }
                     _ => {}
                 }
@@ -1521,11 +1638,10 @@ impl App {
                     self.quick_dirty = true;
                     self.quick_edited = Instant::now();
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Some(e) = results.iter().find(|e| !e.is_dir()) {
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && let Some(e) = results.iter().find(|e| !e.is_dir()) {
                         open = Some(e.path.clone());
                     }
-                }
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
                 }
@@ -1617,11 +1733,10 @@ impl App {
                         }
                     }
                 });
-            if ui.button("Refresh").clicked() {
-                if let Some(r) = &self.compare_right {
+            if ui.button("Refresh").clicked()
+                && let Some(r) = &self.compare_right {
                     let _ = self.worker.tx.send(Cmd::LoadMessagesFor { session: r.clone(), slot: 1 });
                 }
-            }
         });
         if let Some(p) = pick {
             self.compare_right = Some(p.clone());
@@ -1786,8 +1901,7 @@ impl App {
                 ui.add(egui::TextEdit::multiline(comment).desired_rows(2).desired_width(f32::INFINITY));
             });
             if apply {
-                let accepted = decisions.clone();
-                let _ = self.worker.tx.send(Cmd::ApplyReview { file: file.clone(), accepted });
+                self.confirm = Some(Confirm::ApplyReview(file.clone()));
             }
         });
     }
@@ -1839,6 +1953,24 @@ impl App {
             }
         });
         ui.separator();
+        let font = egui::FontId::monospace(13.0);
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+        let char_w = ui
+            .painter()
+            .layout_no_wrap("M".into(), font, egui::Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+        let avail = ui.available_size();
+        let cols = ((avail.x / char_w).floor() as usize).clamp(20, 400);
+        let rows = (((avail.y - 64.0).max(80.0) / row_h).floor() as usize).clamp(5, 200);
+        if cols != self.terminal.cols() || rows != self.terminal.rows() {
+            self.terminal.resize(rows, cols);
+            let _ = self.worker.tx.send(Cmd::TerminalResize {
+                cols: cols as u32,
+                rows: rows as u32,
+            });
+        }
         let height = (ui.available_height() - 32.0).max(80.0);
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
@@ -2044,11 +2176,10 @@ impl App {
                     {
                         self.send();
                     }
-                    if ui.button("Stop").clicked() {
-                        if let Some(id) = &self.selected {
+                    if ui.button("Stop").clicked()
+                        && let Some(id) = &self.selected {
                             let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
                         }
-                    }
                     if self.running {
                         ui.spinner();
                         ui.label(egui::RichText::new("running").color(MUTED));
@@ -2120,7 +2251,7 @@ impl App {
                 return;
             }
             if self.log_open {
-                log_ui(ui, &self.events.make_contiguous().to_vec());
+                log_ui(ui, self.events.make_contiguous());
                 return;
             }
             if self.compare_open {
@@ -2169,8 +2300,8 @@ impl App {
                 }
                 return;
             }
-            if let Some(i) = self.active_tab {
-                if let Some(tab) = self.tabs.get_mut(i) {
+            if let Some(i) = self.active_tab
+                && let Some(tab) = self.tabs.get_mut(i) {
                     if let Some(action) = file_view(ui, tab) {
                         match action {
                             FileAction::Save { path, text } => {
@@ -2184,7 +2315,6 @@ impl App {
                     }
                     return;
                 }
-            }
             let Some(sel) = self.selected.clone() else {
                 ui.centered_and_justified(|ui| ui.label("Select a session on the left."));
                 return;
@@ -2222,6 +2352,19 @@ impl App {
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if let Some(cursor) = self.older.clone() {
+                        if ui
+                            .small_button("Load older messages")
+                            .on_hover_text("The timeline is paged: this fetches the previous page")
+                            .clicked()
+                        {
+                            let _ = self.worker.tx.send(Cmd::LoadOlder {
+                                session: sel.clone(),
+                                cursor,
+                            });
+                        }
+                        ui.separator();
+                    }
                     for m in &self.messages {
                         message_ui(ui, m);
                     }
@@ -2244,6 +2387,7 @@ impl eframe::App for App {
         self.files_panel(ui);
         self.worktree_window(ui);
         self.rename_window(ui);
+        self.confirm_window(ui);
         self.permission_window(ui);
         self.form_window(ui);
         self.mcp_window(ui);
@@ -2284,11 +2428,12 @@ pub fn clock(now_millis: i64) -> String {
 
 /// One log line: time, event type/session and a short payload excerpt.
 pub fn event_line(ev: &opaline_client::Event, now_millis: i64) -> String {
-    let data = ev.data.to_string();
-    let data = if data.len() > 140 {
-        format!("{}...", &data[..140])
+    let full = ev.data.to_string();
+    let cut = opaline_client::truncate_utf8(&full, 140);
+    let data = if cut.len() < full.len() {
+        format!("{cut}...")
     } else {
-        data
+        cut.to_string()
     };
     format!("{}  {:<46}  {}", clock(now_millis), ev.summary(), data)
 }
@@ -2401,7 +2546,7 @@ pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
             card(ui, CARD, |ui| {
                 egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
                     .show(ui, |ui| {
-                        ui.monospace(m.output.clone().unwrap_or_default());
+                        ui.monospace(m.output_text());
                     });
             });
         }

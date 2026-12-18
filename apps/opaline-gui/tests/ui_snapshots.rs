@@ -77,10 +77,12 @@ fn canvas_snapshot() {
         return;
     }
     let _g = lock();
+    // Far-future timestamps: the cards show "0s ago" forever, so the
+    // snapshot does not drift with the calendar.
     let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
-        {"id": "ses_1", "title": "Fix parser bug", "time": {"created": 1, "updated": 2}},
-        {"id": "ses_2", "title": "Write memory docs", "time": {"created": 1, "updated": 3}},
-        {"id": "ses_3", "title": "Review git diff", "time": {"created": 1, "updated": 4}}
+        {"id": "ses_1", "title": "Fix parser bug", "time": {"created": 1, "updated": 9999999999999i64}},
+        {"id": "ses_2", "title": "Write memory docs", "time": {"created": 1, "updated": 9999999999999i64}},
+        {"id": "ses_3", "title": "Review git diff", "time": {"created": 1, "updated": 9999999999999i64}}
     ]))
     .unwrap();
     let mut canvas = CanvasState::default();

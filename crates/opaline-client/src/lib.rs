@@ -15,6 +15,8 @@ pub use client::{fetch_text, Client};
 pub use event::{Event, EventStream};
 pub use media::{decode_data_url, mime_for, PromptFile, MAX_ATTACHMENT_BYTES};
 pub use types::{
-    normalize_path, AgentInfo, ContentPart, ContextUsage, ContextWindow, Cursor, Envelope, LocationRef,
-    FileDiff, FsEntry, McpServer, McpStatus, Message, MessageFile, MessagesPage, ModelInfo, PermissionRequest, PtyInfo, ProjectInfo, PERMISSION_DECISIONS, SessionInfo, SessionTime, SessionsPage, VcsBranch, VcsFileStatus, VcsInfo, WorktreeEntry,
+    normalize_path, truncate_utf8, AgentInfo, ContentPart, ContextUsage, ContextWindow, Cursor, Envelope,
+    LocationRef, FileDiff, FsEntry, McpServer, McpStatus, Message, MessageFile, MessagesPage, ModelInfo,
+    PermissionRequest, PtyInfo, ProjectInfo, PERMISSION_DECISIONS, SessionInfo, SessionTime, SessionsPage,
+    VcsBranch, VcsFileStatus, VcsInfo, WorktreeEntry,
 };

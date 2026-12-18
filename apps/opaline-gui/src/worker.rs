@@ -5,7 +5,9 @@ use opaline_client::{
     AgentInfo, Client, ContextUsage, Event, FileDiff, FsEntry, Message, ModelInfo, PromptFile,
     SessionInfo, VcsFileStatus, VcsInfo,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +29,8 @@ pub enum Cmd {
     ReadFile(String),
     /// Ranked file search for quick open.
     FindFiles(String),
+    /// Load one earlier page of the open session's timeline.
+    LoadOlder { session: String, cursor: String },
     /// Load MCP servers and their status.
     LoadMcp,
     /// Connect or disconnect one MCP server.
@@ -69,6 +73,8 @@ pub enum Cmd {
     StartTerminal,
     /// Bytes typed into the terminal.
     TerminalInput(String),
+    /// New terminal viewport size in cells.
+    TerminalResize { cols: u32, rows: u32 },
     StopTerminal,
     /// Export a session as JSON or as a reusable skill document.
     ExportSession { session: String, sanitize: bool, skill: bool },
@@ -92,9 +98,12 @@ pub enum Cmd {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Sessions(Vec<SessionInfo>),
-    Messages { session: String, messages: Vec<Message> },
+    Messages { session: String, messages: Vec<Message>, older: Option<String> },
+    /// An earlier page prepended to the open timeline.
+    OlderMessages { session: String, messages: Vec<Message>, older: Option<String> },
     Event(Event),
-    Created(SessionInfo),
+    /// A session was created (boxed: SessionInfo is much larger than the other variants).
+    Created(Box<SessionInfo>),
     /// Context occupancy of the open session.
     ContextUsage { session: String, usage: ContextUsage },
     /// Directory listing for the files panel.
@@ -140,9 +149,19 @@ pub enum Msg {
     Error(String),
 }
 
-/// Workspace-relative path of a session's notes file.
-pub fn notes_path(session: &str) -> String {
-    format!("opaline-notes/{session}.md")
+/// Local notes file of a session (`%APPDATA%\opaline\notes\<session>.md`):
+/// client data must never land in the user's repository.
+pub fn notes_path(session: &str) -> std::path::PathBuf {
+    crate::settings::data_dir().join("notes").join(format!("{session}.md"))
+}
+
+/// What the GUI sends to the terminal thread.
+#[derive(Debug, Clone)]
+pub enum TermInput {
+    /// Bytes typed into the shell.
+    Bytes(String),
+    /// New viewport size in cells.
+    Resize { cols: u32, rows: u32 },
 }
 
 /// One queued message shown above the composer.
@@ -209,18 +228,24 @@ fn run(
     msg_tx: Sender<Msg>,
 ) {
     let mut client = connect(&server, &password, &directory, &msg_tx);
-    let mut term_in: Option<mpsc::Sender<String>> = None;
+    let mut term_in: Option<mpsc::Sender<TermInput>> = None;
+    // Bumped on every reconnect: event threads of older servers exit at their
+    // next event instead of feeding events of a dead connection forever.
+    let epoch = Arc::new(AtomicU64::new(0));
     if let Some(c) = client.clone() {
-        spawn_events(c, msg_tx.clone());
+        spawn_events(c, msg_tx.clone(), epoch.clone(), epoch.load(Ordering::SeqCst));
     }
     while let Ok(cmd) = cmd_rx.recv() {
         if let Cmd::Reconnect { server: s, password: p, directory: d } = cmd {
             server = s;
             password = p;
             directory = d;
+            let generation = epoch.fetch_add(1, Ordering::SeqCst) + 1;
             client = connect(&server, &password, &directory, &msg_tx);
+            // The old terminal belongs to the old server.
+            term_in = None;
             if let Some(c) = client.clone() {
-                spawn_events(c, msg_tx.clone());
+                spawn_events(c, msg_tx.clone(), epoch.clone(), generation);
             }
             let _ = msg_tx.send(Msg::Status(format!("connected to {server}")));
             continue;
@@ -236,38 +261,45 @@ fn run(
                     let _ = msg_tx.send(Msg::Sessions(sessions));
                 }
                 Cmd::OpenSession(id) => {
-                    let messages = c.messages(&id, Some(200))?;
-                    let _ = msg_tx.send(Msg::Messages { session: id.clone(), messages });
-                    match c.inbox(&id) {
-                        Ok(items) => {
-                            let items = items
-                                .iter()
-                                .filter_map(|v| {
-                                    Some(InboxItem {
-                                        id: v.get("id")?.as_str()?.to_string(),
-                                        kind: v
-                                            .get("type")
-                                            .and_then(|t| t.as_str())
-                                            .unwrap_or("item")
-                                            .to_string(),
-                                        preview: inbox_preview(v),
-                                    })
+                    let mut page = c.messages_page(&id, Some(200), None)?;
+                    page.data.reverse();
+                    let older = page.cursor.next.clone();
+                    let _ = msg_tx.send(Msg::Messages { session: id.clone(), messages: page.data, older });
+                    if let Ok(items) = c.inbox(&id) {
+                        let items = items
+                            .iter()
+                            .filter_map(|v| {
+                                Some(InboxItem {
+                                    id: v.get("id")?.as_str()?.to_string(),
+                                    kind: v
+                                        .get("type")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("item")
+                                        .to_string(),
+                                    preview: inbox_preview(v),
                                 })
-                                .collect();
-                            let _ = msg_tx.send(Msg::Inbox { session: id.clone(), items });
-                        }
-                        Err(_) => {}
+                            })
+                            .collect();
+                        let _ = msg_tx.send(Msg::Inbox { session: id.clone(), items });
                     }
                     // Experimental endpoint: absent on older servers.
                     if let Ok(usage) = c.context_usage(&id) {
                         let _ = msg_tx.send(Msg::ContextUsage { session: id, usage });
                     }
                 }
+                Cmd::LoadOlder { session, cursor } => {
+                    let mut page = c.messages_page(&session, Some(200), Some(&cursor))?;
+                    page.data.reverse();
+                    let older = page.cursor.next.clone();
+                    let _ = msg_tx.send(Msg::OlderMessages { session, messages: page.data, older });
+                }
                 Cmd::Prompt { session, text, files } => {
                     let _ = msg_tx.send(Msg::Status("sending prompt...".into()));
                     c.prompt_with_files(&session, &text, &files)?;
-                    let messages = c.messages(&session, Some(200))?;
-                    let _ = msg_tx.send(Msg::Messages { session, messages });
+                    let mut page = c.messages_page(&session, Some(200), None)?;
+                    page.data.reverse();
+                    let older = page.cursor.next.clone();
+                    let _ = msg_tx.send(Msg::Messages { session, messages: page.data, older });
                 }
                 Cmd::Interrupt(id) => {
                     let stopped = c.interrupt(&id)?;
@@ -279,7 +311,7 @@ fn run(
                 }
                 Cmd::NewSession => {
                     let s = c.create_session(None)?;
-                    let _ = msg_tx.send(Msg::Created(s));
+                    let _ = msg_tx.send(Msg::Created(Box::new(s)));
                 }
                 Cmd::NewWorktreeSession { name, branch } => {
                     let projects = c.projects()?;
@@ -302,7 +334,7 @@ fn run(
                         .with_directory(Some(wt.clone()))
                         .create_session(Some(&format!("worktree: {}", name.trim())))?;
                     let _ = msg_tx.send(Msg::Status(format!("worktree ready at {wt}")));
-                    let _ = msg_tx.send(Msg::Created(s));
+                    let _ = msg_tx.send(Msg::Created(Box::new(s)));
                 }
                 Cmd::RenameSession { session, title } => {
                     c.rename_session(&session, &title)?;
@@ -327,13 +359,16 @@ fn run(
                 Cmd::ExportSession { session, sanitize, skill } => {
                     let export = c.session_export(&session, sanitize)?;
                     let (name, text) = if skill {
-                        (format!("opaline-skills/{session}.md"), session_to_skill(&export))
+                        (format!("{session}.md"), session_to_skill(&export))
                     } else {
-                        (format!("opaline-exports/{session}.json"),
+                        (format!("{session}.json"),
                          serde_json::to_string_pretty(&export).unwrap_or_default())
                     };
-                    let resolved = c.fs_write(&name, text.as_bytes())?;
-                    let _ = msg_tx.send(Msg::Status(format!("exported {resolved}")));
+                    let dir = crate::settings::data_dir().join("exports");
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join(name);
+                    std::fs::write(&path, text)?;
+                    let _ = msg_tx.send(Msg::Status(format!("exported {}", path.display())));
                 }
                 Cmd::StartTerminal => {
                     if term_in.is_none() {
@@ -342,7 +377,12 @@ fn run(
                 }
                 Cmd::TerminalInput(text) => {
                     if let Some(tx) = &term_in {
-                        let _ = tx.send(text);
+                        let _ = tx.send(TermInput::Bytes(text));
+                    }
+                }
+                Cmd::TerminalResize { cols, rows } => {
+                    if let Some(tx) = &term_in {
+                        let _ = tx.send(TermInput::Resize { cols, rows });
                     }
                 }
                 Cmd::StopTerminal => {
@@ -378,17 +418,16 @@ fn run(
                 }
                 Cmd::LoadNotes(session) => {
                     let path = notes_path(&session);
-                    let text = match c.fs_read(&path) {
-                        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-                        // No notes yet (404) is the normal empty state.
-                        Err(_) => String::new(),
-                    };
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
                     let _ = msg_tx.send(Msg::Notes { session, text });
                 }
                 Cmd::SaveNotes { session, text } => {
                     let path = notes_path(&session);
-                    let resolved = c.fs_write(&path, text.as_bytes())?;
-                    let _ = msg_tx.send(Msg::Status(format!("notes saved to {resolved}")));
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&path, text)?;
+                    let _ = msg_tx.send(Msg::Status(format!("notes saved to {}", path.display())));
                 }
                 Cmd::FetchDesign(url) => {
                     let html = opaline_client::fetch_text(&url)?;
@@ -435,8 +474,14 @@ fn run(
                         let parsed = crate::diff::parse_patch(&file, entry_patch.as_deref().unwrap_or(""));
                         match crate::diff::apply_review(&current, &parsed, &accepted) {
                             Ok(reviewed) => {
+                                // Never overwrite without a copy: the review may
+                                // be wrong and the user must be able to undo it.
+                                let backup = crate::settings::backup_file(&file, &current)?;
                                 let resolved = c.fs_write(&file, reviewed.as_bytes())?;
-                                let _ = msg_tx.send(Msg::Status(format!("reviewed {resolved}")));
+                                let _ = msg_tx.send(Msg::Status(format!(
+                                    "reviewed {resolved} (backup: {})",
+                                    backup.display()
+                                )));
                             }
                             Err(e) => {
                                 let _ = msg_tx.send(Msg::Error(format!("{file}: {e}")));
@@ -469,7 +514,7 @@ fn run(
                 }
                 Cmd::ForkSession(session) => {
                     let forked = c.fork_session(&session, None)?;
-                    let _ = msg_tx.send(Msg::Created(forked));
+                    let _ = msg_tx.send(Msg::Created(Box::new(forked)));
                 }
                 Cmd::Handoff(session) => {
                     let export = c.session_export(&session, false)?;
@@ -480,7 +525,7 @@ fn run(
                         .unwrap_or("session");
                     let new = c.create_session(Some(&format!("handoff: {title}")))?;
                     let skill = session_to_skill(&export);
-                    let _ = msg_tx.send(Msg::Created(new));
+                    let _ = msg_tx.send(Msg::Created(Box::new(new)));
                     let _ = msg_tx.send(Msg::ComposerText(handoff_prompt(&skill)));
                 }
                 Cmd::LoadMcp => {
@@ -547,14 +592,21 @@ fn run(
 }
 
 /// Subscribe to `/api/event`; reconnect with a delay, since the stream is
-/// volatile and may be dropped by the server under load.
-fn spawn_events(client: Client, msg_tx: Sender<Msg>) {
+/// volatile and may be dropped by the server under load. The thread exits as
+/// soon as `epoch` moves past `generation` (a newer connection replaced it).
+fn spawn_events(client: Client, msg_tx: Sender<Msg>, epoch: Arc<AtomicU64>, generation: u64) {
     let _ = thread::Builder::new()
         .name("opaline-events".into())
         .spawn(move || loop {
+            if epoch.load(Ordering::SeqCst) != generation {
+                return;
+            }
             match client.events() {
                 Ok(mut stream) => {
                     while let Some(ev) = stream.next_event() {
+                        if epoch.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
                         match ev {
                             Ok(e) => {
                                 if msg_tx.send(Msg::Event(e)).is_err() {
@@ -611,13 +663,11 @@ pub fn session_to_skill(export: &serde_json::Value) -> String {
                     let mut texts: Vec<String> = Vec::new();
                     if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
                         for p in parts {
-                            if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                                    if !t.trim().is_empty() {
+                            if p.get("type").and_then(|t| t.as_str()) == Some("text")
+                                && let Some(t) = p.get("text").and_then(|t| t.as_str())
+                                    && !t.trim().is_empty() {
                                         texts.push(t.trim().to_string());
                                     }
-                                }
-                            }
                         }
                     }
                     if !texts.is_empty() && !pending_user.is_empty() {
@@ -647,7 +697,7 @@ pub fn session_to_skill(export: &serde_json::Value) -> String {
 /// Create a PTY on the server, open its WebSocket and pump bytes both ways.
 /// The thread owns the PTY: when it ends (shell exit, socket error, or the
 /// input channel closing) it removes the PTY again.
-fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<String>> {
+fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<TermInput>> {
     let info = match client.pty_create(Some("opaline")) {
         Ok(i) => i,
         Err(e) => {
@@ -665,7 +715,7 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
     };
     let url = client.pty_ws_url(&info.id, &ticket);
     let id = info.id.clone();
-    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<TermInput>();
     // The thread owns its copies; the error path below still needs the originals.
     let client2 = client.clone();
     let id2 = id.clone();
@@ -683,8 +733,15 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
                 }
             };
             // Poll the socket so input and output interleave on one thread.
-            if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_mut() {
-                let _ = tcp.set_read_timeout(Some(Duration::from_millis(30)));
+            // TLS streams expose their TCP socket the same way.
+            match ws.get_mut() {
+                tungstenite::stream::MaybeTlsStream::Plain(tcp) => {
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(30)));
+                }
+                tungstenite::stream::MaybeTlsStream::Rustls(tls) => {
+                    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(30)));
+                }
+                _ => {}
             }
             let _ = msg_tx.send(Msg::TerminalReady);
             loop {
@@ -714,7 +771,7 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
                 }
                 loop {
                     match in_rx.try_recv() {
-                        Ok(text) => {
+                        Ok(TermInput::Bytes(text)) => {
                             if ws
                                 .send(tungstenite::Message::Text(text.into()))
                                 .is_err()
@@ -722,6 +779,10 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
                                 closed = true;
                                 break;
                             }
+                        }
+                        Ok(TermInput::Resize { cols, rows }) => {
+                            // Best effort: the shell may already be gone.
+                            let _ = client.pty_resize(&id, cols, rows);
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
@@ -750,7 +811,7 @@ fn spawn_terminal(client: Client, msg_tx: Sender<Msg>) -> Option<mpsc::Sender<St
 #[cfg(test)]
 mod tests {
     use super::{
-        handoff_prompt, inbox_preview, notes_path, session_to_skill, spawn_terminal, Msg,
+        handoff_prompt, inbox_preview, notes_path, session_to_skill, spawn_terminal, Msg, TermInput,
     };
 
     #[test]
@@ -806,7 +867,7 @@ mod tests {
         // Give the shell a moment to start before typing.
         std::thread::sleep(std::time::Duration::from_millis(800));
         let marker = format!("opaline-{}", std::process::id());
-        input.send(format!("echo {marker}\r")).unwrap();
+        input.send(TermInput::Bytes(format!("echo {marker}\r"))).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut acc = String::new();
         while std::time::Instant::now() < deadline {
@@ -830,8 +891,11 @@ mod tests {
     }
 
     #[test]
-    fn notes_path_is_per_session() {
-        assert_eq!(notes_path("ses_abc"), "opaline-notes/ses_abc.md");
+    fn notes_path_is_per_session_and_local() {
+        let p = notes_path("ses_abc");
+        assert!(p.ends_with(std::path::Path::new("notes").join("ses_abc.md")));
+        assert!(p.starts_with(crate::settings::data_dir()));
+        assert_ne!(notes_path("ses_a"), notes_path("ses_b"));
     }
 
     #[test]

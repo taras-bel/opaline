@@ -191,8 +191,9 @@ pub struct Message {
     pub command: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    /// Shell output: a string or the `{output, cursor, size, truncated}` page.
     #[serde(default)]
-    pub output: Option<String>,
+    pub output: Option<Value>,
     #[serde(default)]
     pub exit: Option<i32>,
     /// Attachments of a user message.
@@ -401,8 +402,12 @@ pub struct MessageFile {
 impl MessageFile {
     /// Short label for the transcript.
     pub fn label(&self) -> String {
-        let name = self.name.clone().or_else(|| self.uri.clone()).unwrap_or_default();
-        let name = if name.len() > 60 { format!("{}...", &name[..60]) } else { name };
+        let full = self.name.clone().or_else(|| self.uri.clone()).unwrap_or_default();
+        let cut = crate::types::truncate_utf8(&full, 60);
+        let mut name = cut.to_string();
+        if cut.len() < full.len() {
+            name.push_str("...");
+        }
         match &self.mime {
             Some(m) if !m.is_empty() => format!("{name} ({m})"),
             _ => name,
@@ -424,6 +429,20 @@ impl Message {
     }
     pub fn is_idle(&self) -> bool {
         self.kind == "idle"
+    }
+
+    /// Shell output text: the plain string, or the `output` field of the
+    /// `{output, cursor, size, truncated}` page the server sends.
+    pub fn output_text(&self) -> String {
+        match &self.output {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v
+                .get("output")
+                .and_then(|o| o.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            None => String::new(),
+        }
     }
 }
 
@@ -489,6 +508,19 @@ pub struct WorktreeEntry {
     pub directory: String,
     #[serde(default)]
     pub strategy: Option<String>,
+}
+
+/// Longest prefix of `s` no longer than `max` bytes that ends on a character
+/// boundary (str indexing panics inside a multi-byte character).
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Path with unified separators, for comparing Windows and server paths.

@@ -79,6 +79,27 @@ impl Vt {
     pub fn cursor(&self) -> (usize, usize) {
         (self.row, self.col)
     }
+
+    /// Change the grid size, keeping the overlapping content (the shell got a
+    /// new window size).
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        let mut grid = vec![vec![Cell::default(); cols]; rows];
+        for (r, row) in self.grid.iter().take(rows).enumerate() {
+            for (c, cell) in row.iter().take(cols).enumerate() {
+                grid[r][c] = *cell;
+            }
+        }
+        self.grid = grid;
+        self.rows = rows;
+        self.cols = cols;
+        self.row = self.row.min(rows - 1);
+        self.col = self.col.min(cols - 1);
+    }
     pub fn scrollback(&self) -> &[String] {
         &self.scrollback
     }
@@ -111,10 +132,7 @@ impl Vt {
             State::Csi => self.csi(c),
             State::Osc => {
                 // OSC payload ends with BEL or ST (ESC \).
-                if self.seq.ends_with('\u{1b}') && c == '\\' {
-                    self.seq.clear();
-                    self.state = State::Ground;
-                } else if c == '\u{7}' {
+                if (self.seq.ends_with('\u{1b}') && c == '\\') || c == '\u{7}' {
                     self.seq.clear();
                     self.state = State::Ground;
                 } else {
@@ -231,8 +249,8 @@ impl Vt {
                 30..=37 => self.fg = Some(xterm_color((p - 30) as u8)),
                 39 => self.fg = None,
                 90..=97 => self.fg = Some(xterm_color((p - 90 + 8) as u8)),
-                38 => {
-                    if i + 1 < params.len() {
+                38
+                    if i + 1 < params.len() => {
                         match params[i + 1] {
                             5 if i + 2 < params.len() => {
                                 self.fg = Some(xterm_color(params[i + 2] as u8));
@@ -249,7 +267,6 @@ impl Vt {
                             _ => {}
                         }
                     }
-                }
                 // Bold / faint / italic / underline / blink / reverse and all
                 // background or other attributes: parsed, not rendered.
                 _ => {}
@@ -513,5 +530,25 @@ mod tests {
         // The final CRLF leaves the cursor on a fresh bottom row.
         assert_eq!(v.lines()[3], "line 4999");
         assert_eq!(v.lines()[4], "");
+    }
+
+    #[test]
+    fn resize_keeps_content_and_clamps_cursor() {
+        let mut v = Vt::new(4, 10);
+        v.feed("hello\r\nworld");
+        v.resize(2, 6);
+        assert_eq!(v.rows(), 2);
+        assert_eq!(v.cols(), 6);
+        assert_eq!(v.lines()[0], "hello");
+        assert_eq!(v.lines()[1], "world");
+        assert_eq!(v.cursor(), (1, 5));
+        // Growing back fills with blanks instead of panicking.
+        v.resize(6, 12);
+        assert_eq!(v.lines()[0], "hello");
+        assert_eq!(v.lines()[2], "");
+        assert_eq!(v.cursor(), (1, 5));
+        // No-op resize.
+        v.resize(6, 12);
+        assert_eq!(v.rows(), 6);
     }
 }

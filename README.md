@@ -53,19 +53,20 @@ cargo test --workspace
 
 ## Status
 
-Milestone 1: the client (sessions, messages, prompt, interrupt, event SSE) and
-the window shell (session list, transcript, composer, stop, new session,
-delete, connect/reconnect).
-Milestone 2 (partial): assistant content updates streamed in place, running
-state from execution events, session rename, parallel isolated sessions in git
-worktrees (`+ Worktree` creates a worktree through the server's worktree API and
-opens a session inside it), session tree/search and a context-usage meter.
-Milestone 3: multimodal input: dropping images or files onto the window attaches
-them to the next prompt as inline `data:` URLs, and user messages show their
-attachments, so a vision-capable model on the server can see them. The right
-panel lists the session directory and opens files in viewer tabs (Chat/Files).
-A Rust-native design workspace (a subset of OpenDesign) lives in the Design tab:
-design-system tokens from `design-tokens.json`/`tokens.css`/`DESIGN.md`, a
-rect/text canvas with an inspector, HTML/JSON export, and hand-off to the agent.
-See `docs/PORTING.md`, `docs/RESEARCH-INTEGRATION.md` and
-`docs/DEV-ENVIRONMENT.md` for the roadmap to a full development environment.
+The client covers the V2 API surface the GUI needs (sessions, messages,
+prompting with attachments, interrupt, permissions, forms, inbox, models and
+agents, files with live reloads, VCS read-only views, worktrees, PTY terminal,
+MCP servers, event stream) and the window is a working development
+environment: session tree with search, streaming transcript rendered as
+markdown with syntax highlighting, composer with per-session drafts, approval
+and form dialogs, an attention center with toasts, a file browser/editor,
+quick open, diff review with per-hunk decisions and comments to the agent,
+a VT terminal with colors, notes, a two-session compare view, a spatial
+canvas, a design workspace and an MCP panel. Sessions can be forked and
+handed off to a new session with a distilled prompt.
+
+`docs/REVIEW-2026-12.md` is the honest review of this codebase against the
+upstream server API: what is verified, what is missing and in which order to
+close the gaps. `docs/DEV-ENVIRONMENT.md` maps every feature to its API and
+status, `docs/PORTING.md` describes the port itself and
+`docs/RESEARCH-INTEGRATION.md` what came from the surveyed projects.

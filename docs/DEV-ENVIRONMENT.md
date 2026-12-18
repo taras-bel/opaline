@@ -38,25 +38,29 @@ git, approvals, заметки и несколько параллельных с
 | Чат, стриминг, стоп, переименование | `/api/session/:id/(prompt/interrupt)` + `/api/event` | есть | OpenCode desktop |
 | Вложения изображений/файлов | `session.prompt` files | есть | VisionPsy2 |
 | Параллельные изолированные рабочие копии | `/api/worktree` | есть | Helmor |
-| Context usage | `/api/experimental/session/:id/context/usage` | есть | context-mode, TokenEconomizer |
+| Context usage | `/api/experimental/session/:id/context/usage` | есть (полоса и число) | context-mode, TokenEconomizer |
 | Файловое дерево и просмотр | `/api/fs/list`, `/api/fs/read` | есть | mistral.rs files panel |
-| Редактирование файлов | `/api/experimental/fs/write` | след. | Trilium-редактор |
-| Git status/diff/branch | `/api/vcs`, `/api/vcs/diff`, `/api/vcs/branch` | статус, branch и diff есть; stage/commit след. | Helmor, gstack review |
+| Редактирование файлов | `/api/experimental/fs/write` | есть | Trilium-редактор |
+| Живое обновление открытых файлов | `/api/experimental/fs/watch` + `filesystem.changed` | есть | конкуренты с watcher'ами |
+| Git status/diff/branch | `/api/vcs`, `/api/vcs/diff`, `/api/vcs/branch` | статус, branch и diff есть; stage/commit через `/api/shell` — в работе | Helmor, gstack review |
 | Approvals/permissions | `/api/session/:id/permission` + reply | модалка + once/always/reject есть | PiBot, OpenCode forms |
-| Inbox-очередь | `/api/session/:id/inbox` | клиент есть, UI нет | OpenCode |
-| Формы агента | `/api/session/:id/form` | след. | OpenCode |
-| Модели/агенты/команды | `/api/model`, `/api/agent`, `/api/command` | след. | OpenCode desktop |
-| Терминал | `/api/pty` + WebSocket | PTY+WS вкладка есть (plain-text, ANSI stripped); VT-эмуляция след. | CodeWhale, Helmor |
-| MCP-серверы | `/api/mcp` | позже | OpenCode |
-| Diff-ревью | `/api/session/:id/diff`, `/api/vcs/diff` | working-tree review: per-hunk accept/reject, применение через fs.write, комментарии агенту | gstack, OpenCode |
-| Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | MVP есть | OpenDesign |
-| Сравнение сессий | (свои данные) | позже | Helmor |
-| Canvas-воркспейс | локальный layout | 2D-холст с карточками сессий, pan/zoom/drag, клик открывает сессию (есть); persist layout след. | OpenCove |
-| Заметки/задачи | локальный JSON | позже | Trilium, memos |
-| Итерации автономного цикла | metadata сессий | позже | gnhf |
-| Граф кода | локальный индекс | позже | Graphify |
+| Inbox-очередь | `/api/session/:id/inbox` | чипы над composer с отменой | OpenCode |
+| Формы агента | `/api/session/:id/form` | динамические поля всех типов | OpenCode |
+| Модели/агенты | `/api/model`, `/api/agent` | выбор есть; slash-команды (`/api/command`) нет | OpenCode desktop |
+| Терминал | `/api/pty` + WebSocket | VT-сетка с SGR-цветами, resize, перезапуск | CodeWhale, Helmor |
+| MCP-серверы | `/api/mcp` | список, статус, connect/disconnect | OpenCode |
+| Diff-ревью | `/api/session/:id/diff`, `/api/vcs/diff` | working-tree review: per-hunk accept/reject, применение через fs.write с бэкапом, комментарии агенту | gstack, OpenCode |
+| Needs-attention центр | события | глобальный список + toast | Exegol, Alethe |
+| Fork / Handoff сессии | `/api/session/:id/fork`, export | fork + handoff с готовым промптом в composer | Alethe, Helmor |
+| Дизайн-воркспейс (токены, canvas, экспорт) | локально + `fs.write` | есть | OpenDesign |
+| Сравнение сессий | (свои данные) | две колонки есть; арена нескольких моделей нет | Helmor |
+| Canvas-воркспейс | локальный layout | pan/zoom/drag, layout переживает перезапуск | OpenCove |
+| Заметки/задачи | локальный JSON | заметки к сессии есть (локально, не в репозитории) | Trilium, memos |
+| Итерации автономного цикла | metadata сессий | позже (Goal.State через rpc) | gnhf |
+| Граф знаний | локальный индекс | запланирован: см. `REVIEW-2026-12.md` §6 | Graphify |
 | Инспектор процессов/портов | ОС API | опционально | witr, NtWarden |
-| Экспорт «навыка» из сессии | `/api/session/:id/export` | позже | AgentHandover |
+| Экспорт «навыка» из сессии | `/api/session/:id/export` | есть (JSON и skill, локально в `%APPDATA%`) | AgentHandover |
+| Память/навыки/инструкции | `/api/skill`, instruction entries, `/api/reference` | панели в работе | home-memory, atomic-agent |
 
 ## Приоритеты
 

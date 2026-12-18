@@ -78,11 +78,7 @@ impl Client {
         }
         let body = resp.text().unwrap_or_default();
         let body = body.trim();
-        let body = if body.len() > MAX_ERROR_BODY {
-            &body[..MAX_ERROR_BODY]
-        } else {
-            body
-        };
+        let body = crate::types::truncate_utf8(body, MAX_ERROR_BODY);
         if body.is_empty() {
             bail!("server returned HTTP {status}");
         }
@@ -92,7 +88,8 @@ impl Client {
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let resp = self.request(Method::GET, path).send().context("GET request failed")?;
         let resp = Self::check(resp)?;
-        resp.json::<T>().context("decoding response")
+        resp.json::<T>()
+            .with_context(|| format!("decoding response of {path}"))
     }
 
     fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
@@ -113,7 +110,7 @@ impl Client {
         };
         let page: SessionsPage = self.get_json(&path)?;
         let mut sessions = page.data;
-        sessions.sort_by(|a, b| b.sort_key().cmp(&a.sort_key()));
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.sort_key()));
         Ok(sessions)
     }
 
@@ -213,20 +210,36 @@ impl Client {
     }
 
     /// Full timeline of a session, oldest first (the server pages newest
-    /// first by default; the GUI wants chronological order).
+    /// first by default; the GUI wants chronological order). With `limit` set
+    /// this is the newest `limit` messages, not the oldest: the server applies
+    /// the limit before the order is reversed.
     pub fn messages(&self, id: &str, limit: Option<usize>) -> Result<Vec<Message>> {
+        let mut page = self.messages_page(id, limit, None)?;
+        page.data.reverse();
+        Ok(page.data)
+    }
+
+    /// One page of messages, newest first (`order=desc`), plus the cursor of
+    /// the next (older) page. With a cursor the server carries the filters of
+    /// the first request, so `order` must not be sent again.
+    pub fn messages_page(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<MessagesPage> {
         let mut path = format!("/api/session/{id}/message");
         let mut query = Vec::new();
         if let Some(n) = limit {
             query.push(format!("limit={n}"));
         }
-        query.push("order=asc".to_string());
-        if !query.is_empty() {
-            path.push('?');
-            path.push_str(&query.join("&"));
+        match cursor {
+            Some(c) => query.push(format!("cursor={}", percent_encode(c))),
+            None => query.push("order=desc".to_string()),
         }
-        let page: MessagesPage = self.get_json(&path)?;
-        Ok(page.data)
+        path.push('?');
+        path.push_str(&query.join("&"));
+        self.get_json(&path)
     }
 
     /// Queue a user message; returns once it is queued, not when the agent
@@ -299,6 +312,29 @@ impl Client {
         Ok(v.get("interrupted").and_then(|b| b.as_bool()).unwrap_or(false))
     }
 
+    /// Run one shell command in the session's working directory (no model is
+    /// involved). The result appears in the timeline as a `shell` message.
+    pub fn shell(&self, id: &str, command: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/shell"))
+            .json(&serde_json::json!({ "command": command }))
+            .send()
+            .context("session.shell request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Add a message the model reads as user input but the user didn't type.
+    /// `resume=false` keeps it in the inbox without starting the agent.
+    pub fn synthetic(&self, id: &str, text: &str, resume: bool) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("text".into(), serde_json::json!(text));
+        if !resume {
+            body.insert("resume".into(), serde_json::json!(false));
+        }
+        self.post_json(&format!("/api/session/{id}/synthetic"), Value::Object(body))
+    }
+
     /// SSE stream of server events (all types unless filtered server-side).
     pub fn events(&self) -> Result<EventStream> {
         let resp = self
@@ -319,7 +355,7 @@ impl Client {
         };
         let v: Value = self.get_json(&format!("/api/fs/list{query}"))?;
         let data = v.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(data).context("decoding fs.list")?)
+        serde_json::from_value(data).context("decoding fs.list")
     }
 
     /// Ranked file search by name/content (`fs.find`), used by quick open.
@@ -330,7 +366,7 @@ impl Client {
             limit.max(1)
         ))?;
         let data = v.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(data).context("decoding fs.find")?)
+        serde_json::from_value(data).context("decoding fs.find")
     }
 
     /// Read one file of the location; the path is confined to it server-side.
@@ -379,8 +415,8 @@ impl Client {
     /// Pending permission requests of a session.
     pub fn permission_requests(&self, id: &str) -> Result<Vec<crate::types::PermissionRequest>> {
         let v: Value = self.get_json(&format!("/api/session/{id}/permission"))?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding permission requests")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding permission requests")
     }
 
     /// Answer a permission request: once, always or reject.
@@ -449,8 +485,8 @@ impl Client {
             None => serde_json::json!({}),
         };
         let v: Value = self.post_json("/api/pty", body)?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
-            .context("decoding pty info")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
+            .context("decoding pty info")
     }
 
     /// Single-use WebSocket ticket for a PTY (valid ~60 s).
@@ -513,8 +549,8 @@ impl Client {
     /// Configured MCP servers and their status.
     pub fn mcp_servers(&self) -> Result<Vec<crate::types::McpServer>> {
         let v: Value = self.get_json("/api/mcp")?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding mcp servers")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding mcp servers")
     }
 
     /// Connect or disconnect one MCP server.
@@ -558,8 +594,8 @@ impl Client {
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding model list")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding model list")
     }
 
     /// The server's default model, if one is configured.
@@ -575,8 +611,8 @@ impl Client {
     /// Agents available at this location.
     pub fn agents(&self) -> Result<Vec<crate::types::AgentInfo>> {
         let v: Value = self.get_json("/api/agent")?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding agent list")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding agent list")
     }
 
     /// Switch the model the session uses from its next call on.
@@ -604,22 +640,22 @@ impl Client {
     /// Git/VCS summary of the location (provider, current and default branch).
     pub fn vcs_info(&self) -> Result<crate::types::VcsInfo> {
         let v: Value = self.get_json("/api/vcs")?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
-            .context("decoding vcs info")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Null))
+            .context("decoding vcs info")
     }
 
     /// Changed files of the working tree with line counts.
     pub fn vcs_status(&self) -> Result<Vec<crate::types::VcsFileStatus>> {
         let v: Value = self.get_json("/api/vcs/status")?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding vcs status")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding vcs status")
     }
 
     /// Unified diffs of the working tree (`mode`: working, branch, committed).
     pub fn vcs_diff(&self, mode: &str) -> Result<Vec<crate::types::FileDiff>> {
         let v: Value = self.get_json(&format!("/api/vcs/diff?mode={}", percent_encode(mode)))?;
-        Ok(serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .context("decoding vcs diff")?)
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding vcs diff")
     }
 
     /// Context occupancy of a session (experimental endpoint).
@@ -748,6 +784,20 @@ mod tests {
         assert_eq!(m.content[2].tool_status(), "completed");
         assert_eq!(m.content[2].tool_detail().as_deref(), Some("a b"));
         assert_eq!(m.created_millis(), Some(1700000000000));
+    }
+
+    #[test]
+    fn shell_output_decodes_as_string_or_page() {
+        let m: Message = serde_json::from_str(
+            r#"{"id":"m","type":"shell","command":"ls","status":"exited","exit":0,
+                "output":{"output":"a b\r\n","cursor":5,"size":5,"truncated":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.output_text(), "a b\r\n");
+        let m: Message = serde_json::from_str(r#"{"id":"m","type":"shell","output":"plain"}"#).unwrap();
+        assert_eq!(m.output_text(), "plain");
+        let m: Message = serde_json::from_str(r#"{"id":"m","type":"shell"}"#).unwrap();
+        assert_eq!(m.output_text(), "");
     }
 
     #[test]
@@ -882,6 +932,36 @@ mod tests {
     }
 
     #[test]
+    fn utf8_truncation_never_splits_a_character() {
+        // 2-byte Cyrillic: cutting at byte 1 would panic on a naive slice.
+        assert_eq!(crate::types::truncate_utf8("привет", 1), "");
+        assert_eq!(crate::types::truncate_utf8("привет", 4), "пр");
+        assert_eq!(crate::types::truncate_utf8("привет", 6), "при");
+        assert_eq!(crate::types::truncate_utf8("привет", 12), "привет");
+        assert_eq!(crate::types::truncate_utf8("abc", 10), "abc");
+        // 3-byte CJK and 4-byte emoji.
+        assert_eq!(crate::types::truncate_utf8("日本語", 4), "日");
+        assert_eq!(crate::types::truncate_utf8("🔥🔥", 5), "🔥");
+        let f = crate::types::MessageFile {
+            name: Some("файл-".repeat(30)),
+            mime: Some("text/plain".into()),
+            ..Default::default()
+        };
+        let label = f.label();
+        assert!(label.ends_with("... (text/plain)"), "{label}");
+        assert!(!label.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn ws_url_upgrades_to_wss_for_https() {
+        let c = Client::new("https://example.com", None, None).unwrap();
+        let u = c.pty_ws_url("pty_1", "tk");
+        assert_eq!(u, "wss://example.com/api/pty/pty_1/connect?ticket=tk&cursor=-1");
+        let c = Client::new("http://127.0.0.1:4096", None, None).unwrap();
+        assert!(c.pty_ws_url("p", "t").starts_with("ws://127.0.0.1:4096/api/pty/p/connect"));
+    }
+
+    #[test]
     fn percent_encoding_keeps_paths_and_escapes_the_rest() {
         assert_eq!(percent_encode("src/main.rs"), "src/main.rs");
         assert_eq!(percent_encode("a b\\c.txt"), "a%20b%5Cc.txt");
@@ -947,6 +1027,38 @@ mod tests {
         let s = c.create_session(Some("opaline location test")).unwrap();
         let got = s.location.directory.as_deref().map(crate::types::normalize_path);
         assert_eq!(got.as_deref(), Some(dir.as_str()), "session created at the wrong location");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_message_page_is_newest_first() {
+        // Two shell messages need no model; the newest must come first even
+        // with limit=1, and the full timeline must stay chronological.
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline paging test")).unwrap();
+        c.shell(&s.id, "echo opaline-page-1").unwrap();
+        c.shell(&s.id, "echo opaline-page-2").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut newest = None;
+        while std::time::Instant::now() < deadline {
+            let p = c.messages_page(&s.id, Some(1), None).unwrap();
+            if let Some(m) = p.data.first()
+                && m.command.as_deref().unwrap_or("").contains("opaline-page-2") {
+                    newest = Some(p);
+                    break;
+                }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let page = newest.expect("second shell message did not arrive");
+        assert_eq!(page.data[0].kind, "shell");
+        assert!(page.cursor.next.is_some(), "no cursor for the older page");
+        // The older page reached through the cursor holds the first command.
+        let older = c.messages_page(&s.id, Some(1), page.cursor.next.as_deref()).unwrap();
+        assert!(older.data[0].command.as_deref().unwrap_or("").contains("opaline-page-1"));
+        // The full timeline is oldest first.
+        let all = c.messages(&s.id, Some(10)).unwrap();
+        let last = all.last().unwrap().command.clone().unwrap_or_default();
+        assert!(last.contains("opaline-page-2"), "timeline tail: {last}");
         c.delete_session(&s.id).unwrap();
     }
 

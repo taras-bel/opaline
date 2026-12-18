@@ -282,9 +282,11 @@ mod tests {
 
     #[test]
     fn layout_roundtrip_and_rejects_foreign_json() {
-        let mut s = CanvasState::default();
-        s.offset = Vec2::new(11.0, -7.5);
-        s.zoom = 1.75;
+        let mut s = CanvasState {
+            offset: Vec2::new(11.0, -7.5),
+            zoom: 1.75,
+            ..Default::default()
+        };
         s.cards.insert("ses_a".into(), Pos2::new(3.0, 4.0));
         s.cards.insert("ses_b".into(), Pos2::new(-5.0, 8.5));
         let json = s.to_layout_json();
