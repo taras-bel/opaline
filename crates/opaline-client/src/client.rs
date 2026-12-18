@@ -733,6 +733,24 @@ impl Client {
         Ok(())
     }
 
+    /// Import a projected session transcript (`{info, messages}`, the shape
+    /// [`Client::session_export`] returns) as a new session; returns it.
+    pub fn import_session(&self, export: &Value, location: Option<&str>) -> Result<SessionInfo> {
+        let mut body = serde_json::Map::new();
+        body.insert("info".into(), export.get("info").cloned().unwrap_or(Value::Null));
+        body.insert(
+            "messages".into(),
+            export.get("messages").cloned().unwrap_or(Value::Array(Vec::new())),
+        );
+        if let Some(loc) = location {
+            body.insert("location".into(), serde_json::json!({ "directory": loc }));
+        }
+        let e: Envelope<SessionInfo> = self
+            .post_json("/api/experimental/session/import", Value::Object(body))
+            .context("importing the session transcript")?;
+        Ok(e.data)
+    }
+
     /// References of the location: local workspace directories and git repos
     /// the server exposes (the personal memory workspace is one of them).
     pub fn references(&self) -> Result<Vec<crate::types::ReferenceInfo>> {
@@ -1557,6 +1575,27 @@ mod tests {
         assert_eq!(staged.get("messageID").and_then(|m| m.as_str()), Some(message.as_str()));
         c.revert_clear(&s.id).unwrap();
         c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_import_restores_a_deleted_session() {
+        // The documented purpose: import a transcript where the session does
+        // not exist (another machine, or after deletion). Importing over an
+        // existing session is a 409 by design.
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline import test")).unwrap();
+        c.shell(&s.id, "echo imported").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && c.messages(&s.id, Some(5)).unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let export = c.session_export(&s.id, false).unwrap();
+        let before = c.messages(&s.id, Some(10)).unwrap().len();
+        c.delete_session(&s.id).unwrap();
+        let back = c.import_session(&export, c.directory()).unwrap();
+        assert_eq!(back.id, s.id, "import keeps the transcript's session id");
+        assert_eq!(c.messages(&back.id, Some(10)).unwrap().len(), before);
+        c.delete_session(&back.id).unwrap();
     }
 
     #[test]

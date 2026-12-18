@@ -71,6 +71,8 @@ pub enum Cmd {
     ForkSession(String),
     /// Start a handoff: new session with a distilled prompt in the composer.
     Handoff(String),
+    /// Import an exported transcript file (`%APPDATA%` path) as a session.
+    ImportTranscript(String),
     /// Write a file of the location (design artifacts).
     WriteFile { path: String, text: String },
     /// Fetch git branch + changed files of the location.
@@ -622,6 +624,13 @@ fn run(
                     let skill = session_to_skill(&export);
                     let _ = msg_tx.send(Msg::Created(Box::new(new)));
                     let _ = msg_tx.send(Msg::ComposerText(handoff_prompt(&skill)));
+                }
+                Cmd::ImportTranscript(path) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    let export: serde_json::Value = serde_json::from_str(&text)?;
+                    let restored = c.import_session(&export, c.directory())?;
+                    let _ = msg_tx.send(Msg::Created(Box::new(restored)));
+                    let _ = msg_tx.send(Msg::Status(format!("imported {path}")));
                 }
                 Cmd::LoadMcp => {
                     let servers = c.mcp_servers()?;

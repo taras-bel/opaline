@@ -33,6 +33,8 @@ pub struct App {
     worktree_dialog: Option<(String, String)>,
     /// Open rename dialog: (session id, title).
     rename_dialog: Option<(String, String)>,
+    /// Open transcript-import dialog: local path of the JSON export.
+    import_dialog: Option<String>,
     /// Sidebar filter (title substring).
     search: String,
     /// Show archived sessions in the sidebar.
@@ -160,6 +162,8 @@ pub struct App {
     watched: std::collections::HashSet<String>,
     /// Short-lived notification: (shown at, text).
     toast: Option<(Instant, String)>,
+    /// A new request arrived: flash the taskbar/dock once on the next frame.
+    attention_flash: bool,
     /// Quick open (Ctrl+P): query buffer, results and debounce state.
     quick_query: Option<String>,
     quick_results: Vec<FsEntry>,
@@ -585,6 +589,8 @@ enum SessionAction {
     ExportSkill(String),
     Fork(String),
     Handoff(String),
+    /// Open the transcript-import dialog.
+    ImportDialog,
 }
 
 #[derive(Debug, PartialEq)]
@@ -668,6 +674,14 @@ fn session_row(
             }
             if ui.button("Handoff to new session").clicked() {
                 actions.push(SessionAction::Handoff(s.id.clone()));
+                ui.close();
+            }
+            if ui
+                .button("Import transcript...")
+                .on_hover_text("Restore a session from an exported JSON file")
+                .clicked()
+            {
+                actions.push(SessionAction::ImportDialog);
                 ui.close();
             }
             if ui.button("Export session JSON").clicked() {
@@ -889,6 +903,7 @@ impl App {
             refresh_pending: false,
             worktree_dialog: None,
             rename_dialog: None,
+            import_dialog: None,
             search: String::new(),
             show_archived: false,
             timeline_search: String::new(),
@@ -951,6 +966,7 @@ impl App {
             settings,
             attention: Vec::new(),
             toast: None,
+            attention_flash: false,
             mcp_open: false,
             mcp_servers: Vec::new(),
             skills: Vec::new(),
@@ -1161,6 +1177,7 @@ impl App {
                                 );
                                 crate::attention::upsert(&mut self.attention, item);
                                 self.toast = Some((Instant::now(), text));
+                                self.attention_flash = true;
                             }
                             crate::attention::AttentionChange::Remove { session, kind } => {
                                 crate::attention::remove(&mut self.attention, &session, kind);
@@ -1531,6 +1548,9 @@ impl App {
                         SessionAction::Handoff(id) => {
                             let _ = self.worker.tx.send(Cmd::Handoff(id));
                         }
+                        SessionAction::ImportDialog => {
+                            self.import_dialog = Some(String::new());
+                        }
                         SessionAction::ExportSkill(id) => {
                             let _ = self.worker.tx.send(Cmd::ExportSession {
                                 session: id,
@@ -1621,6 +1641,40 @@ impl App {
             }
         } else if no {
             self.confirm = None;
+        }
+    }
+
+    /// Import an exported transcript: a JSON file written by 'Export session
+    /// JSON' (the server refuses a session id that already exists).
+    fn import_window(&mut self, root: &mut egui::Ui) {
+        let Some(mut path) = self.import_dialog.take() else { return };
+        let mut run = false;
+        let mut close = false;
+        let exports = crate::settings::data_dir().join("exports").display().to_string();
+        egui::Window::new("Import transcript")
+            .id(egui::Id::unique("import-transcript"))
+            .collapsible(false)
+            .resizable(false)
+            .show(root.ctx(), |ui| {
+                ui.label("Path of the exported session JSON:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut path)
+                        .hint_text(&exports)
+                        .desired_width(460.0),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if run {
+            let _ = self.worker.tx.send(Cmd::ImportTranscript(path.clone()));
+        } else if !close {
+            self.import_dialog = Some(path);
         }
     }
 
@@ -3525,6 +3579,13 @@ impl eframe::App for App {
             self.styled = true;
         }
         self.drain();
+        if self.attention_flash {
+            // The OS flashes the taskbar/dock entry, not just an in-app toast.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            self.attention_flash = false;
+        }
         self.palette_window(ui);
         self.quick_open_window(ui);
         self.accept_dropped_files(ui.ctx());
@@ -3533,6 +3594,7 @@ impl eframe::App for App {
         self.files_panel(ui);
         self.worktree_window(ui);
         self.rename_window(ui);
+        self.import_window(ui);
         self.confirm_window(ui);
         self.permission_window(ui);
         self.form_window(ui);

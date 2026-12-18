@@ -62,8 +62,10 @@ markdown with syntax highlighting, composer with per-session drafts, approval
 and form dialogs, an attention center with toasts, a file browser/editor,
 quick open, diff review with per-hunk decisions and comments to the agent,
 a VT terminal with colors, notes, a two-session compare view, a spatial
-canvas, a design workspace and an MCP panel. Sessions can be forked and
-handed off to a new session with a distilled prompt.
+canvas, a design workspace, an MCP/skills/providers panel, a session board, a
+command palette, a context inspector and a knowledge graph of the workspace.
+Sessions can be forked, handed off to a new session with a distilled prompt,
+rewound with a staged revert, or restored from an exported transcript.
 
 `docs/REVIEW-2026-12.md` is the honest review of this codebase against the
 upstream server API: what is verified, what is missing and in which order to
