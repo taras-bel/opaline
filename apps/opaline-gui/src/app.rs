@@ -113,6 +113,57 @@ pub struct App {
     quick_results: Vec<FsEntry>,
     quick_dirty: bool,
     quick_edited: Instant,
+    /// Command palette (Ctrl+Shift+P): query and selected row.
+    palette: Option<PaletteState>,
+    /// Slash commands registered on the server.
+    commands: Vec<opaline_client::CommandInfo>,
+}
+
+/// Case-insensitive substring filter over palette entries.
+fn filter_palette(items: &[(String, PaletteAction)], needle: &str) -> Vec<(String, PaletteAction)> {
+    let needle = needle.to_lowercase();
+    items
+        .iter()
+        .filter(|(label, _)| needle.is_empty() || label.to_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
+/// Argument text of a palette slash query: "/review branch main" -> "branch main".
+fn slash_args(query: &str) -> String {
+    if !query.starts_with('/') {
+        return String::new();
+    }
+    query
+        .split_once(' ')
+        .map(|(_, r)| r.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Open command palette state.
+struct PaletteState {
+    query: String,
+    /// Index of the highlighted row in the filtered list.
+    sel: usize,
+}
+
+/// One entry of the command palette.
+#[derive(Debug, Clone, PartialEq)]
+enum PaletteAction {
+    View(View),
+    ToggleFiles,
+    ToggleConnection,
+    ToggleMcp,
+    NewSession,
+    NewWorktree,
+    RefreshSessions,
+    ExportJson,
+    ExportSkill,
+    Fork,
+    Handoff,
+    Archive(bool),
+    Compact,
+    Slash { name: String },
 }
 
 struct FileTab {
@@ -715,6 +766,7 @@ impl App {
         let _ = worker.tx.send(Cmd::ListDir(String::new()));
         let _ = worker.tx.send(Cmd::GitStatus);
         let _ = worker.tx.send(Cmd::LoadCatalog);
+        let _ = worker.tx.send(Cmd::LoadCommands);
         let mut app = Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -779,6 +831,8 @@ impl App {
             quick_results: Vec::new(),
             quick_dirty: false,
             quick_edited: Instant::now(),
+            palette: None,
+            commands: Vec::new(),
             settings,
             attention: Vec::new(),
             toast: None,
@@ -838,6 +892,7 @@ impl App {
         let _ = self.worker.tx.send(Cmd::ListDir(String::new()));
         let _ = self.worker.tx.send(Cmd::GitStatus);
         let _ = self.worker.tx.send(Cmd::LoadCatalog);
+        let _ = self.worker.tx.send(Cmd::LoadCommands);
     }
 
     fn open(&mut self, id: String) {
@@ -1098,6 +1153,7 @@ impl App {
                     let n = self.design.apply_html(&html);
                     self.status = format!("imported {n} design tokens from {url}");
                 }
+                Msg::Commands(commands) => self.commands = commands,
                 Msg::Catalog { models, agents } => {
                     self.catalog_models = models;
                     self.catalog_agents = agents;
@@ -1498,6 +1554,29 @@ impl App {
         }
     }
 
+    /// Switch the main view, loading what it needs on first open (used by
+    /// the tab bar and the command palette).
+    fn switch_view(&mut self, v: View) {
+        match v {
+            View::Review if !self.review_open => {
+                let _ = self.worker.tx.send(Cmd::LoadReview);
+            }
+            View::Terminal if !self.terminal_open => {
+                let _ = self.worker.tx.send(Cmd::StartTerminal);
+            }
+            View::Notes => {
+                if let Some(id) = &self.selected
+                    && self.notes_session.as_deref() != Some(id.as_str())
+                {
+                    self.notes_text.clear();
+                    let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
+                }
+            }
+            _ => {}
+        }
+        self.select_view(v);
+    }
+
     /// Switch the main view; file tabs are closed unless `v` is `File`.
     fn select_view(&mut self, v: View) {
         self.design_open = v == View::Design;
@@ -1573,23 +1652,7 @@ impl App {
                 }
             }
             if let Some(v) = want {
-                match v {
-                    View::Review if !self.review_open => {
-                        let _ = self.worker.tx.send(Cmd::LoadReview);
-                    }
-                    View::Terminal if !self.terminal_open => {
-                        let _ = self.worker.tx.send(Cmd::StartTerminal);
-                    }
-                    View::Notes => {
-                        if let Some(id) = &self.selected
-                            && self.notes_session.as_deref() != Some(id.as_str()) {
-                                self.notes_text.clear();
-                                let _ = self.worker.tx.send(Cmd::LoadNotes(id.clone()));
-                            }
-                    }
-                    _ => {}
-                }
-                self.select_view(v);
+                self.switch_view(v);
             }
             ui.separator();
             if ui.selectable_label(self.files_open, "Files").clicked() {
@@ -1599,11 +1662,190 @@ impl App {
         });
     }
 
+    /// Every palette entry for the current state, with its action.
+    fn palette_items(&self) -> Vec<(String, PaletteAction)> {
+        let mut items = vec![
+            ("Open chat".to_string(), PaletteAction::View(View::Chat)),
+            ("Open design".into(), PaletteAction::View(View::Design)),
+            ("Open notes".into(), PaletteAction::View(View::Notes)),
+            ("Open canvas".into(), PaletteAction::View(View::Canvas)),
+            ("Open terminal".into(), PaletteAction::View(View::Terminal)),
+            ("Open compare".into(), PaletteAction::View(View::Compare)),
+            ("Open review".into(), PaletteAction::View(View::Review)),
+            ("Open attention center".into(), PaletteAction::View(View::Attention)),
+            ("Open event log".into(), PaletteAction::View(View::Log)),
+            ("Toggle files panel".into(), PaletteAction::ToggleFiles),
+            ("Toggle connection settings".into(), PaletteAction::ToggleConnection),
+            ("Toggle MCP servers".into(), PaletteAction::ToggleMcp),
+            ("New session".into(), PaletteAction::NewSession),
+            ("New session in worktree".into(), PaletteAction::NewWorktree),
+            ("Refresh sessions".into(), PaletteAction::RefreshSessions),
+        ];
+        if self.selected.is_some() {
+            items.extend([
+                ("Export session JSON".into(), PaletteAction::ExportJson),
+                ("Export session as skill".into(), PaletteAction::ExportSkill),
+                ("Fork session".into(), PaletteAction::Fork),
+                ("Handoff to new session".into(), PaletteAction::Handoff),
+                ("Archive session".into(), PaletteAction::Archive(true)),
+                ("Unarchive session".into(), PaletteAction::Archive(false)),
+                ("Compact session".into(), PaletteAction::Compact),
+            ]);
+        }
+        for c in &self.commands {
+            items.push((
+                format!("/{}  {}", c.name, c.description.clone().unwrap_or_default()),
+                PaletteAction::Slash { name: c.name.clone() },
+            ));
+        }
+        items
+    }
+
+    /// Execute one palette action.
+    fn run_palette(&mut self, action: PaletteAction, query: &str) {
+        let session = self.selected.clone();
+        match action {
+            PaletteAction::View(v) => self.switch_view(v),
+            PaletteAction::ToggleFiles => {
+                self.files_open = !self.files_open;
+                self.persist_settings();
+            }
+            PaletteAction::ToggleConnection => self.conn_open = !self.conn_open,
+            PaletteAction::ToggleMcp => {
+                self.mcp_open = !self.mcp_open;
+                if self.mcp_open {
+                    let _ = self.worker.tx.send(Cmd::LoadMcp);
+                }
+            }
+            PaletteAction::NewSession => {
+                let _ = self.worker.tx.send(Cmd::NewSession);
+            }
+            PaletteAction::NewWorktree => self.worktree_dialog = Some((String::new(), String::new())),
+            PaletteAction::RefreshSessions => {
+                let _ = self.worker.tx.send(Cmd::RefreshSessions);
+            }
+            PaletteAction::ExportJson | PaletteAction::ExportSkill => {
+                let Some(id) = session else {
+                    self.error = Some("select a session first".into());
+                    return;
+                };
+                let skill = action == PaletteAction::ExportSkill;
+                let _ = self.worker.tx.send(Cmd::ExportSession { session: id, sanitize: skill, skill });
+            }
+            PaletteAction::Fork => {
+                if let Some(id) = session {
+                    let _ = self.worker.tx.send(Cmd::ForkSession(id));
+                }
+            }
+            PaletteAction::Handoff => {
+                if let Some(id) = session {
+                    let _ = self.worker.tx.send(Cmd::Handoff(id));
+                }
+            }
+            PaletteAction::Archive(archived) => {
+                if let Some(id) = session {
+                    let _ = self.worker.tx.send(Cmd::ArchiveSession { session: id, archived });
+                }
+            }
+            PaletteAction::Compact => {
+                if let Some(id) = session {
+                    let _ = self.worker.tx.send(Cmd::CompactSession(id));
+                }
+            }
+            PaletteAction::Slash { name } => {
+                let Some(id) = session else {
+                    self.error = Some("select a session to run a command in".into());
+                    return;
+                };
+                // "/review branch main" runs /review with "branch main".
+                let rest = slash_args(query);
+                let _ = self.worker.tx.send(Cmd::RunCommand { session: id, name, text: rest });
+            }
+        }
+    }
+
+    /// Ctrl+Shift+P command palette: application commands and the server's
+    /// slash commands, filtered by substring, Enter or click to run.
+    fn palette_window(&mut self, root: &mut egui::Ui) {
+        let toggle = root.input(|i| {
+            i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::P)
+        });
+        if toggle {
+            self.palette = match self.palette {
+                Some(_) => None,
+                None => Some(PaletteState { query: String::new(), sel: 0 }),
+            };
+        }
+        // Take the state out so the item list can borrow `self` immutably.
+        let Some(mut state) = self.palette.take() else { return };
+        let query = state.query.clone();
+        let needle = query.to_lowercase();
+        // (filter_palette expects the already lowercased needle)
+        let items = filter_palette(&self.palette_items(), &needle);
+        if state.sel >= items.len() {
+            state.sel = items.len().saturating_sub(1);
+        }
+        let up = root.input(|i| i.key_pressed(egui::Key::ArrowUp));
+        let down = root.input(|i| i.key_pressed(egui::Key::ArrowDown));
+        if up {
+            state.sel = state.sel.saturating_sub(1);
+        }
+        if down && !items.is_empty() {
+            state.sel = (state.sel + 1).min(items.len() - 1);
+        }
+        let mut run: Option<PaletteAction> = None;
+        let mut close = false;
+        let sel = state.sel;
+        egui::Window::new("Command palette")
+            .id(egui::Id::unique("command-palette"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0))
+            .show(root.ctx(), |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .hint_text("command... (Ctrl+Shift+P)")
+                        .desired_width(460.0),
+                );
+                resp.request_focus();
+                if resp.changed() {
+                    state.sel = 0;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some((_, action)) = items.get(sel) {
+                        run = Some(action.clone());
+                    }
+                    close = true;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (i, (label, action)) in items.iter().enumerate() {
+                        if ui.selectable_label(i == sel, label).clicked() {
+                            run = Some(action.clone());
+                            close = true;
+                        }
+                    }
+                    if items.is_empty() {
+                        ui.small("no matching command");
+                    }
+                });
+            });
+        if let Some(action) = run {
+            self.run_palette(action, &query);
+        }
+        if !close {
+            self.palette = Some(state);
+        }
+    }
+
     /// Ctrl+P palette: file search with a short debounce and Enter/click to
     /// open the highlighted result.
     fn quick_open_window(&mut self, root: &mut egui::Ui) {
         // Toggle with Ctrl+P / Cmd+P.
-        if root.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
+        if root.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)) {
             if self.quick_query.is_some() {
                 self.quick_query = None;
             } else {
@@ -2380,6 +2622,7 @@ impl eframe::App for App {
             self.styled = true;
         }
         self.drain();
+        self.palette_window(ui);
         self.quick_open_window(ui);
         self.accept_dropped_files(ui.ctx());
         self.top_bar(ui);
@@ -2732,6 +2975,26 @@ mod tests {
         // Nothing to say -> empty prompt.
         let all_ok = std::collections::HashMap::from([("a.rs".to_string(), vec![true, true])]);
         assert!(review_prompt(&diffs, &all_ok, &std::collections::HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn slash_query_splits_name_and_args() {
+        assert_eq!(slash_args("/review branch main"), "branch main");
+        assert_eq!(slash_args("/review"), "");
+        assert_eq!(slash_args("no slash"), "");
+        assert_eq!(slash_args("/review  spaced  args "), "spaced  args");
+    }
+
+    #[test]
+    fn palette_filter_is_case_insensitive() {
+        let items = vec![
+            ("Open chat".to_string(), PaletteAction::View(View::Chat)),
+            ("/review  review changes".to_string(), PaletteAction::Slash { name: "review".into() }),
+        ];
+        assert_eq!(filter_palette(&items, "rev").len(), 1);
+        assert_eq!(filter_palette(&items, "OPEN").len(), 1);
+        assert_eq!(filter_palette(&items, "").len(), 2);
+        assert!(filter_palette(&items, "zzz").is_empty());
     }
 
     #[test]

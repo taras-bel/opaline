@@ -591,6 +591,29 @@ impl Client {
         Ok(())
     }
 
+    /// Archive (`true`) or restore a session; it disappears from the default
+    /// session list while archived.
+    pub fn archive_session(&self, id: &str, archived: bool) -> Result<()> {
+        let resp = self
+            .request(Method::PATCH, &format!("/api/session/{id}"))
+            .json(&serde_json::json!({ "archived": archived }))
+            .send()
+            .context("archive request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
+    /// Queue a summary (compaction) of the session history.
+    pub fn compact(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/compact"))
+            .json(&serde_json::json!({}))
+            .send()
+            .context("compact request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Models the server can run at this location.
     pub fn models(&self) -> Result<Vec<crate::types::ModelInfo>> {
         let v: Value = self.get_json("/api/model")?;
@@ -613,6 +636,25 @@ impl Client {
         let v: Value = self.get_json("/api/agent")?;
         serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
             .context("decoding agent list")
+    }
+
+    /// Slash commands registered on the server.
+    pub fn commands(&self) -> Result<Vec<crate::types::CommandInfo>> {
+        let v: Value = self.get_json("/api/command")?;
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding command list")
+    }
+
+    /// Run a named slash command in a session; `text` is its argument string.
+    /// Most commands send a prompt, so this returns before the agent finishes.
+    pub fn command(&self, id: &str, name: &str, text: &str) -> Result<()> {
+        let resp = self
+            .request(Method::POST, &format!("/api/session/{id}/command"))
+            .json(&serde_json::json!({ "name": name, "text": text }))
+            .send()
+            .context("command request failed")?;
+        Self::check(resp)?;
+        Ok(())
     }
 
     /// Switch the model the session uses from its next call on.
@@ -1059,6 +1101,30 @@ mod tests {
         let all = c.messages(&s.id, Some(10)).unwrap();
         let last = all.last().unwrap().command.clone().unwrap_or_default();
         assert!(last.contains("opaline-page-2"), "timeline tail: {last}");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_command_list_and_unknown_command() {
+        let Some(c) = live() else { return; };
+        let commands = c.commands().unwrap();
+        assert!(commands.iter().any(|x| x.name == "init"), "commands: {commands:?}");
+        assert!(commands.iter().any(|x| x.description.is_some()));
+        // An unknown command is rejected without running a model.
+        let s = c.create_session(None).unwrap();
+        let err = c.command(&s.id, "no-such-command-opaline", "").unwrap_err().to_string();
+        assert!(err.contains("404"), "unexpected error: {err}");
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_archive_roundtrip() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(Some("opaline archive test")).unwrap();
+        c.archive_session(&s.id, true).unwrap();
+        // Archived sessions stay readable by id; the flag is a list filter.
+        assert_eq!(c.session(&s.id).unwrap().id, s.id);
+        c.archive_session(&s.id, false).unwrap();
         c.delete_session(&s.id).unwrap();
     }
 

@@ -295,6 +295,63 @@ impl McpServer {
     }
 }
 
+/// `Command.Info`: one slash command the server offers.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl CommandInfo {
+    pub fn label(&self) -> String {
+        match &self.description {
+            Some(d) if !d.is_empty() => format!("/{}  {d}", self.name),
+            _ => format!("/{}", self.name),
+        }
+    }
+}
+
+/// `Skill.Info`: one skill registered on the server.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SkillInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the model may load the skill on its own.
+    #[serde(default)]
+    pub autoinvoke: Option<bool>,
+    #[serde(default)]
+    pub path: String,
+    /// The SKILL.md body (empty for skills that load their files on demand).
+    #[serde(default)]
+    pub content: String,
+}
+
+/// `Reference.Info`: a project directory or repository the server exposes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReferenceInfo {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub source: Value,
+}
+
+impl ReferenceInfo {
+    /// `source.type == "local"` (a directory) versus `"git"`.
+    pub fn kind(&self) -> String {
+        self.source
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("local")
+            .to_string()
+    }
+}
+
 /// `Model.Info`: one model the server can run.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelInfo {

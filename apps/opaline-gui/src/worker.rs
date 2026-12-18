@@ -47,6 +47,14 @@ pub enum Cmd {
     GitStatus,
     /// Fetch the model and agent catalogs.
     LoadCatalog,
+    /// Fetch the server's slash commands.
+    LoadCommands,
+    /// Run a slash command in a session.
+    RunCommand { session: String, name: String, text: String },
+    /// Archive or restore a session.
+    ArchiveSession { session: String, archived: bool },
+    /// Queue a summary of the session history.
+    CompactSession(String),
     /// Fetch a page for design-token import.
     FetchDesign(String),
     /// Load one session's messages into a comparison slot (0 left, 1 right).
@@ -120,6 +128,8 @@ pub enum Msg {
     ReviewDiffs(Vec<FileDiff>),
     /// Models and agents the server offers.
     Catalog { models: Vec<ModelInfo>, agents: Vec<AgentInfo> },
+    /// Slash commands the server offers.
+    Commands(Vec<opaline_client::CommandInfo>),
     /// Fetched page content for the design panel.
     DesignHtml { url: String, html: String },
     /// Notes of one session (empty when nothing was saved yet).
@@ -437,6 +447,28 @@ fn run(
                     let models = c.models()?;
                     let agents = c.agents()?;
                     let _ = msg_tx.send(Msg::Catalog { models, agents });
+                }
+                Cmd::LoadCommands => {
+                    let commands = c.commands()?;
+                    let _ = msg_tx.send(Msg::Commands(commands));
+                }
+                Cmd::RunCommand { session, name, text } => {
+                    c.command(&session, &name, &text)?;
+                    let _ = msg_tx.send(Msg::Status(format!("command /{name} sent")));
+                }
+                Cmd::ArchiveSession { session, archived } => {
+                    c.archive_session(&session, archived)?;
+                    let sessions = c.sessions(Some(100))?;
+                    let _ = msg_tx.send(Msg::Sessions(sessions));
+                    let _ = msg_tx.send(Msg::Status(if archived {
+                        "session archived".into()
+                    } else {
+                        "session restored".into()
+                    }));
+                }
+                Cmd::CompactSession(session) => {
+                    c.compact(&session)?;
+                    let _ = msg_tx.send(Msg::Status("compaction queued".into()));
                 }
                 Cmd::SwitchModel { session, provider, model } => {
                     c.switch_model(&session, &provider, &model)?;
