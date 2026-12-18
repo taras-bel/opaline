@@ -110,6 +110,12 @@ pub struct App {
     review_selected: usize,
     review_accept: std::collections::HashMap<String, Vec<bool>>,
     review_comments: std::collections::HashMap<String, String>,
+    /// Line the user selected in the review patch (new-file line number).
+    review_line: Option<usize>,
+    /// Comments attached to one line: (file, line, text).
+    review_line_comments: Vec<(String, usize, String)>,
+    /// Draft of the next line comment.
+    review_line_draft: String,
     /// Event log tab: recent server events, oldest first, bounded.
     log_open: bool,
     events: std::collections::VecDeque<String>,
@@ -510,6 +516,7 @@ pub fn review_prompt(
     diffs: &[opaline_client::FileDiff],
     accept: &std::collections::HashMap<String, Vec<bool>>,
     comments: &std::collections::HashMap<String, String>,
+    line_comments: &[(String, usize, String)],
 ) -> String {
     let mut s = String::from("Review of my uncommitted changes:\n");
     let mut any = false;
@@ -541,6 +548,14 @@ pub fn review_prompt(
             s.push_str(&format!(": {comment}"));
         }
         s.push('\n');
+    }
+    for (file, line, text) in line_comments {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        any = true;
+        s.push_str(&format!("- {file}:{line}: {text}\n"));
     }
     if any {
         s.push_str("Please address these points.\n");
@@ -922,6 +937,9 @@ impl App {
             review_selected: 0,
             review_accept: std::collections::HashMap::new(),
             review_comments: std::collections::HashMap::new(),
+            review_line: None,
+            review_line_comments: Vec::new(),
+            review_line_draft: String::new(),
             log_open: false,
             events: std::collections::VecDeque::new(),
             quick_query: None,
@@ -2425,7 +2443,12 @@ impl App {
             }
             if ui.button("Send comments to agent").clicked() {
                 if let Some(id) = &self.selected {
-                    let text = review_prompt(&self.review_diffs, &self.review_accept, &self.review_comments);
+                    let text = review_prompt(
+                        &self.review_diffs,
+                        &self.review_accept,
+                        &self.review_comments,
+                        &self.review_line_comments,
+                    );
                     if text.trim().is_empty() {
                         self.status = "no comments or rejections to send".into();
                     } else {
@@ -2484,13 +2507,57 @@ impl App {
                         let _ = self.worker.tx.send(Cmd::ReadFile(file.clone()));
                     }
                 });
+                let mut selected = self.review_line;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    diff_hunks_ui(ui, &patch, decisions);
+                    if let Some(line) = diff_hunks_selectable(ui, &patch, decisions, &mut selected) {
+                        selected = Some(line);
+                    }
                 });
+                self.review_line = selected;
                 ui.separator();
                 let comment = self.review_comments.entry(file.clone()).or_default();
                 ui.label("Comment for the agent");
                 ui.add(egui::TextEdit::multiline(comment).desired_rows(2).desired_width(f32::INFINITY));
+                ui.separator();
+                match self.review_line {
+                    Some(line) => {
+                        ui.label(format!("Line comment at {file}:{line}"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.review_line_draft)
+                                .hint_text("what is wrong on this line")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.review_line_draft.trim().is_empty(),
+                                egui::Button::new("Add line comment"),
+                            )
+                            .clicked()
+                        {
+                            let text = std::mem::take(&mut self.review_line_draft);
+                            self.review_line_comments.push((file.clone(), line, text));
+                        }
+                    }
+                    None => {
+                        ui.small("Click a line in the patch to comment on it.");
+                    }
+                }
+                let mut drop_comment: Option<usize> = None;
+                for (i, (f, line, text)) in self.review_line_comments.iter().enumerate() {
+                    if f != &file {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("{line}:"));
+                        ui.small(truncate(text, 120));
+                        if ui.small_button("x").clicked() {
+                            drop_comment = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = drop_comment {
+                    self.review_line_comments.remove(i);
+                }
             });
             if apply {
                 self.confirm = Some(Confirm::ApplyReview(file.clone()));
@@ -3660,6 +3727,58 @@ pub fn diff_hunks_ui(ui: &mut egui::Ui, patch: &crate::diff::FilePatch, decision
     }
 }
 
+/// Rows of one hunk: new-file line number (None for removed lines), kind
+/// and text. Context and added lines advance the number from `new_start`.
+pub fn hunk_rows(h: &crate::diff::Hunk) -> Vec<(Option<usize>, char, String)> {
+    let mut new_no = h.new_start;
+    let mut rows = Vec::new();
+    for l in &h.lines {
+        let number = if l.kind == '-' { None } else { Some(new_no) };
+        rows.push((number, l.kind, l.text.clone()));
+        if l.kind != '-' {
+            new_no += 1;
+        }
+    }
+    rows
+}
+
+/// Render hunks with new-file line numbers; clicking a line returns it
+/// (the absolute line number in the patched file).
+pub fn diff_hunks_selectable(
+    ui: &mut egui::Ui,
+    patch: &crate::diff::FilePatch,
+    decisions: &mut [bool],
+    selected: &mut Option<usize>,
+) -> Option<usize> {
+    let mut clicked: Option<usize> = None;
+    for (hi, h) in patch.hunks.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if let Some(checked) = decisions.get_mut(hi) {
+                ui.checkbox(checked, format!("hunk {}", hi + 1));
+            }
+            ui.small(h.header.clone());
+        });
+        for (number, kind, text) in hunk_rows(h) {
+            let (color, prefix) = match kind {
+                '+' => (egui::Color32::from_rgb(0x7f, 0xb0, 0x5f), "+"),
+                '-' => (egui::Color32::from_rgb(0xc0, 0x5f, 0x5f), "-"),
+                _ => (MUTED, " "),
+            };
+            let number = number.map(|n| n.to_string()).unwrap_or_default();
+            let is_sel = !number.is_empty() && *selected == number.parse::<usize>().ok();
+            let resp = ui.selectable_label(
+                is_sel,
+                egui::RichText::new(format!("{number:>5} {prefix}{text}")).color(color).monospace(),
+            );
+            if resp.clicked() && !number.is_empty() {
+                clicked = number.parse::<usize>().ok();
+            }
+        }
+        ui.add_space(6.0);
+    }
+    clicked
+}
+
 /// Inline thumbnail of an image attachment (decoded once, cached in the
 /// egui context memory as a texture).
 fn image_preview(ui: &mut egui::Ui, f: &opaline_client::MessageFile) {
@@ -3815,11 +3934,17 @@ mod tests {
         accept.insert("a.rs".to_string(), vec![true, false]);
         let mut comments = std::collections::HashMap::new();
         comments.insert("a.rs".to_string(), "  keep the old name  ".to_string());
-        let prompt = review_prompt(&diffs, &accept, &comments);
+        let prompt = review_prompt(&diffs, &accept, &comments, &[]);
         assert!(prompt.contains("a.rs: revert hunk(s) 2: keep the old name"));
+        // Line comments are appended on their own.
+        let lines = vec![("a.rs".to_string(), 7, "  rename this  ".to_string())];
+        let with_lines = review_prompt(&diffs, &accept, &comments, &lines);
+        assert!(with_lines.contains("- a.rs:7: rename this"));
         // Nothing to say -> empty prompt.
         let all_ok = std::collections::HashMap::from([("a.rs".to_string(), vec![true, true])]);
-        assert!(review_prompt(&diffs, &all_ok, &std::collections::HashMap::new()).is_empty());
+        assert!(review_prompt(&diffs, &all_ok, &std::collections::HashMap::new(), &[]).is_empty());
+        // ...unless there is a line comment.
+        assert!(!review_prompt(&diffs, &all_ok, &std::collections::HashMap::new(), &lines).is_empty());
     }
 
     #[test]
@@ -3840,6 +3965,27 @@ mod tests {
         assert_eq!(filter_palette(&items, "OPEN").len(), 1);
         assert_eq!(filter_palette(&items, "").len(), 2);
         assert!(filter_palette(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn hunk_rows_number_context_and_added_lines() {
+        let patch = crate::diff::parse_patch(
+            "a.rs",
+            "@@ -10,4 +10,5 @@ fn x() {\n keep\n-old\n+new\n+extra\n tail\n",
+        );
+        let rows = hunk_rows(&patch.hunks[0]);
+        let numbered: Vec<(Option<usize>, char)> = rows.iter().map(|(n, k, _)| (*n, *k)).collect();
+        assert_eq!(
+            numbered,
+            vec![
+                (Some(10), ' '),
+                (None, '-'),
+                (Some(11), '+'),
+                (Some(12), '+'),
+                (Some(13), ' ')
+            ]
+        );
+        assert_eq!(rows[2].2, "new");
     }
 
     #[test]
