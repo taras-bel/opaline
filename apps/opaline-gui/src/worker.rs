@@ -54,6 +54,9 @@ pub enum Cmd {
     /// Apply or drop a staged revert.
     RevertCommit(String),
     RevertClear(String),
+    /// Run a non-interactive command on the server (git actions) and show
+    /// its captured output.
+    RunShell(String),
     /// Connect or disconnect one MCP server.
     McpSet { name: String, connected: bool },
     /// Watch an opened file so the server reports external edits.
@@ -155,6 +158,8 @@ pub enum Msg {
     RevertStaged { session: String, message: String },
     /// The staged revert was applied or dropped.
     RevertDone { session: String, applied: bool },
+    /// Output of a server shell command (git actions).
+    ShellOutput { command: String, status: String, output: String },
     /// Put text into the composer of the open session.
     ComposerText(String),
     /// Git summary for the files panel.
@@ -662,6 +667,43 @@ fn run(
                 Cmd::RevertClear(session) => {
                     c.revert_clear(&session)?;
                     let _ = msg_tx.send(Msg::RevertDone { session, applied: false });
+                }
+                Cmd::RunShell(command) => {
+                    let info = c.shell_create(&command)?;
+                    let id = info
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(180);
+                    let mut status = String::from("running");
+                    while status == "running" {
+                        if std::time::Instant::now() > deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        let got = c.shell_get(&id)?;
+                        status = got
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                    let out = c.shell_output(&id)?;
+                    let text = out
+                        .get("output")
+                        .and_then(|o| o.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = c.shell_remove(&id);
+                    let _ = msg_tx.send(Msg::ShellOutput { command: command.clone(), status, output: text });
+                    // Git actions change the working tree: refresh the panel.
+                    if command.trim_start().starts_with("git") {
+                        if let (Ok(info), Ok(files)) = (c.vcs_info(), c.vcs_status()) {
+                            let _ = msg_tx.send(Msg::GitStatus { info, files });
+                        }
+                    }
                 }
                 Cmd::McpSet { name, connected } => {
                     c.mcp_set_connected(&name, connected)?;

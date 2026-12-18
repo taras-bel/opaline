@@ -120,6 +120,9 @@ pub struct App {
     instruction_value: String,
     /// Message a revert is staged at (shown as a banner over the timeline).
     revert: Option<String>,
+    /// Commit message of the git panel and the last shell result.
+    commit_message: String,
+    shell_result: Option<(String, String, String)>,
     /// Context inspector window and the loaded index/usage of the session.
     context_open: bool,
     context_raw: Option<serde_json::Value>,
@@ -137,6 +140,13 @@ pub struct App {
     palette: Option<PaletteState>,
     /// Slash commands registered on the server.
     commands: Vec<opaline_client::CommandInfo>,
+}
+
+/// Quote one argument for the server's PowerShell shell
+/// (single quotes are literal except a doubled one; newlines are folded).
+pub fn ps_quote(s: &str) -> String {
+    let flat = s.replace(['\r', '\n'], " ");
+    format!("'{}'", flat.replace('\'', "''"))
 }
 
 /// Case-insensitive substring filter over palette entries.
@@ -217,6 +227,8 @@ enum Confirm {
     ApplyReview(String),
     /// Stage a revert at this message id.
     Revert(String),
+    /// Run this command on the server after confirmation.
+    Shell(String),
 }
 
 fn file_view(ui: &mut egui::Ui, tab: &mut FileTab) -> Option<FileAction> {
@@ -872,6 +884,8 @@ impl App {
             instruction_key: String::new(),
             instruction_value: String::new(),
             revert: None,
+            commit_message: String::new(),
+            shell_result: None,
             context_open: false,
             context_raw: None,
             context_usage_full: None,
@@ -1143,6 +1157,9 @@ impl App {
                     self.skills = skills;
                 }
                 Msg::References(refs) => self.references = refs,
+                Msg::ShellOutput { command, status, output } => {
+                    self.shell_result = Some((command, status, output));
+                }
                 Msg::RevertStaged { session, message } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
                         self.revert = Some(message);
@@ -1415,6 +1432,10 @@ impl App {
                 "Apply review",
                 format!("Overwrite {file} with the accepted hunks? The current content is backed up first."),
             ),
+            Confirm::Shell(cmd) => (
+                "Run command",
+                format!("Run on the server in the workspace: {cmd}"),
+            ),
             Confirm::Revert(message) => (
                 "Stage revert",
                 format!(
@@ -1468,6 +1489,9 @@ impl App {
                     if let Some(session) = self.selected.clone() {
                         let _ = self.worker.tx.send(Cmd::RevertStage { session, message });
                     }
+                }
+                Confirm::Shell(cmd) => {
+                    let _ = self.worker.tx.send(Cmd::RunShell(cmd));
                 }
             }
         } else if no {
@@ -1599,6 +1623,29 @@ impl App {
                 if refresh {
                     let _ = self.worker.tx.send(Cmd::GitStatus);
                 }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Stage all").clicked() {
+                        self.confirm = Some(Confirm::Shell("git add -A".into()));
+                    }
+                    let msg = self.commit_message.trim().to_string();
+                    if ui
+                        .add_enabled(!msg.is_empty(), egui::Button::new("Commit").small())
+                        .clicked()
+                    {
+                        self.confirm = Some(Confirm::Shell(format!(
+                            "git commit -m {}",
+                            ps_quote(&msg)
+                        )));
+                    }
+                    if ui.small_button("Push").clicked() {
+                        self.confirm = Some(Confirm::Shell("git push".into()));
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.commit_message)
+                        .hint_text("commit message")
+                        .desired_width(f32::INFINITY),
+                );
                 let mut open_diff: Option<String> = None;
                 if let Some((_, files)) = &self.git {
                     let files = files.clone();
@@ -2393,6 +2440,37 @@ impl App {
         }
     }
 
+    /// Output of the last server shell command (git actions).
+    fn shell_window(&mut self, root: &mut egui::Ui) {
+        let Some((command, status, output)) = self.shell_result.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Shell output")
+            .id(egui::Id::unique("shell-output"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 320.0])
+            .open(&mut open)
+            .show(root.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.monospace(&command);
+                    ui.small(&status);
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.monospace(if output.is_empty() { "(no output)" } else { &output });
+                });
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if !open || close {
+            self.shell_result = None;
+        }
+    }
+
     /// Context inspector: the wire-ordered parts of the model context with
     /// their token counts, plus the usage summary.
     fn context_window(&mut self, root: &mut egui::Ui) {
@@ -3075,6 +3153,7 @@ impl eframe::App for App {
         self.form_window(ui);
         self.tools_window(ui);
         self.context_window(ui);
+        self.shell_window(ui);
         self.composer(ui);
         self.transcript(ui);
         self.toast_ui(ui);
@@ -3443,6 +3522,13 @@ mod tests {
         assert_eq!(filter_palette(&items, "OPEN").len(), 1);
         assert_eq!(filter_palette(&items, "").len(), 2);
         assert!(filter_palette(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn ps_quote_escapes_quotes_and_newlines() {
+        assert_eq!(ps_quote("plain"), "'plain'");
+        assert_eq!(ps_quote("it's"), "'it''s'");
+        assert_eq!(ps_quote("a\nb"), "'a b'");
     }
 
     #[test]

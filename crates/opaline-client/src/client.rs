@@ -324,6 +324,36 @@ impl Client {
         Ok(())
     }
 
+    /// Run a non-interactive shell command on the server (same shell as the
+    /// terminal, working directory = location); returns its info.
+    pub fn shell_create(&self, command: &str) -> Result<Value> {
+        let v: Value = self.post_json("/api/shell", serde_json::json!({ "command": command }))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// One shell command's info: status (running/exited/timeout/killed) and
+    /// the exit code once it exited.
+    pub fn shell_get(&self, id: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!("/api/shell/{id}"))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Captured combined stdout/stderr of a shell command.
+    pub fn shell_output(&self, id: &str) -> Result<Value> {
+        let v: Value = self.get_json(&format!("/api/shell/{id}/output"))?;
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Terminate and remove one shell command and its retained output.
+    pub fn shell_remove(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(Method::DELETE, &format!("/api/shell/{id}"))
+            .send()
+            .context("shell remove request failed")?;
+        Self::check(resp)?;
+        Ok(())
+    }
+
     /// Add a message the model reads as user input but the user didn't type.
     /// `resume=false` keeps it in the inbox without starting the agent.
     pub fn synthetic(&self, id: &str, text: &str, resume: bool) -> Result<Value> {
@@ -1290,6 +1320,27 @@ mod tests {
         let usage = c.context_usage_full(&s.id).unwrap();
         assert!(usage.get("estimatedTotal").and_then(|e| e.as_u64()).unwrap_or(0) > 0);
         c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_shell_create_output_remove() {
+        let Some(c) = live() else { return; };
+        let info = c.shell_create("git --version").unwrap();
+        let id = info.get("id").and_then(|i| i.as_str()).unwrap().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let got = c.shell_get(&id).unwrap();
+            let status = got.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if status != "running" {
+                assert_eq!(status, "exited", "{got}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "shell did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let out = c.shell_output(&id).unwrap();
+        assert!(out.get("output").and_then(|o| o.as_str()).unwrap_or("").contains("git version"));
+        c.shell_remove(&id).unwrap();
     }
 
     #[test]
