@@ -117,6 +117,8 @@ pub enum Cmd {
     GitDiff { file: String, tab: String },
     /// Load working-tree diffs for the review view.
     LoadReview,
+    /// Load one turn's diffs (`from`: user message id, None = newest turn).
+    LoadTurnDiff { session: String, from: Option<String> },
     /// Apply per-hunk decisions of one file (rejected hunks are undone).
     ApplyReview { file: String, accepted: Vec<bool> },
     /// Reconnect with new connection settings.
@@ -529,6 +531,10 @@ fn run(
                 }
                 Cmd::LoadReview => {
                     let diffs = c.vcs_diff("working")?;
+                    let _ = msg_tx.send(Msg::ReviewDiffs(diffs));
+                }
+                Cmd::LoadTurnDiff { session, from } => {
+                    let diffs = c.session_diff(&session, from.as_deref(), None, Some(3))?;
                     let _ = msg_tx.send(Msg::ReviewDiffs(diffs));
                 }
                 Cmd::ApplyReview { file, accepted } => {

@@ -844,6 +844,36 @@ impl Client {
             .context("decoding vcs diff")
     }
 
+    /// Structured per-file diffs of the files one turn changed. A turn runs
+    /// from the first prompt after the session was idle to its next idle
+    /// marker; `from`/`to` are user message ids (defaults: the newest turn).
+    pub fn session_diff(
+        &self,
+        id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        context: Option<u32>,
+    ) -> Result<Vec<crate::types::FileDiff>> {
+        let mut q = Vec::new();
+        if let Some(f) = from {
+            q.push(format!("from={}", percent_encode(f)));
+        }
+        if let Some(t) = to {
+            q.push(format!("to={}", percent_encode(t)));
+        }
+        if let Some(c) = context {
+            q.push(format!("context={c}"));
+        }
+        let path = if q.is_empty() {
+            format!("/api/session/{id}/diff")
+        } else {
+            format!("/api/session/{id}/diff?{}", q.join("&"))
+        };
+        let v: Value = self.get_json(&path)?;
+        serde_json::from_value(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+            .context("decoding session diff")
+    }
+
     /// Context occupancy of a session (experimental endpoint).
     pub fn context_usage(&self, id: &str) -> Result<crate::types::ContextUsage> {
         let e: Envelope<crate::types::ContextUsage> =
@@ -1319,6 +1349,15 @@ mod tests {
         assert!(parts.iter().any(|p| p.get("tokens").and_then(|t| t.as_u64()).unwrap_or(0) > 0));
         let usage = c.context_usage_full(&s.id).unwrap();
         assert!(usage.get("estimatedTotal").and_then(|e| e.as_u64()).unwrap_or(0) > 0);
+        c.delete_session(&s.id).unwrap();
+    }
+
+    #[test]
+    fn live_session_diff_is_available() {
+        let Some(c) = live() else { return; };
+        let s = c.create_session(None).unwrap();
+        // No turn ran, so the newest turn is empty; the call must succeed.
+        assert!(c.session_diff(&s.id, None, None, Some(3)).unwrap().is_empty());
         c.delete_session(&s.id).unwrap();
     }
 

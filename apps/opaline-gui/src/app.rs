@@ -35,6 +35,10 @@ pub struct App {
     rename_dialog: Option<(String, String)>,
     /// Sidebar filter (title substring).
     search: String,
+    /// Show archived sessions in the sidebar.
+    show_archived: bool,
+    /// Find-in-timeline query (empty shows everything).
+    timeline_search: String,
     /// Context occupancy of the open session.
     context_usage: Option<ContextUsage>,
     /// Files attached to the next prompt (dropped onto the window).
@@ -91,6 +95,10 @@ pub struct App {
     /// Review tab: working-tree diffs with per-hunk decisions and comments.
     review_open: bool,
     review_diffs: Vec<opaline_client::FileDiff>,
+    /// What the Review tab shows: the working tree or one turn.
+    review_mode: ReviewMode,
+    /// User message the shown turn starts at (None: the newest turn).
+    review_turn_from: Option<String>,
     review_selected: usize,
     review_accept: std::collections::HashMap<String, Vec<bool>>,
     review_comments: std::collections::HashMap<String, String>,
@@ -217,6 +225,15 @@ fn parent_rel(dir: &str) -> String {
 enum FileAction {
     Save { path: String, text: String },
     Reload { path: String },
+}
+
+/// Source of the diffs in the Review tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewMode {
+    /// Uncommitted changes of the location.
+    Working,
+    /// Files changed by one agent turn.
+    Turn,
 }
 
 /// Destructive actions that must be confirmed first.
@@ -685,6 +702,24 @@ fn apply_content_update(messages: &mut [Message], data: &serde_json::Value) -> b
     }
 }
 
+/// Whether any text of a message contains `needle` (already lowercase):
+/// its text, description, shell command/output or content parts.
+pub fn message_matches(m: &Message, needle: &str) -> bool {
+    let in_text = |s: &Option<String>| {
+        s.as_deref().map(|s| s.to_lowercase().contains(needle)).unwrap_or(false)
+    };
+    if in_text(&m.text) || in_text(&m.description) || in_text(&m.command) {
+        return true;
+    }
+    if m.output_text().to_lowercase().contains(needle) {
+        return true;
+    }
+    m.content.iter().any(|p| {
+        p.text.as_deref().map(|s| s.to_lowercase().contains(needle)).unwrap_or(false)
+            || p.tool_detail().map(|d| d.to_lowercase().contains(needle)).unwrap_or(false)
+    })
+}
+
 /// Whether the agent is still running: the timeline ends with an `idle`
 /// marker after every completed run, so a non-idle tail means work in flight.
 fn running_from_messages(messages: &[Message]) -> bool {
@@ -822,6 +857,8 @@ impl App {
             worktree_dialog: None,
             rename_dialog: None,
             search: String::new(),
+            show_archived: false,
+            timeline_search: String::new(),
             context_usage: None,
             attachments: Vec::new(),
             files_open: false,
@@ -857,6 +894,8 @@ impl App {
             attention_open: false,
             review_open: false,
             review_diffs: Vec::new(),
+            review_mode: ReviewMode::Working,
+            review_turn_from: None,
             review_selected: 0,
             review_accept: std::collections::HashMap::new(),
             review_comments: std::collections::HashMap::new(),
@@ -1113,6 +1152,38 @@ impl App {
                         {
                             self.refresh_pending = true;
                         }
+                    }
+                    // Events that invalidate something the GUI caches:
+                    // refresh the matching data instead of waiting for a
+                    // manual Refresh.
+                    match ev.kind.as_str() {
+                        "skill.updated" => {
+                            if self.mcp_open {
+                                let _ = self.worker.tx.send(Cmd::LoadSkills);
+                            }
+                        }
+                        "mcp.status.changed" | "mcp.tools.changed" | "mcp.resources.changed" => {
+                            if self.mcp_open {
+                                let _ = self.worker.tx.send(Cmd::LoadMcp);
+                            }
+                        }
+                        "reference.updated" => {
+                            let _ = self.worker.tx.send(Cmd::LoadReferences);
+                        }
+                        "vcs.branch.updated" => {
+                            let _ = self.worker.tx.send(Cmd::GitStatus);
+                        }
+                        "worktree.ready" | "worktree.failed" => {
+                            let _ = self.worker.tx.send(Cmd::RefreshSessions);
+                        }
+                        "session.created" | "session.deleted" | "session.renamed" | "session.forked"
+                        | "session.moved" | "session.archived" | "session.unarchived" => {
+                            if self.last_refresh.elapsed() > Duration::from_millis(500) {
+                                let _ = self.worker.tx.send(Cmd::RefreshSessions);
+                                self.last_refresh = Instant::now();
+                            }
+                        }
+                        _ => {}
                     }
                     if ev.kind == "server.connected" {
                         self.status = "connected".into();
@@ -1377,9 +1448,15 @@ impl App {
                             .hint_text("search")
                             .desired_width(160.0),
                     );
+                    ui.checkbox(&mut self.show_archived, "archived");
                 });
                 ui.separator();
-                let sessions = self.sessions.clone();
+                let sessions: Vec<SessionInfo> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| self.show_archived || s.time.archived.is_none())
+                    .cloned()
+                    .collect();
                 let selected = self.selected.clone();
                 let search = self.search.clone();
                 let mut actions = Vec::new();
@@ -1690,6 +1767,25 @@ impl App {
         self.active_tab = Some(self.tabs.len() - 1);
         self.select_view(View::File);
         let _ = self.worker.tx.send(Cmd::GitDiff { file, tab });
+    }
+
+    /// Load the diffs of the current review mode.
+    fn reload_review(&mut self) {
+        match self.review_mode {
+            ReviewMode::Working => {
+                let _ = self.worker.tx.send(Cmd::LoadReview);
+            }
+            ReviewMode::Turn => {
+                if let Some(session) = self.selected.clone() {
+                    let _ = self.worker.tx.send(Cmd::LoadTurnDiff {
+                        session,
+                        from: self.review_turn_from.clone(),
+                    });
+                } else {
+                    self.error = Some("select a session to review its turns".into());
+                }
+            }
+        }
     }
 
     /// Which main view is showing (exactly one at a time).
@@ -2240,11 +2336,52 @@ impl App {
     }
 
     fn review_panel(&mut self, ui: &mut egui::Ui) {
+        let mut reload = false;
+        let mut mode = self.review_mode;
+        let mut turn = self.review_turn_from.clone();
         ui.horizontal(|ui| {
             ui.strong("Review");
             ui.small(format!("{} changed files", self.review_diffs.len()));
+            if ui.selectable_value(&mut mode, ReviewMode::Working, "Working tree").clicked() {
+                reload = true;
+            }
+            if ui.selectable_value(&mut mode, ReviewMode::Turn, "Turn").clicked() {
+                reload = true;
+            }
+            if mode == ReviewMode::Turn {
+                let users: Vec<(String, String)> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.is_user())
+                    .map(|m| {
+                        let text = m.text.clone().unwrap_or_default();
+                        (m.id.clone(), truncate(&text, 36))
+                    })
+                    .collect();
+                egui::ComboBox::from_id_salt("review-turn")
+                    .selected_text(match &turn {
+                        Some(id) => users
+                            .iter()
+                            .find(|(u, _)| u == id)
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_else(|| id.clone()),
+                        None => "(newest turn)".into(),
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(turn.is_none(), "(newest turn)").clicked() {
+                            turn = None;
+                            reload = true;
+                        }
+                        for (id, label) in &users {
+                            if ui.selectable_label(turn.as_deref() == Some(id.as_str()), label).clicked() {
+                                turn = Some(id.clone());
+                                reload = true;
+                            }
+                        }
+                    });
+            }
             if ui.button("Refresh").clicked() {
-                let _ = self.worker.tx.send(Cmd::LoadReview);
+                reload = true;
             }
             if ui.button("Send comments to agent").clicked() {
                 if let Some(id) = &self.selected {
@@ -2263,9 +2400,17 @@ impl App {
                 }
             }
         });
+        self.review_mode = mode;
+        self.review_turn_from = turn;
+        if reload {
+            self.reload_review();
+        }
         ui.separator();
         if self.review_diffs.is_empty() {
-            ui.small("No working-tree changes.");
+            ui.small(match self.review_mode {
+                ReviewMode::Working => "No working-tree changes.",
+                ReviewMode::Turn => "This turn changed no files.",
+            });
             return;
         }
         ui.horizontal_top(|ui| {
@@ -2290,7 +2435,9 @@ impl App {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(&file);
-                    if ui.button("Apply decisions").clicked() {
+                    if self.review_mode == ReviewMode::Working
+                        && ui.button("Apply decisions").clicked()
+                    {
                         apply = true;
                     }
                     if ui.button("Open as file").clicked() {
@@ -3053,6 +3200,11 @@ impl App {
                         .unwrap_or(sel.clone()),
                 );
                 ui.small("(timeline)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.timeline_search)
+                        .hint_text("find")
+                        .desired_width(120.0),
+                );
                 if ui
                     .small_button("Context")
                     .on_hover_text("What exactly the model sees: prompt slices, tools, messages")
@@ -3111,7 +3263,16 @@ impl App {
                         ui.separator();
                     }
                     let mut revert: Option<String> = None;
-                    for m in &self.messages {
+                    let needle = self.timeline_search.trim().to_lowercase();
+                    let shown: Vec<&Message> = self
+                        .messages
+                        .iter()
+                        .filter(|m| needle.is_empty() || message_matches(m, &needle))
+                        .collect();
+                    if !needle.is_empty() {
+                        ui.small(format!("{} of {} message(s) match", shown.len(), self.messages.len()));
+                    }
+                    for m in shown {
                         message_ui(ui, m);
                         if m.is_user() && !m.id.is_empty() {
                             ui.horizontal(|ui| {
@@ -3619,6 +3780,27 @@ mod tests {
         assert!(!apply_content_update(&mut msgs, &other));
         // Malformed payload: also a refetch, never a panic.
         assert!(!apply_content_update(&mut msgs, &serde_json::json!({"messageID": "m1", "content": 5})));
+    }
+
+    #[test]
+    fn message_search_matches_text_and_tool_output() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id": "m1", "type": "assistant", "content": [
+                {"type": "text", "text": "Fixed the Parser"},
+                {"type": "tool", "tool": "bash", "state": {"output": "cargo test ok"}}
+            ]
+        }))
+        .unwrap();
+        assert!(message_matches(&m, "parser"));
+        assert!(message_matches(&m, "cargo"));
+        assert!(!message_matches(&m, "zzz"));
+        let shell: Message = serde_json::from_value(serde_json::json!({
+            "id": "m2", "type": "shell", "command": "git status",
+            "output": {"output": "nothing to commit"}
+        }))
+        .unwrap();
+        assert!(message_matches(&shell, "git status"));
+        assert!(message_matches(&shell, "nothing"));
     }
 
     #[test]
