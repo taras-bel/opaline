@@ -165,6 +165,30 @@ fn diff_hunks_snapshot() {
 }
 
 #[test]
+fn board_snapshot() {
+    if skip() {
+        return;
+    }
+    let _g = lock();
+    let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
+        {"id": "ses_1", "title": "Fix parser bug", "time": {"created": 1, "updated": 9999999999999i64}},
+        {"id": "ses_2", "title": "Write memory docs", "time": {"created": 1, "updated": 9999999999999i64}},
+        {"id": "ses_3", "title": "Review git diff", "time": {"created": 1, "updated": 9999999999999i64, "busy": 1}},
+        {"id": "ses_4", "title": "Ship persistent terminals", "time": {"created": 1, "updated": 9999999999999i64}}
+    ]))
+    .unwrap();
+    let mut board = opaline_gui::board::BoardState::default();
+    board.place("ses_1", opaline_gui::board::Column::Ready);
+    board.place("ses_4", opaline_gui::board::Column::Done);
+    let mut h = harness(egui::vec2(1250.0, 460.0), move |ui| {
+        let waiting: std::collections::HashSet<String> =
+            ["ses_2".to_string()].into_iter().collect();
+        let _ = board.ui(ui, &sessions, &waiting, Some("ses_1"));
+    });
+    h.snapshot("board");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

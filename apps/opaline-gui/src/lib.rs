@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod attention;
+pub mod board;
 pub mod canvas;
 pub mod design;
 pub mod diff;

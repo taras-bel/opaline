@@ -78,6 +78,9 @@ pub struct App {
     /// Spatial session canvas (OpenCove-style).
     canvas: crate::canvas::CanvasState,
     canvas_open: bool,
+    /// Kanban board of sessions with a persisted placement.
+    board: crate::board::BoardState,
+    board_open: bool,
     /// Show the connection settings row (hidden by default: the server URL
     /// and status are enough most of the time, the password even less).
     conn_open: bool,
@@ -813,6 +816,7 @@ enum View {
     Design,
     Notes,
     Canvas,
+    Board,
     Terminal,
     Compare,
     Review,
@@ -893,6 +897,8 @@ impl App {
             terminal_id: None,
             canvas: crate::canvas::CanvasState::load().unwrap_or_default(),
             canvas_open: false,
+            board: crate::board::BoardState::load().unwrap_or_default(),
+            board_open: false,
             conn_open: false,
             styled: false,
             notes_open: false,
@@ -1818,6 +1824,8 @@ impl App {
             View::Notes
         } else if self.canvas_open {
             View::Canvas
+        } else if self.board_open {
+            View::Board
         } else if self.terminal_open {
             View::Terminal
         } else if self.compare_open {
@@ -1863,6 +1871,7 @@ impl App {
         self.design_open = v == View::Design;
         self.notes_open = v == View::Notes;
         self.canvas_open = v == View::Canvas;
+        self.board_open = v == View::Board;
         self.terminal_open = v == View::Terminal;
         self.compare_open = v == View::Compare;
         self.log_open = v == View::Log;
@@ -1887,6 +1896,7 @@ impl App {
                 (View::Design, "Design".to_string()),
                 (View::Notes, "Notes".to_string()),
                 (View::Canvas, "Canvas".to_string()),
+                (View::Board, "Board".to_string()),
                 (View::Terminal, "Terminal".to_string()),
                 (View::Compare, "Compare".to_string()),
                 (View::Review, "Review".to_string()),
@@ -3245,6 +3255,21 @@ impl App {
             }
             if self.notes_open {
                 self.notes_panel(ui);
+                return;
+            }
+            if self.board_open {
+                let waiting: std::collections::HashSet<String> =
+                    self.attention.iter().map(|i| i.session.clone()).collect();
+                let clicked = self.board.ui(ui, &self.sessions, &waiting, self.selected.as_deref());
+                if self.board.dirty {
+                    if let Err(e) = self.board.save() {
+                        self.error = Some(format!("saving board: {e}"));
+                    }
+                    self.board.dirty = false;
+                }
+                if let Some(id) = clicked {
+                    self.open(id);
+                }
                 return;
             }
             if self.canvas_open {
