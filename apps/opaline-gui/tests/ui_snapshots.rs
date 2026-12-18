@@ -189,6 +189,36 @@ fn board_snapshot() {
 }
 
 #[test]
+fn graph_snapshot() {
+    if skip() {
+        return;
+    }
+    let _g = lock();
+    let sessions: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
+        {"id": "ses_1", "title": "Fix parser", "location": {"directory": "D:/work/one"}, "time": {"updated": 1}},
+        {"id": "ses_2", "title": "Parser tests", "parentID": "ses_1", "location": {"directory": "D:/work/one"}, "time": {"updated": 2}},
+        {"id": "ses_3", "title": "Docs", "location": {"directory": "D:/work/two"}, "time": {"updated": 3}}
+    ]))
+    .unwrap();
+    let skills: Vec<opaline_client::SkillInfo> = serde_json::from_value(serde_json::json!([
+        {"id": "report", "name": "report", "path": "C:/cfg/skills/report/SKILL.md"}
+    ]))
+    .unwrap();
+    let refs: Vec<opaline_client::ReferenceInfo> = serde_json::from_value(serde_json::json!([
+        {"name": "files", "path": "C:/data/files", "source": {"type": "local"}}
+    ]))
+    .unwrap();
+    let attention = vec![("ses_2".to_string(), "permission".to_string())];
+    let graph = opaline_gui::graph::build(&sessions, &skills, &refs, &attention);
+    let mut state = opaline_gui::graph::GraphState::default();
+    state.selected = Some("session:ses_2".into());
+    let mut h = harness(egui::vec2(1200.0, 700.0), move |ui| {
+        let _ = state.ui(ui, &graph);
+    });
+    h.snapshot("graph");
+}
+
+#[test]
 fn event_log_snapshot() {
     if skip() {
         return;

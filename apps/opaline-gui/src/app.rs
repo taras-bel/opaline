@@ -81,6 +81,9 @@ pub struct App {
     /// Kanban board of sessions with a persisted placement.
     board: crate::board::BoardState,
     board_open: bool,
+    /// Knowledge graph view (sessions, projects, skills, memory, attention).
+    graph: crate::graph::GraphState,
+    graph_open: bool,
     /// Show the connection settings row (hidden by default: the server URL
     /// and status are enough most of the time, the password even less).
     conn_open: bool,
@@ -817,6 +820,7 @@ enum View {
     Notes,
     Canvas,
     Board,
+    Graph,
     Terminal,
     Compare,
     Review,
@@ -850,6 +854,7 @@ impl App {
         let _ = worker.tx.send(Cmd::LoadCatalog);
         let _ = worker.tx.send(Cmd::LoadCommands);
         let _ = worker.tx.send(Cmd::LoadReferences);
+        let _ = worker.tx.send(Cmd::LoadSkills);
         let mut app = Self {
             server_input: server,
             directory_input: directory.unwrap_or_default(),
@@ -899,6 +904,8 @@ impl App {
             canvas_open: false,
             board: crate::board::BoardState::load().unwrap_or_default(),
             board_open: false,
+            graph: crate::graph::GraphState::default(),
+            graph_open: false,
             conn_open: false,
             styled: false,
             notes_open: false,
@@ -1177,16 +1184,14 @@ impl App {
                     // refresh the matching data instead of waiting for a
                     // manual Refresh.
                     match ev.kind.as_str() {
-                        "skill.updated" => {
-                            if self.mcp_open {
+                        "skill.updated"
+                            if self.mcp_open => {
                                 let _ = self.worker.tx.send(Cmd::LoadSkills);
                             }
-                        }
-                        "mcp.status.changed" | "mcp.tools.changed" | "mcp.resources.changed" => {
-                            if self.mcp_open {
+                        "mcp.status.changed" | "mcp.tools.changed" | "mcp.resources.changed"
+                            if self.mcp_open => {
                                 let _ = self.worker.tx.send(Cmd::LoadMcp);
                             }
-                        }
                         "reference.updated" => {
                             let _ = self.worker.tx.send(Cmd::LoadReferences);
                         }
@@ -1197,12 +1202,11 @@ impl App {
                             let _ = self.worker.tx.send(Cmd::RefreshSessions);
                         }
                         "session.created" | "session.deleted" | "session.renamed" | "session.forked"
-                        | "session.moved" | "session.archived" | "session.unarchived" => {
-                            if self.last_refresh.elapsed() > Duration::from_millis(500) {
+                        | "session.moved" | "session.archived" | "session.unarchived"
+                            if self.last_refresh.elapsed() > Duration::from_millis(500) => {
                                 let _ = self.worker.tx.send(Cmd::RefreshSessions);
                                 self.last_refresh = Instant::now();
                             }
-                        }
                         _ => {}
                     }
                     if ev.kind == "server.connected" {
@@ -1826,6 +1830,8 @@ impl App {
             View::Canvas
         } else if self.board_open {
             View::Board
+        } else if self.graph_open {
+            View::Graph
         } else if self.terminal_open {
             View::Terminal
         } else if self.compare_open {
@@ -1872,6 +1878,7 @@ impl App {
         self.notes_open = v == View::Notes;
         self.canvas_open = v == View::Canvas;
         self.board_open = v == View::Board;
+        self.graph_open = v == View::Graph;
         self.terminal_open = v == View::Terminal;
         self.compare_open = v == View::Compare;
         self.log_open = v == View::Log;
@@ -1897,6 +1904,7 @@ impl App {
                 (View::Notes, "Notes".to_string()),
                 (View::Canvas, "Canvas".to_string()),
                 (View::Board, "Board".to_string()),
+                (View::Graph, "Graph".to_string()),
                 (View::Terminal, "Terminal".to_string()),
                 (View::Compare, "Compare".to_string()),
                 (View::Review, "Review".to_string()),
@@ -2535,12 +2543,11 @@ impl App {
                 let _ = self.worker.tx.send(Cmd::StopTerminal);
                 self.terminal_open = false;
             }
-            if let Some(id) = self.terminal_id.clone() {
-                if ui.button("Kill shell").clicked() {
+            if let Some(id) = self.terminal_id.clone()
+                && ui.button("Kill shell").clicked() {
                     let _ = self.worker.tx.send(Cmd::KillTerminal(id));
                     self.terminal_open = false;
                 }
-            }
         });
         ui.separator();
         let font = egui::FontId::monospace(13.0);
@@ -3255,6 +3262,18 @@ impl App {
             }
             if self.notes_open {
                 self.notes_panel(ui);
+                return;
+            }
+            if self.graph_open {
+                let attention: Vec<(String, String)> = self
+                    .attention
+                    .iter()
+                    .map(|i| (i.session.clone(), i.kind.label().to_string()))
+                    .collect();
+                let graph = crate::graph::build(&self.sessions, &self.skills, &self.references, &attention);
+                if let Some(id) = self.graph.ui(ui, &graph) {
+                    self.open(id);
+                }
                 return;
             }
             if self.board_open {

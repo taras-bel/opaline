@@ -741,11 +741,10 @@ fn run(
                     let _ = c.shell_remove(&id);
                     let _ = msg_tx.send(Msg::ShellOutput { command: command.clone(), status, output: text });
                     // Git actions change the working tree: refresh the panel.
-                    if command.trim_start().starts_with("git") {
-                        if let (Ok(info), Ok(files)) = (c.vcs_info(), c.vcs_status()) {
+                    if command.trim_start().starts_with("git")
+                        && let (Ok(info), Ok(files)) = (c.vcs_info(), c.vcs_status()) {
                             let _ = msg_tx.send(Msg::GitStatus { info, files });
                         }
-                    }
                 }
                 Cmd::McpSet { name, connected } => {
                     c.mcp_set_connected(&name, connected)?;
