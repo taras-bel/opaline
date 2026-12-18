@@ -46,9 +46,15 @@ git, approvals, заметки и несколько параллельных с
 | Approvals/permissions | `/api/session/:id/permission` + reply | модалка + once/always/reject есть | PiBot, OpenCode forms |
 | Inbox-очередь | `/api/session/:id/inbox` | чипы над composer с отменой | OpenCode |
 | Формы агента | `/api/session/:id/form` | динамические поля всех типов | OpenCode |
-| Модели/агенты | `/api/model`, `/api/agent` | выбор есть; slash-команды (`/api/command`) нет | OpenCode desktop |
-| Терминал | `/api/pty` + WebSocket | VT-сетка с SGR-цветами, resize, перезапуск | CodeWhale, Helmor |
+| Модели/агенты | `/api/model`, `/api/agent` | выбор есть | OpenCode desktop |
+| Slash-команды | `/api/command`, `session.command` | есть: palette (Ctrl+Shift+P) и запуск в сессии | OpenCode desktop |
+| Терминал | `/api/pty` и `/api/experimental/persistent-pty/*` + WebSocket | VT-сетка с SGR-цветами, resize, перезапуск; в сессии — persistent terminal с replay | CodeWhale, Helmor |
 | MCP-серверы | `/api/mcp` | список, статус, connect/disconnect | OpenCode |
+| Навыки | `/api/skill`, `/experimental/skill/:id/file/*`, `session.skill` | список, просмотр/правка, активация, создание | home-memory |
+| Память сессии | instruction entries | добавление/удаление, synthetic-сообщение | atomic-agent |
+| Личное workspace памяти | `/api/reference` + fs | кнопка Memory в файлах | home-memory |
+| Провайдеры/ключи | `/api/integration`, `/api/credential` | подключение по ключу, активация | OpenCode |
+| Инспектор контекста | `context/raw`, `context/usage?includeText` | таблица частей контекста с токенами | context-mode |
 | Diff-ревью | `/api/session/:id/diff`, `/api/vcs/diff` | working-tree review: per-hunk accept/reject, применение через fs.write с бэкапом, комментарии агенту | gstack, OpenCode |
 | Needs-attention центр | события | глобальный список + toast | Exegol, Alethe |
 | Fork / Handoff сессии | `/api/session/:id/fork`, export | fork + handoff с готовым промптом в composer | Alethe, Helmor |
@@ -57,7 +63,10 @@ git, approvals, заметки и несколько параллельных с
 | Canvas-воркспейс | локальный layout | pan/zoom/drag, layout переживает перезапуск | OpenCove |
 | Заметки/задачи | локальный JSON | заметки к сессии есть (локально, не в репозитории) | Trilium, memos |
 | Итерации автономного цикла | metadata сессий | позже (Goal.State через rpc) | gnhf |
-| Граф знаний | локальный индекс | запланирован: см. `REVIEW-2026-12.md` §6 | Graphify |
+| Доска сессий | локальный JSON | Kanban с drag&drop и live-статусами | Kanban Code, Agetor |
+| Откат сессии | `session.revert.*` | stage → Apply/Cancel из таймлайна | OpenCode |
+| Импорт транскрипта | `experimental/session/import` | восстановление из экспортированного JSON | OpenCode |
+| Граф знаний | локальный индекс | первый слой: сессии, проекты, навыки, память, needs-attention; force-layout, поиск, соседи | Graphify |
 | Инспектор процессов/портов | ОС API | опционально | witr, NtWarden |
 | Экспорт «навыка» из сессии | `/api/session/:id/export` | есть (JSON и skill, локально в `%APPDATA%`) | AgentHandover |
 | Память/навыки/инструкции | `/api/skill`, instruction entries, `/api/reference` | панели в работе | home-memory, atomic-agent |
