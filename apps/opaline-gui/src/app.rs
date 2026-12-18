@@ -480,21 +480,21 @@ fn form_field_ui(
             let resp = match field.get("options").and_then(|o| o.as_array()) {
                 Some(opts) => {
                     let mut r = None;
-                    egui::ComboBox::from_id_salt(("form-field", key))
-                        .selected_text(v.clone())
-                        .show_ui(ui, |ui| {
-                            for opt in opts {
-                                let val = opt
-                                    .get("value")
-                                    .and_then(|x| x.as_str())
-                                    .or_else(|| opt.as_str())
-                                    .unwrap_or("");
-                                let text = opt.get("label").and_then(|x| x.as_str()).unwrap_or(val);
-                                if ui.selectable_value(&mut v, val.to_string(), text).clicked() {
-                                    r = Some(());
-                                }
+                    // A menu button, not a ComboBox: its text is the
+                    // accessible name of the widget.
+                    ui.menu_button(cur.as_str().unwrap_or("").to_string(), |ui| {
+                        for opt in opts {
+                            let val = opt
+                                .get("value")
+                                .and_then(|x| x.as_str())
+                                .or_else(|| opt.as_str())
+                                .unwrap_or("");
+                            let text = opt.get("label").and_then(|x| x.as_str()).unwrap_or(val);
+                            if ui.selectable_value(&mut v, val.to_string(), text).clicked() {
+                                r = Some(());
                             }
-                        });
+                        }
+                    });
                     r
                 }
                 None => {
@@ -762,15 +762,6 @@ pub fn message_matches(m: &Message, needle: &str) -> bool {
         p.text.as_deref().map(|s| s.to_lowercase().contains(needle)).unwrap_or(false)
             || p.tool_detail().map(|d| d.to_lowercase().contains(needle)).unwrap_or(false)
     })
-}
-
-/// Whether the agent is still running: the timeline ends with an `idle`
-/// marker after every completed run, so a non-idle tail means work in flight.
-fn running_from_messages(messages: &[Message]) -> bool {
-    match messages.last() {
-        Some(m) => !m.is_idle(),
-        None => false,
-    }
 }
 
 /// Opaline accent (the orange of the design systems we studied).
@@ -1057,9 +1048,13 @@ impl App {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             self.model_pick = s.model.as_ref().and_then(|m| m.get("id")).and_then(|v| v.as_str()).map(String::from);
             self.agent_pick = s.agent.clone();
+            // The server's busy flag is the truth; the timeline tail is not
+            // (a shell message at the end looks like work in flight).
+            self.running = s.time.busy();
         } else {
             self.model_pick = None;
             self.agent_pick = None;
+            self.running = false;
         }
         self.messages.clear();
         self.older = None;
@@ -1131,7 +1126,6 @@ impl App {
                 }
                 Msg::Messages { session, messages, older } => {
                     if self.selected.as_deref() == Some(session.as_str()) {
-                        self.running = running_from_messages(&messages);
                         self.messages = messages;
                         self.older = older;
                     }
@@ -2040,6 +2034,8 @@ impl App {
             ("Open design".into(), PaletteAction::View(View::Design)),
             ("Open notes".into(), PaletteAction::View(View::Notes)),
             ("Open canvas".into(), PaletteAction::View(View::Canvas)),
+            ("Open board".into(), PaletteAction::View(View::Board)),
+            ("Open graph".into(), PaletteAction::View(View::Graph)),
             ("Open terminal".into(), PaletteAction::View(View::Terminal)),
             ("Open compare".into(), PaletteAction::View(View::Compare)),
             ("Open review".into(), PaletteAction::View(View::Review)),
@@ -2324,15 +2320,13 @@ impl App {
             ui.strong("Compare");
             ui.label(left.as_deref().unwrap_or("(left: select a session)"));
             ui.label("vs");
-            egui::ComboBox::from_id_salt("compare_right")
-                .selected_text(
-                    self.compare_right
-                        .as_deref()
-                        .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-                        .map(|s| s.title_or_id())
-                        .unwrap_or_else(|| "(right)".into()),
-                )
-                .show_ui(ui, |ui| {
+            let right_label = self
+                .compare_right
+                .as_deref()
+                .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                .map(|s| s.title_or_id())
+                .unwrap_or_else(|| "(right)".into());
+            ui.menu_button(right_label, |ui| {
                     let sessions = self.sessions.clone();
                     for s in &sessions {
                         if Some(&s.id) == left.as_ref() {
@@ -2470,16 +2464,15 @@ impl App {
                         (m.id.clone(), truncate(&text, 36))
                     })
                     .collect();
-                egui::ComboBox::from_id_salt("review-turn")
-                    .selected_text(match &turn {
-                        Some(id) => users
-                            .iter()
-                            .find(|(u, _)| u == id)
-                            .map(|(_, l)| l.clone())
-                            .unwrap_or_else(|| id.clone()),
-                        None => "(newest turn)".into(),
-                    })
-                    .show_ui(ui, |ui| {
+                let turn_label = match &turn {
+                    Some(id) => users
+                        .iter()
+                        .find(|(u, _)| u == id)
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| id.clone()),
+                    None => "(newest turn)".into(),
+                };
+                ui.menu_button(turn_label, |ui| {
                         if ui.selectable_label(turn.is_none(), "(newest turn)").clicked() {
                             turn = None;
                             reload = true;
@@ -3255,9 +3248,11 @@ impl App {
                 let agents = self.catalog_agents.clone();
                 let mut switch_model: Option<(String, String)> = None;
                 let mut switch_agent: Option<String> = None;
-                egui::ComboBox::from_id_salt("model_pick")
-                    .selected_text(self.model_pick.clone().unwrap_or_else(|| "model".into()))
-                    .show_ui(ui, |ui| {
+                let model_label = match &self.model_pick {
+                    Some(m) => format!("model: {m}"),
+                    None => "model".into(),
+                };
+                ui.menu_button(model_label, |ui| {
                         for m in &models {
                             if ui
                                 .selectable_label(self.model_pick.as_deref() == Some(m.id.as_str()), m.label())
@@ -3267,9 +3262,11 @@ impl App {
                             }
                         }
                     });
-                egui::ComboBox::from_id_salt("agent_pick")
-                    .selected_text(self.agent_pick.clone().unwrap_or_else(|| "agent".into()))
-                    .show_ui(ui, |ui| {
+                let agent_label = match &self.agent_pick {
+                    Some(a) => format!("agent: {a}"),
+                    None => "agent".into(),
+                };
+                ui.menu_button(agent_label, |ui| {
                         for a in &agents {
                             if ui
                                 .selectable_label(self.agent_pick.as_deref() == Some(a.id.as_str()), &a.name)
@@ -3572,8 +3569,10 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App {
+    /// One frame of the whole shell. Split from the eframe impl so tests can
+    /// drive the real UI headless (egui_kittest) without an eframe::Frame.
+    pub fn shell(&mut self, ui: &mut egui::Ui) {
         if !self.styled {
             apply_theme(ui.ctx());
             self.styled = true;
@@ -3607,6 +3606,12 @@ impl eframe::App for App {
         // Events arrive on another thread: poll periodically.
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if self.running { 100 } else { 400 }));
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.shell(ui);
     }
 }
 
@@ -3929,10 +3934,6 @@ mod tests {
     use super::*;
     use opaline_client::Message;
 
-    fn msg(kind: &str) -> Message {
-        serde_json::from_value(serde_json::json!({"id": "m", "type": kind})).unwrap()
-    }
-
     fn sess(id: &str, parent: Option<&str>) -> SessionInfo {
         let mut v = serde_json::json!({"id": id});
         if let Some(p) = parent {
@@ -4166,14 +4167,5 @@ mod tests {
         .unwrap();
         assert!(message_matches(&shell, "git status"));
         assert!(message_matches(&shell, "nothing"));
-    }
-
-    #[test]
-    fn running_state_follows_last_message() {
-        assert!(!running_from_messages(&[]));
-        assert!(running_from_messages(&[msg("user")]));
-        assert!(running_from_messages(&[msg("user"), msg("assistant")]));
-        assert!(!running_from_messages(&[msg("assistant"), msg("idle")]));
-        assert!(running_from_messages(&[msg("idle"), msg("user")]));
     }
 }

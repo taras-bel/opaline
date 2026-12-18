@@ -49,7 +49,10 @@ cargo test --workspace
   without a GPU adapter with `OPALINE_SKIP_UI_SNAPSHOTS=1`;
 - live tests against a running OpenCode V2 server when `OPENCODE_SERVER`
   (and optionally `OPENCODE_PASSWORD`/`OPENCODE_DIRECTORY`) are set; they are
-  skipped otherwise.
+  skipped otherwise. `apps/opaline-gui/tests/live_ui.rs` drives the whole
+  window headlessly against that server: it clicks every tab, opens a session,
+  types into the composer and runs the command palette from the keyboard,
+  saving rendered frames to `%TEMP%\opaline-ui\`.
 
 ## Status
 
