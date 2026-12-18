@@ -788,12 +788,12 @@ pub fn message_matches(m: &Message, needle: &str) -> bool {
 
 /// Opaline accent (the orange of the design systems we studied).
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xff, 0x57, 0x01);
-const BG: egui::Color32 = egui::Color32::from_rgb(0x13, 0x15, 0x1a);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1a, 0x1d, 0x24);
-const CARD: egui::Color32 = egui::Color32::from_rgb(0x22, 0x26, 0x2f);
-const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x24, 0x1f);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xdb, 0xe2);
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x90, 0x9c);
+const BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x15, 0x18);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x19, 0x1a, 0x1e);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x22, 0x24, 0x29);
+const CARD_USER: egui::Color32 = egui::Color32::from_rgb(0x2b, 0x2e, 0x34);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe4, 0xe6, 0xea);
+pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x90, 0x9a);
 
 /// One coherent dark theme: warm accent, soft panels, rounded controls.
 pub fn apply_theme(ctx: &egui::Context) {
@@ -825,14 +825,14 @@ pub fn apply_theme(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(6);
+        w.corner_radius = egui::CornerRadius::same(8);
     }
-    v.window_corner_radius = egui::CornerRadius::same(10);
-    v.menu_corner_radius = egui::CornerRadius::same(8);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(v);
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 24.0;
     use egui::{FontFamily::Proportional, FontId, TextStyle};
@@ -869,6 +869,25 @@ enum View {
     Attention,
     Log,
     File,
+}
+
+/// Display name of a main view (the Attention tab carries its count).
+fn view_name(v: View, attention: usize) -> String {
+    match v {
+        View::Chat => "Chat".into(),
+        View::Design => "Design".into(),
+        View::Notes => "Notes".into(),
+        View::Canvas => "Canvas".into(),
+        View::Board => "Board".into(),
+        View::Graph => "Graph".into(),
+        View::Terminal => "Terminal".into(),
+        View::Compare => "Compare".into(),
+        View::Review => "Review".into(),
+        View::Attention if attention == 0 => "Attention".into(),
+        View::Attention => format!("Attention ({attention})"),
+        View::Log => "Log".into(),
+        View::File => "File".into(),
+    }
 }
 
 pub(crate) fn ago(millis: i64) -> String {
@@ -1486,6 +1505,9 @@ impl App {
                 }
                 ui.separator();
                 ui.label(&self.server_input);
+                if !self.directory_input.is_empty() {
+                    ui.small(egui::RichText::new(truncate(&self.directory_input, 48)).color(MUTED));
+                }
                 ui.separator();
                 ui.label(&self.status);
             });
@@ -1798,7 +1820,7 @@ impl App {
                 let entries = self.files_entries.clone();
                 let mut open: Option<String> = None;
                 let mut enter: Option<String> = None;
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("files-entries").show(ui, |ui| {
                     if entries.is_empty() {
                         ui.small("(empty)");
                     }
@@ -1861,7 +1883,7 @@ impl App {
                 let mut open_diff: Option<String> = None;
                 if let Some((_, files)) = &self.git {
                     let files = files.clone();
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("files-git").max_height(180.0).show(ui, |ui| {
                         for f in &files {
                             let label = format!(
                                 "{}  +{} -{}",
@@ -1998,28 +2020,37 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let current = self.current_view();
             let mut want: Option<View> = None;
-            let attention_label = if self.attention.is_empty() {
-                "Attention".to_string()
-            } else {
-                format!("Attention ({})", self.attention.len())
-            };
-            for (v, name) in [
-                (View::Chat, "Chat".to_string()),
-                (View::Design, "Design".to_string()),
-                (View::Notes, "Notes".to_string()),
-                (View::Canvas, "Canvas".to_string()),
-                (View::Board, "Board".to_string()),
-                (View::Graph, "Graph".to_string()),
-                (View::Terminal, "Terminal".to_string()),
-                (View::Compare, "Compare".to_string()),
-                (View::Review, "Review".to_string()),
-                (View::Attention, attention_label),
-                (View::Log, "Log".to_string()),
-            ] {
-                if ui.selectable_label(current == v, &name).clicked() {
-                    want = Some(v);
+            // Chat is the home view; a secondary view shows as one chip while
+            // it is active instead of a row of ten tabs.
+            if ui.selectable_label(current == View::Chat, "Chat").clicked() {
+                want = Some(View::Chat);
+            }
+            if !matches!(current, View::Chat | View::File) {
+                let name = view_name(current, self.attention.len());
+                if ui.selectable_label(true, name).clicked() {
+                    want = Some(View::Chat);
                 }
             }
+            ui.menu_button("More", |ui| {
+                for v in [
+                    View::Design,
+                    View::Notes,
+                    View::Canvas,
+                    View::Board,
+                    View::Graph,
+                    View::Terminal,
+                    View::Compare,
+                    View::Review,
+                    View::Attention,
+                    View::Log,
+                ] {
+                    let name = view_name(v, self.attention.len());
+                    if ui.selectable_label(current == v, name).clicked() {
+                        want = Some(v);
+                        ui.close();
+                    }
+                }
+            });
             let mut close: Option<usize> = None;
             let mut open_tab: Option<usize> = None;
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -3265,92 +3296,7 @@ impl App {
 
     fn composer(&mut self, root: &mut egui::Ui) {
         egui::Panel::bottom("composer").show(root, |ui| {
-            ui.add_space(4.0);
-            let send_shortcut = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-            ui.horizontal(|ui| {
-                let models = self.catalog_models.clone();
-                let agents = self.catalog_agents.clone();
-                let mut switch_model: Option<(String, String)> = None;
-                let mut switch_agent: Option<String> = None;
-                let model_label = match &self.model_pick {
-                    Some(m) => format!("model: {m}"),
-                    None => "model".into(),
-                };
-                ui.menu_button(model_label, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.model_search)
-                                .hint_text("search models or providers")
-                                .desired_width(260.0),
-                        );
-                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            let shown = filter_models(&models, &self.model_search);
-                            let mut last_provider = String::new();
-                            for m in &shown {
-                                if m.provider_id != last_provider {
-                                    last_provider = m.provider_id.clone();
-                                    ui.small(egui::RichText::new(&last_provider).color(MUTED));
-                                }
-                                let label = format!(
-                                    "{}{}",
-                                    m.label(),
-                                    if m.accepts_images() { "  [img]" } else { "" }
-                                );
-                                if ui
-                                    .selectable_label(self.model_pick.as_deref() == Some(m.id.as_str()), label)
-                                    .clicked()
-                                {
-                                    switch_model = Some((m.provider_id.clone(), m.id.clone()));
-                                }
-                            }
-                            if shown.is_empty() {
-                                ui.small("no model matches");
-                            }
-                        });
-                    });
-                let agent_label = match &self.agent_pick {
-                    Some(a) => format!("agent: {a}"),
-                    None => "agent".into(),
-                };
-                ui.menu_button(agent_label, |ui| {
-                        for a in &agents {
-                            if ui
-                                .selectable_label(self.agent_pick.as_deref() == Some(a.id.as_str()), &a.name)
-                                .on_hover_text(&a.description)
-                                .clicked()
-                            {
-                                switch_agent = Some(a.id.clone());
-                            }
-                        }
-                    });
-                if let Some(session) = self.selected.clone() {
-                    if let Some((provider, model)) = switch_model {
-                        self.model_pick = Some(model.clone());
-                        let _ = self.worker.tx.send(Cmd::SwitchModel { session: session.clone(), provider, model });
-                    }
-                    if let Some(agent) = switch_agent {
-                        self.agent_pick = Some(agent.clone());
-                        let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let enabled = self.selected.is_some()
-                        && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
-                    if ui
-                        .add_enabled(enabled, egui::Button::new("Send").fill(ACCENT))
-                        .clicked()
-                    {
-                        self.send();
-                    }
-                    if ui.button("Stop").clicked()
-                        && let Some(id) = &self.selected {
-                            let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
-                        }
-                    if self.running {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("running").color(MUTED));
-                    }
-                });
-            });
+            ui.add_space(6.0);
             if !self.inbox.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!("queued ({}):", self.inbox.len()));
@@ -3385,21 +3331,128 @@ impl App {
                     }
                 });
             }
-            egui::Frame::new()
-                .fill(BG)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut self.composer)
-                        .desired_rows(3)
-                        .frame(egui::Frame::NONE)
-                        .hint_text("Prompt...  (drop images or files onto the window)")
-                        .desired_width(f32::INFINITY);
-                    ui.add(edit);
-                });
-            if send_shortcut {
+            let mut has_focus = false;
+            let mut switch_model: Option<(String, String)> = None;
+            let mut switch_agent: Option<String> = None;
+            let models = self.catalog_models.clone();
+            let agents = self.catalog_agents.clone();
+            chat_column(ui, |ui| {
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.composer)
+                                .desired_rows(2)
+                                .frame(egui::Frame::NONE)
+                                .hint_text("Message Opaline...  (Enter to send, Shift+Enter for a new line)")
+                                .desired_width(f32::INFINITY),
+                        );
+                        has_focus = resp.has_focus();
+                        ui.horizontal(|ui| {
+                            let model_label = match &self.model_pick {
+                                Some(m) => format!("model: {m}"),
+                                None => "model".into(),
+                            };
+                            ui.menu_button(model_label, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.model_search)
+                                        .hint_text("search models or providers")
+                                        .desired_width(260.0),
+                                );
+                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                    let shown = filter_models(&models, &self.model_search);
+                                    let mut last_provider = String::new();
+                                    for m in &shown {
+                                        if m.provider_id != last_provider {
+                                            last_provider = m.provider_id.clone();
+                                            ui.small(egui::RichText::new(&last_provider).color(MUTED));
+                                        }
+                                        let label = format!(
+                                            "{}{}",
+                                            m.label(),
+                                            if m.accepts_images() { "  [img]" } else { "" }
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                self.model_pick.as_deref() == Some(m.id.as_str()),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            switch_model = Some((m.provider_id.clone(), m.id.clone()));
+                                        }
+                                    }
+                                    if shown.is_empty() {
+                                        ui.small("no model matches");
+                                    }
+                                });
+                            });
+                            let agent_label = match &self.agent_pick {
+                                Some(a) => format!("agent: {a}"),
+                                None => "agent".into(),
+                            };
+                            ui.menu_button(agent_label, |ui| {
+                                for a in &agents {
+                                    if ui
+                                        .selectable_label(
+                                            self.agent_pick.as_deref() == Some(a.id.as_str()),
+                                            &a.name,
+                                        )
+                                        .on_hover_text(&a.description)
+                                        .clicked()
+                                    {
+                                        switch_agent = Some(a.id.clone());
+                                    }
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let enabled = self.selected.is_some()
+                                    && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new("Send").fill(ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    self.send();
+                                }
+                                if self.running {
+                                    if ui.button("Stop").clicked()
+                                        && let Some(id) = &self.selected
+                                    {
+                                        let _ = self.worker.tx.send(Cmd::Interrupt(id.clone()));
+                                    }
+                                    ui.spinner();
+                                }
+                            });
+                        });
+                    });
+            });
+            if let Some(session) = self.selected.clone() {
+                if let Some((provider, model)) = switch_model {
+                    self.model_pick = Some(model.clone());
+                    let _ = self.worker.tx.send(Cmd::SwitchModel { session: session.clone(), provider, model });
+                }
+                if let Some(agent) = switch_agent {
+                    self.agent_pick = Some(agent.clone());
+                    let _ = self.worker.tx.send(Cmd::SwitchAgent { session, agent });
+                }
+            }
+            // Enter sends, Shift+Enter inserts a newline (Ctrl+Enter also sends).
+            let enter = ui.input(|i| {
+                i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || !i.modifiers.shift)
+            });
+            if enter && has_focus {
                 self.send();
             }
+            ui.add_space(8.0);
         });
     }
 
@@ -3508,10 +3561,14 @@ impl App {
                     return;
                 }
             let Some(sel) = self.selected.clone() else {
-                ui.centered_and_justified(|ui| ui.label("Select a session on the left."));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.heading(egui::RichText::new("Opaline").color(ACCENT));
+                    ui.small("Pick a session on the left, or start a new one with + New.");
+                });
                 return;
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading(
                     self.sessions
                         .iter()
@@ -3523,7 +3580,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.timeline_search)
                         .hint_text("find")
-                        .desired_width(120.0),
+                        .desired_width(90.0),
                 );
                 if ui
                     .small_button("Context")
@@ -3592,6 +3649,13 @@ impl App {
                     if !needle.is_empty() {
                         ui.small(format!("{} of {} message(s) match", shown.len(), self.messages.len()));
                     }
+                    if self.messages.is_empty() {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.small("No messages yet. Write the first prompt below.");
+                        });
+                    }
+                    chat_column(ui, |ui| {
                     for m in shown {
                         message_ui(ui, m);
                         if m.is_user() && !m.id.is_empty() {
@@ -3609,6 +3673,7 @@ impl App {
                     if let Some(message) = revert {
                         self.confirm = Some(Confirm::Revert(message));
                     }
+                    });
                 });
         });
     }
@@ -3672,6 +3737,23 @@ fn card<R>(ui: &mut egui::Ui, fill: egui::Color32, add: impl FnOnce(&mut egui::U
 
 /// Maximum retained event log lines.
 pub const EVENT_LOG_MAX: usize = 500;
+
+/// Width of the centered conversation column on wide windows.
+pub const CHAT_WIDTH: f32 = 860.0;
+
+/// Run `add` inside a centered column (ChatGPT-like reading width).
+pub fn chat_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let pad = ((ui.available_width() - CHAT_WIDTH) / 2.0).max(8.0);
+    ui.horizontal_top(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_max_width(CHAT_WIDTH);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
 
 /// Append to a bounded log, dropping the oldest entries.
 pub fn push_bounded(log: &mut std::collections::VecDeque<String>, line: String, max: usize) {
@@ -3771,24 +3853,34 @@ pub fn terminal_ui(ui: &mut egui::Ui, vt: &crate::vt::Vt) {
 pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
     match m.kind.as_str() {
         "user" => {
-            ui.add_space(8.0);
-            card(ui, CARD_USER, |ui| {
-                ui.label(egui::RichText::new("You").strong().color(ACCENT));
-                if let Some(text) = &m.text {
-                    ui.label(text);
-                }
-                for f in &m.files {
-                    if f.mime.as_deref().map(|m| m.starts_with("image/")).unwrap_or(false) {
-                        image_preview(ui, f);
-                    }
-                    ui.small(egui::RichText::new(format!("file: {}", f.label())).color(MUTED));
-                }
+            ui.add_space(12.0);
+            // Like modern chat apps: the user's turn is a neutral bubble
+            // pushed to the right, the assistant answers in the open.
+            let bubble = (ui.available_width() * 0.8).min(620.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - bubble).max(0.0));
+                egui::Frame::new()
+                    .fill(CARD_USER)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width((bubble - 24.0).max(80.0));
+                        if let Some(text) = &m.text {
+                            ui.label(text);
+                        }
+                        for f in &m.files {
+                            if f.mime.as_deref().map(|m| m.starts_with("image/")).unwrap_or(false) {
+                                image_preview(ui, f);
+                            }
+                            ui.small(egui::RichText::new(format!("file: {}", f.label())).color(MUTED));
+                        }
+                    });
             });
         }
         "assistant" => {
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             let who = m.agent.as_deref().unwrap_or("assistant");
-            ui.label(egui::RichText::new(who).strong().color(ACCENT));
+            ui.label(egui::RichText::new(who).small().strong().color(ACCENT));
             for part in &m.content {
                 part_ui(ui, part);
             }
@@ -3800,22 +3892,28 @@ pub fn message_ui(ui: &mut egui::Ui, m: &Message) {
                 .clone()
                 .or_else(|| m.text.clone())
                 .unwrap_or_else(|| m.kind.clone());
-            ui.label(egui::RichText::new(text).small().color(MUTED));
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(text).small().color(MUTED));
+            });
         }
         "shell" => {
-            ui.add_space(4.0);
-            card(ui, CARD, |ui| {
-                egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
-                    .show(ui, |ui| {
-                        ui.monospace(m.output_text());
-                    });
-            });
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(CARD)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    egui::CollapsingHeader::new(format!("$ {}", m.command.clone().unwrap_or_default()))
+                        .show(ui, |ui| {
+                            ui.monospace(m.output_text());
+                        });
+                });
         }
         other => {
             ui.label(egui::RichText::new(other).small().color(MUTED));
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 /// Render the hunks of one file patch: an accept checkbox per hunk and the

@@ -43,6 +43,24 @@ fn composer<'a>(h: &'a egui_kittest::Harness<'static>) -> egui_kittest::Node<'a>
     }
 }
 
+/// Run one command-palette entry by typing a filter and pressing Enter.
+fn palette_run(h: &mut egui_kittest::Harness<'static>, filter: &str) {
+    h.key_press_modifiers(
+        egui::Modifiers { command: true, shift: true, ..Default::default() },
+        egui::Key::P,
+    );
+    h.step();
+    let field = h
+        .query_all_by_role(egui::Role::TextInput)
+        .find(|n| n.is_focused())
+        .expect("palette field is not focused");
+    field.type_text(filter);
+    h.step();
+    h.key_press(egui::Key::Enter);
+    h.step();
+    h.step();
+}
+
 #[test]
 fn live_ui_walkthrough() {
     let Some(server) = env("OPENCODE_SERVER") else { return };
@@ -86,20 +104,20 @@ fn live_ui_walkthrough() {
     shot(&mut h, "01-chat");
 
     // ---- every tab renders its own content ----
-    for (tab, marker) in [
-        ("Design", "Inspector"),
-        ("Notes", "Reload"),
-        ("Board", "Backlog"),
-        ("Graph", "Knowledge graph"),
-        ("Terminal", "Detach"),
-        ("Compare", "vs"),
-        ("Review", "Send comments to agent"),
-        ("Attention", "Needs attention"),
-        ("Log", "Event log"),
+    for (tab, filter, marker) in [
+        ("Design", "open design", "Inspector"),
+        ("Notes", "open notes", "Reload"),
+        ("Board", "open board", "Backlog"),
+        ("Graph", "open graph", "Knowledge graph"),
+        ("Terminal", "open terminal", "Detach"),
+        ("Compare", "open compare", "vs"),
+        ("Review", "open review", "Send comments to agent"),
+        ("Attention", "open attention", "Needs attention"),
+        ("Log", "open event log", "Event log"),
     ] {
-        h.get_by_label(tab).click();
-        h.step();
-        h.step();
+        // Secondary views are opened through the command palette (the More
+        // menu popup is not exposed in the accessibility tree).
+        palette_run(&mut h, filter);
         assert!(
             h.query_by_label_contains(marker).is_some(),
             "tab {tab}: '{marker}' is not on screen"
@@ -108,9 +126,7 @@ fn live_ui_walkthrough() {
     }
     // Canvas has no textual content; it must render without panicking and
     // without leaving the previous view's marker behind.
-    h.get_by_label("Canvas").click();
-    h.step();
-    h.step();
+    palette_run(&mut h, "open canvas");
     assert!(h.query_by_label_contains("Inspector").is_none(), "design panel still visible");
     shot(&mut h, "tab-Canvas");
     // Files panel toggles the right side.
