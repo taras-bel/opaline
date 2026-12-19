@@ -15,7 +15,12 @@ fn main() -> Result<(), cpui::Error> {
     seed_from_env(&mut config);
 
     let app = OpalineApp::new(workspace, config);
-    cpui::run(Options::new("opaline").size(1100, 760), app)
+    cpui::run(
+        Options::new("opaline")
+            .size(1180, 800)
+            .theme(opaline_desktop::opaline_theme()),
+        app,
+    )
 }
 
 /// Environment variables seed an in-memory provider entry — useful for

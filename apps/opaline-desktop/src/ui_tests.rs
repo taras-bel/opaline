@@ -24,6 +24,7 @@ fn fixture_app() -> OpalineApp {
     let mut app = OpalineApp::new(PathBuf::from("fixture"), config);
     app.selection = Some(("moonshot".into(), "kimi-k3".into()));
     app.startup_failed = true;
+    app.force_ready = true;
     app.spill_stats = (3, 48_200);
     app.sessions = vec![opaline_core::SessionSummary {
         id: "gui-1".into(),
@@ -62,23 +63,38 @@ fn fixture_app() -> OpalineApp {
 
 #[test]
 fn transcript_snapshot() {
-    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
     harness.assert_snapshot("transcript");
 }
 
 #[test]
 fn tool_rows_carry_their_state() {
-    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
     assert!(harness.find(Role::Label, "✓").is_some(), "done marker");
     assert!(harness.find(Role::Label, "✗").is_some(), "error marker");
 }
 
 #[test]
+fn hero_snapshot() {
+    // The empty state is the front page — pinned like the transcript.
+    let mut app = fixture_app();
+    app.items.clear();
+    let mut harness = Harness::with(
+        Setup::new().size(1100, 700).theme(crate::opaline_theme()),
+        app,
+    );
+    harness.frame();
+    harness.assert_snapshot("hero");
+}
+
+#[test]
 fn onboarding_shows_when_no_driver() {
     // No providers configured, no control — the app must guide, not dead-end.
-    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    let mut app = fixture_app();
+    app.force_ready = false;
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
     harness.frame();
     assert!(
         harness.find(Role::Button, "Открыть настройки провайдеров").is_some(),

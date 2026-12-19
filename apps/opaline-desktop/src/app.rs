@@ -39,6 +39,8 @@ pub struct OpalineApp {
     pub(crate) status_line: String,
     pub(crate) startup_failed: bool,
     pub(crate) scroll_needed: bool,
+    /// Fixture-only: render the real input card without a driver.
+    pub force_ready: bool,
 }
 
 impl OpalineApp {
@@ -66,6 +68,7 @@ impl OpalineApp {
             settings_tx,
             status_line: "готов".into(),
             startup_failed: false,
+            force_ready: false,
             scroll_needed: true,
         }
     }
@@ -303,15 +306,74 @@ impl App for OpalineApp {
         self.ensure_wiring(ui);
         self.drain_events();
 
-        // Layout: sessions sidebar + the conversation column. Interactions
-        // inside the closures set intent flags; session switching happens
-        // after the declarations, when no borrows are live.
+        // Interactions inside the closures set intent flags; state changes
+        // happen after the declarations, when no borrows are live.
         let mut clicked_session: Option<String> = None;
         let mut new_session_clicked = false;
         let mut open_settings = false;
         let mut selection_clicked: Option<(String, String)> = None;
+        let mut send_clicked = false;
+        let mut submitted = false;
+        let mut stop_clicked = false;
+        let mut answered: Option<bool> = None;
+
+        // Everything the input card needs, pulled out before closures so the
+        // borrow checker sees disjoint locals instead of overlapping selfs.
+        let providers: Vec<(String, String)> = self
+            .config
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.id.clone(), p.id.clone()))
+            .collect();
+        let selected_provider = self
+            .selection
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .or_else(|| providers.first().map(|(id, _)| id.clone()))
+            .unwrap_or_default();
+        let models: Vec<(String, String)> = self
+            .config
+            .provider(&selected_provider)
+            .map(|p| p.models.iter().map(|m| (m.clone(), m.clone())).collect())
+            .unwrap_or_default();
+        let selected_model = self
+            .selection
+            .as_ref()
+            .map(|(_, m)| m.clone())
+            .filter(|m| models.iter().any(|(v, _)| v == m))
+            .or_else(|| models.first().map(|(v, _)| v.clone()))
+            .unwrap_or_default();
+        let cost = opaline_providers::pricing::pricing_for(&selected_model)
+            .map(|p| p.cost(&self.usage));
+        let cost_text = match cost {
+            Some(c) => format!(" · ${:.3}", c),
+            None => String::new(),
+        };
+        let usage_text = format!(
+            "{}/{} ток{}",
+            compact_count(self.usage.input),
+            compact_count(self.usage.output),
+            cost_text
+        );
+        let no_driver = self.control.is_none() && !self.force_ready;
+        let empty_chat = self
+            .items
+            .iter()
+            .all(|i| matches!(i, DisplayItem::System { .. }))
+            && !self.turn_active;
+        let turn_active = self.turn_active;
+
         ui.row().w_fill().h_fill().children(|ui| {
-            ui.column().w(220).h_fill().p(8).gap(6).children(|ui| {
+            // Sidebar
+            ui.column().w(232).h_fill().p(10).gap(6).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.heading("opaline");
+                    ui.spacer();
+                    if ui.button("\u{2699}").ghost().clicked() {
+                        open_settings = true;
+                    }
+                });
                 if ui.button("+ Новая сессия").w_fill().clicked() {
                     new_session_clicked = true;
                 }
@@ -324,226 +386,146 @@ impl App for OpalineApp {
                             .first_user_preview
                             .clone()
                             .unwrap_or_else(|| session.id.clone());
-                        let label = if session.id == current {
-                            format!("→ {label}")
-                        } else {
-                            label
-                        };
-                        if ui.button(label).w_fill().ghost().clicked() {
+                        let current_one = session.id == current;
+                        let b = ui.button(label).w_fill();
+                        let b = if current_one { b } else { b.ghost() };
+                        if b.clicked() {
                             clicked_session = Some(session.id.clone());
                         }
-                        let model_label = if session.model.is_empty() { "—".to_string() } else { session.model.clone() };
-                        ui.text(format_args!("{model_label} · {} ток.", session.input_tokens + session.output_tokens))
-                            .muted()
-                            .text_sm();
                     }
                 });
-
-                // Context inspector: what the caps and the evidence store
-                // saved this session, in bytes and money-adjacent tokens.
                 ui.separator();
-                ui.column().w_fill().children(|ui| {
-                    ui.text("инспектор контекста").text_sm();
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text("инспектор контекста").text_sm().muted();
                     let (spills, bytes) = self.spill_stats;
                     if spills == 0 {
-                        ui.text("усечений не было — весь вывод инструментов помещался в капы")
+                        ui.text("весь вывод инструментов в капах")
                             .muted()
                             .text_sm();
                     } else {
                         ui.text(format_args!(
-                            "вне контекста удержано: {} за {} усеч.",
+                            "{} удержано вне контекста · {} усеч.",
                             human_bytes(bytes),
                             spills
                         ))
                         .text_sm();
-                        ui.text("полные выводы — в evidence, читаются по индексу")
-                            .muted()
-                            .text_sm();
                     }
                 });
             });
             ui.vertical_separator();
+
+            // Main column
             ui.column().w_fill().h_fill().children(|ui| {
-
-        // Header: provider/model pickers, mode select, usage stats, settings.
-        ui.row().w_fill().p(8).gap(12).children(|ui| {
-            ui.heading("opaline");
-            ui.vertical_separator();
-
-            // Provider + model — per-session, the product's multi-provider
-            // nature made visible. Options come from configured providers;
-            // the empty state is onboarding's job below.
-            let providers: Vec<(String, String)> = self
-                .config
-                .providers
-                .iter()
-                .filter(|p| p.enabled)
-                .map(|p| (p.id.clone(), p.id.clone()))
-                .collect();
-            if !providers.is_empty() {
-                let mut current_provider = self
-                    .selection
-                    .as_ref()
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_else(|| providers[0].0.clone());
-                let before = current_provider.clone();
-                ui.select(&mut current_provider, &providers);
-                if current_provider != before {
-                    // Provider switch: pick its first model; the model
-                    // picker is right there for refining.
-                    if let Some(entry) = self.config.provider(&current_provider) {
-                        if let Some(model) = entry.models.first() {
-                            selection_clicked = Some((current_provider.clone(), model.clone()));
+                if empty_chat {
+                    // Hero: the empty state is the product's front page —
+                    // centered title, one line of orientation, input card
+                    // right under it, like the references the design follows.
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .p(24)
+                        .gap(14)
+                        .justify_center()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("opaline").text_size(38).font_light();
+                            ui.text("агентная разработка: провайдеры и модели — ваши, сессии и память — локальные")
+                                .muted();
+                            ui.column().w_fill().max_w(720).pt(12).children(|ui| {
+                                input_card(
+                                    ui,
+                                    &self.config,
+                                    &mut self.input,
+                                    &mut self.mode,
+                                    &providers,
+                                    &selected_provider,
+                                    &models,
+                                    &selected_model,
+                                    no_driver,
+                                    turn_active,
+                                    &mut selection_clicked,
+                                    &mut send_clicked,
+                                    &mut submitted,
+                                    &mut stop_clicked,
+                                    &mut open_settings,
+                                );
+                            });
+                        });
+                } else {
+                    // Active chat: slim status line, centered transcript,
+                    // permission card and input docked at the bottom.
+                    ui.row().w_fill().px(16).pt(8).pb(4).items_center().children(|ui| {
+                        ui.text(&usage_text).muted().text_sm();
+                        ui.spacer();
+                        if turn_active {
+                            ui.text("ход выполняется").muted().text_sm();
                         }
-                    }
-                }
-                let models: Vec<(String, String)> = self
-                    .config
-                    .provider(&current_provider)
-                    .map(|p| p.models.iter().map(|m| (m.clone(), m.clone())).collect())
-                    .unwrap_or_default();
-                if !models.is_empty() {
-                    let mut current_model = self
-                        .selection
-                        .as_ref()
-                        .map(|(_, m)| m.clone())
-                        .filter(|m| models.iter().any(|(v, _)| v == m))
-                        .unwrap_or_else(|| models[0].0.clone());
-                    let before_model = current_model.clone();
-                    ui.select(&mut current_model, &models);
-                    if current_model != before_model {
-                        selection_clicked = Some((current_provider.clone(), current_model.clone()));
-                    }
-                }
-            }
+                    });
 
-            ui.vertical_separator();
-            let modes = [
-                (PermissionMode::Ask, "ask"),
-                (PermissionMode::Auto, "auto"),
-                (PermissionMode::ReadOnly, "readonly"),
-                (PermissionMode::FullAuto, "full-auto"),
-            ];
-            if ui.select(&mut self.mode, &modes).changed() {
-                if let Some(wiring) = &self.wiring {
-                    wiring.engine.set_mode(self.mode);
-                }
-            }
-            let cost = opaline_providers::pricing::pricing_for(
-                &self.selection.as_ref().map(|(_, m)| m.clone()).unwrap_or_default(),
-            )
-            .map(|p| p.cost(&self.usage));
-            let cost_text = match cost {
-                Some(c) => format!(" — ${:.3}", c),
-                None => String::new(),
-            };
-            if ui.button("⚙").clicked() {
-                open_settings = true;
-            }
-            ui.spacer();
-            ui.text(format_args!(
-                "{}/{} tok{}",
-                compact_count(self.usage.input),
-                compact_count(self.usage.output),
-                cost_text
-            ))
-            .muted()
-            .text_sm();
-        });
-
-        ui.separator();
-
-        // Message stream.
-        let items = &self.items;
-        let mut anchor = None;
-        ui.scroll().w_fill().h_fill().p(12).children(|ui| {
-            for item in items {
-                render_item(ui, item);
-            }
-            if self.turn_active {
-                ui.spinner();
-            }
-            anchor = Some(ui.text(" ").text_sm().response());
-        });
-        if self.scroll_needed {
-            if let Some(anchor) = anchor {
-                ui.scroll_into_view(&anchor);
-            }
-            self.scroll_needed = false;
-        }
-
-        // Permission approval as an inline card above the input: visible in
-        // context, never steals focus, and both answers are explicit clicks —
-        // a dismissed dialog could never mean "deny" here.
-        let mut answered: Option<bool> = None;
-        if let Some(req) = &self.pending_permission {
-            ui.column().w_fill().p(10).bg_muted().rounded_lg().children(|ui| {
-                ui.rich_text::<()>(|t| {
-                    t.bold("Разрешить ");
-                    t.bold(req.tool.as_str());
-                    t.text("?");
-                });
-                ui.text(&req.explanation).text_sm();
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("Allow").primary().clicked() {
-                        answered = Some(true);
+                    let items = &self.items;
+                    let mut anchor = None;
+                    ui.scroll().w_fill().h_fill().p(12).items_center().children(|ui| {
+                        ui.column().w_fill().max_w(760).gap(4).children(|ui| {
+                            for item in items {
+                                render_item(ui, item);
+                            }
+                            if turn_active {
+                                ui.spinner();
+                            }
+                            anchor = Some(ui.text(" ").text_sm().response());
+                        });
+                    });
+                    if self.scroll_needed {
+                        if let Some(anchor) = anchor {
+                            ui.scroll_into_view(&anchor);
+                        }
+                        self.scroll_needed = false;
                     }
-                    if ui.button("Deny").outline().clicked() {
-                        answered = Some(false);
-                    }
-                });
-            });
-        }
-        if let Some(granted) = answered {
-            if let Some(req) = self.pending_permission.take() {
-                req.answer(granted);
-            }
-        }
 
-        // Input row — or onboarding, when no provider can drive a turn.
-        let no_driver = self.control.is_none();
-        if no_driver {
-            ui.column().w_fill().p(12).gap(8).children(|ui| {
-                ui.column().max_w(520).children(|ui| {
-                    ui.text("Настройте провайдера, чтобы начать: нужен base url, api ключ и список моделей. \
-                             Для большинства вендоров подходит тип openai-compatible.")
-                        .text_sm();
-                });
-                if ui.button("Открыть настройки провайдеров").primary().clicked() {
-                    open_settings = true;
-                }
-            });
-        } else {
-            // Interaction results are only valid on the first run of a
-            // frame; capture them into locals inside the closure (which
-            // borrows self.input) and act once the borrow ends.
-            let mut submitted = false;
-            let mut send_clicked = false;
-            let mut stop_clicked = false;
-            ui.row().w_fill().p(8).gap(8).children(|ui| {
-                submitted = ui
-                    .textarea(&mut self.input)
-                    .placeholder("Сообщение агенту…")
-                    .multiline(1)
-                    .max_rows(6)
-                    .w_fill()
-                    .submitted();
-                send_clicked = ui.button("Send").primary().clicked();
-                if self.turn_active {
-                    if ui.button("Stop").danger().clicked() {
-                        stop_clicked = true;
+                    // Permission approval as an inline card above the input.
+                    if let Some(req) = &self.pending_permission {
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            ui.column().w_fill().max_w(720).m(8).p(12).gap(6).bg_muted().rounded_lg().children(|ui| {
+                                ui.rich_text::<()>(|t| {
+                                    t.bold("Разрешить ");
+                                    t.bold(req.tool.as_str());
+                                    t.text("?");
+                                });
+                                ui.text(&req.explanation).text_sm();
+                                ui.row().gap(8).children(|ui| {
+                                    if ui.button("Allow").primary().clicked() {
+                                        answered = Some(true);
+                                    }
+                                    if ui.button("Deny").outline().clicked() {
+                                        answered = Some(false);
+                                    }
+                                });
+                            });
+                        });
                     }
+
+                    ui.row().w_fill().justify_center().pb(12).children(|ui| {
+                        ui.column().w_fill().max_w(720).px(8).children(|ui| {
+                            input_card(
+                                ui,
+                                &self.config,
+                                &mut self.input,
+                                &mut self.mode,
+                                &providers,
+                                &selected_provider,
+                                &models,
+                                &selected_model,
+                                no_driver,
+                                turn_active,
+                                &mut selection_clicked,
+                                &mut send_clicked,
+                                &mut submitted,
+                                &mut stop_clicked,
+                                &mut open_settings,
+                            );
+                        });
+                    });
                 }
-            });
-            if stop_clicked {
-                if let Some(control) = &self.control {
-                    control.interrupt();
-                }
-            }
-            if submitted || send_clicked {
-                self.send_input();
-            }
-        }
             });
         });
 
@@ -554,6 +536,19 @@ impl App for OpalineApp {
         }
 
         // Apply intents after every declaration.
+        if let Some(granted) = answered {
+            if let Some(req) = self.pending_permission.take() {
+                req.answer(granted);
+            }
+        }
+        if stop_clicked {
+            if let Some(control) = &self.control {
+                control.interrupt();
+            }
+        }
+        if submitted || send_clicked {
+            self.send_input();
+        }
         if open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);
         }
@@ -596,6 +591,87 @@ impl App for OpalineApp {
             }
         }
     }
+}
+
+/// The rounded input card — the visual center of the app in both states
+/// (hero and docked). Textarea on top, controls underneath: provider, model,
+/// permission mode, send/stop. Pure declaration: interactions are reported
+/// through the out-parameters because `Response` is only valid mid-frame.
+#[allow(clippy::too_many_arguments)]
+fn input_card(
+    ui: &mut Ui<'_>,
+    config: &opaline_core::config::OpalineConfig,
+    input: &mut String,
+    mode: &mut PermissionMode,
+    providers: &[(String, String)],
+    selected_provider: &str,
+    models: &[(String, String)],
+    selected_model: &str,
+    no_driver: bool,
+    turn_active: bool,
+    selection_clicked: &mut Option<(String, String)>,
+    send_clicked: &mut bool,
+    submitted: &mut bool,
+    stop_clicked: &mut bool,
+    open_settings: &mut bool,
+) {
+    if no_driver {
+        ui.column().w_fill().p(14).gap(8).bg_surface().rounded_lg().bordered().children(|ui| {
+            ui.text("Настройте провайдера, чтобы начать — нужны base url, ключ и список моделей. Для большинства вендоров подходит тип openai-compatible.")
+                .text_sm();
+            if ui.button("Открыть настройки провайдеров").primary().clicked() {
+                *open_settings = true;
+            }
+        });
+        return;
+    }
+    ui.column().w_fill().p(8).gap(6).bg_surface().rounded_lg().bordered().children(|ui| {
+        *submitted = ui
+            .textarea(input)
+            .placeholder("Сообщение opaline…")
+            .multiline(1)
+            .max_rows(8)
+            .unframed()
+            .w_fill()
+            .submitted();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if !providers.is_empty() {
+                let mut current_provider = selected_provider.to_string();
+                let before = current_provider.clone();
+                ui.select(&mut current_provider, providers);
+                if current_provider != before {
+                    if let Some(model) = config
+                        .provider(&current_provider)
+                        .and_then(|p| p.models.first())
+                    {
+                        *selection_clicked = Some((current_provider.clone(), model.clone()));
+                    }
+                }
+                if !models.is_empty() {
+                    let mut current_model = selected_model.to_string();
+                    let before_model = current_model.clone();
+                    ui.select(&mut current_model, models);
+                    if current_model != before_model {
+                        *selection_clicked = Some((current_provider.clone(), current_model.clone()));
+                    }
+                }
+            }
+            let modes = [
+                (PermissionMode::Ask, "ask"),
+                (PermissionMode::Auto, "auto"),
+                (PermissionMode::ReadOnly, "readonly"),
+                (PermissionMode::FullAuto, "full-auto"),
+            ];
+            ui.select(mode, &modes);
+            ui.spacer();
+            if turn_active {
+                if ui.button("Stop").danger().clicked() {
+                    *stop_clicked = true;
+                }
+            }
+            *send_clicked = ui.button("Send").primary().clicked();
+        });
+    });
 }
 
 impl OpalineApp {

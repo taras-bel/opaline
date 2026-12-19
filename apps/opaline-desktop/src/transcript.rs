@@ -24,10 +24,15 @@ pub enum DisplayItem {
 pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
     match item {
         DisplayItem::User { text } => {
-            ui.column().max_w(640).p(10).bg_muted().rounded_lg().children(|ui| {
-                ui.text(text);
+            // Right-aligned bubble, a faint accent over the surface — the
+            // chat idiom: mine on the right, the agent's plain on the left.
+            let t = ui.theme();
+            let bubble = t.surface.mix(t.accent, 0.22);
+            ui.row().w_fill().justify_end().children(|ui| {
+                ui.column().max_w(560).p(10).px(12).bg(bubble).rounded_lg().children(|ui| {
+                    ui.text(text);
+                });
             });
-            ui.column().h(8).children(|_| {});
         }
         DisplayItem::Assistant { text, .. } => {
             let blocks = markdown::parse(text);
@@ -83,7 +88,9 @@ pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
             }
         }
         DisplayItem::System { text } => {
-            ui.text(text).muted().text_sm();
+            ui.row().w_fill().justify_center().children(|ui| {
+                ui.text(text).muted().text_sm();
+            });
         }
     }
 }

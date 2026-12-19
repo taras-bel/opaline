@@ -10,3 +10,13 @@ pub mod wiring;
 
 #[cfg(test)]
 mod ui_tests;
+
+/// One look, dark only for now: near-black zinc, opalescent violet accent,
+/// generous radius. Light theme is a deliberate later task — the references
+/// the design follows (kimi/chatgpt/devin) are all dark-first.
+pub fn opaline_theme() -> cpui::Theme {
+    cpui::Theme::dark()
+        .with_accent(cpui::Color::hex(0x8b7cf6))
+        .with_font_size(15.0)
+        .with_radius(10.0)
+}
