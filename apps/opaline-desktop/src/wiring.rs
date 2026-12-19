@@ -532,12 +532,25 @@ impl OpalineApp {
     /// Create a fleet workspace from the dialog's choices: worktree off a
     /// registered repo, or a chat scratch. Creation is instant per the doc;
     /// provisioning finishes in the background and the row flips to ready.
-    pub(crate) fn create_workspace(&mut self, repo_id: &str, name: &str, kind: WorkspaceKind) {
+    pub(crate) fn create_workspace(&mut self, repo_id: &str, name: &str, kind: WorkspaceKind, parent_id: &str) {
         let Some(wiring) = &self.wiring else { return };
         if name.trim().is_empty() {
             self.status_line = "имя workspace пустое".into();
             return;
         }
+        // Stacked creation resolves the parent row once, here — the
+        // lifecycle validates the same-repo invariant itself.
+        let parent = if parent_id.is_empty() {
+            None
+        } else {
+            match wiring.fleet.workspace(parent_id) {
+                Ok(Some(p)) => Some(p),
+                _ => {
+                    self.status_line = "родительский слой не найден".into();
+                    return;
+                }
+            }
+        };
         match kind {
             WorkspaceKind::Worktree => {
                 let created = match opaline_fleet::lifecycle::create_worktree_workspace(
@@ -545,6 +558,7 @@ impl OpalineApp {
                     repo_id,
                     name.trim(),
                     &wiring.workspaces_root,
+                    parent.as_ref(),
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -721,33 +735,22 @@ impl OpalineApp {
         }
         let Some(wiring) = &self.wiring else { return };
         let repo = wiring.fleet.repo(&workspace.repo_id).ok().flatten();
+        // The stack-aware comparison ref, computed on the caller's thread:
+        // a child layer diffs against its parent's branch — never origin's
+        // stale copy, never the repo default (§2.5's one rule).
+        let base = opaline_fleet::stack::comparison_ref(&wiring.fleet, &workspace)
+            .unwrap_or_else(|_| repo.as_ref().map(|r| r.default_branch.clone()).unwrap_or_else(|| "main".into()));
         let sink = wiring.events_tx.clone();
         let wake = wiring.wake.clone();
         let path = std::path::PathBuf::from(&workspace.path);
         let ws_id = workspace_id.to_string();
         wiring.tokio.spawn(async move {
-            let base = repo.as_ref().map(|r| r.default_branch.clone()).unwrap_or_else(|| "main".into());
             let path2 = path.clone();
             let mut state = tokio::task::spawn_blocking(move || {
-                opaline_fleet::ship::inspect_local(&path2, &format!("origin/{}", base))
+                opaline_fleet::ship::inspect_local(&path2, &base)
             })
             .await
             .unwrap_or_default();
-            // The base ref for comparison: origin/base when the remote
-            // exists, plain base otherwise — ahead/behind must not die
-            // just because the clone is remote-less.
-            if state.ahead == 0 && state.behind == 0 {
-                let base2 = repo.as_ref().map(|r| r.default_branch.clone()).unwrap_or_else(|| "main".into());
-                let path3 = path.clone();
-                let retry = tokio::task::spawn_blocking(move || {
-                    opaline_fleet::ship::inspect_local(&path3, &base2)
-                })
-                .await
-                .unwrap_or_default();
-                if retry.ahead != 0 || retry.behind != 0 || retry.dirty {
-                    state = retry;
-                }
-            }
             state.shippable = true;
             // PR half — network, best-effort, absence degrades honestly.
             if let Some(repo) = &repo {
@@ -776,11 +779,12 @@ impl OpalineApp {
             return;
         };
         let branch = workspace.branch.clone();
+        // Stack-aware base for the prompt templates — a child's PR targets
+        // the parent's branch, or the stack silently publishes wrong.
         let base = self
-            .fleet_repos
-            .iter()
-            .find(|r| r.id == workspace.repo_id)
-            .map(|r| r.default_branch.clone())
+            .wiring
+            .as_ref()
+            .and_then(|w| opaline_fleet::stack::base_branch_for(&w.fleet, &workspace).ok())
             .unwrap_or_else(|| "main".into());
 
         if action.agent_dispatched() {
@@ -828,13 +832,18 @@ impl OpalineApp {
         match action {
             A::PullLatest => {
                 let Some(wiring) = &self.wiring else { return };
+                // The stack-aware comparison ref — the local parent branch
+                // for children. Prepending origin/ here was correct only
+                // for roots and silently broke every stacked pull.
+                let merge_ref = opaline_fleet::stack::comparison_ref(&wiring.fleet, &workspace)
+                    .unwrap_or_else(|_| format!("origin/{base}"));
                 let sink = wiring.events_tx.clone();
                 let wake = wiring.wake.clone();
                 let path = std::path::PathBuf::from(&workspace.path);
                 let ws_id = workspace_id.to_string();
                 wiring.tokio.spawn(async move {
                     let outcome = tokio::task::spawn_blocking(move || {
-                        opaline_fleet::ship::pull_latest(&path, &format!("origin/{}", base))
+                        opaline_fleet::ship::pull_latest(&path, &merge_ref)
                             .map_err(|e| format!("{e:#}"))
                     })
                     .await
@@ -857,15 +866,45 @@ impl OpalineApp {
                     .and_then(|s| s.pr.as_ref())
                     .cloned();
                 let Some(pr) = pr else { return };
+                let fleet = wiring.fleet.clone();
                 let sink = wiring.events_tx.clone();
                 let wake = wiring.wake.clone();
                 let ws_id = workspace_id.to_string();
+                let ws_inner = workspace.clone();
                 wiring.tokio.spawn(async move {
                     let outcome = match opaline_fleet::forge::forge_for(&repo) {
-                        Some(forge) => forge
-                            .merge_pr(pr.number, "")
-                            .await
-                            .map_err(|e| format!("{e:#}")),
+                        Some(forge) => {
+                            // The retry loop the CLI carries: GitHub computes
+                            // mergeability asynchronously, a fresh push makes
+                            // the first attempt hit a stale negative.
+                            let mut result = Err("unreachable".to_string());
+                            for attempt in 0..5 {
+                                match forge.merge_pr(pr.number, "").await {
+                                    Ok(()) => {
+                                        result = Ok(());
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        result = Err(format!("{e:#}"));
+                                        if attempt < 4 {
+                                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                        }
+                                    }
+                                }
+                            }
+                            if result.is_ok() {
+                                // The full merge semantics the CLI owns:
+                                // stack collapse for the children, then
+                                // auto-archive — the GUI is not a lesser
+                                // merge path, it is the same one.
+                                let _ = opaline_fleet::stack::retarget_children_after_merge(
+                                    &fleet, &ws_inner, &pr.base_branch, forge.as_ref(),
+                                )
+                                .await;
+                                let _ = opaline_fleet::lifecycle::archive_after_merge_if_enabled(&fleet, &ws_inner.id);
+                            }
+                            result
+                        }
                         None => Err("no forge/token for this repo".into()),
                     };
                     let _ = sink.send(crate::bridge::GuiEvent::ShipActionDone {

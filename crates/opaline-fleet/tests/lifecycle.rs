@@ -51,7 +51,7 @@ fn create_provisions_real_worktree() {
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
 
-    let created = lifecycle::create_worktree_workspace(&store, "r1", "Fix Auth", &root).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "Fix Auth", &root, None).unwrap();
     assert_eq!(created.workspace.status, WorkspaceStatus::Creating);
     // The doc says creation is instant — the row exists before the worktree.
     assert!(!PathBuf::from(&created.workspace.path).exists());
@@ -77,9 +77,9 @@ fn sibling_worktrees_are_isolated() {
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
 
-    let a = lifecycle::create_worktree_workspace(&store, "r1", "task-a", &root).unwrap();
+    let a = lifecycle::create_worktree_workspace(&store, "r1", "task-a", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &a.workspace.id).unwrap();
-    let b = lifecycle::create_worktree_workspace(&store, "r1", "task-b", &root).unwrap();
+    let b = lifecycle::create_worktree_workspace(&store, "r1", "task-b", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &b.workspace.id).unwrap();
 
     // Write divergent content in both — neither sees the other's file.
@@ -99,7 +99,7 @@ fn archive_shelves_and_restore_rebuilds() {
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
 
-    let created = lifecycle::create_worktree_workspace(&store, "r1", "shelvable", &root).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "shelvable", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
     let ws_path = PathBuf::from(&created.workspace.path);
 
@@ -144,7 +144,7 @@ fn delete_is_permanent() {
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
 
-    let created = lifecycle::create_worktree_workspace(&store, "r1", "doomed", &root).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "doomed", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
     assert!(store.workspace(&created.workspace.id).unwrap().is_some());
 
@@ -161,8 +161,8 @@ fn duplicate_names_are_rejected() {
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
 
-    lifecycle::create_worktree_workspace(&store, "r1", "same", &root).unwrap();
-    let err = lifecycle::create_worktree_workspace(&store, "r1", "same", &root);
+    lifecycle::create_worktree_workspace(&store, "r1", "same", &root, None).unwrap();
+    let err = lifecycle::create_worktree_workspace(&store, "r1", "same", &root, None);
     assert!(err.is_err(), "duplicate workspace name must fail");
 }
 
@@ -214,7 +214,7 @@ echo setup-done > setup-marker.txt"
 
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
-    let created = lifecycle::create_worktree_workspace(&store, "r1", "setupws", &root).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "setupws", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
 
     let ws_path = PathBuf::from(&created.workspace.path);
@@ -254,7 +254,7 @@ fn archive_script_runs_and_failure_does_not_block() {
 
     let store = FleetStore::open_memory().unwrap();
     store.add_repo("r1", "myrepo", &repo_path).unwrap();
-    let created = lifecycle::create_worktree_workspace(&store, "r1", "arch", &root).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "arch", &root, None).unwrap();
     lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
 
     lifecycle::archive_blocking(&store, &created.workspace.id).unwrap();
@@ -263,4 +263,71 @@ fn archive_script_runs_and_failure_does_not_block() {
         store.workspace(&created.workspace.id).unwrap().unwrap().status,
         WorkspaceStatus::Archived
     );
+}
+
+// ── Stacked layers (§2.5) ────────────────────────────────────────────
+
+#[test]
+fn stacked_child_forks_from_the_parent_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    // Parent layer with its own committed work.
+    let parent = lifecycle::create_worktree_workspace(&store, "r1", "layer-one", &root, None).unwrap();
+    lifecycle::provision_blocking(&store, &parent.workspace.id).unwrap();
+    let parent = store.workspace(&parent.workspace.id).unwrap().unwrap();
+    std::fs::write(PathBuf::from(&parent.path).join("layer1.txt"), "first layer\n").unwrap();
+    git(Path::new(&parent.path), &["add", "."]);
+    git(Path::new(&parent.path), &["commit", "-m", "layer one work"]);
+
+    // The child must contain the parent's commit — that is the entire
+    // point of stacking: the PR diff then shows only the child's changes.
+    let child = lifecycle::create_worktree_workspace(&store, "r1", "layer-two", &root, Some(&parent)).unwrap();
+    lifecycle::provision_blocking(&store, &child.workspace.id).unwrap();
+    let child = store.workspace(&child.workspace.id).unwrap().unwrap();
+
+    assert_eq!(child.parent_id, parent.id);
+    assert!(
+        PathBuf::from(&child.path).join("layer1.txt").exists(),
+        "the child worktree is materialized from the parent's branch tip — the parent's file must be there"
+    );
+    // And the child's branch fork point IS the parent's tip exactly.
+    let parent_head = head(Path::new(&parent.path));
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&child.path)
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .unwrap();
+    let _ = out; // root-commit probe unnecessary — direct merge-base check:
+    let merge_base = Command::new("git")
+        .arg("-C")
+        .arg(&child.path)
+        .args(["merge-base", "HEAD", &parent.branch])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&merge_base.stdout).trim(),
+        parent_head,
+        "child forked exactly at the parent's tip"
+    );
+}
+
+#[test]
+fn stacked_creation_rejects_cross_repo_parents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let other_path = make_repo(&tmp.path().join("other-dir"));
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+    store.add_repo("r2", "other", &other_path).unwrap();
+
+    let parent = lifecycle::create_worktree_workspace(&store, "r2", "elsewhere", &root, None).unwrap();
+    let parent = store.workspace(&parent.workspace.id).unwrap().unwrap();
+    let err = lifecycle::create_worktree_workspace(&store, "r1", "bad-child", &root, Some(&parent));
+    assert!(err.is_err(), "cross-repo stacks are nonsense by construction");
 }

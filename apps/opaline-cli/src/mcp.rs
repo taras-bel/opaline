@@ -142,15 +142,13 @@ fn call_tool(name: &str, args: &Value) -> anyhow::Result<String> {
                 .context("missing required argument: workspace")?;
             let (fleet, _) = crate::fleet_cli::open_fleet()?;
             let ws = crate::fleet_cli::resolve(&fleet, address)?;
-            let repo = fleet.repo(&ws.repo_id)?.context("repo row missing")?;
             let path = std::path::PathBuf::from(&ws.path);
-            let base = format!("origin/{}", repo.default_branch);
-            let mut state = opaline_fleet::ship::inspect_local(&path, &base);
-            if state.ahead == 0 && state.behind == 0 {
-                // remote-less clones degrade to local-base comparison —
-                // the CLI's honest fallback, mirrored.
-                state = opaline_fleet::ship::inspect_local(&path, &repo.default_branch);
-            }
+            // The stack-aware comparison ref — a supervisor reading a
+            // stacked layer must see drift vs the parent's branch, not
+            // vs main, or every healthy middle layer reads as hopelessly
+            // behind.
+            let base = opaline_fleet::stack::comparison_ref(&fleet, &ws)?;
+            let state = opaline_fleet::ship::inspect_local(&path, &base);
             let next = opaline_fleet::ship::next_action(&state).map(|a| a.label());
             Ok(serde_json::to_string_pretty(&json!({
                 "workspace": ws.name,

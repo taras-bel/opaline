@@ -5,7 +5,7 @@
 //! covers it.
 
 use cpui::Ui;
-use opaline_fleet::{Repo, WorkspaceKind};
+use opaline_fleet::{Repo, Workspace, WorkspaceKind, WorkspaceStatus};
 
 pub const DIALOG_KEY: &str = "workspace-new";
 
@@ -14,6 +14,9 @@ pub struct WsDialogState {
     pub kind: WorkspaceKind,
     /// Repo id for worktree creation; empty picks the first.
     pub repo_id: String,
+    /// Parent workspace id for stacked creation (§2.5); empty = root layer
+    /// forking off the repo's default branch.
+    pub parent_id: String,
     /// Path input for registering a NEW repo — the fleet grows from here.
     pub new_repo_path: String,
     pub status: String,
@@ -26,6 +29,7 @@ impl WsDialogState {
             name: String::new(),
             kind: WorkspaceKind::Worktree,
             repo_id: String::new(),
+            parent_id: String::new(),
             new_repo_path: String::new(),
             status: String::new(),
             open: false,
@@ -39,7 +43,7 @@ pub struct WsIntents {
     pub close: bool,
 }
 
-pub fn render_dialog(ui: &mut Ui<'_>, state: &mut WsDialogState, repos: &[Repo]) -> WsIntents {
+pub fn render_dialog(ui: &mut Ui<'_>, state: &mut WsDialogState, repos: &[Repo], workspaces: &[Workspace]) -> WsIntents {
     let mut intents = WsIntents { create: false, add_repo: false, close: false };
     ui.dialog(DIALOG_KEY).title("Новый workspace").children(|ui| {
         ui.column().w(480).h(360).p(4).gap(10).children(|ui| {
@@ -74,6 +78,28 @@ pub fn render_dialog(ui: &mut Ui<'_>, state: &mut WsDialogState, repos: &[Repo])
                         ui.text("репозиторий").text_sm().muted();
                         ui.select(&mut state.repo_id, &options);
                     });
+
+                    // Stacked creation (§2.5): fork off another layer's
+                    // branch instead of the repo default. Only live
+                    // worktree workspaces of THIS repo can parent — a
+                    // stack is one object database deep by construction.
+                    let mut parents: Vec<(String, String)> = vec![(String::new(), "— нет, от default-ветки".into())];
+                    for w in workspaces.iter().filter(|w| {
+                        w.repo_id == state.repo_id
+                            && w.kind == WorkspaceKind::Worktree
+                            && w.status != WorkspaceStatus::Archived
+                    }) {
+                        parents.push((w.id.clone(), format!("слой: {}", w.name)));
+                    }
+                    if parents.len() > 1 {
+                        if !parents.iter().any(|(id, _)| id == &state.parent_id) {
+                            state.parent_id = String::new();
+                        }
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("стек").text_sm().muted();
+                            ui.select(&mut state.parent_id, &parents);
+                        });
+                    }
                 }
                 ui.separator();
                 ui.text("добавить репозиторий (путь к git-клону)").text_sm().muted();

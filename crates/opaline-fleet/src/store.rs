@@ -282,6 +282,17 @@ impl FleetStore {
         Ok(())
     }
 
+    /// Rewire a child's parent link — the stack-collapse half of merging a
+    /// layer (§2.5): once layer N is in main, layer N+1 diffs against main,
+    /// not against a merged branch that will never move again.
+    pub fn set_parent(&self, id: &str, parent_id: &str) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET parent_id = ?2 WHERE id = ?1",
+            rusqlite::params![id, parent_id],
+        )?;
+        Ok(())
+    }
+
     /// Centralized port allocation (§2.3): max+1 across the fleet. Simple
     /// because allocation happens under the same write lock as insertion,
     /// and archived workspaces keep their ports — reuse invites two

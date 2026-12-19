@@ -71,7 +71,7 @@ pub fn repo_list(json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn workspace_new(repo_name: &str, name: &str, kind_str: &str, json: bool) -> anyhow::Result<()> {
+pub fn workspace_new(repo_name: &str, name: &str, kind_str: &str, parent_name: Option<&str>, json: bool) -> anyhow::Result<()> {
     let (fleet, root) = open_fleet()?;
     let repos = fleet.repos()?;
     let repo = repos
@@ -79,21 +79,96 @@ pub fn workspace_new(repo_name: &str, name: &str, kind_str: &str, json: bool) ->
         .find(|r| r.name == repo_name || r.id == repo_name)
         .ok_or_else(|| anyhow::anyhow!("unknown repo {repo_name}"))?;
     let kind = WorkspaceKind::parse(kind_str).unwrap_or(WorkspaceKind::Worktree);
+    // Stacked creation: the parent is addressed by name within the same
+    // repo — cross-repo stacks are rejected at the lifecycle boundary.
+    let parent = match parent_name {
+        Some(pname) => Some(
+            fleet
+                .workspace_by_name(&repo.id, pname)?
+                .ok_or_else(|| anyhow::anyhow!("unknown parent workspace {repo_name}/{pname}"))?,
+        ),
+        None => None,
+    };
+    if parent.is_some() && kind != WorkspaceKind::Worktree {
+        anyhow::bail!("only worktree workspaces can join a stack");
+    }
     match kind {
         WorkspaceKind::Worktree => {
             // CLI is a synchronous context — create and provision inline,
             // so the command exits when the workspace is actually usable.
-            let created = lifecycle::create_worktree_workspace(&fleet, &repo.id, name, &root)?;
+            let created = lifecycle::create_worktree_workspace(&fleet, &repo.id, name, &root, parent.as_ref())?;
             lifecycle::provision_blocking(&fleet, &created.workspace.id)?;
             let ws = fleet.workspace(&created.workspace.id)?.context("workspace vanished")?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&ws)?);
             } else {
-                println!("workspace {}/{} ready at {} (branch {}, port {})", repo.name, name, ws.path, ws.branch, ws.port);
+                let stacked = parent.map(|p| format!(" stacked on {}", p.branch)).unwrap_or_default();
+                println!("workspace {}/{} ready at {} (branch {}, port {}){}", repo.name, name, ws.path, ws.branch, ws.port, stacked);
             }
         }
         _ => anyhow::bail!("only worktree creation is wired in the CLI so far"),
     }
+    Ok(())
+}
+
+/// `opaline workspace stack`: the chain containing the addressed layer,
+/// root→tip with indentation — the CLI mirror of the sidebar's nesting.
+pub fn workspace_stack(address: &str, json: bool) -> anyhow::Result<()> {
+    let (fleet, _) = open_fleet()?;
+    let ws = resolve(&fleet, address)?;
+    let tree = opaline_fleet::stack::stack_tree(&fleet, &ws)?;
+    if json {
+        let rows: Vec<serde_json::Value> = tree
+            .iter()
+            .map(|(w, depth)| {
+                serde_json::json!({
+                    "name": w.name,
+                    "branch": w.branch,
+                    "depth": depth,
+                    "status": w.status.name(),
+                    "here": w.id == ws.id,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        for (w, depth) in &tree {
+            let marker = if w.id == ws.id { " ←" } else { "" };
+            println!("{:indent$}{}{}", "", w.name, marker, indent = depth * 2);
+        }
+    }
+    Ok(())
+}
+
+/// `opaline workspace restack`: pull-latest cascading down from the
+/// addressed layer. Conflicts are reported per layer, not thrown — a
+/// conflicted layer is inspector state, and the rest of the stack still
+/// deserves its merge attempt.
+pub fn workspace_restack(address: &str, json: bool) -> anyhow::Result<()> {
+    let (fleet, _) = open_fleet()?;
+    let ws = resolve(&fleet, address)?;
+    let results = opaline_fleet::stack::restack_cascade(&fleet, &ws);
+    let rows: Vec<serde_json::Value> = results
+        .iter()
+        .map(|(name, outcome)| {
+            serde_json::json!({
+                "workspace": name,
+                "ok": outcome.is_ok(),
+                "detail": outcome.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),
+            })
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        for row in &rows {
+            let mark = if row["ok"].as_bool().unwrap() { "ok" } else { "CONFLICT/failed" };
+            println!("{mark:>16} {}", row["workspace"].as_str().unwrap());
+        }
+    }
+    // Conflicts are not command failures: pull-latest treats them as
+    // inspector state by design, so the cascade reporting them is a
+    // truthful success. Hard git errors ride inside the per-layer detail.
     Ok(())
 }
 
@@ -122,10 +197,9 @@ pub async fn workspace_status(address: &str, json: bool) -> anyhow::Result<()> {
     let ws = resolve(&fleet, address)?;
     let repo = fleet.repo(&ws.repo_id)?.context("repo row missing")?;
     let path = PathBuf::from(&ws.path);
-    let mut state = ship::inspect_local(&path, &format!("origin/{}", repo.default_branch));
-    if state.ahead == 0 && state.behind == 0 && !state.dirty {
-        state = ship::inspect_local(&path, &repo.default_branch);
-    }
+    let base = opaline_fleet::stack::comparison_ref(&fleet, &ws)?;
+    let state = ship::inspect_local(&path, &base);
+    let mut state = state;
     state.shippable = ws.kind != WorkspaceKind::Chat && path.exists();
     // PR half — the network part, best-effort as everywhere in the fleet.
     if let Some(forge) = opaline_fleet::forge::forge_for(&repo) {
@@ -194,7 +268,8 @@ pub async fn workspace_run_action(address: &str, action_str: &str, json: bool) -
     let path = PathBuf::from(&ws.path);
     match action_str {
         "pull-latest" => {
-            ship::pull_latest(&path, &format!("origin/{}", repo.default_branch))?;
+            let base = opaline_fleet::stack::comparison_ref(&fleet, &ws)?;
+            ship::pull_latest(&path, &base)?;
             report(json, "pulled", &ws)
         }
         "merge" => {
@@ -227,6 +302,17 @@ pub async fn workspace_run_action(address: &str, action_str: &str, json: bool) -
                 }
                 if !merged {
                     return Err(last_err);
+                }
+                // Stack collapse (§2.5): children of the merged layer move
+                // their PRs onto the merged PR's base and their parent
+                // pointers with them — merge bottom-up keeps every open
+                // layer honest without a single rebase.
+                let retargeted = opaline_fleet::stack::retarget_children_after_merge(
+                    &fleet, &ws, &pr.base_branch, forge.as_ref(),
+                )
+                .await?;
+                if !retargeted.is_empty() {
+                    eprintln!("stack retargeted onto {}: {}", pr.base_branch, retargeted.join(", "));
                 }
             }
             // Archive-on-merge: the workspace's work is published — it

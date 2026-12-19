@@ -135,6 +135,10 @@ enum WorkspaceCommands {
         name: String,
         #[arg(long, default_value = "worktree")]
         kind: String,
+        /// Stack this workspace onto a parent's branch (§2.5) — the child
+        /// forks from the parent's branch and its PR targets it.
+        #[arg(long)]
+        parent: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -165,6 +169,19 @@ enum WorkspaceCommands {
     RunAction {
         address: String,
         action: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the stack chain containing a workspace, root→tip (§2.5).
+    Stack {
+        address: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull-latest down the stack: the named layer and every descendant
+    /// merge their own base, conflicts surfacing as inspector state.
+    Restack {
+        address: String,
         #[arg(long)]
         json: bool,
     },
@@ -217,7 +234,9 @@ async fn main() -> anyhow::Result<()> {
             RepoCommands::List { json } => fleet_cli::repo_list(json),
         },
         Commands::Workspace { command } => match command {
-            WorkspaceCommands::New { repo, name, kind, json } => fleet_cli::workspace_new(&repo, &name, &kind, json),
+            WorkspaceCommands::New { repo, name, kind, parent, json } => {
+                fleet_cli::workspace_new(&repo, &name, &kind, parent.as_deref(), json)
+            }
             WorkspaceCommands::List { json } => fleet_cli::workspace_list(json),
             WorkspaceCommands::Status { address, json } => fleet_cli::workspace_status(&address, json).await,
             WorkspaceCommands::Archive { address, json } => fleet_cli::workspace_archive(&address, json),
@@ -225,6 +244,8 @@ async fn main() -> anyhow::Result<()> {
             WorkspaceCommands::RunAction { address, action, json } => {
                 run_action(&address, &action, json).await
             }
+            WorkspaceCommands::Stack { address, json } => fleet_cli::workspace_stack(&address, json),
+            WorkspaceCommands::Restack { address, json } => fleet_cli::workspace_restack(&address, json),
         },
         // Blocking by nature — stdin IS the transport; the async runtime
         // yields nothing here and the sync loop keeps framing simple.
@@ -759,14 +780,14 @@ async fn run_action(address: &str, action_str: &str, json: bool) -> anyhow::Resu
     // Template assembly needs the workspace's branch/base facts.
     let (fleet, _) = fleet_cli::open_fleet()?;
     let ws = fleet_cli::resolve(&fleet, address)?;
-    let repo = fleet
-        .repo(&ws.repo_id)?
-        .ok_or_else(|| anyhow::anyhow!("repo row missing"))?
-        .clone();
+    // The base is the stack's one rule applied: a child's PR targets its
+    // parent's branch, never the repo default — hardcoding the default
+    // here was fine before stacks existed and wrong the moment they did.
+    let base = opaline_fleet::stack::base_branch_for(&fleet, &ws)?;
     let prompt = match action {
         A::CommitPush => opaline_fleet::ship::commit_push_prompt(&ws.branch),
-        A::CreatePr => opaline_fleet::ship::create_pr_prompt(&repo.default_branch, &ws.branch),
-        A::ResolveConflicts => opaline_fleet::ship::resolve_conflicts_prompt(&repo.default_branch),
+        A::CreatePr => opaline_fleet::ship::create_pr_prompt(&base, &ws.branch),
+        A::ResolveConflicts => opaline_fleet::ship::resolve_conflicts_prompt(&base),
         A::FixCi => {
             // The PR url is discoverable at runtime by the agent itself —
             // the template copes with an empty hint.

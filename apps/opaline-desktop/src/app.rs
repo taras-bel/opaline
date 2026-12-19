@@ -912,6 +912,13 @@ impl App for OpalineApp {
                         let current_one = wid == active_ws;
                         let host = self.hosts.get(&wid);
                         let mut label = w.name.clone();
+                        // Stacked layers wear their nesting (§2.5): the
+                        // depth in the chain is the indent, one pair of
+                        // spaces per layer down from the stack root.
+                        if !w.parent_id.is_empty() {
+                            let depth = stack_depth(&self.fleet_workspaces, w);
+                            label = format!("{}↳ {}", "  ".repeat(depth.saturating_sub(1)), label);
+                        }
                         if w.pinned {
                             label.push_str(" @");
                         }
@@ -1239,7 +1246,8 @@ impl App for OpalineApp {
 
         // Workspace creation, also modal.
         let ws_repos = self.fleet_repos.clone();
-        let ws_intents = crate::ws_dialog::render_dialog(ui, &mut self.ws_dialog, &ws_repos);
+        let ws_existing = self.fleet_workspaces.clone();
+        let ws_intents = crate::ws_dialog::render_dialog(ui, &mut self.ws_dialog, &ws_repos, &ws_existing);
         if ws_intents.close {
             ui.close_dialog(crate::ws_dialog::DIALOG_KEY);
         }
@@ -1271,10 +1279,12 @@ impl App for OpalineApp {
             } else {
                 self.ws_dialog.repo_id.clone()
             };
+            let parent_id = self.ws_dialog.parent_id.clone();
             self.ws_dialog.name.clear();
             self.ws_dialog.status.clear();
+            self.ws_dialog.parent_id.clear();
             ui.close_dialog(crate::ws_dialog::DIALOG_KEY);
-            self.create_workspace(&repo_id, &name, kind);
+            self.create_workspace(&repo_id, &name, kind, &parent_id);
         }
 
         // ── Quick-switch palette (ctrl+k) — the tower's fast travel ──
@@ -1659,6 +1669,27 @@ impl OpalineApp {
         // Offer the obvious next step immediately.
         self.spawn_settings_work(id, true);
     }
+}
+
+/// Depth of a workspace inside its stack: roots are 0, their children 1,
+/// and so on — the sidebar's indent unit. Broken or cyclic parent links
+/// degrade to 0 rather than hanging the paint loop.
+pub(crate) fn stack_depth(workspaces: &[opaline_fleet::Workspace], ws: &opaline_fleet::Workspace) -> usize {
+    let mut depth = 0;
+    let mut current = ws;
+    for _ in 0..64 {
+        if current.parent_id.is_empty() {
+            break;
+        }
+        match workspaces.iter().find(|w| w.id == current.parent_id) {
+            Some(parent) => {
+                depth += 1;
+                current = parent;
+            }
+            None => break,
+        }
+    }
+    depth
 }
 
 pub(crate) fn now_id() -> u128 {

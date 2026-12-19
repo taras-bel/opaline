@@ -98,6 +98,7 @@ fn seed_fleet(fleet_dir: &std::path::Path) -> (opaline_fleet::store::FleetStore,
         &repo.id,
         "feature-one",
         &ws_root,
+        None,
     )
     .unwrap();
     opaline_fleet::lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();

@@ -59,6 +59,11 @@ fn fixture_app() -> OpalineApp {
         archived_at: 0,
     };
     app.fleet_workspaces = vec![ws_row("ws-a", "opaline", false), ws_row("ws-b", "fix-auth", true)];
+    // A stacked child of ws-b — the sidebar's nesting glyph (§2.5) pins
+    // visually like everything else the tower shows.
+    let mut child = ws_row("ws-c", "fix-auth-tests", false);
+    child.parent_id = "ws-b".into();
+    app.fleet_workspaces.push(child);
     app.items = vec![
         DisplayItem::System { text: "workspace: fixture".into() },
         DisplayItem::User { text: "create a fibonacci script".into(), attachments: vec![] },

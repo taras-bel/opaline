@@ -51,12 +51,24 @@ pub fn create_worktree_workspace(
     repo_id: &str,
     name: &str,
     workspaces_root: &Path,
+    parent: Option<&Workspace>,
 ) -> anyhow::Result<Created> {
     let repo = store
         .repo(repo_id)?
         .ok_or_else(|| anyhow::anyhow!("unknown repo {repo_id}"))?;
     if store.workspace_by_name(repo_id, name)?.is_some() {
         anyhow::bail!("workspace {name} already exists in {}", repo.name);
+    }
+    // Stacked creation (§2.5): the child belongs to the same repo as its
+    // parent — cross-repo stacks are nonsense by construction, since a
+    // branch can only fork inside one object database.
+    if let Some(p) = parent {
+        if p.repo_id != repo_id {
+            anyhow::bail!("a stacked child's repo must be its parent's repo");
+        }
+        if p.kind != WorkspaceKind::Worktree {
+            anyhow::bail!("only worktree workspaces can parent a stack layer");
+        }
     }
     let slug = slugify(name);
     let branch = format!("opaline/{slug}");
@@ -73,7 +85,7 @@ pub fn create_worktree_workspace(
         lane: Lane::InProgress,
         pinned: false,
         unread: false,
-        parent_id: String::new(),
+        parent_id: parent.map(|p| p.id.clone()).unwrap_or_default(),
         port: store.allocate_port()?,
         created_at: now_millis(),
         archived_at: 0,
@@ -97,7 +109,14 @@ pub fn provision_blocking(store: &FleetStore, workspace_id: &str) -> anyhow::Res
     if let Some(parent) = ws_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    git::worktree_add(&repo_path, &ws_path, &ws.branch, &repo.default_branch)?;
+    // The fork point is the one-rule-applied: stacked children branch off
+    // their parent's branch (§2.5 — the PR then shows only the child's own
+    // changes), roots off the repo default. Branches are repo-global in
+    // git, so the parent's committed state is visible here even though the
+    // parent's worktree has it checked out — uncommitted parent work is
+    // the parent's problem, never silently inherited.
+    let base = crate::stack::base_branch_for(store, &ws)?;
+    git::worktree_add(&repo_path, &ws_path, &ws.branch, &base)?;
     exclude_tool_state(&repo_path);
     run_setup_script(&ws, &repo);
     store.set_status(workspace_id, WorkspaceStatus::Ready)?;
