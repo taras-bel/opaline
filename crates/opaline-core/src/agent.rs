@@ -1,0 +1,538 @@
+//! The agent loop: streaming completion → tool execution → feeding results,
+//! with steering, interruption and queuing as first-class control flow.
+//!
+//! Structure of a conversation run:
+//! - user messages arrive on a channel; the first starts a turn
+//! - a turn streams one completion; if it ends in tool calls, each is
+//!   adjudicated by the permission engine, executed, and its capped result
+//!   appended — then the loop streams again with the extended history
+//! - steering: messages that arrive mid-turn are injected after the current
+//!   tool batch, so the model sees them before deciding its next action
+//! - interruption: drops the in-flight stream and halts tool execution at
+//!   the next boundary; everything already persisted survives
+//! - the turn ends when a completion finishes without tool calls; queued
+//!   messages then start the next turn
+
+use crate::journal::Journal;
+use crate::permission::{PermissionEngine, Verdict};
+use crate::session::SessionStore;
+use futures::StreamExt;
+use opaline_providers::{CompletionRequest, Message, Part, Provider, ProviderEvent, Usage};
+use opaline_storage::{EvidenceStore, Store};
+use opaline_tools::{render, RiskClass, Tool, ToolContext, ToolOutput};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Events the runtime emits toward whoever drives it (CLI, GUI, tests).
+/// Lossless: receivers decide what to render and what to drop.
+#[derive(Debug, Clone)]
+pub enum RuntimeEvent {
+    TurnStarted { seq: i64 },
+    TextDelta(String),
+    ReasoningDelta(String),
+    ToolCallStarted { name: String, args: Value },
+    ToolPermissionAsked { name: String, explanation: String, granted: bool },
+    ToolCompleted { name: String, preview: String, is_error: bool, millis: u128 },
+    ToolDenied { name: String, reason: String },
+    TurnFinished { seq: i64, usage: Usage, stop_reason: String },
+    Interrupted,
+    SteeringInjected { text: String },
+    Error(String),
+    /// Emitted when compaction drops or summarizes history.
+    Compacted { before_messages: usize, after_messages: usize },
+}
+
+#[async_trait::async_trait]
+pub trait PermissionHandler: Send + Sync {
+    /// Ask the human. Returns true if the action may proceed.
+    async fn ask(&self, tool: &str, explanation: &str, args: &Value) -> bool;
+}
+
+/// Auto-approve handler for fully autonomous contexts (night shift uses a
+/// policy, not this — this is for tests and explicit headless runs).
+pub struct ApproveAll;
+#[async_trait::async_trait]
+impl PermissionHandler for ApproveAll {
+    async fn ask(&self, _tool: &str, _explanation: &str, _args: &Value) -> bool {
+        true
+    }
+}
+
+pub struct DenyAll;
+#[async_trait::async_trait]
+impl PermissionHandler for DenyAll {
+    async fn ask(&self, _tool: &str, _explanation: &str, _args: &Value) -> bool {
+        false
+    }
+}
+
+pub struct AgentRuntime {
+    provider: Arc<dyn Provider>,
+    tools: Vec<Arc<dyn Tool>>,
+    store: Store,
+    pub permissions: PermissionEngine,
+    handler: Arc<dyn PermissionHandler>,
+    model: String,
+    workspace: PathBuf,
+    /// Approximate context window of the model; compaction triggers at 75%.
+    context_window: usize,
+}
+
+/// Control channel into a running conversation.
+pub struct ConversationControl {
+    pub inbox: mpsc::UnboundedSender<String>,
+    interrupt: Arc<AtomicBool>,
+}
+
+impl ConversationControl {
+    pub fn send(&self, text: impl Into<String>) {
+        let _ = self.inbox.send(text.into());
+    }
+
+    pub fn interrupt(&self) {
+        self.interrupt.store(true, Ordering::SeqCst);
+    }
+}
+
+impl AgentRuntime {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Vec<Arc<dyn Tool>>,
+        store: Store,
+        permissions: PermissionEngine,
+        handler: Arc<dyn PermissionHandler>,
+        model: impl Into<String>,
+        workspace: PathBuf,
+    ) -> Self {
+        AgentRuntime {
+            provider,
+            tools,
+            store,
+            permissions,
+            handler,
+            model: model.into(),
+            workspace,
+            context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
+        }
+    }
+
+    pub fn with_context_window(mut self, bytes: usize) -> Self {
+        self.context_window = bytes;
+        self
+    }
+
+    /// Run a conversation: consume user messages from the control channel
+    /// until it closes or `max_turns` is hit. Events stream into `events`.
+    /// Returns when the input channel closes.
+    pub async fn run(
+        self: Arc<Self>,
+        session_id: String,
+        system_prompt: String,
+        events: mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> (ConversationControl, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let control = ConversationControl { inbox: tx, interrupt: interrupt.clone() };
+        let runtime = self.clone();
+        let handle = tokio::spawn(async move {
+            runtime.drive(session_id, system_prompt, rx, interrupt, events).await
+        });
+        (control, handle)
+    }
+
+    async fn drive(
+        &self,
+        session_id: String,
+        system_prompt: String,
+        mut inbox: mpsc::UnboundedReceiver<String>,
+        interrupt: Arc<AtomicBool>,
+        events: mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> anyhow::Result<()> {
+        let sessions = SessionStore::new(self.store.clone());
+        let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
+
+        while let Some(first) = inbox.recv().await {
+            if interrupt.load(Ordering::SeqCst) {
+                interrupt.store(false, Ordering::SeqCst);
+            }
+            // Drain anything queued so one turn covers bursts of input.
+            let mut pending_texts = vec![first];
+            while let Ok(extra) = inbox.try_recv() {
+                pending_texts.push(extra);
+            }
+            let user_text = pending_texts.join("\n\n");
+            let seq = sessions.next_turn_seq(&session_id)?;
+            sessions.open_turn(&session_id, seq)?;
+            let user_msg = Message::user(user_text);
+            sessions.append_message(&session_id, seq, &user_msg)?;
+            history.push(user_msg);
+
+            let result = self
+                .run_turn(&session_id, seq, &system_prompt, &mut history, &mut inbox, &interrupt, &events)
+                .await;
+
+            match result {
+                Ok((usage, stop)) => {
+                    sessions.close_turn(&session_id, seq, "done", usage)?;
+                    let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop });
+                }
+                Err(e) => {
+                    sessions.close_turn(&session_id, seq, "error", Usage::default())?;
+                    let _ = events.send(RuntimeEvent::Error(format!("{e:#}")));
+                }
+            }
+
+            if interrupt.load(Ordering::SeqCst) {
+                let _ = events.send(RuntimeEvent::Interrupted);
+                interrupt.store(false, Ordering::SeqCst);
+                // Discard queued input: an interrupt means the human wants
+                // the floor, not a backlog of stale instructions executing.
+                while inbox.try_recv().is_ok() {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One turn: stream completions and execute tools until the model stops
+    /// calling tools or the turn is interrupted.
+    async fn run_turn(
+        &self,
+        session_id: &str,
+        seq: i64,
+        system_prompt: &str,
+        history: &mut Vec<Message>,
+        inbox: &mut mpsc::UnboundedReceiver<String>,
+        interrupt: &Arc<AtomicBool>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> anyhow::Result<(Usage, String)> {
+        let sessions = SessionStore::new(self.store.clone());
+        let _ = events.send(RuntimeEvent::TurnStarted { seq });
+        let mut total_usage = Usage::default();
+
+        loop {
+            if interrupt.load(Ordering::SeqCst) {
+                return Ok((total_usage, "interrupted".into()));
+            }
+
+            self.maybe_compact(session_id, seq, history, events).await?;
+
+            let req = CompletionRequest {
+                model: self.model.clone(),
+                system: Some(system_prompt.to_string()),
+                messages: history.clone(),
+                tools: self.tools.iter().map(|t| t.spec()).collect(),
+                effort: None,
+                max_tokens: None,
+                temperature: None,
+            };
+            let mut stream = self.provider.stream_completion(req).await?;
+
+            // Collect one completion: text, reasoning, tool calls indexed.
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut calls: HashMap<usize, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
+            let mut stop_reason = "stop".to_string();
+            let mut stream_error: Option<String> = None;
+
+            while let Some(event) = stream.next().await {
+                if interrupt.load(Ordering::SeqCst) {
+                    drop(stream);
+                    return Ok((total_usage, "interrupted".into()));
+                }
+                match event {
+                    ProviderEvent::TextDelta(delta) => {
+                        text.push_str(&delta);
+                        let _ = events.send(RuntimeEvent::TextDelta(delta));
+                    }
+                    ProviderEvent::ReasoningDelta(delta) => {
+                        reasoning.push_str(&delta);
+                        let _ = events.send(RuntimeEvent::ReasoningDelta(delta));
+                    }
+                    ProviderEvent::ToolCallStart { index, id, name } => {
+                        calls.entry(index).or_insert((id, name, String::new()));
+                    }
+                    ProviderEvent::ToolCallArgsDelta { index, delta } => {
+                        if let Some(entry) = calls.get_mut(&index) {
+                            entry.2.push_str(&delta);
+                        }
+                    }
+                    ProviderEvent::ToolCallEnd { .. } => {}
+                    ProviderEvent::Usage(u) => {
+                        total_usage.input += u.input;
+                        total_usage.output += u.output;
+                        total_usage.cache_read += u.cache_read;
+                        total_usage.cache_write += u.cache_write;
+                    }
+                    ProviderEvent::Done { stop_reason: r } => stop_reason = r,
+                    ProviderEvent::Error { message, .. } => stream_error = Some(message),
+                }
+            }
+
+            if let Some(err) = stream_error {
+                anyhow::bail!("provider error: {err}");
+            }
+
+            // Assemble the assistant message.
+            let mut parts = Vec::new();
+            if !reasoning.is_empty() {
+                parts.push(Part::Reasoning { text: reasoning });
+            }
+            if !text.is_empty() {
+                parts.push(Part::Text { text });
+            }
+            let mut ordered: Vec<(usize, (String, String, String))> = calls.into_iter().collect();
+            ordered.sort_by_key(|(i, _)| *i);
+            let mut parsed_calls = Vec::new();
+            for (_, (id, name, args_raw)) in &ordered {
+                let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| {
+                    // Lenient: some local models emit malformed JSON — treat
+                    // it as an error result the model can recover from.
+                    Value::Object(serde_json::Map::new())
+                });
+                parsed_calls.push((id.clone(), name.clone(), args.clone()));
+                parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: args });
+            }
+            let assistant = Message { role: opaline_providers::Role::Assistant, parts };
+            sessions.append_message(session_id, seq, &assistant)?;
+            history.push(assistant);
+
+            if parsed_calls.is_empty() {
+                return Ok((total_usage, stop_reason));
+            }
+
+            // Execute the batch in order.
+            for (id, name, args) in &parsed_calls {
+                if interrupt.load(Ordering::SeqCst) {
+                    return Ok((total_usage, "interrupted".into()));
+                }
+                let output = self.execute_one(session_id, seq, name, args, events).await;
+                let result_msg = Message::tool_result(id.clone(), render(&output), output.is_error);
+                sessions.append_message(session_id, seq, &result_msg)?;
+                history.push(result_msg);
+            }
+
+            // Steering: anything the human typed during execution becomes a
+            // user message before the next completion.
+            let mut steered = Vec::new();
+            while let Ok(text) = inbox.try_recv() {
+                steered.push(text);
+            }
+            if !steered.is_empty() {
+                let joined = steered.join("\n\n");
+                let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
+                let msg = Message::user(joined);
+                sessions.append_message(session_id, seq, &msg)?;
+                history.push(msg);
+            }
+        }
+    }
+
+    async fn execute_one(
+        &self,
+        session_id: &str,
+        seq: i64,
+        name: &str,
+        args: &Value,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> ToolOutput {
+        let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
+            return opaline_tools::error_output(format!(
+                "unknown tool '{name}' — available: {}",
+                self.tools.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        let _ = events.send(RuntimeEvent::ToolCallStarted { name: name.into(), args: args.clone() });
+
+        let summary = summarize_args(args);
+        let risk = tool.risk(args);
+        match self.permissions.check(name, &summary, risk) {
+            Verdict::Deny(reason) => {
+                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
+                return opaline_tools::error_output(format!("permission denied: {reason}"));
+            }
+            Verdict::Ask(explanation) => {
+                let granted = self.handler.ask(name, &explanation, args).await;
+                let _ = events.send(RuntimeEvent::ToolPermissionAsked {
+                    name: name.into(),
+                    explanation: explanation.clone(),
+                    granted,
+                });
+                if !granted {
+                    return opaline_tools::error_output("the user declined this action");
+                }
+            }
+            Verdict::Allow => {}
+        }
+
+        // Journal mutations before they happen.
+        if matches!(risk, RiskClass::Write | RiskClass::Destructive) && matches!(name, "write_file" | "edit_file") {
+            if let Some(rel) = args.get("path").and_then(Value::as_str) {
+                let full = self.workspace.join(rel);
+                let before = std::fs::read(&full).ok();
+                let journal = Journal::new(self.store.clone());
+                let _ = journal.record(session_id, seq, rel, name, before.as_deref());
+            }
+        }
+
+        let mut ctx = ToolContext {
+            cwd: self.workspace.clone(),
+            session_id: session_id.to_string(),
+            turn_seq: seq,
+            evidence: EvidenceStore::new(self.store.clone()),
+        };
+        let started = std::time::Instant::now();
+        let output = match tool.execute(args.clone(), &mut ctx).await {
+            Ok(o) => o,
+            Err(e) => opaline_tools::error_output(format!("tool error: {e:#}")),
+        };
+        let preview: String = output.content.chars().take(160).collect();
+        let _ = events.send(RuntimeEvent::ToolCompleted {
+            name: name.into(),
+            preview,
+            is_error: output.is_error,
+            millis: started.elapsed().as_millis(),
+        });
+        output
+    }
+
+    /// Structural compaction: when the serialized history approaches the
+    /// context budget, drop old tool excerpts. Nothing is lost — full bytes
+    /// live in the evidence index and retrieval is one tool call away.
+    async fn maybe_compact(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> anyhow::Result<()> {
+        let size: usize = history
+            .iter()
+            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        if size < self.context_window * 3 / 4 {
+            return Ok(());
+        }
+        let before = history.len();
+        // Keep: the first user message (the task) and the newest third of
+        // history. Everything in between gets its bulky parts replaced with
+        // a tombstone pointing at the evidence index.
+        let keep_tail = (history.len() / 3).max(4);
+        let split = history.len().saturating_sub(keep_tail);
+        for msg in history.iter_mut().take(split).skip(1) {
+            for part in msg.parts.iter_mut() {
+                match part {
+                    Part::ToolResult { content, .. } if content.len() > 512 => {
+                        *content = "[compacted — full output is in the evidence index; use evidence_search/evidence_fetch]".into();
+                    }
+                    Part::Text { text } if text.len() > 2048 && matches!(msg.role, opaline_providers::Role::Assistant) => {
+                        text.truncate(2048);
+                        text.push_str("\n[compacted]");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Semantic layer: summarize what the compacted span accomplished, so
+        // the model keeps the plot even though the bulk is gone. Best-effort:
+        // a failed summary must never break the turn.
+        if let Some(summary) = self.summarize_span(history, split).await {
+            let note = format!(
+                "[summary of earlier work this session — details live in the evidence index]\n{summary}"
+            );
+            if let Some(first) = history.first_mut() {
+                first.parts.push(Part::Text { text: note });
+            }
+        }
+        let after = history.len();
+        if before != after || size > 0 {
+            let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
+        }
+        let _ = (session_id, seq); // persistence of compaction boundary arrives with M1's compaction milestone
+        Ok(())
+    }
+}
+
+impl AgentRuntime {
+    /// One non-streaming completion that compresses the compacted span into
+    /// a compact journal: actions taken, decisions made, evidence pointers.
+    /// Capped well under the 2KB survival-block budget from the plan.
+    async fn summarize_span(&self, history: &[Message], split: usize) -> Option<String> {
+        let span: Vec<Message> = history.iter().take(split).skip(1).cloned().collect();
+        if span.len() < 4 {
+            return None;
+        }
+        let mut transcript = String::new();
+        for msg in &span {
+            for part in &msg.parts {
+                match part {
+                    Part::Text { text } => {
+                        transcript.push_str(&text.chars().take(300).collect::<String>());
+                        transcript.push('\n');
+                    }
+                    Part::ToolCall { name, .. } => {
+                        transcript.push_str(&format!("[called {name}]\n"));
+                    }
+                    Part::ToolResult { content, .. } => {
+                        transcript.push_str(&format!(
+                            "[result: {}…]\n",
+                            content.chars().take(120).collect::<String>()
+                        ));
+                    }
+                    _ => {}
+                }
+                if transcript.len() > 24_000 {
+                    break;
+                }
+            }
+            if transcript.len() > 24_000 {
+                break;
+            }
+        }
+        let req = CompletionRequest {
+            model: self.model.clone(),
+            system: Some(
+                "Compress this agent-work transcript into a dense journal of at most 1500 characters: \
+                 what was done, what was decided, what evidence ids matter. No filler, no preamble."
+                    .into(),
+            ),
+            messages: vec![Message::user(transcript)],
+            tools: vec![],
+            effort: Some("low".into()),
+            max_tokens: Some(600),
+            temperature: None,
+        };
+        let stream = self.provider.stream_completion(req).await.ok()?;
+        let mut summary = String::new();
+        let mut s = stream;
+        while let Some(ev) = s.next().await {
+            if let ProviderEvent::TextDelta(t) = ev {
+                summary.push_str(&t);
+            }
+        }
+        let summary = summary.trim().chars().take(2000).collect::<String>();
+        if summary.is_empty() {
+            None
+        } else {
+            Some(summary)
+        }
+    }
+}
+
+fn summarize_args(args: &Value) -> String {
+    match args {
+        Value::Object(map) => {
+            if let Some(cmd) = map.get("command").and_then(Value::as_str) {
+                return cmd.chars().take(200).collect();
+            }
+            if let Some(path) = map.get("path").and_then(Value::as_str) {
+                return path.to_string();
+            }
+            serde_json::to_string(args).unwrap_or_default().chars().take(200).collect()
+        }
+        _ => String::new(),
+    }
+}

@@ -1,0 +1,31 @@
+# AGENTS.md
+
+Guidance for agents working in this repository. Project definition and the full roadmap live in `docs/AGENTIC-APP.md` — read it before architectural decisions.
+
+## What this is
+
+Opaline — a native Rust/egui agentic development application. The workspace holds the agent runtime crates plus the GUI. `opencode-upstream/` is a read-only reference checkout (excluded from the workspace); `research/` holds study clones of other projects — never modify them, never copy their code (licenses: ELv2/GPL/Apache — ideas only).
+
+## Verification rules (non-negotiable)
+
+- **No mocks for verification.** Behavior is verified against real inference on a local llama.cpp server and real tool execution. Unit tests cover pure logic (classifiers, serializers, journal math); end-to-end behavior is verified live.
+- Verification loop, in order:
+  1. `cargo test -p <crate>` for the crates you touched — always green before you finish
+  2. `opaline ping` — provider smoke test against the live server
+  3. `opaline run --workspace <tmp> --mode auto --message "<task>"` — real agentic task
+  4. `opaline verify` — scripted steering/interruption scenarios
+
+## Local inference infrastructure
+
+- Models live in `/d/models` (`Qwen3-30B-A3B-Q4_K_M.gguf` is the default verification model).
+- llama-server CUDA build (RTX 5090 requires CUDA 12.8+/13.x — the winget Vulkan build runs 25x too slowly): `/d/llama-cuda/bin/llama-server.exe`
+- Launch: `llama-server.exe -m /d/models/Qwen3-30B-A3B-Q4_K_M.gguf --jinja -ngl 99 -c 16384 --port 8080 --host 127.0.0.1` — `--jinja` is required for tool calling.
+- The endpoint is OpenAI-compatible at `http://127.0.0.1:8080/v1` with streaming usage accounting (wire order: deltas → finish chunk → usage chunk → `[DONE]`).
+
+## Conventions
+
+- Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
+- Tool outputs are capped (read 16KB, search/shell 8KB) with spillover into the evidence index — this is a hard invariant of the context discipline, not a tunable.
+- The destructive-command classifier (`opaline-tools::shell::classify_command`) must stay conservative: when in doubt, classify higher.
+- rusqlite `Connection` is not `Sync`: storage access goes through `Arc<Mutex<Connection>>` and locks are never held across `.await`.
+- File writes on Windows: Python scripts must use `open(..., encoding='utf-8', newline='\n')` — the default cp1252 corrupts Unicode punctuation. Prefer the edit tool over nested heredocs for Rust code with escape sequences.

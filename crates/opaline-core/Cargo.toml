@@ -1,0 +1,24 @@
+[package]
+name = "opaline-core"
+description = "Agent runtime: the agent loop, permission engine, sessions, compaction, accounting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+opaline-providers = { path = "../opaline-providers" }
+opaline-tools = { path = "../opaline-tools" }
+opaline-storage = { path = "../opaline-storage" }
+rusqlite.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

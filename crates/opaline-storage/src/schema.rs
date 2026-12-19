@@ -1,0 +1,124 @@
+//! Versioned forward-only migrations. `user_version` tracks how far the
+//! database has been brought; each migration is idempotent SQL applied in
+//! one transaction.
+
+use rusqlite::Connection;
+
+const MIGRATIONS: &[&str] = &[
+    // v1 — sessions, turns, messages, edit journal, evidence blobs.
+    r#"
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        permission_mode TEXT NOT NULL DEFAULT 'ask',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_musd INTEGER NOT NULL DEFAULT 0,
+        compacted_up_to INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(session_id, seq)
+    );
+    CREATE INDEX idx_turns_session ON turns(session_id, seq);
+
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        parts TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_messages_session ON messages(session_id, turn_seq);
+
+    CREATE TABLE edits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_seq INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        before_hash TEXT,
+        after_hash TEXT,
+        before_content BLOB,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_edits_session ON edits(session_id, id);
+
+    CREATE TABLE evidence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_seq INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        content TEXT NOT NULL,
+        byte_len INTEGER NOT NULL,
+        hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_evidence_session ON evidence(session_id, id);
+
+    CREATE VIRTUAL TABLE evidence_fts USING fts5(
+        content,
+        content='evidence',
+        content_rowid='id',
+        tokenize='trigram'
+    );
+
+    CREATE TRIGGER evidence_ai AFTER INSERT ON evidence BEGIN
+        INSERT INTO evidence_fts(rowid, content) VALUES (new.id, new.content);
+    END;
+    CREATE TRIGGER evidence_ad AFTER DELETE ON evidence BEGIN
+        INSERT INTO evidence_fts(evidence_fts, rowid, content) VALUES('delete', old.id, old.content);
+    END;
+    "#,
+];
+
+pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
+    let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let version = (i + 1) as u32;
+        if current >= version {
+            continue;
+        }
+        conn.execute_batch("BEGIN")?;
+        let result = conn.execute_batch(sql);
+        match result {
+            Ok(()) => {
+                conn.pragma_update(None, "user_version", version)?;
+                conn.execute_batch("COMMIT")?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(anyhow::anyhow!("migration v{version} failed: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, MIGRATIONS.len() as u32);
+    }
+}

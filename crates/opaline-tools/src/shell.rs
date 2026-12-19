@@ -1,0 +1,329 @@
+//! The shell tool plus the destructive-command classifier.
+//!
+//! The classifier is a conservative pattern engine: commands are first split
+//! into pipeline segments, and each segment is matched against known-danger
+//! shapes. `rm -rf` is destructive; `rm file.txt` is a write; anything
+//! touching force-push, disk devices, or mass permission changes is
+//! destructive. Read-only commands (ls, cat, git status/log/diff without
+//! mutation flags) classify as Read. Unknown mutations classify as Write —
+//! the permission engine decides what each class means in the active mode.
+
+use crate::framework::{cap_output, error_output, RiskClass, Tool, ToolContext, ToolOutput, SHELL_CAP};
+use opaline_providers::ToolSpec;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub struct Shell {
+    pub default_timeout: Duration,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Shell { default_timeout: Duration::from_secs(120) }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for Shell {
+    fn name(&self) -> &'static str {
+        "shell"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name().into(),
+            description: "Run a shell command in the workspace directory. Use for builds, tests, \
+                 git, package managers and data processing. Output is capped at 8KB with the full \
+                 output stored as evidence."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "The command line to execute"},
+                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000}
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    fn risk(&self, args: &Value) -> RiskClass {
+        args.get("command")
+            .and_then(Value::as_str)
+            .map(classify_command)
+            .unwrap_or(RiskClass::Write)
+    }
+
+    async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+        let Some(command) = args.get("command").and_then(Value::as_str) else {
+            return Ok(error_output("missing required argument: command"));
+        };
+        let timeout = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis)
+            .unwrap_or(self.default_timeout);
+
+        let mut child = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/c").arg(command);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(command);
+            c
+        };
+        child
+            .current_dir(&ctx.cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let spawned = match child.spawn() {
+            Ok(c) => c,
+            Err(e) => return Ok(error_output(format!("failed to start command: {e}"))),
+        };
+
+        let result = tokio::time::timeout(timeout, spawned.wait_with_output()).await;
+        let output = match result {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let status = out.status.code().unwrap_or(-1);
+                let mut combined = String::new();
+                if !stdout.is_empty() {
+                    combined.push_str(&stdout);
+                }
+                if !stderr.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push_str("\n[stderr]\n");
+                    }
+                    combined.push_str(&stderr);
+                }
+                if combined.is_empty() {
+                    combined = "(no output)".to_string();
+                }
+                if status != 0 {
+                    combined = format!("[exit code {status}]\n{combined}");
+                }
+                cap_output(combined, SHELL_CAP, &format!("shell:{command}"), ctx, status != 0)
+            }
+            Ok(Err(e)) => error_output(format!("command execution error: {e}")),
+            Err(_) => error_output(format!("command timed out after {}ms", timeout.as_millis())),
+        };
+        Ok(output)
+    }
+}
+
+/// Split a command line into pipeline segments on `|`, `&&`, `||`, `;`
+/// outside quotes. Each segment is classified independently; the worst class
+/// wins.
+pub fn classify_command(command: &str) -> RiskClass {
+    let mut worst = RiskClass::Read;
+    for segment in split_segments(command) {
+        let class = classify_segment(segment.trim());
+        if class > worst {
+            worst = class;
+        }
+    }
+    worst
+}
+
+fn split_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'|' | b'&' | b';' if !in_single && !in_double => {
+                segments.push(&command[start..i]);
+                // Skip the operator itself (&& and || are two bytes).
+                if i + 1 < bytes.len() && bytes[i + 1] == bytes[i] && bytes[i] != b';' {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            b'\\' if !in_single => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
+fn classify_segment(segment: &str) -> RiskClass {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let Some(&prog) = tokens.first() else {
+        return RiskClass::Read;
+    };
+    let prog_base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let args: Vec<&str> = tokens.iter().skip(1).copied().collect();
+
+    match prog_base {
+        // Explicitly destructive programs.
+        "mkfs" | "dd" | "format" | "diskpart" | "fdisk" | "shred" => return RiskClass::Destructive,
+        _ => {}
+    }
+
+    let has = |flag: &str| args.iter().any(|a| *a == flag);
+    let has_prefix = |pre: &str| args.iter().any(|a| a.starts_with(pre));
+    let joined = args.join(" ");
+
+    match prog_base {
+        "rm" | "del" | "rmdir" | "rd" => {
+            if has("-rf") || has("-fr") || has("-r") && has("-f") || has("/s") || joined.contains("-rf") {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "git" => classify_git(&args),
+        "gh" => {
+            // PR/issue creation is outward-facing but not destructive; repo
+            // deletion is.
+            if args.first() == Some(&"repo") && args.get(1) == Some(&"delete") {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "sudo" | "su" | "doas" => RiskClass::Destructive,
+        "chmod" | "chown" | "icacls" => {
+            if has("-R") || has_prefix("/t") {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "curl" | "wget" | "iwr" | "Invoke-WebRequest" => {
+            // Piping remote content into a shell is the classic supply-chain
+            // footgun; downloads alone are writes.
+            RiskClass::Write
+        }
+        "psql" | "mysql" | "sqlite3" | "sqlcmd" => {
+            let upper = joined.to_uppercase();
+            if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("TRUNCATE") {
+                RiskClass::Destructive
+            } else if upper.contains("DELETE") || upper.contains("UPDATE") || upper.contains("INSERT") || upper.contains("ALTER") {
+                RiskClass::Write
+            } else {
+                RiskClass::Read
+            }
+        }
+        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "grep" | "rg" | "find" | "fd" | "which"
+        | "where" | "echo" | "pwd" | "cd" | "wc" | "sort" | "uniq" | "diff" | "file" | "stat"
+        | "tree" | "env" | "printenv" | "uname" | "hostname" | "whoami" | "date" | "true" | "false" => {
+            RiskClass::Read
+        }
+        "cargo" | "npm" | "pip" | "python" | "python3" | "node" | "rustc" | "go" | "javac" | "java"
+        | "make" | "cmake" | "swift" | "dotnet" => {
+            // Build tools mostly write build artifacts — reversible writes.
+            RiskClass::Write
+        }
+        "kill" | "killall" | "pkill" | "taskkill" => RiskClass::Write,
+        _ => RiskClass::Write,
+    }
+}
+
+fn classify_git(args: &[&str]) -> RiskClass {
+    let Some(&sub) = args.first() else {
+        return RiskClass::Read;
+    };
+    let rest: Vec<&str> = args.iter().skip(1).copied().collect();
+    let has = |flag: &str| rest.iter().any(|a| *a == flag);
+    let has_prefix = |pre: &str| rest.iter().any(|a| a.starts_with(pre));
+
+    match sub {
+        "push" => {
+            if has("--force") || has("-f") || has_prefix("--force") {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "reset" => {
+            if has("--hard") {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "clean" => {
+            if rest.iter().any(|a| a.starts_with('-') && a.contains('f') && a.contains('d')) {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "rebase" | "filter-branch" | "filter-repo" | "update-ref" | "reflog" => RiskClass::Destructive,
+        "branch" | "tag" => {
+            if rest.iter().any(|a| a.starts_with('-') && (a.contains('d') || a.contains('D'))) {
+                RiskClass::Write
+            } else {
+                RiskClass::Read
+            }
+        }
+        "status" | "log" | "diff" | "show" | "blame" | "grep" | "ls-files" | "ls-tree" | "rev-parse"
+        | "describe" | "remote" | "stash" | "shortlog" | "whatchanged" | "rev-list" | "config" => {
+            // `git config` writes when given a value; reads when only a key.
+            if sub == "config" && rest.len() >= 2 && !rest.iter().any(|a| a.starts_with("--get") || a.starts_with("--list") || *a == "-l") {
+                RiskClass::Write
+            } else if sub == "stash" && rest.first().map(|a| !matches!(*a, "list" | "show")).unwrap_or(true) {
+                RiskClass::Write
+            } else {
+                RiskClass::Read
+            }
+        }
+        _ => RiskClass::Write,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_read_commands() {
+        assert_eq!(classify_command("ls -la"), RiskClass::Read);
+        assert_eq!(classify_command("git status"), RiskClass::Read);
+        assert_eq!(classify_command("git log --oneline -10"), RiskClass::Read);
+        assert_eq!(classify_command("cat file.rs | grep fn"), RiskClass::Read);
+    }
+
+    #[test]
+    fn classifies_write_commands() {
+        assert_eq!(classify_command("git add ."), RiskClass::Write);
+        assert_eq!(classify_command("git commit -m x"), RiskClass::Write);
+        assert_eq!(classify_command("cargo build"), RiskClass::Write);
+        assert_eq!(classify_command("rm temp.txt"), RiskClass::Write);
+    }
+
+    #[test]
+    fn classifies_destructive_commands() {
+        assert_eq!(classify_command("rm -rf target/"), RiskClass::Destructive);
+        assert_eq!(classify_command("git push --force origin main"), RiskClass::Destructive);
+        assert_eq!(classify_command("git push -f"), RiskClass::Destructive);
+        assert_eq!(classify_command("git reset --hard HEAD~3"), RiskClass::Destructive);
+        assert_eq!(classify_command("git clean -fd"), RiskClass::Destructive);
+        assert_eq!(classify_command("sudo rm -rf /"), RiskClass::Destructive);
+        assert_eq!(classify_command("sqlite3 db.sqlite 'DROP TABLE users'"), RiskClass::Destructive);
+    }
+
+    #[test]
+    fn segments_classify_independently_and_worst_wins() {
+        assert_eq!(classify_command("ls && rm -rf x"), RiskClass::Destructive);
+        assert_eq!(classify_command("echo 'rm -rf /'"), RiskClass::Read);
+    }
+
+    #[test]
+    fn quotes_hide_operators() {
+        // The pipe inside quotes must not split; echo is Read.
+        assert_eq!(classify_command("echo 'a|b'"), RiskClass::Read);
+    }
+}

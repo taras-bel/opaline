@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/opaline-client", "apps/opaline-gui"]
+members = [
+    "crates/opaline-client",
+    "crates/opaline-providers",
+    "crates/opaline-tools",
+    "crates/opaline-core",
+    "crates/opaline-storage",
+    "apps/opaline-gui",
+    "apps/opaline-cli",
+]
 # The upstream clone is a reference checkout with its own workspaces.
 exclude = ["opencode-upstream"]
 
@@ -8,3 +16,15 @@ exclude = ["opencode-upstream"]
 edition = "2024"
 license = "MIT"
 version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+async-stream = "0.3"

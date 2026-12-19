@@ -1,0 +1,424 @@
+//! opaline: headless driver for the agent runtime.
+//!
+//! `opaline run` executes one conversation in a workspace: events render to
+//! stdout, permission prompts read from stdin. This binary is also the
+//! verification vehicle for M1 — real inference, real tools, no mocks.
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use opaline_core::{AgentRuntime, PermissionEngine, PermissionHandler, PermissionMode, RuntimeEvent};
+use opaline_providers::OpenAiCompatible;
+use opaline_storage::Store;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "opaline", version, about = "Opaline agent runtime — headless driver")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a conversation in a workspace directory.
+    Run {
+        /// The task / first user message.
+        #[arg(long)]
+        message: String,
+        /// Workspace root (tools execute here).
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Model id passed to the endpoint.
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+        /// OpenAI-compatible base URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        /// Permission mode: readonly, ask, auto, full-auto.
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Session id (resumed if it already exists).
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Smoke-check the provider connection: one streaming completion, no tools.
+    Ping {
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+    },
+    /// Scripted end-to-end verification against a live endpoint: steering,
+    /// interruption, evidence spillover — real inference, no mocks.
+    Verify {
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+    },
+}
+
+struct CliPermissionHandler;
+
+#[async_trait::async_trait]
+impl PermissionHandler for CliPermissionHandler {
+    async fn ask(&self, _tool: &str, explanation: &str, _args: &serde_json::Value) -> bool {
+        eprintln!("\n[permission] {explanation}");
+        eprint!("allow? [y/N] ");
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+    }
+}
+
+fn parse_mode(mode: &str) -> anyhow::Result<PermissionMode> {
+    match mode {
+        "readonly" | "read-only" => Ok(PermissionMode::ReadOnly),
+        "ask" => Ok(PermissionMode::Ask),
+        "auto" => Ok(PermissionMode::Auto),
+        "full-auto" | "fullauto" => Ok(PermissionMode::FullAuto),
+        other => anyhow::bail!("unknown permission mode '{other}' (readonly|ask|auto|full-auto)"),
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Ping { base_url, model } => ping(&base_url, &model).await,
+        Commands::Verify { base_url, model } => verify(&base_url, &model).await,
+        Commands::Run { message, workspace, model, base_url, mode, session } => {
+            run(&message, &workspace, &model, &base_url, &parse_mode(&mode)?, session).await
+        }
+    }
+}
+
+async fn ping(base_url: &str, model: &str) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use opaline_providers::{CompletionRequest, Message, Provider, ProviderEvent};
+    let provider = OpenAiCompatible::new(base_url, None);
+    let req = CompletionRequest {
+        model: model.into(),
+        system: Some("You are concise.".into()),
+        messages: vec![Message::user("Say the word 'ready' and nothing else.")],
+        ..Default::default()
+    };
+    let mut stream = Provider::stream_completion(&provider, req).await?;
+    let mut out = String::new();
+    while let Some(event) = stream.next().await {
+        match event {
+            ProviderEvent::TextDelta(t) => out.push_str(&t),
+            ProviderEvent::Usage(u) => eprintln!("[usage in={} out={}]", u.input, u.output),
+            ProviderEvent::Done { stop_reason } => eprintln!("[done: {stop_reason}]"),
+            ProviderEvent::Error { message, .. } => anyhow::bail!("provider error: {message}"),
+            _ => {}
+        }
+    }
+    println!("{out}");
+    Ok(())
+}
+
+async fn run(
+    message: &str,
+    workspace: &PathBuf,
+    model: &str,
+    base_url: &str,
+    mode: &PermissionMode,
+    session: Option<String>,
+) -> anyhow::Result<()> {
+    let workspace = workspace
+        .canonicalize()
+        .with_context(|| format!("workspace {} does not exist", workspace.display()))?;
+    let store = Store::open(&workspace)?;
+    let session_id = session.unwrap_or_else(|| format!("cli-{}", now_id()));
+
+    opaline_core::SessionStore::new(store.clone()).create_session(
+        &session_id,
+        &workspace.display().to_string(),
+        model,
+        &format!("{mode:?}").to_lowercase(),
+    )?;
+    // Resuming an existing session is fine: create_session is only reached
+    // for fresh ids; duplicate insert means the caller reused a session id —
+    // that's the resume path and not an error worth crashing on.
+
+    let provider: Arc<dyn opaline_providers::Provider> =
+        Arc::new(OpenAiCompatible::new(base_url, None));
+    let runtime = Arc::new(AgentRuntime::new(
+        provider,
+        opaline_tools::default_tools(),
+        store,
+        PermissionEngine::new(*mode),
+        Arc::new(CliPermissionHandler),
+        model,
+        workspace,
+    ));
+
+    let system_prompt = system_prompt();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = runtime
+        .run(session_id.clone(), system_prompt, events_tx)
+        .await;
+
+    // Renderer task: stream events to stdout as they happen.
+    let renderer = tokio::spawn(async move {
+        let mut in_reasoning = false;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                RuntimeEvent::TextDelta(t) => {
+                    if in_reasoning {
+                        print!("[0m
+");
+                        in_reasoning = false;
+                    }
+                    print!("{t}");
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                RuntimeEvent::ReasoningDelta(t) => {
+                    if !in_reasoning {
+                        print!("\x1b[2m");
+                        in_reasoning = true;
+                    }
+                    print!("{t}");
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                RuntimeEvent::ToolCallStarted { name, args } => {
+                    if in_reasoning {
+                        print!("\x1b[0m");
+                        in_reasoning = false;
+                    }
+                    println!("\n[tool → {name}] {}", brief(&args));
+                }
+                RuntimeEvent::ToolCompleted { name, preview, is_error, millis } => {
+                    let mark = if is_error { "✗" } else { "✓" };
+                    println!("[tool {mark} {name} {millis}ms] {}", preview.lines().next().unwrap_or(""));
+                }
+                RuntimeEvent::ToolDenied { name, reason } => {
+                    println!("[tool ⊘ {name}] denied: {reason}");
+                }
+                RuntimeEvent::ToolPermissionAsked { name, granted, .. } => {
+                    println!("[permission] {name}: {}", if granted { "granted" } else { "declined" });
+                }
+                RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
+                    println!("\n[turn done: {stop_reason}, in={} out={} cached={}]",
+                        usage.input, usage.output, usage.cache_read);
+                }
+                RuntimeEvent::Interrupted => println!("\n[interrupted]"),
+                RuntimeEvent::SteeringInjected { text } => {
+                    println!("[steering] {}", text.lines().next().unwrap_or(""));
+                }
+                RuntimeEvent::Error(e) => println!("[error] {e}"),
+                RuntimeEvent::Compacted { before_messages, after_messages } => {
+                    println!("[compacted {before_messages}→{after_messages} messages]");
+                }
+                RuntimeEvent::TurnStarted { seq } => {
+                    println!("[turn {seq}]");
+                }
+            }
+        }
+    });
+
+    control.send(message.to_string());
+    // One-shot CLI: close input after the first message so the driver ends
+    // when the turn finishes.
+    drop(control);
+    handle.await??;
+    renderer.abort();
+    Ok(())
+}
+
+fn brief(args: &serde_json::Value) -> String {
+    let s = serde_json::to_string(args).unwrap_or_default();
+    s.chars().take(120).collect()
+}
+
+fn now_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Scripted verification of the control-flow milestones of M1. Each check
+/// prints PASS/FAIL; the process exit code reflects the aggregate.
+async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
+    let mut failures = 0u32;
+
+    // --- Scenario 1: steering injection mid-turn -------------------------
+    println!("== scenario 1: steering injection");
+    let dir = std::env::temp_dir().join(format!("opaline-verify-{}", now_id()));
+    std::fs::create_dir_all(&dir)?;
+    let store = Store::open(&dir)?;
+    let session_id = "verify-steer".to_string();
+    opaline_core::SessionStore::new(store.clone()).create_session(&session_id, &dir.display().to_string(), model, "fullauto")?;
+    let provider: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let runtime = Arc::new(AgentRuntime::new(
+        provider,
+        opaline_tools::default_tools(),
+        store,
+        PermissionEngine::new(PermissionMode::FullAuto),
+        Arc::new(opaline_core::ApproveAll),
+        model,
+        dir.clone(),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = runtime.run(session_id, system_prompt(), tx).await;
+
+    control.send("Create files one.txt, two.txt, three.txt — each containing its own name. Do them one at a time, in order.");
+    // Steering arrives while the model is working through the batch.
+    let steer_control = control.inbox.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        let _ = steer_control.send("STEERING: also create four.txt please".to_string());
+    });
+
+    let mut steered = false;
+    let mut finished = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            RuntimeEvent::SteeringInjected { .. } => steered = true,
+            RuntimeEvent::TurnFinished { .. } => {
+                finished = true;
+                break;
+            }
+            RuntimeEvent::Error(e) => {
+                println!("  runtime error: {e}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(control);
+    let _ = handle.await;
+    if steered && finished {
+        println!("PASS: steering injected mid-turn and turn completed");
+    } else {
+        println!("FAIL: steered={steered} finished={finished}");
+        failures += 1;
+    }
+
+    // --- Scenario 2: interruption ----------------------------------------
+    println!("== scenario 2: interruption");
+    let dir2 = std::env::temp_dir().join(format!("opaline-verify-int-{}", now_id()));
+    std::fs::create_dir_all(&dir2)?;
+    let store2 = Store::open(&dir2)?;
+    let sid2 = "verify-int".to_string();
+    opaline_core::SessionStore::new(store2.clone()).create_session(&sid2, &dir2.display().to_string(), model, "fullauto")?;
+    let provider2: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let runtime2 = Arc::new(AgentRuntime::new(
+        provider2,
+        opaline_tools::default_tools(),
+        store2,
+        PermissionEngine::new(PermissionMode::FullAuto),
+        Arc::new(opaline_core::ApproveAll),
+        model,
+        dir2.clone(),
+    ));
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (control2, handle2) = runtime2.run(sid2, system_prompt(), tx2).await;
+    control2.send("Run a shell command that sleeps for 60 seconds, then tell me when it finishes.");
+
+    let interrupt_flag = control2.inbox.clone();
+    let interrupt_control = Arc::new(control2);
+    let ic = interrupt_control.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let _ = interrupt_flag; // keep alive
+        ic.interrupt();
+    });
+
+    let mut interrupted = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while let Some(ev) = rx2.recv().await {
+        if matches!(ev, RuntimeEvent::Interrupted) {
+            interrupted = true;
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+    }
+    if interrupted {
+        println!("PASS: interruption halted the turn");
+    } else {
+        println!("FAIL: no Interrupted event within deadline");
+        failures += 1;
+    }
+    drop(interrupt_control);
+    let _ = handle2.await;
+
+    // --- Scenario 3: evidence spillover is actionable --------------------
+    // Regression for a live-run failure: the model must be able to reach the
+    // END of a truncated output using only the truncation notice's guidance.
+    println!("== scenario 3: evidence spillover actionable");
+    let dir3 = std::env::temp_dir().join(format!("opaline-verify-ev-{}", now_id()));
+    std::fs::create_dir_all(&dir3)?;
+    let store3 = Store::open(&dir3)?;
+    let sid3 = "verify-evidence".to_string();
+    opaline_core::SessionStore::new(store3.clone()).create_session(&sid3, &dir3.display().to_string(), model, "fullauto")?;
+    let provider3: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let runtime3 = Arc::new(AgentRuntime::new(
+        provider3,
+        opaline_tools::default_tools(),
+        store3.clone(),
+        PermissionEngine::new(PermissionMode::FullAuto),
+        Arc::new(opaline_core::ApproveAll),
+        model,
+        dir3.clone(),
+    ));
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    let (control3, handle3) = runtime3.run(sid3, system_prompt(), tx3).await;
+    control3.send("Write a python script that prints the numbers 1 to 1500 each on its own line, run it, then retrieve the END of its output and report the final number. Do not guess — actually retrieve it.");
+
+    let mut final_text = String::new();
+    let mut evidence_used = false;
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while let Some(ev) = rx3.recv().await {
+        match ev {
+            RuntimeEvent::TextDelta(t) => final_text.push_str(&t),
+            RuntimeEvent::ToolCallStarted { name, .. } if name == "evidence_fetch" => evidence_used = true,
+            RuntimeEvent::TurnFinished { .. } => break,
+            RuntimeEvent::Error(_) => break,
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline3 {
+            break;
+        }
+    }
+    drop(control3);
+    let _ = handle3.await;
+    let correct = final_text.contains("1500") && !final_text.contains("422");
+    if evidence_used && correct {
+        println!("PASS: agent navigated evidence to the correct tail value");
+    } else {
+        println!("FAIL: evidence_used={evidence_used} correct_answer={correct}");
+        failures += 1;
+    }
+
+    println!();
+    if failures == 0 {
+        println!("VERIFY: all scenarios passed");
+        Ok(())
+    } else {
+        anyhow::bail!("VERIFY: {failures} scenario(s) failed")
+    }
+}
+
+fn system_prompt() -> String {
+    "You are opaline, an agentic development tool operating in a workspace directory.
+
+Working discipline:
+- Prefer tools over guessing: read files before editing them, run tests to verify changes.
+- Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
+- edit_file requires exact strings: include enough surrounding context for uniqueness.
+- Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
+- Be concise in your final answers: report what changed and what you verified."
+        .into()
+}

@@ -1,0 +1,13 @@
+//! The opaline agent runtime: agent loop, permission engine, sessions,
+//! compaction and accounting. Depends on providers for the wire, tools for
+//! capabilities, storage for persistence — and is driven by a CLI or GUI.
+
+pub mod agent;
+pub mod journal;
+pub mod permission;
+pub mod session;
+
+pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, PermissionHandler, RuntimeEvent};
+pub use journal::Journal;
+pub use permission::{PermissionEngine, PermissionMode, Rule, Verdict};
+pub use session::SessionStore;

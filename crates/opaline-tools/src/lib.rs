@@ -1,0 +1,32 @@
+//! Agent tool implementations for the opaline runtime.
+//!
+//! Every capability the model can invoke is a `Tool`: filesystem access,
+//! shell execution, content search, and the evidence-retrieval pair that
+//! closes the output-cap loop. Tools never decide permissions themselves —
+//! they report a `RiskClass` and the runtime's permission engine adjudicates.
+
+pub mod evidence;
+pub mod framework;
+pub mod fs;
+pub mod search;
+pub mod shell;
+
+pub use framework::{cap_output, error_output, render, RiskClass, Tool, ToolContext, ToolOutput};
+pub use shell::classify_command;
+
+use std::sync::Arc;
+
+/// The default M1 toolset in registration order.
+pub fn default_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(fs::ReadFile),
+        Arc::new(fs::WriteFile),
+        Arc::new(fs::EditFile),
+        Arc::new(fs::ListDir),
+        Arc::new(shell::Shell::default()),
+        Arc::new(search::Grep),
+        Arc::new(search::Glob),
+        Arc::new(evidence::EvidenceFetch),
+        Arc::new(evidence::EvidenceSearch),
+    ]
+}
