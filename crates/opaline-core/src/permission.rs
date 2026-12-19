@@ -46,14 +46,25 @@ pub struct Rule {
     pub allow: bool,
 }
 
+/// The mode lives behind a shared cell so the GUI (or any controller) can
+/// switch it mid-session: clones of the engine all observe the same mode.
+#[derive(Clone)]
 pub struct PermissionEngine {
-    pub mode: PermissionMode,
+    mode: std::sync::Arc<std::sync::RwLock<PermissionMode>>,
     pub rules: Vec<Rule>,
 }
 
 impl PermissionEngine {
     pub fn new(mode: PermissionMode) -> Self {
-        PermissionEngine { mode, rules: Vec::new() }
+        PermissionEngine { mode: std::sync::Arc::new(std::sync::RwLock::new(mode)), rules: Vec::new() }
+    }
+
+    pub fn mode(&self) -> PermissionMode {
+        *self.mode.read().unwrap()
+    }
+
+    pub fn set_mode(&self, mode: PermissionMode) {
+        *self.mode.write().unwrap() = mode;
     }
 
     /// Decide what happens with one concrete tool call.
@@ -72,7 +83,7 @@ impl PermissionEngine {
             return Verdict::Allow;
         }
 
-        match (self.mode, risk) {
+        match (self.mode(), risk) {
             (PermissionMode::ReadOnly, RiskClass::Read) => Verdict::Allow,
             (PermissionMode::ReadOnly, _) => Verdict::Deny(format!(
                 "{tool} requires {} permissions but the session is read-only",

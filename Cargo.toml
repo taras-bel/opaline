@@ -8,6 +8,7 @@ members = [
     "crates/opaline-storage",
     "apps/opaline-gui",
     "apps/opaline-cli",
+    "apps/opaline-desktop",
 ]
 # The upstream clone is a reference checkout with its own workspaces.
 exclude = ["opencode-upstream"]
