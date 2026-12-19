@@ -6,6 +6,7 @@
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
 pub mod evidence;
+pub mod memory;
 pub mod framework;
 pub mod fs;
 pub mod search;

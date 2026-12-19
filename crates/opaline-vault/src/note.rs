@@ -176,7 +176,7 @@ fn split_frontmatter(text: &str) -> anyhow::Result<(Frontmatter, String)> {
 /// `[[target|display]]`, heading refs `[[target#heading]]` keep only the
 /// note part for linking purposes. Embeds are the same grammar with a
 /// leading bang and mean inclusion, not reference.
-fn extract_wiki_links(body: &str, embeds: bool) -> Vec<String> {
+pub(crate) fn extract_wiki_links(body: &str, embeds: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = body;
     loop {
@@ -203,7 +203,7 @@ fn extract_wiki_links(body: &str, embeds: bool) -> Vec<String> {
 /// Inline `#tag` extraction — word-boundary hashtags outside code spans,
 /// keeping it simple and honest: the Obsidian grammar is subtler, but a
 /// hashtag after whitespace/start is the 95% shape.
-fn extract_inline_tags(body: &str) -> Vec<String> {
+pub(crate) fn extract_inline_tags(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in body.split_whitespace() {
         if let Some(tag) = word.strip_prefix('#') {

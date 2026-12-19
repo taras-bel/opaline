@@ -16,6 +16,7 @@ ignore = "0.4"
 regex = "1"
 sha2 = "0.10"
 opaline-storage = { path = "../opaline-storage" }
+opaline-vault = { path = "../opaline-vault" }
 opaline-providers = { path = "../opaline-providers" }
 globset = "0.4"
 

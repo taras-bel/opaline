@@ -406,10 +406,30 @@ impl OpalineApp {
                             move || wake()
                         }),
                     });
+                    // Memory wiring (§3.5): the vault binds to the REPO,
+                    // so every workspace of the project shares what its
+                    // sessions learn. Tools plus the vault-first injection
+                    // arrive together — one without the other is half a
+                    // memory.
+                    let ws_row = self.fleet_workspaces.iter().find(|w| w.id == ws_id).cloned();
+                    let repo_path = ws_row
+                        .as_ref()
+                        .and_then(|w| wiring.fleet.repo(&w.repo_id).ok().flatten())
+                        .map(|r| std::path::PathBuf::from(r.path));
+                    let vault = opaline_tools::memory::vault_for_workspace(
+                        std::path::Path::new(&workspace_path),
+                        repo_path.as_deref(),
+                    );
+                    let mut tools = opaline_tools::default_tools();
+                    let mut prompt_extra = String::new();
+                    if let Some(v) = &vault {
+                        tools.extend(opaline_tools::memory::memory_tools(v.clone()));
+                        prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
+                    }
                     let runtime = Arc::new(
                         AgentRuntime::new(
                             provider,
-                            opaline_tools::default_tools(),
+                            tools,
                             host.store.clone(),
                             wiring.engine.clone(),
                             handler,
@@ -429,9 +449,10 @@ impl OpalineApp {
                     );
                     let session_for_driver = session_id.clone();
                     let mode = self.mode;
+                    let full_prompt = format!("{}{}", system_prompt(mode), prompt_extra);
                     let (ctrl, _handle) = wiring
                         .tokio
-                        .block_on(async move { runtime.run(session_for_driver, system_prompt(mode), events_tx).await });
+                        .block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await });
                     control = Some(ctrl);
                 }
             }

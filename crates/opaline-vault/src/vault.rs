@@ -291,8 +291,15 @@ impl Vault {
     fn index_note_with_mtime(&self, rel: &str, note: &Note, mtime: i64) -> anyhow::Result<()> {
         let stem = rel.strip_suffix(".md").unwrap_or(rel);
         let title = stem.rsplit('/').next().unwrap_or(stem).to_string();
+        // Links and inline tags are RE-DERIVED from the body here, never
+        // trusted from the parse-time cache: a note mutated since its
+        // parse (memory_link appends exactly that way) would otherwise
+        // index the stale set. The body is the truth — this is what that
+        // means mechanically.
+        let fresh_links = crate::note::extract_wiki_links(&note.body, false);
+        let fresh_inline_tags = crate::note::extract_inline_tags(&note.body);
         let mut all_tags = note.frontmatter.tags.clone();
-        for t in &note.inline_tags {
+        for t in &fresh_inline_tags {
             if !all_tags.contains(t) {
                 all_tags.push(t.clone());
             }
@@ -317,7 +324,7 @@ impl Vault {
             ],
         )?;
         conn.execute("DELETE FROM links WHERE source = ?1", [rel])?;
-        for target in &note.links {
+        for target in &fresh_links {
             conn.execute(
                 "INSERT INTO links (source, target) VALUES (?1, ?2)",
                 rusqlite::params![rel, target],

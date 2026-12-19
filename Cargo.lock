@@ -3646,6 +3646,7 @@ dependencies = [
  "ignore",
  "opaline-providers",
  "opaline-storage",
+ "opaline-vault",
  "regex",
  "serde",
  "serde_json",
@@ -3653,6 +3654,18 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "opaline-vault"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
 ]
 
 [[package]]

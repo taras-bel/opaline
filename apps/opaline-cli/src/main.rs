@@ -305,9 +305,18 @@ async fn run(
 
     let provider: Arc<dyn opaline_providers::Provider> =
         Arc::new(OpenAiCompatible::new(base_url, api_key));
+    // Plain-run memory: the workspace IS the project here — same vault
+    // resolution, no fleet involved.
+    let vault = opaline_tools::memory::vault_for_workspace(&workspace, None);
+    let mut tools = opaline_tools::default_tools();
+    let mut prompt_extra = String::new();
+    if let Some(v) = &vault {
+        tools.extend(opaline_tools::memory::memory_tools(v.clone()));
+        prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
+    }
     let runtime = Arc::new(AgentRuntime::new(
         provider,
-        opaline_tools::default_tools(),
+        tools,
         store,
         PermissionEngine::new(*mode),
         Arc::new(CliPermissionHandler),
@@ -315,7 +324,7 @@ async fn run(
         workspace,
     ));
 
-    let system_prompt = system_prompt();
+    let system_prompt = format!("{}{}", system_prompt(), prompt_extra);
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime
         .run(session_id.clone(), system_prompt, events_tx)
@@ -655,9 +664,21 @@ async fn run_headless(
         &format!("{mode:?}").to_lowercase(),
     );
 
+    // Memory wiring (§3.5): fleet workspaces bind the REPO-level vault —
+    // what one workspace learns, every sibling reads. Tools and the
+    // vault-first injection arrive together.
+    let repo_path = fleet.repo(&ws.repo_id)?.map(|r| PathBuf::from(r.path));
+    let vault = opaline_tools::memory::vault_for_workspace(&path, repo_path.as_deref());
+    let mut tools = opaline_tools::default_tools();
+    let mut prompt_extra = String::new();
+    if let Some(v) = &vault {
+        tools.extend(opaline_tools::memory::memory_tools(v.clone()));
+        prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
+    }
+
     let runtime = Arc::new(AgentRuntime::new(
         provider,
-        opaline_tools::default_tools(),
+        tools,
         store,
         PermissionEngine::new(*mode),
         Arc::new(CliPermissionHandler),
@@ -666,8 +687,9 @@ async fn run_headless(
     ));
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let full_prompt = format!("{}{}", system_prompt(), prompt_extra);
     let (control, handle) = runtime
-        .run(session_id.clone(), system_prompt(), events_tx)
+        .run(session_id.clone(), full_prompt, events_tx)
         .await;
 
     let quiet = json;
