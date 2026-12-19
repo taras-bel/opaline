@@ -95,6 +95,22 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Reflect on a finished session (§3.3): resume it and have the agent
+    /// distill what happened into vault episodes/lessons — or honestly say
+    /// nothing was worth remembering. The first trigger of the learning
+    /// cycle; scheduling and automation ride this same command later.
+    Reflect {
+        /// Addressing: repo-name/workspace-name.
+        #[arg(long)]
+        workspace: String,
+        /// Session id to reflect on — the most recent one by default.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Fleet: manage registered repositories.
     Repo {
         #[command(subcommand)]
@@ -228,6 +244,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Send { workspace, message, session, mode, json } => {
             send(&workspace, &message, session, &parse_mode(&mode)?, json).await
+        }
+        Commands::Reflect { workspace, session, mode, json } => {
+            reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
         Commands::Repo { command } => match command {
             RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
@@ -621,6 +640,89 @@ async fn send(
 ) -> anyhow::Result<()> {
     run_headless(address, message, session, mode, json).await
 }
+
+/// Reflection rides the RESUMED session rather than a fresh one: the agent
+/// reflecting on its own work has the transcript as lived experience, not
+/// as a re-narrated digest — the facts the episode is built from are the
+/// facts of the transcript because the reflector IS the transcript's
+/// continuation.
+async fn reflect(
+    address: &str,
+    session: Option<String>,
+    mode: &PermissionMode,
+    json: bool,
+) -> anyhow::Result<()> {
+    let session_id = match session {
+        Some(s) => s,
+        None => {
+            let (fleet, _) = fleet_cli::open_fleet()?;
+            let ws = fleet_cli::resolve(&fleet, address)?;
+            let store = Store::open(std::path::Path::new(&ws.path))?;
+            let sessions = opaline_core::SessionStore::new(store);
+            sessions
+                .list_sessions()?
+                .into_iter()
+                .next()
+                .map(|s| s.id)
+                .context("no sessions in this workspace yet — nothing to reflect on")?
+        }
+    };
+    // Provenance is machinery-injected, not model-recalled: the agent
+    // cannot observe its own session id from inside the transcript, so
+    // asking it to "include the session id" without providing it is
+    // asking for a hallucination. Facts the episode must carry are facts
+    // the prompt must state.
+    let date = {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // civil-from-days, no chrono in this binary's dependency set
+        let days = (secs / 86400) as i64;
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        // Inverse of days-before-month (153*mp+2)/5 — the constant is 2,
+        // not the 456 of the forward direction; verified against 811
+        // calendar anchors when the first version produced "2026-03--73".
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    let prompt = format!("{REFLECTION_PROMPT}\n\nProvenance facts for this reflection: session id is `{session_id}`, today's date is {date}.");
+    run_headless(address, &prompt, Some(session_id), mode, json).await
+}
+
+/// The reflection prompt is the entire mechanism (§3.3): what the agent is
+/// told to notice decides what the vault accumulates. The grounding guard
+/// is prompt-level because that is where judgment lives — the tools cannot
+/// tell a one-off triviality from a hard-won lesson, only the model can.
+const REFLECTION_PROMPT: &str = "The work session is over. Reflect on what just happened — this is how the project learns.\n\
+\n\
+Write an episode note with memory_write IF — and only if — this session produced knowledge worth keeping:\n\
+- a non-obvious problem → diagnosis → solution arc\n\
+- a gotcha future sessions would otherwise rediscover the hard way\n\
+- a decision whose reasoning is not visible in the resulting code\n\
+\n\
+Format: type episode at episodes/<short-slug>, covering problem → diagnosis → solution → files touched → \
+how it was verified → outcome. End the body with a provenance line: the session id, today's date, \
+and the model you are.\n\
+\n\
+Grounding guard — do NOT memorize:\n\
+- one-off trivialities or routine steps that worked first try\n\
+- instructions the user gave for THIS task alone (a one-time instruction is not a preference)\n\
+- anything secret: tokens, keys, passwords, personal data\n\
+\n\
+If the session was routine and nothing generalizable happened, do not write anything — \
+answer \"nothing worth remembering\" and stop. A vault full of noise is worse than an empty one.\n\
+\n\
+If you do write an episode AND it yields a generalizable lesson, distill that into a separate \
+type-lesson note too, and memory_link the two together.";
 
 /// The shared headless core: resolve the workspace, build the configured
 /// provider, run one turn to completion. `opaline send` is its thin

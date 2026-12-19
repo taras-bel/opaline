@@ -176,6 +176,18 @@ impl Tool for MemoryWrite {
         let Some(body) = args.get("body").and_then(Value::as_str) else {
             return Ok(error_output("missing required argument: body"));
         };
+        // Grounding guard, zero-secrets clause (§3.3): the project vault
+        // may be committed to git and shared with the team — a secret that
+        // lands here is a secret published. Detection is refusal, not
+        // redaction: silently stripping corrupts the note around the hole,
+        // while a refusal tells the agent exactly what to rewrite.
+        if let Some(hit) = detect_secret(body) {
+            return Ok(error_output(format!(
+                "refusing to remember: the body contains what looks like a secret ({hit}). \
+                 Secrets never enter the vault. Rewrite the note without it — refer to where \
+                 the secret lives (env var, keychain) instead of its value."
+            )));
+        }
         // Merge semantics: rewriting a note overlays the provided fields on
         // what exists — hand edits and other sessions' metadata survive an
         // update they were not part of.
@@ -382,6 +394,41 @@ impl Tool for MemorySupersede {
     }
 }
 
+
+/// Zero-secrets detection (§3.3 grounding guard). Hand-rolled rather than
+/// regex: the patterns are prefix-plus-length facts, and one less
+/// dependency in the pattern-matching path is one less place to be wrong.
+/// Returns a human-readable naming of what matched, never the secret itself.
+fn detect_secret(body: &str) -> Option<&'static str> {
+    // (prefix, minimum trailing alphanumerics, public name)
+    const PATTERNS: &[(&str, usize, &str)] = &[
+        ("sk-ant-", 20, "an Anthropic API key"),
+        ("sk-", 20, "an OpenAI-style API key"),
+        ("ghp_", 20, "a GitHub personal access token"),
+        ("gho_", 20, "a GitHub OAuth token"),
+        ("ghs_", 20, "a GitHub server-to-server token"),
+        ("ghr_", 20, "a GitHub refresh token"),
+        ("xoxb-", 10, "a Slack bot token"),
+        ("xoxp-", 10, "a Slack user token"),
+        ("AKIA", 16, "an AWS access key id"),
+    ];
+    for (prefix, tail, name) in PATTERNS {
+        let mut start = 0;
+        while let Some(pos) = body[start..].find(prefix) {
+            let abs = start + pos;
+            let after = &body[abs + prefix.len()..];
+            let run = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').count();
+            if run >= *tail {
+                return Some(name);
+            }
+            start = abs + prefix.len();
+        }
+    }
+    if body.contains("-----BEGIN") && body.contains("PRIVATE KEY-----") {
+        return Some("a PEM private key");
+    }
+    None
+}
 
 // ── Session wiring ───────────────────────────────────────────────────
 
@@ -590,6 +637,48 @@ mod tests {
 }
 
 #[cfg(test)]
+mod secret_guard_tests {
+    use super::*;
+
+    #[test]
+    fn api_keys_are_detected_but_normal_prose_is_not() {
+        assert!(detect_secret("use sk-abcdefghijklmnopqrstuvwxyz1234567890 here").is_some());
+        assert!(detect_secret("token ghp_abcdefghijklmnopqrstuvwxyz123456").is_some());
+        assert!(detect_secret("-----BEGIN RSA PRIVATE KEY-----
+stuff").is_some());
+        assert!(detect_secret("the fix was floor division for negative numbers").is_none());
+        assert!(detect_secret("sk-short").is_none(), "short fragments are not keys");
+        assert!(detect_secret("we use sk- in the docs as a placeholder").is_none());
+    }
+
+    #[tokio::test]
+    async fn write_with_secret_is_refused_and_nothing_lands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = std::sync::Arc::new(opaline_vault::Vault::open(tmp.path()).unwrap());
+        let tool = MemoryWrite { vault: vault.clone() };
+        let mut ctx = ToolContext {
+            cwd: tmp.path().to_path_buf(),
+            session_id: "s".into(),
+            turn_seq: 1,
+            evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
+        };
+        let out = tool
+            .execute(
+                serde_json::json!({
+                    "path": "lessons/deploy",
+                    "type": "lesson",
+                    "body": "the deploy key is sk-abcdefghijklmnopqrstuvwxyz1234567890 — rotate it"
+                }),
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "secret-bearing writes refuse");
+        assert!(out.content.contains("without it"), "the refusal is instructive: {}", out.content);
+        assert!(!vault.exists("lessons/deploy"), "nothing lands in the vault");
+    }
+}
+
 mod injection_tests {
     use super::*;
 

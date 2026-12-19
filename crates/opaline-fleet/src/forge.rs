@@ -260,8 +260,15 @@ pub fn forge_for(repo: &crate::model::Repo) -> Option<Box<dyn Forge>> {
 mod tests {
     use super::*;
 
+    // Env is process-global and tests run in threads: a test that SETS the
+    // token racing one that expects it UNSET is the flake this lock exists
+    // to prevent. Every env-touching test in this module takes the lock,
+    // even the pure readers — their correctness depends on a stable world.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn token_env_wins_over_cli() {
+        let _guard = ENV_LOCK.lock().unwrap();
         // With the env var set, resolution must never even shell out —
         // a stale paste losing to a fresh `gh login` would be the bug.
         unsafe { std::env::set_var("OPALINE_GITHUB_TOKEN", "env-token") };
@@ -271,6 +278,7 @@ mod tests {
 
     #[test]
     fn missing_cli_yields_none_not_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
         assert_eq!(resolve_token("definitely-not-a-real-command-xyz"), None);
     }
 

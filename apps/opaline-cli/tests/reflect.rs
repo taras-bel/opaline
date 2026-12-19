@@ -1,0 +1,136 @@
+//! Live verification of the learning cycle's first trigger (§3.3): a
+//! session does non-obvious work, `opaline reflect` resumes it, and the
+//! vault gains an episode written by the agent itself — with provenance.
+//! Real fleet, real inference, no mocks.
+//!
+//!   OPALINE_API_KEY=sk-... cargo test -p opaline-cli --test reflect -- --ignored --nocapture
+
+use std::path::Path;
+use std::time::Duration;
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git runs");
+    assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+}
+
+fn opaline_ok(fleet_dir: &Path, args: &[&str], budget: Duration, what: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opaline"))
+        .args(args)
+        .env("OPALINE_FLEET_DIR", fleet_dir)
+        .env("OPALINE_API_KEY", std::env::var("OPALINE_API_KEY").unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().expect("status readable") {
+            Some(_) => {
+                let out = child.wait_with_output().expect("output");
+                assert!(
+                    out.status.success(),
+                    "{what} failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return String::from_utf8_lossy(&out.stdout).to_string();
+            }
+            None => {
+                if start.elapsed() > budget {
+                    let _ = child.kill();
+                    panic!("{what} exceeded its budget — hung");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "live reflection verification: real inference"]
+fn reflection_writes_an_episode_with_provenance() {
+    if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
+        eprintln!("OPALINE_API_KEY not set — skipping the reflection scenario");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fleet_dir = tmp.path().join("fleet");
+    std::fs::create_dir_all(&fleet_dir).unwrap();
+
+    let repo = tmp.path().join("refproj");
+    let _ = std::fs::create_dir_all(&repo);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "ref@opaline"]);
+    git(&repo, &["config", "user.name", "Reflect Scenario"]);
+    // A non-obvious bug by design: python floor division rounds toward
+    // negative infinity, so "average" of negative halves is wrong — the
+    // classic gotcha a reflection SHOULD consider worth remembering.
+    std::fs::write(
+        repo.join("calc.py"),
+        "def midpoint(a, b):\n    # the middle of two integers\n    return (a + b) // 2\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "reflection testbed\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_opaline"))
+        .args(["repo", "add", &repo.display().to_string(), "--json"])
+        .env("OPALINE_FLEET_DIR", &fleet_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "repo add: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(env!("CARGO_BIN_EXE_opaline"))
+        .args(["workspace", "new", "--repo", "refproj", "--name", "fixer", "--json"])
+        .env("OPALINE_FLEET_DIR", &fleet_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "workspace new: {}", String::from_utf8_lossy(&out.stderr));
+
+    // ── The work session: a genuine problem → diagnosis → solution arc. ──
+    let work = opaline_ok(
+        &fleet_dir,
+        &[
+            "send", "--workspace", "refproj/fixer", "--mode", "full-auto",
+            "--session", "work-session",
+            "midpoint(-5, 4) should be 0 or -1 depending on rounding, but our users expect the \
+             arithmetic mean rounded toward zero. Check what calc.py actually computes for negative \
+             inputs, figure out exactly why it is wrong, and fix it.",
+        ],
+        Duration::from_secs(300),
+        "work session",
+    );
+    println!("== work session done: {}", work.lines().last().unwrap_or("").chars().take(100).collect::<String>());
+
+    // ── The reflection trigger: same session resumed, agent distills. ──
+    let refl = opaline_ok(
+        &fleet_dir,
+        &["reflect", "--workspace", "refproj/fixer", "--session", "work-session", "--mode", "full-auto"],
+        Duration::from_secs(300),
+        "reflection",
+    );
+    println!("== reflection output tail: {}", refl.lines().rev().take(4).collect::<Vec<_>>().join(" | ").chars().take(300).collect::<String>());
+
+    // ── The vault must hold an episode the agent wrote itself. ──
+    let episodes = repo.join(".opaline").join("vault").join("episodes");
+    assert!(episodes.exists(), "episodes directory materialized: {}", episodes.display());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&episodes).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().map(|e| e == "md").unwrap_or(false) {
+            found.push(p);
+        }
+    }
+    assert!(!found.is_empty(), "at least one episode note exists — reflection output was:\n{}", refl.chars().take(1500).collect::<String>());
+    let combined: String = found.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect::<Vec<_>>().join("\n");
+    println!("== episode files: {:?}", found.iter().map(|p| p.file_name().unwrap().to_owned()).collect::<Vec<_>>());
+    println!("== full episode contents:
+{}", combined);
+    assert!(combined.contains("type: episode") || combined.contains("type:episode"), "episode frontmatter type");
+    // Provenance is mandatory per §3.2 — the session id must ride along.
+    assert!(combined.contains("work-session"), "provenance carries the session id:\n{}", combined.chars().take(1200).collect::<String>());
+    // The episode should reflect the actual diagnosis, not vaporware —
+    // floor division was the mechanism.
+    let mentions_mechanism = combined.to_lowercase().contains("floor") || combined.contains("//");
+    assert!(mentions_mechanism, "the episode names the actual mechanism:\n{}", combined.chars().take(1200).collect::<String>());
+    println!("== REFLECTION SCENARIO COMPLETE: episode with provenance in the vault");
+}

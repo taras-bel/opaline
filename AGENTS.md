@@ -41,6 +41,13 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Git assumptions that bite**: `default_branch` must never trust the checked-out HEAD (origin/HEAD → main/master existence → HEAD as last resort); `git rev-list --left-right --count base...HEAD` yields `behind ahead` in that order; push updates remote-tracking refs locally, so ahead-of-origin/base comparisons work without a fetch only for refs you pushed yourself.
 - **Agent-resourcefulness boundary**: agents CAN recover from hangs (the Helmor resolver diagnosed a git-editor hang and recovered with GIT_EDITOR=true) — but every such recovery is burned tokens; the shell tool's non-interactive env exists precisely so they never have to.
 
+## Memory/vault (M4) operational lessons
+
+- **Test harnesses that `spawn()` a child and then `wait_with_output()` capture NOTHING unless stdio is explicitly piped** — spawn inherits the test's own stdout by default, which makes the child's output visible in `--nocapture` yet empty in the capture. The memory scenario's first "failure" was exactly this plumbing, while the product was already working.
+- **Provenance must be machinery-injected, not model-recalled**: an agent cannot observe its own session id or today's date from inside the transcript — asking for them in a prompt without providing them is asking for hallucination. `opaline reflect` appends the facts to the prompt.
+- **Rendered notes open with a blank line after the frontmatter fence** — `lines().next()` on a note body is empty, not the headline. Skip leading blank lines when extracting one-liners.
+- Reflection design: resume the work session rather than starting fresh — the reflector IS the transcript's continuation, no re-narration cost.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
