@@ -84,12 +84,59 @@ impl Tool for Shell {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
 
-        let spawned = match child.spawn() {
+        let mut spawned = match child.spawn() {
             Ok(c) => c,
             Err(e) => return Ok(error_output(format!("failed to start command: {e}"))),
         };
+        let pid = spawned.id().unwrap_or(0);
+        // Manual output collection — wait_with_output would consume the
+        // child handle, and with it the ability to kill the process tree
+        // while it is still a tree.
+        let mut stdout_pipe = spawned.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = spawned.stderr.take().expect("stderr piped");
+        let stdout_reader = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            let _ = stdout_pipe.read_to_end(&mut buf).await;
+            buf
+        });
+        let stderr_reader = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            use tokio::io::AsyncReadExt;
+            let _ = stderr_pipe.read_to_end(&mut buf).await;
+            buf
+        });
 
-        let result = tokio::time::timeout(timeout, spawned.wait_with_output()).await;
+        enum Outcome {
+            Exited(std::process::ExitStatus),
+            TimedOut,
+        }
+        let outcome = tokio::select! {
+            status = spawned.wait() => {
+                match status {
+                    Ok(s) => Outcome::Exited(s),
+                    Err(_) => Outcome::TimedOut, // unreachable-ish: wait errors are spawn errors
+                }
+            }
+            _ = tokio::time::sleep(timeout) => {
+                if pid != 0 {
+                    kill_process_tree(pid);
+                }
+                let _ = spawned.kill().await;
+                Outcome::TimedOut
+            }
+        };
+        let _ = spawned.wait().await; // reap, whatever happened
+        let stdout_bytes = stdout_reader.await.unwrap_or_default();
+        let stderr_bytes = stderr_reader.await.unwrap_or_default();
+        let result: Result<Result<std::process::Output, std::io::Error>, ()> = match outcome {
+            Outcome::Exited(status) => Ok(Ok(std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            })),
+            Outcome::TimedOut => Err(()),
+        };
         let output = match result {
             Ok(Ok(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -114,7 +161,7 @@ impl Tool for Shell {
                 cap_output(combined, SHELL_CAP, &format!("shell:{command}"), ctx, status != 0)
             }
             Ok(Err(e)) => error_output(format!("command execution error: {e}")),
-            Err(_) => error_output(format!("command timed out after {}ms", timeout.as_millis())),
+            Err(()) => error_output(format!("command timed out after {}ms", timeout.as_millis())),
         };
         Ok(output)
     }
@@ -146,7 +193,37 @@ fn shell_command(command: &str) -> tokio::process::Command {
     {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(command);
+        // Group leader: a timeout must be able to kill the whole tree —
+        // a command's grandchildren outliving it is exactly the orphan
+        // leak this exists to prevent.
+        c.process_group(0);
         c
+    }
+}
+
+/// Kill the process and everything it spawned. Direct-child kill leaks
+/// grandchildren — observed live: `git commit` opening vi survived the
+/// shell's death and held the session's pipes hostage. Windows gets the
+/// tree-kill primitive; unix gets the process group the shell was made
+/// leader of at spawn.
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        // Negative pid: the process group. The shell was made its leader
+        // with process_group(0), so the group id is the shell's own pid.
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 

@@ -32,6 +32,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - Attachment previews parse in isolated worker processes: the same binary re-invoked with `--preview-one <path>`, one JSON document on stdout, killed at a 15s deadline. Never parse untrusted files in the UI process. In tests `app.preview_exe` must point at the real built binary (`target/debug/opaline-desktop.exe`) because the test-runner exe does not implement the worker mode.
 - cpui 0.4 decodes only PNG (`Bitmap::from_png`/`from_rgba`); the wire format for images is JPEG (several times smaller) — decode thumbs with the `image` crate (`preview::bitmap_from_jpeg`).
 
+## Fleet (M3) operational lessons
+
+- **The headless-send exit discipline**: after `control.send(msg)` you MUST `drop(control)` — the session driver idles for input otherwise and `handle.await` hangs forever with the work already done. The zombie processes this produces hold `target/debug/opaline.exe` locked on Windows, so the next build fails at the link step. The Helmor scenario caught this; `wait_with_output()` in tests needs a timeout wrapper or a hung child is a deadlock, not a failure.
+- **Shell layers eat backslashes**: python heredocs through the exec tool collapse `\` unpredictably, and git-bash `/tmp` vs python `/tmp` are different directories on this machine (despite cygpath claims — write test files via the edit tool or verify with `cat -A`). For Rust code containing `
+` escapes, use the edit tool directly.
+- **API concurrency**: the live GUI suite and the Helmor scenario both hit the same Kimi account — running them concurrently produces mass inference timeouts that look exactly like product regressions. Verify them sequentially.
+- **Git assumptions that bite**: `default_branch` must never trust the checked-out HEAD (origin/HEAD → main/master existence → HEAD as last resort); `git rev-list --left-right --count base...HEAD` yields `behind ahead` in that order; push updates remote-tracking refs locally, so ahead-of-origin/base comparisons work without a fetch only for refs you pushed yourself.
+- **Agent-resourcefulness boundary**: agents CAN recover from hangs (the Helmor resolver diagnosed a git-editor hang and recovered with GIT_EDITOR=true) — but every such recovery is burned tokens; the shell tool's non-interactive env exists precisely so they never have to.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
