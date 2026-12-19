@@ -3,9 +3,15 @@
 //! and usage accounting; it deliberately knows nothing about sessions,
 //! permissions or tools beyond their JSON-schema descriptions.
 
+pub mod anthropic;
+pub mod failover;
+pub mod gemini;
 pub mod openai;
 pub mod types;
 
+pub use anthropic::Anthropic;
+pub use gemini::Gemini;
+pub use failover::{Failover, Link};
 pub use openai::OpenAiCompatible;
 pub use types::{CompletionRequest, Message, Part, ProviderEvent, Role, ToolSpec, Usage};
 
@@ -21,6 +27,28 @@ pub type EventStream = Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>;
 pub trait Provider: Send + Sync {
     async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream>;
     fn name(&self) -> &str;
+}
+
+#[async_trait::async_trait]
+impl Provider for Anthropic {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        Anthropic::stream_completion(self, req).await
+    }
+
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Gemini {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        Gemini::stream_completion(self, req).await
+    }
+
+    fn name(&self) -> &str {
+        "gemini"
+    }
 }
 
 #[async_trait::async_trait]

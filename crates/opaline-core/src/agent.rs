@@ -80,6 +80,10 @@ pub struct AgentRuntime {
     workspace: PathBuf,
     /// Approximate context window of the model; compaction triggers at 75%.
     context_window: usize,
+    /// Leash: maximum tool-execution iterations within one turn. A runaway
+    /// loop must burn at most this many iterations, never the budget — the
+    /// gnhf lesson that autonomy without a leash is a liability.
+    max_tool_iterations: usize,
 }
 
 /// Control channel into a running conversation.
@@ -117,7 +121,13 @@ impl AgentRuntime {
             model: model.into(),
             workspace,
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
+            max_tool_iterations: 100,
         }
+    }
+
+    pub fn with_max_tool_iterations(mut self, n: usize) -> Self {
+        self.max_tool_iterations = n;
+        self
     }
 
     pub fn with_context_window(mut self, bytes: usize) -> Self {
@@ -212,8 +222,17 @@ impl AgentRuntime {
         let sessions = SessionStore::new(self.store.clone());
         let _ = events.send(RuntimeEvent::TurnStarted { seq });
         let mut total_usage = Usage::default();
+        let mut iterations = 0usize;
 
         loop {
+            iterations += 1;
+            if iterations > self.max_tool_iterations {
+                let _ = events.send(RuntimeEvent::Error(format!(
+                    "leash hit: {} tool iterations in one turn — stopping; re-examine the task approach",
+                    self.max_tool_iterations
+                )));
+                return Ok((total_usage, "leash-limit".into()));
+            }
             if interrupt.load(Ordering::SeqCst) {
                 return Ok((total_usage, "interrupted".into()));
             }
@@ -304,12 +323,14 @@ impl AgentRuntime {
                 return Ok((total_usage, stop_reason));
             }
 
-            // Execute the batch in order.
+            // Execute the batch in order. Each tool races the interrupt
+            // flag: a sleep-60 must die when the human says stop, not run
+            // its full timeout — interruption is meaningless otherwise.
             for (id, name, args) in &parsed_calls {
                 if interrupt.load(Ordering::SeqCst) {
                     return Ok((total_usage, "interrupted".into()));
                 }
-                let output = self.execute_one(session_id, seq, name, args, events).await;
+                let output = self.execute_one(session_id, seq, name, args, events, interrupt).await;
                 let result_msg = Message::tool_result(id.clone(), render(&output), output.is_error);
                 sessions.append_message(session_id, seq, &result_msg)?;
                 history.push(result_msg);
@@ -338,6 +359,7 @@ impl AgentRuntime {
         name: &str,
         args: &Value,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
+        interrupt: &Arc<AtomicBool>,
     ) -> ToolOutput {
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
             return opaline_tools::error_output(format!(
@@ -385,9 +407,25 @@ impl AgentRuntime {
             evidence: EvidenceStore::new(self.store.clone()),
         };
         let started = std::time::Instant::now();
-        let output = match tool.execute(args.clone(), &mut ctx).await {
-            Ok(o) => o,
-            Err(e) => opaline_tools::error_output(format!("tool error: {e:#}")),
+        let output = {
+            let execution = tool.execute(args.clone(), &mut ctx);
+            tokio::pin!(execution);
+            // Poll the interrupt flag alongside the tool: cheap, portable,
+            // and independent of whether the tool itself is cancellable —
+            // the process is killed on drop either way (kill_on_drop).
+            let interrupted = interrupt.clone();
+            let watcher = async move {
+                while !interrupted.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut execution => match result {
+                    Ok(o) => o,
+                    Err(e) => opaline_tools::error_output(format!("tool error: {e:#}")),
+                },
+                _ = watcher => opaline_tools::error_output("interrupted by user during execution"),
+            }
         };
         let preview: String = output.content.chars().take(160).collect();
         let _ = events.send(RuntimeEvent::ToolCompleted {

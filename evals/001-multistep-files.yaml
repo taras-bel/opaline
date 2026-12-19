@@ -1,0 +1,21 @@
+# Калибровочный eval: задача исполнялась вручную до формализации —
+# зафиксировано честно, пререгистрация начинается со следующих eval'ов.
+name: multistep-files
+task: |
+  Create a python script fib.py that computes fibonacci numbers with a function fib(n).
+  Write test_fib.py that checks fib(10)==55. Run the test with python and fix any
+  failures. Report what you verified.
+mode: full-auto
+max_tool_calls: 14
+criteria:
+  - type: file_exists
+    path: fib.py
+  - type: file_exists
+    path: test_fib.py
+  - type: file_contains
+    path: fib.py
+    text: "def fib"
+  - type: shell_ran
+    text: python
+  - type: final_contains
+    text: "55"

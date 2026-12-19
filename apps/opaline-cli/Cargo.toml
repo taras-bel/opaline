@@ -20,4 +20,5 @@ opaline-core = { path = "../../crates/opaline-core" }
 opaline-providers = { path = "../../crates/opaline-providers" }
 opaline-tools = { path = "../../crates/opaline-tools" }
 opaline-storage = { path = "../../crates/opaline-storage" }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde_yaml = "0.9"

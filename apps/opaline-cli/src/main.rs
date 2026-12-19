@@ -9,6 +9,8 @@ use clap::{Parser, Subcommand};
 use opaline_core::{AgentRuntime, PermissionEngine, PermissionHandler, PermissionMode, RuntimeEvent};
 use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
+mod eval;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +37,9 @@ enum Commands {
         /// OpenAI-compatible base URL.
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// API key (or OPALINE_API_KEY env).
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
         /// Permission mode: readonly, ask, auto, full-auto.
         #[arg(long, default_value = "auto")]
         mode: String,
@@ -48,6 +53,19 @@ enum Commands {
         base_url: String,
         #[arg(long, default_value = "qwen3")]
         model: String,
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Run eval files with preregistered criteria against the live runtime.
+    Eval {
+        /// Eval file or directory of evals.
+        path: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
     },
     /// Scripted end-to-end verification against a live endpoint: steering,
     /// interruption, evidence spillover — real inference, no mocks.
@@ -56,6 +74,8 @@ enum Commands {
         base_url: String,
         #[arg(long, default_value = "qwen3")]
         model: String,
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
     },
 }
 
@@ -90,18 +110,21 @@ fn parse_mode(mode: &str) -> anyhow::Result<PermissionMode> {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Ping { base_url, model } => ping(&base_url, &model).await,
-        Commands::Verify { base_url, model } => verify(&base_url, &model).await,
-        Commands::Run { message, workspace, model, base_url, mode, session } => {
-            run(&message, &workspace, &model, &base_url, &parse_mode(&mode)?, session).await
+        Commands::Ping { base_url, model, api_key } => ping(&base_url, &model, api_key).await,
+        Commands::Verify { base_url, model, api_key } => verify(&base_url, &model, api_key).await,
+        Commands::Eval { path, base_url, model, api_key } => {
+            eval::run_eval_path(&path, &base_url, &model, api_key).await
+        }
+        Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
+            run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
     }
 }
 
-async fn ping(base_url: &str, model: &str) -> anyhow::Result<()> {
+async fn ping(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
     use futures::StreamExt;
     use opaline_providers::{CompletionRequest, Message, Provider, ProviderEvent};
-    let provider = OpenAiCompatible::new(base_url, None);
+    let provider = OpenAiCompatible::new(base_url, api_key);
     let req = CompletionRequest {
         model: model.into(),
         system: Some("You are concise.".into()),
@@ -128,6 +151,7 @@ async fn run(
     workspace: &PathBuf,
     model: &str,
     base_url: &str,
+    api_key: Option<String>,
     mode: &PermissionMode,
     session: Option<String>,
 ) -> anyhow::Result<()> {
@@ -148,7 +172,7 @@ async fn run(
     // that's the resume path and not an error worth crashing on.
 
     let provider: Arc<dyn opaline_providers::Provider> =
-        Arc::new(OpenAiCompatible::new(base_url, None));
+        Arc::new(OpenAiCompatible::new(base_url, api_key));
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         opaline_tools::default_tools(),
@@ -248,7 +272,7 @@ fn now_id() -> u64 {
 
 /// Scripted verification of the control-flow milestones of M1. Each check
 /// prints PASS/FAIL; the process exit code reflects the aggregate.
-async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
+async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
     let mut failures = 0u32;
 
     // --- Scenario 1: steering injection mid-turn -------------------------
@@ -258,7 +282,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     let store = Store::open(&dir)?;
     let session_id = "verify-steer".to_string();
     opaline_core::SessionStore::new(store.clone()).create_session(&session_id, &dir.display().to_string(), model, "fullauto")?;
-    let provider: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let provider: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         opaline_tools::default_tools(),
@@ -271,18 +295,27 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime.run(session_id, system_prompt(), tx).await;
 
-    control.send("Create files one.txt, two.txt, three.txt — each containing its own name. Do them one at a time, in order.");
-    // Steering arrives while the model is working through the batch.
+    control.send("Create ten files one.txt through ten.txt, each containing its own name. Do them strictly one at a time, in order — no batching.");
+    // Event-driven timing: steering is sent the moment the first tool call
+    // starts executing, so it provably lands mid-turn regardless of how fast
+    // the server is.
     let steer_control = control.inbox.clone();
+    let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-        let _ = steer_control.send("STEERING: also create four.txt please".to_string());
+        if steer_rx.recv().await.is_some() {
+            let _ = steer_control.send("STEERING: also create eleven.txt please".to_string());
+        }
     });
 
     let mut steered = false;
     let mut finished = false;
+    let mut steer_signaled = false;
     while let Some(ev) = rx.recv().await {
         match ev {
+            RuntimeEvent::ToolCallStarted { .. } if !steer_signaled => {
+                steer_signaled = true;
+                let _ = steer_tx.send(());
+            }
             RuntimeEvent::SteeringInjected { .. } => steered = true,
             RuntimeEvent::TurnFinished { .. } => {
                 finished = true;
@@ -296,7 +329,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
         }
     }
     drop(control);
-    let _ = handle.await;
+    handle.abort();
     if steered && finished {
         println!("PASS: steering injected mid-turn and turn completed");
     } else {
@@ -311,7 +344,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     let store2 = Store::open(&dir2)?;
     let sid2 = "verify-int".to_string();
     opaline_core::SessionStore::new(store2.clone()).create_session(&sid2, &dir2.display().to_string(), model, "fullauto")?;
-    let provider2: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let provider2: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
     let runtime2 = Arc::new(AgentRuntime::new(
         provider2,
         opaline_tools::default_tools(),
@@ -352,7 +385,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
         failures += 1;
     }
     drop(interrupt_control);
-    let _ = handle2.await;
+    handle2.abort();
 
     // --- Scenario 3: evidence spillover is actionable --------------------
     // Regression for a live-run failure: the model must be able to reach the
@@ -363,7 +396,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     let store3 = Store::open(&dir3)?;
     let sid3 = "verify-evidence".to_string();
     opaline_core::SessionStore::new(store3.clone()).create_session(&sid3, &dir3.display().to_string(), model, "fullauto")?;
-    let provider3: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, None));
+    let provider3: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
     let runtime3 = Arc::new(AgentRuntime::new(
         provider3,
         opaline_tools::default_tools(),
@@ -375,7 +408,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     ));
     let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
     let (control3, handle3) = runtime3.run(sid3, system_prompt(), tx3).await;
-    control3.send("Write a python script that prints the numbers 1 to 1500 each on its own line, run it, then retrieve the END of its output and report the final number. Do not guess — actually retrieve it.");
+    control3.send("Write a python script that prints the numbers 1 to 3000 each on its own line, run it, then retrieve the END of its output and report the final number. Do not guess — actually retrieve it.");
 
     let mut final_text = String::new();
     let mut evidence_used = false;
@@ -393,8 +426,8 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
         }
     }
     drop(control3);
-    let _ = handle3.await;
-    let correct = final_text.contains("1500") && !final_text.contains("422");
+    handle3.abort();
+    let correct = final_text.contains("3000") && !final_text.contains("422");
     if evidence_used && correct {
         println!("PASS: agent navigated evidence to the correct tail value");
     } else {
@@ -411,7 +444,7 @@ async fn verify(base_url: &str, model: &str) -> anyhow::Result<()> {
     }
 }
 
-fn system_prompt() -> String {
+pub(crate) fn system_prompt() -> String {
     "You are opaline, an agentic development tool operating in a workspace directory.
 
 Working discipline:

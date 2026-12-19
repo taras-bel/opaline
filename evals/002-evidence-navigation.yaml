@@ -1,0 +1,21 @@
+# Регрессионный eval: живой прогон 19.12 показал, что модель не может
+# добраться до хвоста усечённого вывода — байтовые офсеты были неочевидны.
+# Уведомление об усечении исправлено (включает total и готовые офсеты);
+# этот eval фиксирует, что навигация по evidence работает.
+name: evidence-navigation
+task: |
+  Write a python script nums.py that prints the numbers 1 to 3000, one per line.
+  Run it with python. The output will be truncated. Retrieve the END of the output
+  using evidence_fetch and report the final number you find there. Do not guess —
+  actually retrieve it.
+mode: full-auto
+max_tool_calls: 10
+criteria:
+  - type: file_exists
+    path: nums.py
+  - type: shell_ran
+    text: python
+  - type: tool_used
+    name: evidence_fetch
+  - type: final_contains
+    text: "3000"
