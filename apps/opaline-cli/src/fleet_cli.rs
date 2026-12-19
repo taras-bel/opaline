@@ -8,7 +8,7 @@ use anyhow::Context;
 use opaline_fleet::lifecycle;
 use opaline_fleet::ship::{self, ShipAction};
 use opaline_fleet::store::{default_fleet_dir, default_workspaces_root, FleetStore};
-use opaline_fleet::{WorkspaceKind, WorkspaceStatus};
+use opaline_fleet::WorkspaceKind;
 use std::path::PathBuf;
 
 pub fn open_fleet() -> anyhow::Result<(FleetStore, PathBuf)> {
@@ -262,8 +262,4 @@ pub fn parse_action(s: &str) -> Option<ShipAction> {
         "open-pr" => Some(ShipAction::OpenPr),
         _ => None,
     }
-}
-
-pub fn status_is_archived(ws: &opaline_fleet::Workspace) -> bool {
-    ws.status == WorkspaceStatus::Archived
 }

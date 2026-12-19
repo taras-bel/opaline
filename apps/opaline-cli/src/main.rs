@@ -11,6 +11,7 @@ use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
 mod eval;
 mod fleet_cli;
+mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +105,9 @@ enum Commands {
         #[command(subcommand)]
         command: WorkspaceCommands,
     },
+    /// MCP server over stdio — exposes the fleet read surface to external
+    /// agents (the supervisor pattern, §2.9).
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -222,6 +226,9 @@ async fn main() -> anyhow::Result<()> {
                 run_action(&address, &action, json).await
             }
         },
+        // Blocking by nature — stdin IS the transport; the async runtime
+        // yields nothing here and the sync loop keeps framing simple.
+        Commands::Mcp => mcp::serve_stdio(),
     }
 }
 
