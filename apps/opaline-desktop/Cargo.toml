@@ -1,6 +1,6 @@
 [package]
 name = "opaline-desktop"
-description = "Opaline desktop application вЂ” the agentic development environment GUI"
+description = "Opaline desktop application — the agentic development environment GUI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ serde_json.workspace = true
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+opaline-fleet = { path = "../../crates/opaline-fleet" }
 opaline-core = { path = "../../crates/opaline-core" }
 opaline-providers = { path = "../../crates/opaline-providers" }
 opaline-tools = { path = "../../crates/opaline-tools" }

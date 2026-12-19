@@ -1,12 +1,12 @@
 //! The bridge between the async agent runtime and cpui's synchronous,
 //! frame-driven world.
 //!
-//! Three channels, three directions:
-//! - user input flows IN through `ConversationControl` (unbounded, sync-safe)
-//! - runtime events flow OUT: tokio unbounded → forwarder task → std mpsc,
-//!   drained by the app each frame; every forwarded event wakes the UI
-//! - permission requests travel a dedicated pair: the handler parks a
-//!   oneshot responder in the request, the app's dialog resolves it
+//! Fleet edition: drivers run in parallel across workspaces, so events can
+//! no longer flow through one implicit channel — every event is tagged
+//! with the workspace and session it belongs to, and all of them share a
+//! single app-lifetime channel. A background workspace's finished turn is
+//! a state change in the sidebar, not a leak into whatever transcript
+//! happens to be open.
 
 use opaline_core::{PermissionHandler, RuntimeEvent};
 use std::sync::mpsc as std_mpsc;
@@ -28,16 +28,45 @@ impl PermissionRequest {
     }
 }
 
-/// Events drained by the app each frame.
+/// Events drained by the app each frame. Every variant carries the
+/// workspace and session it belongs to — the app decides whether it
+/// updates the visible transcript, a background activity indicator, or
+/// nothing at all (a dead session's tail events).
 pub enum GuiEvent {
-    Runtime(RuntimeEvent),
-    Permission(Arc<PermissionRequest>),
+    Runtime {
+        workspace: String,
+        session: String,
+        event: RuntimeEvent,
+    },
+    Permission {
+        workspace: String,
+        session: String,
+        request: Arc<PermissionRequest>,
+    },
     /// The runtime task ended (error or shutdown).
-    RuntimeEnded(Option<String>),
+    RuntimeEnded {
+        workspace: String,
+        session: String,
+        error: Option<String>,
+    },
+    /// Ship-state refresh for a workspace — computed off-thread because
+    /// git subprocesses and forge HTTP have no business on the frame clock.
+    Ship {
+        workspace: String,
+        state: Box<opaline_fleet::ship::ShipState>,
+    },
+    /// A direct ship action (pull latest, merge) finished — success or
+    /// the error text, either way the inspector re-reads.
+    ShipActionDone {
+        workspace: String,
+        outcome: Result<(), String>,
+    },
 }
 
 pub struct GuiPermissionHandler {
-    pub requests: std_mpsc::Sender<Arc<PermissionRequest>>,
+    pub requests: std_mpsc::Sender<GuiEvent>,
+    pub workspace: String,
+    pub session: String,
     pub wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -50,7 +79,15 @@ impl PermissionHandler for GuiPermissionHandler {
             explanation: explanation.to_string(),
             responder: Mutex::new(Some(tx)),
         });
-        if self.requests.send(request).is_err() {
+        if self
+            .requests
+            .send(GuiEvent::Permission {
+                workspace: self.workspace.clone(),
+                session: self.session.clone(),
+                request,
+            })
+            .is_err()
+        {
             return false; // UI gone — safest answer is no
         }
         (self.wake)();
@@ -58,25 +95,37 @@ impl PermissionHandler for GuiPermissionHandler {
     }
 }
 
-/// Spawn the forwarder: tokio unbounded receiver → std mpsc sender, waking
-/// the UI on every batch. Returns the receiver the app drains per frame.
-/// Takes the runtime's handle explicitly — callers run on the UI thread,
-/// where `tokio::spawn` alone would find no reactor.
+/// Spawn the forwarder for one driver: tokio unbounded receiver → the
+/// shared app channel, each event tagged. Takes the runtime's handle
+/// explicitly — callers run on the UI thread, where `tokio::spawn` alone
+/// would find no reactor.
 pub fn spawn_forwarder(
     handle: &tokio::runtime::Handle,
     mut events: tokio::sync::mpsc::UnboundedReceiver<RuntimeEvent>,
+    sink: std_mpsc::Sender<GuiEvent>,
+    workspace: String,
+    session: String,
     wake: Arc<dyn Fn() + Send + Sync>,
-) -> std_mpsc::Receiver<GuiEvent> {
-    let (tx, rx) = std_mpsc::channel();
+) {
     handle.spawn(async move {
         while let Some(event) = events.recv().await {
-            if tx.send(GuiEvent::Runtime(event)).is_err() {
+            if sink
+                .send(GuiEvent::Runtime {
+                    workspace: workspace.clone(),
+                    session: session.clone(),
+                    event,
+                })
+                .is_err()
+            {
                 return; // window closed
             }
             wake();
         }
-        let _ = tx.send(GuiEvent::RuntimeEnded(None));
+        let _ = sink.send(GuiEvent::RuntimeEnded {
+            workspace,
+            session,
+            error: None,
+        });
         wake();
     });
-    rx
 }

@@ -11,7 +11,8 @@ use crate::preview::{Preview, PreviewJob};
 use crate::transcript::{render_item, DisplayItem, ToolStatus};
 use cpui::{App, Ui};
 use opaline_core::config::OpalineConfig;
-use opaline_core::{ConversationControl, PermissionMode, RuntimeEvent};
+use opaline_core::{PermissionMode, RuntimeEvent};
+use opaline_fleet::{Repo, Workspace};
 use opaline_providers::Usage;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,7 +49,23 @@ pub struct AttachmentRef {
 
 pub struct OpalineApp {
     pub(crate) wiring: Option<crate::wiring::Wiring>,
-    pub(crate) control: Option<ConversationControl>,
+    /// One host per opened fleet workspace — the parallel-execution unit.
+    pub(crate) hosts: std::collections::HashMap<String, crate::wiring::WorkspaceHost>,
+    /// Fleet id of the workspace in view; empty before bootstrap.
+    pub(crate) active_workspace: String,
+    /// Registry rows, refreshed on fleet mutations.
+    pub(crate) fleet_workspaces: Vec<Workspace>,
+    pub(crate) fleet_repos: Vec<Repo>,
+    /// Where the app was launched — imported as a Local workspace on first
+    /// run so existing sessions survive the fleet upgrade.
+    pub(crate) launch_dir: PathBuf,
+    /// Test/dev override of the fleet registry location.
+    pub fleet_dir: Option<PathBuf>,
+    /// Filesystem path of the active workspace — where mentions expand
+    /// and the driver is rooted.
+    pub(crate) workspace_path: PathBuf,
+    /// State of the workspace-creation dialog.
+    pub(crate) ws_dialog: crate::ws_dialog::WsDialogState,
     pub(crate) session_id: String,
     pub(crate) sessions: Vec<opaline_core::SessionSummary>,
     /// (outputs spilled, bytes kept out of context) for the current session.
@@ -59,7 +76,6 @@ pub struct OpalineApp {
     pub(crate) pending_permission: Option<Arc<crate::bridge::PermissionRequest>>,
     pub(crate) usage: Usage,
     pub(crate) turn_active: bool,
-    pub(crate) workspace: PathBuf,
     pub(crate) config: OpalineConfig,
     /// (provider id, model) of the current session — per the product rule
     /// that every session owns its model/provider.
@@ -78,8 +94,9 @@ pub struct OpalineApp {
     /// production. Tests point it at the real built binary, because the
     /// test-runner exe does not implement --preview-one.
     pub preview_exe: Option<std::path::PathBuf>,
-    /// Queue-mode inputs the core is holding for the next turn — shown as a
-    /// strip so waiting work is visible, not imaginary.
+    /// View copy of the active host's input queue — the strip renders
+    /// this; the canonical state lives in the host because the driver
+    /// (and its queue) survives switching away.
     pub(crate) queued: Vec<String>,
     /// Reasoning effort of the current session — "" means provider default,
     /// persisted on the session row like provider and model.
@@ -94,19 +111,23 @@ impl OpalineApp {
         let (settings_tx, settings_rx) = std::sync::mpsc::channel();
         OpalineApp {
             wiring: None,
-            control: None,
+            hosts: std::collections::HashMap::new(),
+            active_workspace: String::new(),
+            fleet_workspaces: Vec::new(),
+            fleet_repos: Vec::new(),
+            launch_dir: workspace.clone(),
+            fleet_dir: None,
+            workspace_path: workspace.clone(),
+            ws_dialog: crate::ws_dialog::WsDialogState::new(),
             session_id: String::new(),
             sessions: Vec::new(),
             spill_stats: (0, 0),
-            items: vec![DisplayItem::System {
-                text: format!("workspace: {}", workspace.display()),
-            }],
+            items: Vec::new(),
             input: String::new(),
             mode: PermissionMode::Ask,
             pending_permission: None,
             usage: Usage::default(),
             turn_active: false,
-            workspace,
             config,
             selection: None,
             settings: SettingsState::new(),
@@ -123,6 +144,13 @@ impl OpalineApp {
             effort_in_driver: String::new(),
             scroll_needed: true,
         }
+    }
+
+    /// Test fixture: fleet registry in a tempdir — tests must never
+    /// write to the user's real fleet.
+    pub fn with_fleet_dir(mut self, dir: PathBuf) -> Self {
+        self.fleet_dir = Some(dir);
+        self
     }
 
     /// Builder-style initial permission mode (the selector changes it live
@@ -179,6 +207,31 @@ impl OpalineApp {
             .collect()
     }
 
+    /// Fleet state for tests and diagnostics: one tuple per registry row —
+    /// (id, name, kind, status, path, turn_active, unread, needs_input).
+    pub fn debug_workspaces(&self) -> Vec<(String, String, String, String, String, bool, bool, bool)> {
+        self.fleet_workspaces
+            .iter()
+            .map(|w| {
+                let host = self.hosts.get(&w.id);
+                (
+                    w.id.clone(),
+                    w.name.clone(),
+                    w.kind.name().to_string(),
+                    w.status.name().to_string(),
+                    w.path.clone(),
+                    host.map(|h| h.turn_active).unwrap_or(false),
+                    host.map(|h| h.unread).unwrap_or(w.unread),
+                    host.map(|h| h.needs_input).unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    pub fn active_workspace_id(&self) -> &str {
+        &self.active_workspace
+    }
+
     pub fn pending_permission_tool(&self) -> Option<String> {
         self.pending_permission.as_ref().map(|r| r.tool.clone())
     }
@@ -190,7 +243,7 @@ impl OpalineApp {
     /// A driver exists for the current session — false during onboarding
     /// and when the chosen provider is unusable.
     pub fn driver_ready(&self) -> bool {
-        self.control.is_some()
+        self.active_control().is_some()
     }
 
     /// Configured provider ids — debug/test surface.
@@ -206,14 +259,10 @@ impl OpalineApp {
         // Collect first, apply after — the receiver borrow must end before
         // the events mutate self.
         let mut pending: Vec<GuiEvent> = Vec::new();
-        let mut perms = Vec::new();
         let mut settings_events = Vec::new();
         if let Some(wiring) = &self.wiring {
             while let Ok(event) = wiring.events.try_recv() {
                 pending.push(event);
-            }
-            while let Ok(req) = wiring.permission_rx.try_recv() {
-                perms.push(req);
             }
         }
         while let Ok(ev) = self.settings_rx.try_recv() {
@@ -221,27 +270,128 @@ impl OpalineApp {
         }
         for event in pending {
             match event {
-                GuiEvent::Runtime(ev) => self.apply_runtime_event(ev),
-                GuiEvent::Permission(req) => {
-                    if self.pending_permission.is_none() {
-                        self.pending_permission = Some(req);
+                GuiEvent::Runtime { workspace, session, event } => {
+                    self.route_runtime_event(&workspace, &session, event);
+                }
+                GuiEvent::Permission { workspace, session, request } => {
+                    self.route_permission(&workspace, &session, request);
+                }
+                GuiEvent::Ship { workspace, state } => {
+                    if let Some(host) = self.hosts.get_mut(&workspace) {
+                        host.ship = Some(*state);
+                        host.ship_busy = false;
+                        host.ship_fetched = opaline_fleet::model::now_millis();
                     }
                 }
-                GuiEvent::RuntimeEnded(err) => {
-                    self.items.push(DisplayItem::System {
-                        text: format!("runtime ended{}", err.map(|e| format!(": {e}")).unwrap_or_default()),
-                    });
+                GuiEvent::ShipActionDone { workspace, outcome } => {
+                    if let Some(host) = self.hosts.get_mut(&workspace) {
+                        host.ship_busy = false;
+                    }
+                    let visible = workspace == self.active_workspace;
+                    if visible {
+                        match &outcome {
+                            Ok(()) => self.items.push(DisplayItem::System { text: "ship: действие завершено".into() }),
+                            Err(e) => self.items.push(DisplayItem::System { text: format!("ship: {e}") }),
+                        }
+                        self.scroll_needed = true;
+                    }
+                    // Either way the state changed — force a re-read.
+                    self.maybe_refresh_ship(&workspace, true);
                 }
-            }
-        }
-        for req in perms {
-            if self.pending_permission.is_none() {
-                self.pending_permission = Some(req);
+                GuiEvent::RuntimeEnded { workspace, session, error } => {
+                    let visible = workspace == self.active_workspace && session == self.session_id;
+                    if visible {
+                        self.items.push(DisplayItem::System {
+                            text: format!("runtime ended{}", error.map(|e| format!(": {e}")).unwrap_or_default()),
+                        });
+                    }
+                    if let Some(host) = self.hosts.get_mut(&workspace) {
+                        if host.active_session == session {
+                            host.turn_active = false;
+                        }
+                    }
+                    if visible {
+                        self.turn_active = false;
+                    }
+                }
             }
         }
         for event in settings_events {
             self.apply_settings_event(event);
         }
+    }
+
+    /// Whether the tagged event concerns what the user is looking at.
+    fn is_visible(&self, workspace: &str, session: &str) -> bool {
+        workspace == self.active_workspace && session == self.session_id
+    }
+
+    /// Permission routing: visible session surfaces the card immediately;
+    /// anything else parks in the host and lights the needs-input state —
+    /// the control tower's whole reason to exist. FIFO per session, so
+    /// questions answer in the order the agent asked them.
+    fn route_permission(&mut self, workspace: &str, session: &str, request: Arc<crate::bridge::PermissionRequest>) {
+        if self.is_visible(workspace, session) && self.pending_permission.is_none() {
+            self.pending_permission = Some(request);
+            return;
+        }
+        if let Some(host) = self.hosts.get_mut(workspace) {
+            host.needs_input = true;
+            host.parked_permissions
+                .entry(session.to_string())
+                .or_default()
+                .push(request);
+        }
+    }
+
+    /// The two-track update every runtime event gets: host state ALWAYS
+    /// (the sidebar's truth), the visible transcript ONLY when the user is
+    /// looking at this exact session. A background turn finishing is an
+    /// unread marker, not a leak.
+    fn route_runtime_event(&mut self, workspace: &str, session: &str, event: RuntimeEvent) {
+        // Visibility first — the mutable host borrow below must not fight it.
+        let visible = self.is_visible(workspace, session);
+        // Host bookkeeping first.
+        if let Some(host) = self.hosts.get_mut(workspace) {
+            if host.active_session == session {
+                match &event {
+                    RuntimeEvent::TurnStarted { .. } => {
+                        host.turn_active = true;
+                        host.queued.clear();
+                    }
+                    RuntimeEvent::TurnFinished { .. } | RuntimeEvent::Interrupted | RuntimeEvent::Error(_) => {
+                        let was_active = host.turn_active;
+                        host.turn_active = false;
+                        if matches!(&event, RuntimeEvent::Interrupted | RuntimeEvent::Error(_)) {
+                            host.queued.clear();
+                        }
+                        // Finished while unwatched — exactly the unread
+                        // semantics the control tower promises.
+                        if was_active && !visible {
+                            host.unread = true;
+                            if let Some(wiring) = &self.wiring {
+                                let _ = wiring.fleet.set_unread(workspace, true);
+                            }
+                            self.refresh_fleet();
+                        }
+                    }
+                    RuntimeEvent::InputQueued { text } => {
+                        host.queued.push(text.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !visible {
+            return;
+        }
+        // The visible track: keep the strip mirrored from the host so
+        // switching back shows the queue exactly as the driver holds it.
+        if let Some(host) = self.hosts.get(workspace) {
+            self.queued = host.queued.clone();
+        }
+        self.apply_runtime_event(event);
     }
 
     fn apply_settings_event(&mut self, event: settings::SettingsEvent) {
@@ -265,7 +415,7 @@ impl OpalineApp {
                             .insert(provider_id, format!("модели загружены: {}", models.len()));
                         // A session waiting driverless since startup gets
                         // its driver now — configuration unblocked it.
-                        if self.control.is_none() && !self.session_id.is_empty() {
+                        if self.active_control().is_none() && !self.session_id.is_empty() {
                             let id = self.session_id.clone();
                             self.switch_session(id);
                         }
@@ -309,8 +459,6 @@ impl OpalineApp {
             RuntimeEvent::ToolPermissionAsked { .. } => {}
             RuntimeEvent::TurnStarted { seq } => {
                 self.turn_active = true;
-                // A new turn consumes whatever the queue held — the strip
-                // clears because the work is now running, not waiting.
                 self.queued.clear();
                 self.status_line = format!("turn {seq} — работаю");
             }
@@ -335,7 +483,10 @@ impl OpalineApp {
                 self.queued.clear();
             }
             RuntimeEvent::InputQueued { text } => {
-                self.queued.push(text);
+                // Host state already updated by the router; the view copy
+                // was refreshed there too — nothing to do but keep the
+                // event consumed. (Kept explicit for the reader.)
+                let _ = text;
             }
             RuntimeEvent::SteeringInjected { text } => {
                 self.items.push(DisplayItem::System { text: format!("steering: {text}") });
@@ -430,10 +581,11 @@ impl OpalineApp {
             self.scroll_needed = true;
             return;
         }
-        if let Some(control) = &self.control {
+        let control = self.active_control().cloned();
+        if let Some(control) = control.as_ref() {
             // Mentions expand for the model; the transcript shows what the
             // human actually typed.
-            let mut expanded = opaline_core::mentions::expand(&self.workspace, &text);
+            let mut expanded = opaline_core::mentions::expand(&self.workspace_path, &text);
             let mut images = Vec::new();
             let mut refs = Vec::new();
             for att in self.attachments.drain(..) {
@@ -519,6 +671,13 @@ impl App for OpalineApp {
         self.ensure_wiring(ui);
         self.drain_events();
 
+        // Ship inspector: keep the active workspace's state fresh without
+        // a timer thread — frames are constant anyway while the app runs.
+        if !self.active_workspace.is_empty() {
+            let ws = self.active_workspace.clone();
+            self.maybe_refresh_ship(&ws, false);
+        }
+
         // Preview workers: sweep finished jobs; while any parse is still
         // running keep the frames coming so the chips update themselves.
         if self.poll_previews() {
@@ -532,6 +691,9 @@ impl App for OpalineApp {
         // Interactions inside the closures set intent flags; state changes
         // happen after the declarations, when no borrows are live.
         let mut clicked_session: Option<String> = None;
+        let mut clicked_workspace: Option<String> = None;
+        let mut new_ws_clicked = false;
+        let mut ship_clicked: Option<opaline_fleet::ship::ShipAction> = None;
         let mut new_session_clicked = false;
         let mut open_settings = false;
         let mut selection_clicked: Option<(String, String)> = None;
@@ -584,7 +746,7 @@ impl App for OpalineApp {
         );
         let attachments = self.attachments.clone();
         let queued_snapshot = self.queued.clone();
-        let no_driver = self.control.is_none() && !self.force_ready;
+        let no_driver = self.active_control().is_none() && !self.force_ready;
         let empty_chat = self
             .items
             .iter()
@@ -602,6 +764,50 @@ impl App for OpalineApp {
                         open_settings = true;
                     }
                 });
+                // ── Fleet: workspaces with control-tower states ──
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text("workspaces").text_sm().muted();
+                    ui.spacer();
+                    if ui.button("+ новый").small().ghost().clicked() {
+                        new_ws_clicked = true;
+                    }
+                });
+                let fleet_rows: Vec<(String, String, bool, bool, bool)> = self
+                    .fleet_workspaces
+                    .iter()
+                    .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived)
+                    .map(|w| {
+                        let host = self.hosts.get(&w.id);
+                        (
+                            w.id.clone(),
+                            w.name.clone(),
+                            host.map(|h| h.turn_active).unwrap_or(false),
+                            host.map(|h| h.needs_input).unwrap_or(false),
+                            host.map(|h| h.unread).unwrap_or(w.unread),
+                        )
+                    })
+                    .collect();
+                let active_ws = self.active_workspace.clone();
+                for (wid, wname, running, needs_input, unread) in &fleet_rows {
+                    let current_one = wid == &active_ws;
+                    let mut label = wname.clone();
+                    if *running {
+                        label.push_str(" *");
+                    }
+                    if *needs_input {
+                        label.push_str(" ?");
+                    }
+                    if *unread {
+                        label.push_str(" !");
+                    }
+                    let b = ui.button(label).w_fill().small();
+                    let b = if current_one { b } else { b.ghost() };
+                    if b.clicked() {
+                        clicked_workspace = Some(wid.clone());
+                    }
+                }
+                ui.separator();
+
                 if ui.button("+ Новая сессия").w_fill().clicked() {
                     new_session_clicked = true;
                 }
@@ -619,6 +825,49 @@ impl App for OpalineApp {
                         let b = if current_one { b } else { b.ghost() };
                         if b.clicked() {
                             clicked_session = Some(session.id.clone());
+                        }
+                    }
+                });
+                ui.separator();
+                // ── Ship: the inspector's one next sensible action ──
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.text("ship").text_sm().muted();
+                    let ws_id = self.active_workspace.clone();
+                    let ship = self.hosts.get(&ws_id).and_then(|h| h.ship.clone());
+                    match ship {
+                        None => {
+                            ui.text("читаю состояние…").text_sm().muted();
+                        }
+                        Some(state) if !state.shippable => {
+                            ui.text("не git-workspace").text_sm().muted();
+                        }
+                        Some(state) => {
+                            let mut bits = Vec::new();
+                            if state.dirty { bits.push("есть изменения".to_string()); }
+                            if state.ahead > 0 { bits.push(format!("+{}", state.ahead)); }
+                            if state.behind > 0 { bits.push(format!("−{}", state.behind)); }
+                            if let Some(pr) = &state.pr {
+                                bits.push(format!("PR #{} {}", pr.number, pr.checks));
+                            }
+                            if !bits.is_empty() {
+                                ui.text(bits.join(" ")).text_sm().muted();
+                            }
+                            match opaline_fleet::ship::next_action(&state) {
+                                Some(action) => {
+                                    if ui.button(action.label()).small().w_fill().clicked() {
+                                        ship_clicked = Some(action);
+                                    }
+                                    // Open PR sits next to the primary action when one exists.
+                                    if state.pr.is_some() {
+                                        if ui.button("Open PR").small().ghost().w_fill().clicked() {
+                                            ship_clicked = Some(opaline_fleet::ship::ShipAction::OpenPr);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    ui.text("всё чисто").text_sm().muted();
+                                }
+                            }
                         }
                     }
                 });
@@ -775,6 +1024,46 @@ impl App for OpalineApp {
             ui.close_dialog(settings::DIALOG_KEY);
         }
 
+        // Workspace creation, also modal.
+        let ws_repos = self.fleet_repos.clone();
+        let ws_intents = crate::ws_dialog::render_dialog(ui, &mut self.ws_dialog, &ws_repos);
+        if ws_intents.close {
+            ui.close_dialog(crate::ws_dialog::DIALOG_KEY);
+        }
+        if ws_intents.add_repo {
+            let path = std::path::PathBuf::from(self.ws_dialog.new_repo_path.trim());
+            if opaline_fleet::git::is_repo(&path) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("repo").to_string();
+                if let Some(wiring) = &self.wiring {
+                    let rid = format!("repo-{}", now_id());
+                    match wiring.fleet.add_repo(&rid, &name, &path) {
+                        Ok(_) => {
+                            self.ws_dialog.status = format!("репозиторий добавлен");
+                            self.ws_dialog.repo_id = rid;
+                            self.ws_dialog.new_repo_path.clear();
+                            self.refresh_fleet();
+                        }
+                        Err(e) => self.ws_dialog.status = format!("ошибка: {e:#}"),
+                    }
+                }
+            } else {
+                self.ws_dialog.status = "не git-репозиторий".into();
+            }
+        }
+        if ws_intents.create {
+            let kind = self.ws_dialog.kind;
+            let name = self.ws_dialog.name.clone();
+            let repo_id = if self.ws_dialog.repo_id.is_empty() {
+                self.fleet_repos.first().map(|r| r.id.clone()).unwrap_or_default()
+            } else {
+                self.ws_dialog.repo_id.clone()
+            };
+            self.ws_dialog.name.clear();
+            self.ws_dialog.status.clear();
+            ui.close_dialog(crate::ws_dialog::DIALOG_KEY);
+            self.create_workspace(&repo_id, &name, kind);
+        }
+
         // Apply intents after every declaration.
         // The mode select writes self.mode through the widget — propagate
         // to the shared engine cell so enforcement changes live, mid-turn
@@ -801,7 +1090,7 @@ impl App for OpalineApp {
             }
         }
         if stop_clicked {
-            if let Some(control) = &self.control {
+            if let Some(control) = self.active_control().cloned() {
                 control.interrupt();
             }
         }
@@ -818,10 +1107,22 @@ impl App for OpalineApp {
         if new_session_clicked {
             self.new_session();
         }
+        if let Some(id) = clicked_workspace {
+            if id != self.active_workspace {
+                self.switch_workspace(&id);
+            }
+        }
         if let Some(id) = clicked_session {
             if id != self.session_id {
                 self.switch_session(id);
             }
+        }
+        if new_ws_clicked && !ui.is_dialog_open(crate::ws_dialog::DIALOG_KEY) {
+            ui.open_dialog(crate::ws_dialog::DIALOG_KEY);
+        }
+        if let Some(action) = ship_clicked {
+            let ws = self.active_workspace.clone();
+            self.ship_dispatch(&ws, action);
         }
         if let Some((provider, model)) = selection_clicked {
             self.apply_selection(provider, model);
@@ -830,8 +1131,9 @@ impl App for OpalineApp {
         // remembers, the driver rebuilds — a resume must not silently
         // change how the session thinks.
         if self.effort != self.effort_in_driver {
-            if let Some(wiring) = &self.wiring {
-                let sessions = opaline_core::SessionStore::new(wiring.store.clone());
+            let ws_id = self.active_workspace.clone();
+            if let Some(host) = self.hosts.get(&ws_id) {
+                let sessions = opaline_core::SessionStore::new(host.store.clone());
                 let _ = sessions.update_effort(&self.session_id, &self.effort);
             }
             self.apply_effort();
@@ -856,7 +1158,7 @@ impl App for OpalineApp {
                     entry.api_key = Some(key);
                     let _ = self.config.save();
                     self.settings.status.insert(id.clone(), "ключ сохранён".into());
-                    if self.control.is_none() && !self.session_id.is_empty() {
+                    if self.active_control().is_none() && !self.session_id.is_empty() {
                         let session = self.session_id.clone();
                         self.switch_session(session);
                     }

@@ -126,6 +126,7 @@ impl UserInput {
 }
 
 /// Control channel into a running conversation.
+#[derive(Clone)]
 pub struct ConversationControl {
     pub inbox: mpsc::UnboundedSender<UserInput>,
     interrupt: Arc<AtomicBool>,

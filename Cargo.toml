@@ -6,6 +6,7 @@ members = [
     "crates/opaline-tools",
     "crates/opaline-core",
     "crates/opaline-storage",
+    "crates/opaline-fleet",
     "apps/opaline-gui",
     "apps/opaline-cli",
     "apps/opaline-desktop",

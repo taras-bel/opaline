@@ -1,0 +1,183 @@
+//! Integration tests of the workspace lifecycle against REAL git
+//! repositories — no mocks, per the project rule. A tempdir repo with two
+//! commits is a complete git reality for everything the lifecycle does;
+//! the worktree machinery doesn't know or care whether a remote exists.
+
+use opaline_fleet::lifecycle;
+use opaline_fleet::store::FleetStore;
+use opaline_fleet::{WorkspaceKind, WorkspaceStatus};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(status.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&status.stderr));
+}
+
+/// A real repository: initialised, user-configured, one commit on main.
+fn make_repo(dir: &Path) -> PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@opaline"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    repo
+}
+
+fn head(dir: &Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn create_provisions_real_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "Fix Auth", &root).unwrap();
+    assert_eq!(created.workspace.status, WorkspaceStatus::Creating);
+    // The doc says creation is instant — the row exists before the worktree.
+    assert!(!PathBuf::from(&created.workspace.path).exists());
+
+    lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
+
+    let ws = store.workspace(&created.workspace.id).unwrap().unwrap();
+    assert_eq!(ws.status, WorkspaceStatus::Ready);
+    assert_eq!(ws.branch, "opaline/fix-auth");
+    // Files physically exist in isolation — the founding bargain.
+    assert!(PathBuf::from(&ws.path).join("README.md").exists());
+    // And the branch is real in the repo's object store.
+    git(&repo_path, &["rev-parse", "--verify", "opaline/fix-auth"]);
+    // Central port allocation happened.
+    assert!(ws.port >= 4100);
+}
+
+#[test]
+fn sibling_worktrees_are_isolated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let a = lifecycle::create_worktree_workspace(&store, "r1", "task-a", &root).unwrap();
+    lifecycle::provision_blocking(&store, &a.workspace.id).unwrap();
+    let b = lifecycle::create_worktree_workspace(&store, "r1", "task-b", &root).unwrap();
+    lifecycle::provision_blocking(&store, &b.workspace.id).unwrap();
+
+    // Write divergent content in both — neither sees the other's file.
+    std::fs::write(PathBuf::from(&a.workspace.path).join("a.txt"), "aaa").unwrap();
+    std::fs::write(PathBuf::from(&b.workspace.path).join("b.txt"), "bbb").unwrap();
+    assert!(!PathBuf::from(&a.workspace.path).join("b.txt").exists());
+    assert!(!PathBuf::from(&b.workspace.path).join("a.txt").exists());
+    // The user's original clone sees neither.
+    assert!(!repo_path.join("a.txt").exists());
+}
+
+#[test]
+fn archive_shelves_and_restore_rebuilds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "shelvable", &root).unwrap();
+    lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
+    let ws_path = PathBuf::from(&created.workspace.path);
+
+    // Do work in the workspace and commit it — the archived commit must
+    // capture where the work stood.
+    std::fs::write(ws_path.join("work.txt"), "progress\n").unwrap();
+    git(&ws_path, &["add", "."]);
+    git(&ws_path, &["commit", "-m", "progress"]);
+    let work_commit = head(&ws_path);
+
+    lifecycle::archive_blocking(&store, &created.workspace.id).unwrap();
+
+    let archived = store.workspace(&created.workspace.id).unwrap().unwrap();
+    assert_eq!(archived.status, WorkspaceStatus::Archived);
+    assert_eq!(archived.archived_commit, work_commit);
+    assert!(!ws_path.exists(), "worktree directory removed");
+    // Auto-generated branch is gone — the doc's exact rule.
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_path)
+            .args(["rev-parse", "--verify", "opaline/shelvable"])
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(false)
+    );
+
+    // Restore rebuilds the worktree at the recorded commit.
+    lifecycle::restore_blocking(&store, &created.workspace.id, &root).unwrap();
+    let restored = store.workspace(&created.workspace.id).unwrap().unwrap();
+    assert_eq!(restored.status, WorkspaceStatus::Ready);
+    let restored_path = PathBuf::from(&restored.path);
+    assert!(restored_path.join("work.txt").exists(), "committed work survives shelving");
+    assert_eq!(head(&restored_path), work_commit, "restore lands on the archived commit");
+}
+
+#[test]
+fn delete_is_permanent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "doomed", &root).unwrap();
+    lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
+    assert!(store.workspace(&created.workspace.id).unwrap().is_some());
+
+    lifecycle::delete_blocking(&store, &created.workspace.id).unwrap();
+    assert!(store.workspace(&created.workspace.id).unwrap().is_none());
+    assert!(!PathBuf::from(&created.workspace.path).exists());
+}
+
+#[test]
+fn duplicate_names_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    lifecycle::create_worktree_workspace(&store, "r1", "same", &root).unwrap();
+    let err = lifecycle::create_worktree_workspace(&store, "r1", "same", &root);
+    assert!(err.is_err(), "duplicate workspace name must fail");
+}
+
+#[test]
+fn forge_detection_flows_into_repo_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    // A github-flavoured remote URL — no network involved in detection.
+    git(&repo_path, &["remote", "add", "origin", "git@github.com:octo/hello.git"]);
+    let store = FleetStore::open_memory().unwrap();
+    let repo = store.add_repo("r1", "hello", &repo_path).unwrap();
+    assert_eq!(repo.forge, "github");
+    assert_eq!(repo.forge_slug, "octo/hello");
+    assert_eq!(repo.default_branch, "main");
+    assert_eq!(repo.path.is_empty(), false);
+    let kinds = [WorkspaceKind::Worktree, WorkspaceKind::Local, WorkspaceKind::Chat];
+    assert_eq!(kinds.len(), 3);
+}

@@ -1,0 +1,344 @@
+//! `opaline.json` — project configuration (§2.3). Read from the workspace
+//! directory first, then the repo root: per-workspace overrides beat
+//! project defaults, which is the only layering that makes sense when the
+//! whole point of workspaces is divergence.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpalineConfig {
+    #[serde(default)]
+    pub scripts: Scripts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Scripts {
+    #[serde(default)]
+    pub setup: String,
+    #[serde(default)]
+    pub run: Vec<RunAction>,
+    #[serde(default)]
+    pub archive: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunAction {
+    pub name: String,
+    pub command: String,
+    /// How to stop it; empty means kill the process tree — honest default,
+    /// since most dev servers die fine that way.
+    #[serde(rename = "stopCommand", default)]
+    pub stop_command: String,
+    /// "non-concurrent" refuses a second copy while one runs; anything else
+    /// (including absent) allows parallel instances.
+    #[serde(default)]
+    pub mode: String,
+}
+
+impl RunAction {
+    pub fn non_concurrent(&self) -> bool {
+        self.mode == "non-concurrent"
+    }
+}
+
+/// Load the effective config for a workspace: workspace-local file wins
+/// wholesale when present — merging JSON configs key-by-key produces
+/// surprises nobody asked for; whole-file override is at least explainable.
+pub fn load(workspace_path: &Path, repo_root: &Path) -> OpalineConfig {
+    for base in [workspace_path, repo_root] {
+        let path = base.join("opaline.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(config) = serde_json::from_str(&text) {
+                return config;
+            }
+        }
+    }
+    OpalineConfig::default()
+}
+
+/// The environment every script runs with (§2.3) — scripts are written
+/// against these names, so they are the contract.
+pub fn script_env(
+    workspace_path: &Path,
+    workspace_name: &str,
+    root_path: &Path,
+    default_branch: &str,
+    port: i64,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("OPALINE_ROOT_PATH".into(), root_path.display().to_string());
+    env.insert("OPALINE_WORKSPACE_PATH".into(), workspace_path.display().to_string());
+    env.insert("OPALINE_WORKSPACE_NAME".into(), workspace_name.into());
+    env.insert("OPALINE_DEFAULT_BRANCH".into(), default_branch.into());
+    env.insert("OPALINE_PORT".into(), port.to_string());
+    env
+}
+
+/// A running script process with its output captured for streaming to the
+/// terminal view. Synchronous reads on a dedicated thread: the GUI polls,
+/// the process never blocks on a full pipe — the classic deadlock this
+/// construction exists to avoid.
+pub struct RunProcess {
+    pub name: String,
+    pub action_command: String,
+    child: std::process::Child,
+    output: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    stop_command: String,
+    workspace_path: PathBuf,
+    env: HashMap<String, String>,
+}
+
+impl RunProcess {
+    /// Spawn an action in the workspace directory with the contract env.
+    /// Shells differ by platform — cmd on Windows, sh elsewhere — but the
+    /// contract (a workspace-local shell command) is the same.
+    pub fn spawn(
+        action: &RunAction,
+        workspace_path: &Path,
+        env: HashMap<String, String>,
+    ) -> anyhow::Result<RunProcess> {
+        spawn_command(&action.command, &action.name, workspace_path, &env, action.stop_command.clone())
+    }
+}
+
+fn spawn_command(
+    command: &str,
+    name: &str,
+    workspace_path: &Path,
+    env: &HashMap<String, String>,
+    stop_command: String,
+) -> anyhow::Result<RunProcess> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(workspace_path);
+    cmd.envs(env);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdin(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("spawn '{command}': {e}"))?;
+
+    let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let out_clone = output.clone();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        // Interleaving stdout/stderr exactly is impossible through separate
+        // pipes; reading both in one thread round-robin is close enough for
+        // a terminal view and cannot deadlock.
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut progressed = false;
+            if let Some(s) = stdout.as_mut() {
+                match s.read(&mut buf) {
+                    Ok(0) => {
+                        stdout = None;
+                    }
+                    Ok(n) => {
+                        out_clone.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                        progressed = true;
+                    }
+                    Err(_) => stdout = None,
+                }
+            }
+            if let Some(s) = stderr.as_mut() {
+                match s.read(&mut buf) {
+                    Ok(0) => {
+                        stderr = None;
+                    }
+                    Ok(n) => {
+                        out_clone.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                        progressed = true;
+                    }
+                    Err(_) => stderr = None,
+                }
+            }
+            if stdout.is_none() && stderr.is_none() {
+                break;
+            }
+            if !progressed {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    });
+
+    Ok(RunProcess {
+        name: name.to_string(),
+        action_command: command.to_string(),
+        child,
+        output,
+        reader: Some(reader),
+        stop_command,
+        workspace_path: workspace_path.to_path_buf(),
+        env: env.clone(),
+    })
+}
+
+impl RunProcess {
+    /// Everything the process has printed so far — the terminal view's
+    /// data source. Append-only; the view tracks its own offset.
+    pub fn output(&self) -> String {
+        self.output.lock().unwrap().clone()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Stop honestly: the configured stopCommand when there is one
+    /// (databases need graceful shutdowns), process kill otherwise.
+    pub fn stop(&mut self) {
+        if !self.stop_command.is_empty() && self.is_alive() {
+            let _ = spawn_detached(&self.stop_command, &self.workspace_path, &self.env);
+            // Give the graceful stop a moment before escalating.
+            for _ in 0..20 {
+                if !self.is_alive() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_detached(command: &str, dir: &Path, env: &HashMap<String, String>) -> anyhow::Result<()> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(dir);
+    cmd.envs(env);
+    cmd.spawn()?;
+    Ok(())
+}
+
+impl Drop for RunProcess {
+    fn drop(&mut self) {
+        // Dropping the handle without killing would leak dev servers every
+        // time a workspace switches — the glow in the sidebar would be a lie.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+    }
+}
+
+/// The per-workspace registry of running scripts — what the control
+/// tower's "glow" reads and what `non-concurrent` consults.
+#[derive(Default)]
+pub struct RunTable {
+    running: HashMap<String, RunProcess>,
+}
+
+impl RunTable {
+    pub fn start(
+        &mut self,
+        action: &RunAction,
+        workspace_path: &Path,
+        env: HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        if action.non_concurrent() && self.running.get_mut(&action.name).map(|p| p.is_alive()).unwrap_or(false) {
+            anyhow::bail!("'{}' is already running (non-concurrent)", action.name);
+        }
+        let process = RunProcess::spawn(action, workspace_path, env)?;
+        self.running.insert(action.name.clone(), process);
+        Ok(())
+    }
+
+    pub fn stop(&mut self, name: &str) {
+        if let Some(mut p) = self.running.remove(name) {
+            p.stop();
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for (_, mut p) in self.running.drain() {
+            p.stop();
+        }
+    }
+
+    /// Names of scripts actually alive right now — dead entries are reaped
+    /// as a side effect, so the glow never lies about zombies.
+    pub fn active_names(&mut self) -> Vec<String> {
+        let mut dead = Vec::new();
+        for (name, process) in self.running.iter_mut() {
+            if !process.is_alive() {
+                dead.push(name.clone());
+            }
+        }
+        for n in &dead {
+            self.running.remove(n);
+        }
+        self.running.keys().cloned().collect()
+    }
+
+    pub fn output(&mut self, name: &str) -> Option<String> {
+        self.running.get(name).map(|p| p.output())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_documented_shape() {
+        let json = r#"{
+          "scripts": {
+            "setup": "cargo fetch",
+            "run": [
+              {"name": "Dev", "command": "cargo run", "stopCommand": "", "mode": "non-concurrent"},
+              {"name": "Tests", "command": "cargo test", "mode": "non-concurrent"}
+            ],
+            "archive": "rm -rf target"
+          }
+        }"#;
+        let config: OpalineConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.scripts.setup, "cargo fetch");
+        assert_eq!(config.scripts.run.len(), 2);
+        assert_eq!(config.scripts.run[0].name, "Dev");
+        assert!(config.scripts.run[0].non_concurrent());
+        assert_eq!(config.scripts.archive, "rm -rf target");
+    }
+
+    #[test]
+    fn workspace_file_beats_repo_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(repo.join("opaline.json"), r#"{"scripts": {"setup": "repo-setup"}}"#).unwrap();
+        assert_eq!(load(&ws, &repo).scripts.setup, "repo-setup");
+        std::fs::write(ws.join("opaline.json"), r#"{"scripts": {"setup": "ws-setup"}}"#).unwrap();
+        assert_eq!(load(&ws, &repo).scripts.setup, "ws-setup");
+    }
+
+    #[test]
+    fn env_carries_the_contract() {
+        let env = script_env(Path::new("/ws"), "fix-auth", Path::new("/root"), "main", 4100);
+        assert_eq!(env["OPALINE_WORKSPACE_NAME"], "fix-auth");
+        assert_eq!(env["OPALINE_PORT"], "4100");
+        assert_eq!(env["OPALINE_DEFAULT_BRANCH"], "main");
+        assert_eq!(env["OPALINE_ROOT_PATH"], "/root");
+        assert_eq!(env["OPALINE_WORKSPACE_PATH"], "/ws");
+    }
+}

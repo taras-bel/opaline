@@ -12,7 +12,9 @@ use opaline_desktop::app::OpalineApp;
 use std::time::{Duration, Instant};
 
 fn kimi_config() -> Option<OpalineConfig> {
-    let api_key = std::env::var("OPALINE_API_KEY").ok()?;
+    // Empty-but-set is as absent as unset — a shell expansion that failed
+    // must not turn the whole suite into mass auth failures.
+    let api_key = std::env::var("OPALINE_API_KEY").ok().filter(|k| !k.is_empty())?;
     let mut config = OpalineConfig::default();
     config.providers.push(ProviderEntry {
         id: "moonshot".into(),
@@ -27,6 +29,16 @@ fn kimi_config() -> Option<OpalineConfig> {
     // Writes go to a throwaway path — never the user's real config.
     config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
     Some(config)
+}
+
+
+/// Fleet isolation: every test gets its own registry tempdir — the real
+/// %APPDATA% fleet belongs to the user, and parallel tests sharing one
+/// registry would race each other's rows.
+fn fleet_dir_for(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("opaline-test-fleet-{}-{}", std::process::id(), tag));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 /// Pump frames while real time passes, until the condition holds or the
@@ -75,7 +87,7 @@ fn live_write_flow_with_permission_approval() {
     };
     let workspace = tempfile::tempdir().expect("tempdir");
     let root = workspace.path().to_path_buf();
-    let app = OpalineApp::new(root.clone(), config);
+    let app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("write"));
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
@@ -125,7 +137,7 @@ fn live_interruption_stops_the_turn() {
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
-    let app = OpalineApp::new(workspace.path().to_path_buf(), config);
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("f1"));
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
@@ -157,6 +169,7 @@ fn live_steering_reaches_the_agent_mid_turn() {
     // Auto mode: writes proceed without approval cards, so the agent chains
     // iterations uninterrupted — steering must land between two of them.
     let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+        .with_fleet_dir(fleet_dir_for("f2"))
         .with_mode(opaline_core::PermissionMode::Auto);
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
@@ -193,7 +206,7 @@ fn live_sessions_switch_and_resume_history() {
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
-    let app = OpalineApp::new(workspace.path().to_path_buf(), config);
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("f3"));
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
@@ -252,7 +265,7 @@ fn live_provider_setup_through_the_ui_itself() {
     // Deliberately empty: the app must onboard.
     let mut config = OpalineConfig::default();
     config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
-    let app = OpalineApp::new(workspace.path().to_path_buf(), config);
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("f4"));
     let mut harness = Harness::with(Setup::new().size(1000, 760), app);
     harness.frame();
 
@@ -319,7 +332,7 @@ fn live_image_attachment_vision() {
     let img = image::RgbImage::from_pixel(64, 64, image::Rgb([220, 30, 30]));
     img.save(&png).unwrap();
 
-    let mut app = OpalineApp::new(root.clone(), config);
+    let mut app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("f5"));
     // The test-runner exe does not implement --preview-one; point the app
     // at the real built binary — the same code production runs.
     let binary = std::env::current_exe()
@@ -378,6 +391,132 @@ fn live_image_attachment_vision() {
     assert!(has_image, "persisted user message must carry the jpeg image part: {:?}", user.parts.len());
 }
 
+/// The fleet milestone's reason to exist: two workspaces executing turns
+/// AT THE SAME TIME, driven entirely through the real interface — the
+/// workspace creation dialog, the sidebar switching, the input card.
+/// The first workspace's turn finishing while we never look at it again
+/// is the proof parallelism is real and not a rendering trick.
+#[test]
+fn live_parallel_workspaces_both_complete() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    // The launch dir is a REAL git repository — bootstrap imports it as a
+    // repo row plus a Local workspace, and that repo becomes the worktree
+    // source for the workspace we create through the dialog.
+    let repo_dir = tempfile::tempdir().expect("tempdir");
+    let root = repo_dir.path().to_path_buf();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "T"]);
+    std::fs::write(root.join("README.md"), "fleet test
+").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    let fleet = tempfile::tempdir().expect("fleet tempdir");
+    let app = OpalineApp::new(root.clone(), config)
+        .with_fleet_dir(fleet.path().to_path_buf())
+        .with_mode(opaline_core::PermissionMode::Auto);
+    let mut harness = Harness::with(Setup::new().size(1100, 700), app);
+    harness.frame();
+
+    // Bootstrap sanity: the launch dir became a workspace.
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        !app.debug_workspaces().is_empty() && app.driver_ready()
+    });
+    assert!(!harness.app.debug_workspaces().is_empty(), "launch dir never imported");
+    let imported_id = harness.app.debug_workspaces()[0].0.clone();
+
+    // ── Turn 1 starts in the imported workspace: a slow multi-file task
+    // so the turn outlives our departure. ──
+    send_message(
+        &mut harness,
+        "Using write_file, create files a1.txt through a5.txt in the current directory, each containing its own number. One write_file call per message, never batch them.",
+    );
+    let started = pump_until(&mut harness, Duration::from_secs(30), |app| app.is_turn_active());
+    assert!(started, "first turn never started");
+
+    // ── Create a worktree workspace through the real dialog. ──
+    harness.click(Role::Button, "+ новый");
+    harness.frame();
+    // The name input is the first text input in the dialog.
+    let inputs = harness.all(Role::TextInput);
+    assert!(!inputs.is_empty(), "workspace dialog never opened");
+    let center = inputs[0].center();
+    harness.click_at(center);
+    harness.type_text("parallel-b");
+    harness.click(Role::Button, "Создать");
+
+    // Creation switches to the new workspace; its driver builds on first frames.
+    let switched = pump_until(&mut harness, Duration::from_secs(15), |app| {
+        !app.active_workspace_id().is_empty() && app.driver_ready()
+            && app.debug_workspaces().iter().any(|w| w.1 == "parallel-b" && w.3 == "ready")
+    });
+    assert!(switched, "worktree workspace never became ready: {:?}", harness.app.debug_workspaces());
+    let ws_b = harness
+        .app
+        .debug_workspaces()
+        .into_iter()
+        .find(|w| w.1 == "parallel-b")
+        .expect("parallel-b row");
+    assert_eq!(ws_b.2, "worktree");
+    // The worktree physically exists — real git isolation, not a bookkeeping trick.
+    assert!(std::path::Path::new(&ws_b.4).join("README.md").exists(), "worktree files missing at {}", ws_b.4);
+
+    // ── Turn 2 in the new workspace while turn 1 is still running. ──
+    send_message(
+        &mut harness,
+        "Using write_file, create a file named b-marker.txt in the current directory containing the word parallel.",
+    );
+
+    // The overlap proof: a moment when BOTH hosts report active turns.
+    let overlap = pump_until(&mut harness, Duration::from_secs(60), |app| {
+        app.debug_workspaces().iter().filter(|w| w.5).count() >= 2
+    });
+    assert!(
+        overlap,
+        "turns never ran in parallel — the fleet premise failed: {:?}",
+        harness.app.debug_workspaces()
+    );
+
+    // Both complete — watched or not. File evidence, not flags.
+    let a_done = pump_until(&mut harness, Duration::from_secs(240), |_app| root.join("a5.txt").exists());
+    assert!(a_done, "background workspace never finished its task");
+    let b_done = pump_until(&mut harness, Duration::from_secs(240), |_app| {
+        std::path::Path::new(&ws_b.4).join("b-marker.txt").exists()
+    });
+    assert!(b_done, "foreground workspace never finished its task");
+
+    // Isolation: the background workspace's files are NOT in the worktree,
+    // and the worktree's marker is not in the original clone.
+    assert!(!std::path::Path::new(&ws_b.4).join("a1.txt").exists(), "isolation breached: a-files in worktree");
+    assert!(!root.join("b-marker.txt").exists(), "isolation breached: b-marker in original clone");
+
+    // The control tower noticed: the imported workspace finished while we
+    // were looking at parallel-b — its host must carry the unread marker.
+    // Pumped, not instant: the last FILE appears before the turn's closing
+    // message ends, and unread lights on TurnFinished, not on file writes.
+    let unread_seen = pump_until(&mut harness, Duration::from_secs(90), |app| {
+        app.debug_workspaces()
+            .iter()
+            .find(|w| w.0 == imported_id)
+            .map(|w| w.6)
+            .unwrap_or(false)
+    });
+    assert!(unread_seen, "unread state never lit for the background completion");
+}
+
 /// End-to-end queue semantics through the real interface: a queue-mode
 /// input typed mid-turn waits for the running turn, then drives the next
 /// one — production inference, real buttons, no shortcuts.
@@ -389,6 +528,7 @@ fn live_queue_waits_for_the_turn_then_runs() {
     };
     let workspace = tempfile::tempdir().expect("tempdir");
     let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+        .with_fleet_dir(fleet_dir_for("f6"))
         .with_mode(opaline_core::PermissionMode::Auto);
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
@@ -442,6 +582,7 @@ fn live_plan_mode_never_writes() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let root = workspace.path().to_path_buf();
     let app = OpalineApp::new(root.clone(), config)
+        .with_fleet_dir(fleet_dir_for("f7"))
         .with_mode(opaline_core::PermissionMode::Plan);
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
@@ -488,7 +629,7 @@ fn live_effort_session_completes_and_persists() {
     };
     let workspace = tempfile::tempdir().expect("tempdir");
     let root = workspace.path().to_path_buf();
-    let app = OpalineApp::new(root.clone(), config).with_effort_setting("low");
+    let app = OpalineApp::new(root.clone(), config).with_effort_setting("low").with_fleet_dir(fleet_dir_for("f8"));
     let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 

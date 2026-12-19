@@ -3514,12 +3514,14 @@ dependencies = [
  "clap",
  "futures",
  "opaline-core",
+ "opaline-fleet",
  "opaline-providers",
  "opaline-storage",
  "opaline-tools",
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "tokio",
 ]
 
@@ -3565,10 +3567,26 @@ dependencies = [
  "futures",
  "image",
  "opaline-core",
+ "opaline-fleet",
  "opaline-providers",
  "opaline-storage",
  "opaline-tools",
  "pdf-extract",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "opaline-fleet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

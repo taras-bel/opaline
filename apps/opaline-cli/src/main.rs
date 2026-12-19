@@ -10,6 +10,7 @@ use opaline_core::{AgentRuntime, PermissionEngine, PermissionHandler, Permission
 use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
 mod eval;
+mod fleet_cli;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +78,92 @@ enum Commands {
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
     },
+    /// Send a message into a fleet workspace and run the turn headlessly —
+    /// the scripting vehicle for agent-dispatched ship actions.
+    Send {
+        /// Addressing: repo-name/workspace-name.
+        #[arg(long)]
+        workspace: String,
+        /// The message; ship prompt templates ride this same channel.
+        message: String,
+        /// Session id — reused across sends for continuity, fresh otherwise.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fleet: manage registered repositories.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommands,
+    },
+    /// Fleet: manage workspaces (create, list, status, archive, ship).
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCommands {
+    /// Register a git clone with the fleet.
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registered repos.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommands {
+    /// Create a workspace — worktree off a registered repo.
+    New {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "worktree")]
+        kind: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List workspaces.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ship state of repo/workspace: dirty, ahead/behind, PR, checks.
+    Status {
+        address: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Archive a workspace (reversible — restore rebuilds it).
+    Archive {
+        address: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an archived workspace at its recorded commit.
+    Restore {
+        address: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a direct ship action: pull-latest, merge.
+    RunAction {
+        address: String,
+        action: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 struct CliPermissionHandler;
@@ -118,6 +205,23 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
             run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
+        Commands::Send { workspace, message, session, mode, json } => {
+            send(&workspace, &message, session, &parse_mode(&mode)?, json).await
+        }
+        Commands::Repo { command } => match command {
+            RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
+            RepoCommands::List { json } => fleet_cli::repo_list(json),
+        },
+        Commands::Workspace { command } => match command {
+            WorkspaceCommands::New { repo, name, kind, json } => fleet_cli::workspace_new(&repo, &name, &kind, json),
+            WorkspaceCommands::List { json } => fleet_cli::workspace_list(json),
+            WorkspaceCommands::Status { address, json } => fleet_cli::workspace_status(&address, json).await,
+            WorkspaceCommands::Archive { address, json } => fleet_cli::workspace_archive(&address, json),
+            WorkspaceCommands::Restore { address, json } => fleet_cli::workspace_restore(&address, json),
+            WorkspaceCommands::RunAction { address, action, json } => {
+                fleet_cli::workspace_run_action(&address, &action, json)
+            }
+        },
     }
 }
 
@@ -466,3 +570,148 @@ Working discipline:
 - Be concise in your final answers: report what changed and what you verified."
         .into()
 }
+
+
+/// `opaline send`: the fleet's headless dispatch. Provider comes from the
+/// user's configuration (env seeding included) — fleet scripting must not
+/// require base-url spelunking per invocation.
+async fn send(
+    address: &str,
+    message: &str,
+    session: Option<String>,
+    mode: &PermissionMode,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (fleet, _) = fleet_cli::open_fleet()?;
+    let ws = fleet_cli::resolve(&fleet, address)?;
+    let path = PathBuf::from(&ws.path);
+    if !path.exists() {
+        anyhow::bail!("workspace path {} does not exist — archived? restore first", ws.path);
+    }
+
+    let mut config = opaline_core::config::OpalineConfig::load();
+    seed_from_env(&mut config);
+    let (provider_entry, model) = config
+        .default_selection()
+        .map(|(p, m)| (p.clone(), m))
+        .context("no provider configured — add one in the desktop app settings or set OPALINE_API_KEY")?;
+    let provider = opaline_providers::registry::build(
+        kind_wire_name(provider_entry.kind),
+        &provider_entry.base_url,
+        provider_entry.api_key.as_deref(),
+    )
+    .context("configured provider is unusable (missing key?)")?;
+
+    let store = Store::open(&path)?;
+    let session_id = session.unwrap_or_else(|| format!("send-{}", now_id()));
+    let sessions = opaline_core::SessionStore::new(store.clone());
+    // Resume-safe: the row may already exist from a previous send.
+    let _ = sessions.create_session_full(
+        &session_id,
+        &path.display().to_string(),
+        &model,
+        &provider_entry.id,
+        &format!("{mode:?}").to_lowercase(),
+    );
+
+    let runtime = Arc::new(AgentRuntime::new(
+        provider,
+        opaline_tools::default_tools(),
+        store,
+        PermissionEngine::new(*mode),
+        Arc::new(CliPermissionHandler),
+        model,
+        path,
+    ));
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = runtime
+        .run(session_id.clone(), system_prompt(), events_tx)
+        .await;
+
+    let quiet = json;
+    let renderer = tokio::spawn(async move {
+        let mut final_text = String::new();
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                RuntimeEvent::TextDelta(t) => {
+                    final_text.push_str(&t);
+                    if !quiet {
+                        print!("{t}");
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+                RuntimeEvent::ToolCallStarted { name, args } => {
+                    if !quiet {
+                        println!("
+[tool → {name}] {}", brief(&args));
+                    }
+                }
+                RuntimeEvent::ToolCompleted { name, is_error, .. } => {
+                    if !quiet {
+                        let mark = if is_error { "✗" } else { "✓" };
+                        println!("[tool {mark} {name}]");
+                    }
+                }
+                RuntimeEvent::Error(e) => {
+                    if !quiet {
+                        println!("[error] {e}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        final_text
+    });
+
+    control.send(message);
+    let _ = handle.await;
+    let final_text = renderer.await.unwrap_or_default();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "workspace": ws.name,
+                "session": session_id,
+                "response_tail": final_text.chars().rev().take(500).collect::<String>().chars().rev().collect::<String>(),
+            }))?
+        );
+    }
+    Ok(())
+}
+
+/// Same env-seeding the desktop app honors: OPALINE_API_KEY seeds a
+/// moonshot-shaped entry when nothing is configured — the verification
+/// suites' lifeline, never a substitute for configuration.
+fn seed_from_env(config: &mut opaline_core::config::OpalineConfig) {
+    let Ok(key) = std::env::var("OPALINE_API_KEY") else { return };
+    if key.is_empty() || config.providers.iter().any(|p| p.id == "env-seed") {
+        return;
+    }
+    let base_url = std::env::var("OPALINE_BASE_URL")
+        .unwrap_or_else(|_| "https://api.moonshot.ai/v1".into());
+    let model = std::env::var("OPALINE_MODEL").unwrap_or_else(|_| "kimi-k3".into());
+    config.providers.insert(0, opaline_core::config::ProviderEntry {
+        id: "env-seed".into(),
+        kind: opaline_core::config::ProviderKind::OpenAiCompatible,
+        base_url,
+        api_key: Some(key),
+        models: vec![model.clone()],
+        enabled: true,
+    });
+    if config.default_provider.is_none() {
+        config.default_provider = Some("env-seed".into());
+        config.default_model = Some(model);
+    }
+}
+
+fn kind_wire_name(kind: opaline_core::config::ProviderKind) -> &'static str {
+    use opaline_core::config::ProviderKind as K;
+    match kind {
+        K::OpenAiCompatible => "openai-compatible",
+        K::Anthropic => "anthropic",
+        K::Gemini => "gemini",
+    }
+}
+

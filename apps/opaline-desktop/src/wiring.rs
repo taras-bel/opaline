@@ -1,61 +1,129 @@
-//! Driver lifecycle: wiring the tokio runtime into the frame loop,
-//! per-session drivers, transcript reconstruction.
+//! Driver lifecycle in the fleet world: one tokio runtime for the app, one
+//! workspace host per fleet workspace the user has opened, one driver per
+//! host (its active session). Drivers live as long as their host — turning
+//! away to another workspace does not kill the turn, which is the entire
+//! point of a fleet.
 //!
 //! Implemented as `impl OpalineApp` blocks — the methods are the app's,
 //! this module just keeps them out of the rendering code.
 
 use crate::app::{now_id, system_prompt, OpalineApp};
-use crate::bridge::{spawn_forwarder, GuiPermissionHandler};
+use crate::bridge::{spawn_forwarder, GuiEvent, GuiPermissionHandler};
 use crate::transcript::{append_historical, DisplayItem};
-use cpui::Ui;
 use opaline_core::config::ProviderEntry;
-use opaline_core::{AgentRuntime, PermissionEngine, SessionStore};
+use opaline_core::{AgentRuntime, ConversationControl, PermissionEngine, SessionStore};
+use opaline_fleet::scripts::RunTable;
+use opaline_fleet::{FleetStore, Workspace, WorkspaceKind, WorkspaceStatus};
 use opaline_providers::Usage;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
-/// App-lifetime infrastructure. Drivers come and go with sessions; the
-/// tokio runtime and store are shared. `events`/`permission_rx` are swapped
-/// on every session switch — each driver gets its own channels so a
-/// winding-down previous turn can never leak events into the freshly
-/// opened transcript.
+/// App-lifetime infrastructure. Hosts come and go with workspaces; the
+/// tokio runtime, the fleet registry, and the single event channel are
+/// shared. `events` is NEVER swapped — every event carries its workspace
+/// and session tags, so a winding-down driver can never impersonate
+/// another session's output.
 pub struct Wiring {
     pub tokio: tokio::runtime::Runtime,
-    pub store: opaline_storage::Store,
+    pub fleet: FleetStore,
     pub engine: PermissionEngine,
-    pub events: std_mpsc::Receiver<crate::bridge::GuiEvent>,
-    pub permission_rx: std_mpsc::Receiver<Arc<crate::bridge::PermissionRequest>>,
+    pub events: std_mpsc::Receiver<GuiEvent>,
+    pub events_tx: std_mpsc::Sender<GuiEvent>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub workspaces_root: PathBuf,
+}
+
+/// Everything the app knows about one fleet workspace beyond its registry
+/// row: the session database, the live driver, and the activity states the
+/// control tower renders. Created lazily on first visit, dropped never —
+/// dropping would kill the driver, and background work is the product.
+pub struct WorkspaceHost {
+    pub workspace_id: String,
+    pub store: opaline_storage::Store,
+    pub control: Option<ConversationControl>,
+    /// The session the driver serves — the workspace's implement tab, so
+    /// to speak. Switching sessions within the workspace swaps the driver;
+    /// sessions share a filesystem, so parallel agents inside one
+    /// workspace are a file-corruption machine, not a feature.
+    pub active_session: String,
+    pub sessions: Vec<opaline_core::SessionSummary>,
+    pub turn_active: bool,
+    /// A permission question is parked here while the user looks at
+    /// another workspace — the control tower's needs-input state.
+    pub needs_input: bool,
+    /// Turn completed while nobody was watching.
+    pub unread: bool,
+    /// Queued inputs of the active session — they live in the driver,
+    /// which survives switching away now, so the strip survives with it.
+    pub queued: Vec<String>,
+    /// Running script processes (the sidebar glow reads this).
+    pub run_table: RunTable,
+    /// Permission questions parked for sessions of this workspace.
+    pub parked_permissions: HashMap<String, Vec<Arc<crate::bridge::PermissionRequest>>>,
+    /// Last known ship state — the inspector's input. Refreshed off-thread.
+    pub ship: Option<opaline_fleet::ship::ShipState>,
+    /// Millis timestamp of the last refresh — staleness drives re-fetch.
+    pub ship_fetched: i64,
+    /// A refresh or direct action is in flight — no duplicate spawns.
+    pub ship_busy: bool,
+}
+
+impl WorkspaceHost {
+    fn open(workspace_id: &str, path: &Path) -> anyhow::Result<WorkspaceHost> {
+        let store = opaline_storage::Store::open(path)?;
+        Ok(WorkspaceHost {
+            workspace_id: workspace_id.to_string(),
+            store,
+            control: None,
+            active_session: String::new(),
+            sessions: Vec::new(),
+            turn_active: false,
+            needs_input: false,
+            unread: false,
+            queued: Vec::new(),
+            run_table: RunTable::default(),
+            parked_permissions: HashMap::new(),
+            ship: None,
+            ship_fetched: 0,
+            ship_busy: false,
+        })
+    }
 }
 
 impl OpalineApp {
-    pub(crate) fn ensure_wiring(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn ensure_wiring(&mut self, ui: &mut cpui::Ui<'_>) {
         if self.wiring.is_some() || self.startup_failed {
             return;
         }
         let waker = ui.waker();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
 
-        let workspace = self.workspace.clone();
         let result = (|| -> anyhow::Result<Wiring> {
             let tokio_rt = tokio::runtime::Runtime::new()?;
-            let store = opaline_storage::Store::open(&workspace)?;
-            let (_etx, events_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (_ptx, perm_rx) = std_mpsc::channel();
-            let events = spawn_forwarder(tokio_rt.handle(), events_rx, wake.clone());
+            let fleet_dir = self
+                .fleet_dir
+                .clone()
+                .or_else(|| std::env::var("OPALINE_FLEET_DIR").ok().map(PathBuf::from))
+                .unwrap_or_else(opaline_fleet::store::default_fleet_dir);
+            let fleet = FleetStore::open(&fleet_dir)?;
+            let (events_tx, events_rx) = std_mpsc::channel();
+            let workspaces_root = fleet_dir.join("workspaces");
             Ok(Wiring {
                 tokio: tokio_rt,
-                store,
+                fleet,
                 engine: PermissionEngine::new(self.mode),
-                events,
-                permission_rx: perm_rx,
+                events: events_rx,
+                events_tx,
                 wake,
+                workspaces_root,
             })
         })();
         match result {
             Ok(wiring) => {
                 self.wiring = Some(wiring);
-                self.start_or_resume();
+                self.bootstrap_fleet();
             }
             Err(e) => {
                 self.startup_failed = true;
@@ -64,23 +132,180 @@ impl OpalineApp {
         }
     }
 
-    /// Startup policy: resume the most recent session when one exists —
-    /// the app remembers — else start fresh. Without a viable provider the
-    /// session is still created (the transcript is viewable) but the driver
-    /// is not started; the onboarding state shows instead.
-    fn start_or_resume(&mut self) {
-        let existing = self
+    /// First-run and migration policy. The app the user already runs has
+    /// sessions in its launch directory — importing that directory as a
+    /// Local workspace is what makes the fleet upgrade continuous instead
+    /// of a loss of history. Without any workspace at all, a Chat scratch
+    /// is created: the chat must never be dead on first launch.
+    fn bootstrap_fleet(&mut self) {
+        let workspaces = self
             .wiring
             .as_ref()
-            .and_then(|w| SessionStore::new(w.store.clone()).list_sessions().ok())
-            .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) });
-        match existing {
-            Some(summary) => {
-                let id = summary.id;
-                self.switch_session(id);
-            }
-            None => self.new_session(),
+            .and_then(|w| w.fleet.workspaces().ok())
+            .unwrap_or_default();
+        let active: Vec<_> = workspaces.iter().filter(|w| w.status != WorkspaceStatus::Archived).collect();
+
+        if active.is_empty() {
+            self.import_launch_dir();
         }
+        self.refresh_fleet();
+        // Open the most recently created active workspace — pinned and
+        // recency order come straight from the registry query.
+        let first = self
+            .fleet_workspaces
+            .iter()
+            .find(|w| w.status != WorkspaceStatus::Archived)
+            .map(|w| w.id.clone());
+        if let Some(id) = first {
+            self.switch_workspace(&id);
+        }
+    }
+
+    /// Register the launch directory as a Local workspace, or a fresh Chat
+    /// scratch when the directory is unusable. Sessions already in its
+    /// `.opaline` database simply appear — the migration is the identity
+    /// function on data.
+    fn import_launch_dir(&mut self) {
+        let launch = self.launch_dir.clone();
+        let git_repo = opaline_fleet::git::is_repo(&launch);
+        let Some(wiring) = &self.wiring else { return };
+        let name = launch
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+
+        let repo_id = format!("repo-{}", now_id());
+        if let Err(e) = wiring.fleet.add_repo(&repo_id, &name, &launch) {
+            self.items.push(DisplayItem::System { text: format!("fleet: repo registration failed: {e:#}") });
+            return;
+        }
+        let kind = if git_repo { WorkspaceKind::Local } else { WorkspaceKind::Chat };
+        let branch = if git_repo {
+            opaline_fleet::git::default_branch(&launch).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ws = Workspace {
+            id: format!("ws-{}", now_id()),
+            repo_id,
+            name: name.clone(),
+            kind,
+            status: WorkspaceStatus::Ready,
+            path: launch.canonicalize().unwrap_or(launch.clone()).display().to_string(),
+            branch,
+            auto_branch: false,
+            archived_commit: String::new(),
+            lane: opaline_fleet::Lane::InProgress,
+            pinned: false,
+            unread: false,
+            parent_id: String::new(),
+            port: wiring.fleet.allocate_port().unwrap_or(4100),
+            created_at: opaline_fleet::model::now_millis(),
+            archived_at: 0,
+        };
+        if let Err(e) = wiring.fleet.insert_workspace(&ws) {
+            self.items.push(DisplayItem::System { text: format!("fleet: workspace import failed: {e:#}") });
+        }
+    }
+
+    pub(crate) fn refresh_fleet(&mut self) {
+        if let Some(wiring) = &self.wiring {
+            self.fleet_workspaces = wiring.fleet.workspaces().unwrap_or_default();
+            self.fleet_repos = wiring.fleet.repos().unwrap_or_default();
+        }
+    }
+
+    /// The host for a workspace, opening it on first use. Failure surfaces
+    /// as a system line — a workspace whose store won't open is broken,
+    /// not invisible.
+    pub(crate) fn host_open(&mut self, workspace: &Workspace) -> anyhow::Result<()> {
+        if self.hosts.contains_key(&workspace.id) {
+            return Ok(());
+        }
+        let host = WorkspaceHost::open(&workspace.id, Path::new(&workspace.path))?;
+        self.hosts.insert(workspace.id.clone(), host);
+        Ok(())
+    }
+
+    /// Switch the visible workspace. The previous host keeps its driver —
+    /// its turns continue, its events keep arriving tagged, and the
+    /// sidebar shows the activity. Only the view changes.
+    pub(crate) fn switch_workspace(&mut self, workspace_id: &str) {
+        let Some(workspace) = self.fleet_workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return;
+        };
+        if let Err(e) = self.host_open(&workspace) {
+            self.items.push(DisplayItem::System { text: format!("workspace open failed: {e:#}") });
+            return;
+        }
+        // Visiting clears the attention states — the user is looking now.
+        if let Some(host) = self.hosts.get_mut(workspace_id) {
+            host.unread = false;
+        }
+        if let Some(wiring) = &self.wiring {
+            let _ = wiring.fleet.set_unread(workspace_id, false);
+        }
+        self.active_workspace = workspace_id.to_string();
+        self.workspace_path = PathBuf::from(&workspace.path);
+
+        // Sessions: resume the host's active session when it has one —
+        // the driver and its transcript are exactly where the user left
+        // them. Otherwise pick the newest stored session, else create.
+        let host_session = self.hosts.get(workspace_id).map(|h| h.active_session.clone());
+        match host_session {
+            Some(s) if !s.is_empty() => {
+                self.adopt_host_session(&s);
+            }
+            _ => {
+                let existing = self
+                    .hosts
+                    .get(workspace_id)
+                    .and_then(|h| SessionStore::new(h.store.clone()).list_sessions().ok())
+                    .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) });
+                match existing {
+                    Some(summary) => {
+                        let id = summary.id;
+                        self.switch_session(id);
+                    }
+                    None => self.new_session(),
+                }
+            }
+        }
+    }
+
+    /// The host already has a live session — adopt its view without
+    /// rebuilding anything.
+    fn adopt_host_session(&mut self, session_id: &str) {
+        self.session_id = session_id.to_string();
+        let host = self.hosts.get(&self.active_workspace);
+        self.turn_active = host.map(|h| h.turn_active).unwrap_or(false);
+        self.queued = host.map(|h| h.queued.clone()).unwrap_or_default();
+        let selection = self.hosts.get(&self.active_workspace).and_then(|h| {
+            SessionStore::new(h.store.clone()).selection(session_id).ok().flatten()
+        });
+        self.selection = selection.filter(|(p, m)| !p.is_empty() && !m.is_empty());
+        // Parked permission questions resurface — needs-input ends when
+        // the user actually sees the question.
+        let parked = self
+            .hosts
+            .get_mut(&self.active_workspace)
+            .and_then(|h| h.parked_permissions.remove(session_id))
+            .unwrap_or_default();
+        if let Some(first) = parked.first() {
+            self.pending_permission = Some(first.clone());
+            if let Some(host) = self.hosts.get_mut(&self.active_workspace) {
+                host.needs_input = false;
+                let remaining: Vec<_> = parked.into_iter().skip(1).collect();
+                if !remaining.is_empty() {
+                    host.parked_permissions.insert(session_id.to_string(), remaining);
+                }
+            }
+        } else {
+            self.pending_permission = None;
+        }
+        self.rebuild_transcript(session_id);
+        self.refresh_sessions();
     }
 
     pub(crate) fn new_session(&mut self) {
@@ -89,95 +314,106 @@ impl OpalineApp {
         self.switch_session(id);
     }
 
-    /// Start a driver for `session_id` (creating the row if needed), wire
-    /// its channels into the app, and rebuild the transcript from storage.
-    /// Any previous driver winds down on its own: its inbox closes when the
-    /// old control drops, and its events die in the replaced channels.
+    /// Start a driver for `session_id` in the ACTIVE workspace (creating
+    /// the row if needed) and rebuild the transcript from storage. The
+    /// previous driver of this workspace winds down on its own: sessions
+    /// share a filesystem, so two live agents in one workspace would be a
+    /// corruption machine — serialization within a workspace is the
+    /// deliberate product rule. Other workspaces' drivers are untouched.
     pub(crate) fn switch_session(&mut self, session_id: String) {
-        let Some(wiring) = &mut self.wiring else { return };
-        let sessions = SessionStore::new(wiring.store.clone());
+        if self.active_workspace.is_empty() {
+            return;
+        }
+        let ws_id = self.active_workspace.clone();
+        let workspace_path = self.workspace_path.clone();
 
-        // The session's own selection wins over the app default — resume
-        // continues with what the user last picked.
-        let persisted = sessions
-            .selection(&session_id)
-            .ok()
-            .flatten()
-            // A session created before any provider existed carries empty
-            // strings — treat them as absent, not as a choice.
+        // Session's own selection wins over the app default.
+        let persisted = self
+            .hosts
+            .get(&ws_id)
+            .and_then(|h| SessionStore::new(h.store.clone()).selection(&session_id).ok().flatten())
             .filter(|(p, m)| !p.is_empty() && !m.is_empty());
-        let selection = persisted.or_else(|| {
-            self.config
-                .default_selection()
-                .map(|(p, m)| (p.id.clone(), m))
-        });
-
+        let selection = persisted.or_else(|| self.config.default_selection().map(|(p, m)| (p.id.clone(), m)));
         let (provider_id, model) = match &selection {
             Some((p, m)) => (p.clone(), m.clone()),
             None => (String::new(), String::new()),
         };
-        let _ = sessions.create_session_full(
-            &session_id,
-            &self.workspace.display().to_string(),
-            &model,
-            &provider_id,
-            crate::app::mode_name(self.mode),
-        );
-        // Effort rides the session row like the model does — a resume
-        // rebuilds the driver with the same reasoning budget the user left.
-        // The row wins when it knows; otherwise the session inherits what
-        // the selector currently says — same rule as the permission mode,
-        // so a fresh session feels continuous rather than reset. Resolved
-        // after the row exists: an UPDATE before the INSERT affects nothing.
-        let row_effort = sessions.effort(&session_id).ok().flatten().unwrap_or_default();
-        let effort = if row_effort.is_empty() { self.effort.clone() } else { row_effort.clone() };
-        // The effective choice is always persisted — an inherited effort
-        // the row never knew is written back, so what the driver runs and
-        // what the row remembers can never silently diverge.
-        if effort != row_effort {
-            let _ = sessions.update_effort(&session_id, &effort);
-        }
+
+        // Row creation + effort reconciliation, exactly the ordering the
+        // M2 live test pinned: INSERT first, write-back after.
+        let effort = {
+            let Some(host) = self.hosts.get(&ws_id) else { return };
+            let sessions = SessionStore::new(host.store.clone());
+            let _ = sessions.create_session_full(
+                &session_id,
+                &workspace_path.display().to_string(),
+                &model,
+                &provider_id,
+                crate::app::mode_name(self.mode),
+            );
+            let row_effort = sessions.effort(&session_id).ok().flatten().unwrap_or_default();
+            let effort = if row_effort.is_empty() { self.effort.clone() } else { row_effort.clone() };
+            if effort != row_effort {
+                let _ = sessions.update_effort(&session_id, &effort);
+            }
+            effort
+        };
         self.effort = effort.clone();
         self.effort_in_driver = effort.clone();
 
-        // Fresh channels for the fresh driver — even when no provider is
-        // available, so a later provider fix starts cleanly.
-        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (perm_tx, perm_rx) = std_mpsc::channel();
-        wiring.events = spawn_forwarder(wiring.tokio.handle(), events_rx, wiring.wake.clone());
-        wiring.permission_rx = perm_rx;
-
-        self.control = None;
+        // Build the driver. Channels are tagged; the old control dropping
+        // closes the old driver's inbox and it winds down on its own.
         let provider_entry = self.config.provider(&provider_id).cloned();
+        let mut control = None;
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry) {
-                let handler = Arc::new(GuiPermissionHandler {
-                    requests: perm_tx,
-                    wake: Box::new({
-                        let wake = wiring.wake.clone();
-                        move || wake()
-                    }),
-                });
-                let runtime = Arc::new(
-                    AgentRuntime::new(
-                        provider,
-                        opaline_tools::default_tools(),
-                        wiring.store.clone(),
-                        wiring.engine.clone(),
-                        handler,
-                        model.clone(),
-                        self.workspace.clone(),
-                    )
-                    .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) }),
-                );
-                let session_for_driver = session_id.clone();
-                let mode = self.mode;
-                // `run` only spawns and returns — block_on is instant here.
-                let (control, _handle) = wiring
-                    .tokio
-                    .block_on(async move { runtime.run(session_for_driver, system_prompt(mode), events_tx).await });
-                self.control = Some(control);
+                if let Some(wiring) = &self.wiring {
+                    let Some(host) = self.hosts.get(&ws_id) else { return };
+                    let handler = Arc::new(GuiPermissionHandler {
+                        requests: wiring.events_tx.clone(),
+                        workspace: ws_id.clone(),
+                        session: session_id.clone(),
+                        wake: Box::new({
+                            let wake = wiring.wake.clone();
+                            move || wake()
+                        }),
+                    });
+                    let runtime = Arc::new(
+                        AgentRuntime::new(
+                            provider,
+                            opaline_tools::default_tools(),
+                            host.store.clone(),
+                            wiring.engine.clone(),
+                            handler,
+                            model.clone(),
+                            workspace_path.clone(),
+                        )
+                        .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) }),
+                    );
+                    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+                    spawn_forwarder(
+                        wiring.tokio.handle(),
+                        events_rx,
+                        wiring.events_tx.clone(),
+                        ws_id.clone(),
+                        session_id.clone(),
+                        wiring.wake.clone(),
+                    );
+                    let session_for_driver = session_id.clone();
+                    let mode = self.mode;
+                    let (ctrl, _handle) = wiring
+                        .tokio
+                        .block_on(async move { runtime.run(session_for_driver, system_prompt(mode), events_tx).await });
+                    control = Some(ctrl);
+                }
             }
+        }
+
+        if let Some(host) = self.hosts.get_mut(&ws_id) {
+            host.control = control;
+            host.active_session = session_id.clone();
+            host.turn_active = false;
+            host.queued.clear();
         }
 
         self.session_id = session_id.clone();
@@ -185,10 +421,16 @@ impl OpalineApp {
         self.pending_permission = None;
         self.turn_active = false;
         self.usage = Usage::default();
-        // The queue lives inside the driver, which switching replaces —
-        // keeping the strip across sessions would promise work the new
-        // driver never heard of.
         self.queued.clear();
+        // Parked questions for this session resurface immediately.
+        let parked = self
+            .hosts
+            .get_mut(&ws_id)
+            .and_then(|h| h.parked_permissions.remove(&session_id))
+            .unwrap_or_default();
+        if let Some(first) = parked.first() {
+            self.pending_permission = Some(first.clone());
+        }
         self.rebuild_transcript(&session_id);
         self.refresh_sessions();
     }
@@ -197,18 +439,13 @@ impl OpalineApp {
     /// persist it on the row and rebuild the driver. History survives — it
     /// lives in the database, not in the driver.
     pub(crate) fn apply_selection(&mut self, provider_id: String, model: String) {
-        if self.session_id.is_empty() {
+        if self.session_id.is_empty() || self.active_workspace.is_empty() {
             return;
         }
-        if let Some(wiring) = &self.wiring {
-            let sessions = SessionStore::new(wiring.store.clone());
+        let ws_id = self.active_workspace.clone();
+        if let Some(host) = self.hosts.get(&ws_id) {
+            let sessions = SessionStore::new(host.store.clone());
             let _ = sessions.update_selection(&self.session_id, &provider_id, &model);
-        }
-        let id = self.session_id.clone();
-        // Persist the pick before the rebuild reads it back.
-        if let Some(wiring) = &self.wiring {
-            let sessions = SessionStore::new(wiring.store.clone());
-            let _ = sessions.update_selection(&id, &provider_id, &model);
         }
         self.selection = Some((provider_id, model));
         let session = self.session_id.clone();
@@ -216,8 +453,7 @@ impl OpalineApp {
     }
 
     /// Effort change: the driver rebuilds because the wire parameter is
-    /// baked into the runtime, not per-call. Same reasoning as model
-    /// changes — history survives in the database either way.
+    /// baked into the runtime, not per-call.
     pub(crate) fn apply_effort(&mut self) {
         if self.session_id.is_empty() {
             return;
@@ -230,8 +466,9 @@ impl OpalineApp {
     /// session switching and crash recovery the same code path.
     fn rebuild_transcript(&mut self, session_id: &str) {
         self.items.clear();
-        let Some(wiring) = &self.wiring else { return };
-        let sessions = SessionStore::new(wiring.store.clone());
+        let ws_id = self.active_workspace.clone();
+        let Some(host) = self.hosts.get(&ws_id) else { return };
+        let sessions = SessionStore::new(host.store.clone());
         let messages = sessions.load_messages(session_id).unwrap_or_default();
         if messages.is_empty() {
             self.items.push(DisplayItem::System { text: format!("сессия {session_id} — пусто, начните диалог") });
@@ -245,22 +482,346 @@ impl OpalineApp {
     }
 
     pub(crate) fn refresh_sessions(&mut self) {
-        if let Some(wiring) = &self.wiring {
-            self.sessions = SessionStore::new(wiring.store.clone())
-                .list_sessions()
-                .unwrap_or_default();
+        let ws_id = self.active_workspace.clone();
+        if let Some(host) = self.hosts.get_mut(&ws_id) {
+            host.sessions = SessionStore::new(host.store.clone()).list_sessions().unwrap_or_default();
+            self.sessions = host.sessions.clone();
             if !self.session_id.is_empty() {
-                self.spill_stats = opaline_storage::evidence::EvidenceStore::new(wiring.store.clone())
+                self.spill_stats = opaline_storage::evidence::EvidenceStore::new(host.store.clone())
                     .stats(&self.session_id)
                     .unwrap_or((0, 0));
             }
         }
     }
+
+    /// The control of the active workspace's driver — where the input card
+    /// sends. Background workspaces' controls live in their hosts and
+    /// answer to nobody's typing.
+    pub(crate) fn active_control(&self) -> Option<&ConversationControl> {
+        self.hosts.get(&self.active_workspace).and_then(|h| h.control.as_ref())
+    }
+
+    /// Create a fleet workspace from the dialog's choices: worktree off a
+    /// registered repo, or a chat scratch. Creation is instant per the doc;
+    /// provisioning finishes in the background and the row flips to ready.
+    pub(crate) fn create_workspace(&mut self, repo_id: &str, name: &str, kind: WorkspaceKind) {
+        let Some(wiring) = &self.wiring else { return };
+        if name.trim().is_empty() {
+            self.status_line = "имя workspace пустое".into();
+            return;
+        }
+        match kind {
+            WorkspaceKind::Worktree => {
+                let created = match opaline_fleet::lifecycle::create_worktree_workspace(
+                    &wiring.fleet,
+                    repo_id,
+                    name.trim(),
+                    &wiring.workspaces_root,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.status_line = format!("не удалось создать: {e:#}");
+                        return;
+                    }
+                };
+                let fleet = wiring.fleet.clone();
+                let ws_id = created.workspace.id.clone();
+                // Provisioning is real git work — background it; the row
+                // says `creating` honestly until the flip. A plain thread,
+                // not a tokio task: the work is synchronous git CLI calls
+                // with nothing to await.
+                std::thread::spawn(move || {
+                    let _ = opaline_fleet::lifecycle::provision_blocking(&fleet, &ws_id);
+                });
+                self.refresh_fleet();
+                let id = created.workspace.id;
+                self.switch_workspace_pending(&id);
+            }
+            WorkspaceKind::Chat | WorkspaceKind::Local => {
+                let root = wiring.workspaces_root.clone();
+                let scratch = if kind == WorkspaceKind::Chat {
+                    let dir = root.join("chat").join(name.trim().replace(' ', "-"));
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir
+                } else {
+                    self.launch_dir.clone()
+                };
+                // Chat workspaces still group under a repo row — the model
+                // is uniform; the row is the directory itself.
+                let repo_rid = format!("repo-{}", now_id());
+                let _ = wiring.fleet.add_repo(&repo_rid, name.trim(), &scratch);
+                let ws = Workspace {
+                    id: format!("ws-{}", now_id()),
+                    repo_id: repo_rid,
+                    name: name.trim().to_string(),
+                    kind,
+                    status: WorkspaceStatus::Ready,
+                    path: scratch.display().to_string(),
+                    branch: String::new(),
+                    auto_branch: false,
+                    archived_commit: String::new(),
+                    lane: opaline_fleet::Lane::InProgress,
+                    pinned: false,
+                    unread: false,
+                    parent_id: String::new(),
+                    port: wiring.fleet.allocate_port().unwrap_or(4100),
+                    created_at: opaline_fleet::model::now_millis(),
+                    archived_at: 0,
+                };
+                if let Err(e) = wiring.fleet.insert_workspace(&ws) {
+                    self.status_line = format!("не удалось создать: {e:#}");
+                    return;
+                }
+                self.refresh_fleet();
+                self.switch_workspace_pending(&ws.id);
+            }
+        }
+    }
+
+    /// Switch after creation: the row may still say `creating` — opening
+    /// the host waits for readiness in the background of the user's
+    /// attention rather than blocking the click.
+    fn switch_workspace_pending(&mut self, workspace_id: &str) {
+        // Give synchronous tests and fast machines the immediate path:
+        // worktree provisioning is often done in milliseconds.
+        for _ in 0..100 {
+            let ready = self
+                .fleet_workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .map(|w| w.status)
+                == Some(WorkspaceStatus::Ready);
+            if ready {
+                break;
+            }
+            self.refresh_fleet();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.refresh_fleet();
+        self.switch_workspace(workspace_id);
+    }
+}
+
+impl OpalineApp {
+    /// Ask for a ship-state refresh of the given workspace when stale.
+    /// The actual work — git subprocesses, forge HTTP — runs on tokio
+    /// tasks; the frame loop only ever reads the cached row.
+    pub(crate) fn maybe_refresh_ship(&mut self, workspace_id: &str, force: bool) {
+        let now = opaline_fleet::model::now_millis();
+        let stale = self
+            .hosts
+            .get(workspace_id)
+            .map(|h| now - h.ship_fetched > 4000)
+            .unwrap_or(false);
+        if !force && !stale {
+            return;
+        }
+        let Some(host) = self.hosts.get_mut(workspace_id) else { return };
+        if host.ship_busy {
+            return;
+        }
+        host.ship_busy = true;
+        let Some(workspace) = self.fleet_workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return;
+        };
+        if workspace.kind == opaline_fleet::WorkspaceKind::Chat {
+            // Shipping is meaningless without git — say so once, cheaply.
+            if let Some(host) = self.hosts.get_mut(workspace_id) {
+                host.ship = Some(opaline_fleet::ship::ShipState::default());
+                host.ship_busy = false;
+                host.ship_fetched = now;
+            }
+            return;
+        }
+        let Some(wiring) = &self.wiring else { return };
+        let repo = wiring.fleet.repo(&workspace.repo_id).ok().flatten();
+        let sink = wiring.events_tx.clone();
+        let wake = wiring.wake.clone();
+        let path = std::path::PathBuf::from(&workspace.path);
+        let ws_id = workspace_id.to_string();
+        wiring.tokio.spawn(async move {
+            let base = repo.as_ref().map(|r| r.default_branch.clone()).unwrap_or_else(|| "main".into());
+            let path2 = path.clone();
+            let mut state = tokio::task::spawn_blocking(move || {
+                opaline_fleet::ship::inspect_local(&path2, &format!("origin/{}", base))
+            })
+            .await
+            .unwrap_or_default();
+            // The base ref for comparison: origin/base when the remote
+            // exists, plain base otherwise — ahead/behind must not die
+            // just because the clone is remote-less.
+            if state.ahead == 0 && state.behind == 0 {
+                let base2 = repo.as_ref().map(|r| r.default_branch.clone()).unwrap_or_else(|| "main".into());
+                let path3 = path.clone();
+                let retry = tokio::task::spawn_blocking(move || {
+                    opaline_fleet::ship::inspect_local(&path3, &base2)
+                })
+                .await
+                .unwrap_or_default();
+                if retry.ahead != 0 || retry.behind != 0 || retry.dirty {
+                    state = retry;
+                }
+            }
+            state.shippable = true;
+            // PR half — network, best-effort, absence degrades honestly.
+            if let Some(repo) = &repo {
+                if let Some(forge) = opaline_fleet::forge::forge_for(repo) {
+                    let branch = workspace.branch.clone();
+                    if let Ok(Some(pr)) = forge.find_pr(&branch).await {
+                        state.pr = Some(pr);
+                    }
+                }
+            }
+            let _ = sink.send(crate::bridge::GuiEvent::Ship {
+                workspace: ws_id,
+                state: Box::new(state),
+            });
+            wake();
+        });
+    }
+
+    /// Execute the inspector's suggested action. Agent-dispatched actions
+    /// become queue-mode inputs of the workspace session — visible,
+    /// steerable, serialized with the user's own work. Direct actions run
+    /// on background tasks and report through the event channel.
+    pub(crate) fn ship_dispatch(&mut self, workspace_id: &str, action: opaline_fleet::ship::ShipAction) {
+        use opaline_fleet::ship::ShipAction as A;
+        let Some(workspace) = self.fleet_workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
+            return;
+        };
+        let branch = workspace.branch.clone();
+        let base = self
+            .fleet_repos
+            .iter()
+            .find(|r| r.id == workspace.repo_id)
+            .map(|r| r.default_branch.clone())
+            .unwrap_or_else(|| "main".into());
+
+        if action.agent_dispatched() {
+            let prompt = match action {
+                A::CommitPush => opaline_fleet::ship::commit_push_prompt(&branch),
+                A::CreatePr => opaline_fleet::ship::create_pr_prompt(&base, &branch),
+                A::ResolveConflicts => opaline_fleet::ship::resolve_conflicts_prompt(&base),
+                A::FixCi => {
+                    let url = self
+                        .hosts
+                        .get(workspace_id)
+                        .and_then(|h| h.ship.as_ref())
+                        .and_then(|s| s.pr.as_ref())
+                        .map(|p| p.url.clone())
+                        .unwrap_or_default();
+                    opaline_fleet::ship::fix_ci_prompt(&url)
+                }
+                _ => unreachable!("covered above"),
+            };
+            // The dispatch is only meaningful when the user can see it —
+            // switching to the workspace IS the doc's "visible as any
+            // session". Queue mode: never hijack a running turn.
+            if workspace_id != self.active_workspace {
+                self.switch_workspace(workspace_id);
+            }
+            if let Some(control) = self.active_control().cloned() {
+                let _ = control.inbox.send(opaline_core::UserInput {
+                    text: prompt,
+                    images: vec![],
+                    mode: opaline_core::InputMode::Queue,
+                });
+                self.items.push(crate::transcript::DisplayItem::System {
+                    text: format!("ship: {} — отправлено в сессию", action.label()),
+                });
+                self.scroll_needed = true;
+            } else {
+                self.items.push(crate::transcript::DisplayItem::System {
+                    text: "ship: нет драйвера — настройте провайдера".into(),
+                });
+            }
+            return;
+        }
+
+        // Direct actions.
+        match action {
+            A::PullLatest => {
+                let Some(wiring) = &self.wiring else { return };
+                let sink = wiring.events_tx.clone();
+                let wake = wiring.wake.clone();
+                let path = std::path::PathBuf::from(&workspace.path);
+                let ws_id = workspace_id.to_string();
+                wiring.tokio.spawn(async move {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        opaline_fleet::ship::pull_latest(&path, &format!("origin/{}", base))
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("task: {e}")));
+                    let _ = sink.send(crate::bridge::GuiEvent::ShipActionDone {
+                        workspace: ws_id,
+                        outcome,
+                    });
+                    wake();
+                });
+            }
+            A::Merge => {
+                let Some(wiring) = &self.wiring else { return };
+                let repo = self.fleet_repos.iter().find(|r| r.id == workspace.repo_id).cloned();
+                let Some(repo) = repo else { return };
+                let pr = self
+                    .hosts
+                    .get(workspace_id)
+                    .and_then(|h| h.ship.as_ref())
+                    .and_then(|s| s.pr.as_ref())
+                    .cloned();
+                let Some(pr) = pr else { return };
+                let sink = wiring.events_tx.clone();
+                let wake = wiring.wake.clone();
+                let ws_id = workspace_id.to_string();
+                wiring.tokio.spawn(async move {
+                    let outcome = match opaline_fleet::forge::forge_for(&repo) {
+                        Some(forge) => forge
+                            .merge_pr(pr.number, "")
+                            .await
+                            .map_err(|e| format!("{e:#}")),
+                        None => Err("no forge/token for this repo".into()),
+                    };
+                    let _ = sink.send(crate::bridge::GuiEvent::ShipActionDone {
+                        workspace: ws_id,
+                        outcome,
+                    });
+                    wake();
+                });
+            }
+            A::OpenPr => {
+                if let Some(url) = self
+                    .hosts
+                    .get(workspace_id)
+                    .and_then(|h| h.ship.as_ref())
+                    .and_then(|s| s.pr.as_ref())
+                    .map(|p| p.url.clone())
+                {
+                    open_in_browser(&url);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 /// Build the live provider for a config entry through the registry's wire
-/// names. Returns None when the entry lacks what its wire needs (a key for
-/// anthropic/gemini).
+/// names. Returns None when the entry lacks what its wire needs.
 fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
     opaline_providers::registry::build(
         crate::settings::kind_wire_name(entry.kind),

@@ -8,6 +8,7 @@ pub mod preview;
 pub mod settings;
 pub mod transcript;
 pub mod wiring;
+pub mod ws_dialog;
 
 #[cfg(test)]
 mod ui_tests;

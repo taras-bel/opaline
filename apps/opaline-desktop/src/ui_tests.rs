@@ -37,6 +37,28 @@ fn fixture_app() -> OpalineApp {
         output_tokens: 300,
         first_user_preview: Some("create a fibonacci script".into()),
     }];
+    // Fleet rows so the workspace section of the sidebar is pinned
+    // visually too — active one plain, sibling carrying an unread marker.
+    app.active_workspace = "ws-a".into();
+    let ws_row = |id: &str, name: &str, unread: bool| opaline_fleet::Workspace {
+        id: id.into(),
+        repo_id: "r".into(),
+        name: name.into(),
+        kind: opaline_fleet::WorkspaceKind::Worktree,
+        status: opaline_fleet::WorkspaceStatus::Ready,
+        path: "/x".into(),
+        branch: "b".into(),
+        auto_branch: true,
+        archived_commit: String::new(),
+        lane: opaline_fleet::Lane::InProgress,
+        pinned: false,
+        unread,
+        parent_id: String::new(),
+        port: 4100,
+        created_at: 0,
+        archived_at: 0,
+    };
+    app.fleet_workspaces = vec![ws_row("ws-a", "opaline", false), ws_row("ws-b", "fix-auth", true)];
     app.items = vec![
         DisplayItem::System { text: "workspace: fixture".into() },
         DisplayItem::User { text: "create a fibonacci script".into(), attachments: vec![] },
