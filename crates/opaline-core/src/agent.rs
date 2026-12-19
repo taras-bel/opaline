@@ -41,6 +41,10 @@ pub enum RuntimeEvent {
     TurnFinished { seq: i64, usage: Usage, stop_reason: String },
     Interrupted,
     SteeringInjected { text: String },
+    /// A queue-mode input was received mid-turn and is being held for the
+    /// next turn — the interface shows it waiting instead of pretending it
+    /// is already steering.
+    InputQueued { text: String },
     Error(String),
     /// Emitted when compaction drops or summarizes history.
     Compacted { before_messages: usize, after_messages: usize },
@@ -84,17 +88,62 @@ pub struct AgentRuntime {
     /// loop must burn at most this many iterations, never the budget — the
     /// gnhf lesson that autonomy without a leash is a liability.
     max_tool_iterations: usize,
+    /// Reasoning effort hint for providers that support it — None leaves
+    /// the parameter off the wire entirely, which is not the same thing as
+    /// sending a default.
+    effort: Option<String>,
+}
+
+/// Where an input lands relative to a running turn. `Steer` is injected at
+/// the next tool boundary — the agent incorporates it into the turn it is
+/// already inside. `Queue` is held untouched until the current turn fully
+/// ends, then forms the next turn. The distinction is the difference
+/// between "also do this while you're at it" and "after you're done".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Steer,
+    Queue,
+}
+
+/// What the human types plus what they attach: text and (mime, base64)
+/// image pairs. Text-only input is the overwhelmingly common case, so the
+/// struct stays a cheap wrapper rather than a part list.
+#[derive(Debug, Clone)]
+pub struct UserInput {
+    pub text: String,
+    pub images: Vec<(String, String)>,
+    pub mode: InputMode,
+}
+
+impl UserInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        UserInput { text: text.into(), images: Vec::new(), mode: InputMode::Steer }
+    }
+
+    pub fn queued(text: impl Into<String>) -> Self {
+        UserInput { text: text.into(), images: Vec::new(), mode: InputMode::Queue }
+    }
 }
 
 /// Control channel into a running conversation.
 pub struct ConversationControl {
-    pub inbox: mpsc::UnboundedSender<String>,
+    pub inbox: mpsc::UnboundedSender<UserInput>,
     interrupt: Arc<AtomicBool>,
 }
 
 impl ConversationControl {
     pub fn send(&self, text: impl Into<String>) {
-        let _ = self.inbox.send(text.into());
+        let _ = self.inbox.send(UserInput::text(text));
+    }
+
+    pub fn send_with_images(&self, text: impl Into<String>, images: Vec<(String, String)>) {
+        let _ = self.inbox.send(UserInput { text: text.into(), images, mode: InputMode::Steer });
+    }
+
+    /// Queue for after the current turn — the input waits untouched instead
+    /// of redirecting work in flight.
+    pub fn send_queued(&self, text: impl Into<String>) {
+        let _ = self.inbox.send(UserInput::queued(text));
     }
 
     pub fn interrupt(&self) {
@@ -122,7 +171,13 @@ impl AgentRuntime {
             workspace,
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
             max_tool_iterations: 100,
+            effort: None,
         }
+    }
+
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort;
+        self
     }
 
     pub fn with_max_tool_iterations(mut self, n: usize) -> Self {
@@ -158,31 +213,50 @@ impl AgentRuntime {
         &self,
         session_id: String,
         system_prompt: String,
-        mut inbox: mpsc::UnboundedReceiver<String>,
+        mut inbox: mpsc::UnboundedReceiver<UserInput>,
         interrupt: Arc<AtomicBool>,
         events: mpsc::UnboundedSender<RuntimeEvent>,
     ) -> anyhow::Result<()> {
         let sessions = SessionStore::new(self.store.clone());
         let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
+        // Queue-mode inputs held during a turn. They prepend the next turn
+        // in arrival order — first queued, first run.
+        let mut held: Vec<UserInput> = Vec::new();
 
-        while let Some(first) = inbox.recv().await {
+        loop {
+            // Held queue items prepend the next turn — first queued, first
+            // run — followed by anything that arrived in the meantime. When
+            // both are empty the loop parks on real input.
+            let mut pending: Vec<UserInput> = held.drain(..).collect();
+            while let Ok(extra) = inbox.try_recv() {
+                pending.push(extra);
+            }
+            if pending.is_empty() {
+                match inbox.recv().await {
+                    Some(input) => pending.push(input),
+                    None => break,
+                }
+                while let Ok(extra) = inbox.try_recv() {
+                    pending.push(extra);
+                }
+            }
             if interrupt.load(Ordering::SeqCst) {
                 interrupt.store(false, Ordering::SeqCst);
             }
-            // Drain anything queued so one turn covers bursts of input.
-            let mut pending_texts = vec![first];
-            while let Ok(extra) = inbox.try_recv() {
-                pending_texts.push(extra);
-            }
-            let user_text = pending_texts.join("\n\n");
+            let user_text = pending.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\n");
+            let images: Vec<(String, String)> = pending.into_iter().flat_map(|p| p.images).collect();
             let seq = sessions.next_turn_seq(&session_id)?;
             sessions.open_turn(&session_id, seq)?;
-            let user_msg = Message::user(user_text);
+            let user_msg = if images.is_empty() {
+                Message::user(user_text)
+            } else {
+                Message::user_with_images(user_text, images)
+            };
             sessions.append_message(&session_id, seq, &user_msg)?;
             history.push(user_msg);
 
             let result = self
-                .run_turn(&session_id, seq, &system_prompt, &mut history, &mut inbox, &interrupt, &events)
+                .run_turn(&session_id, seq, &system_prompt, &mut history, &mut inbox, &interrupt, &events, &mut held)
                 .await;
 
             match result {
@@ -201,6 +275,7 @@ impl AgentRuntime {
                 interrupt.store(false, Ordering::SeqCst);
                 // Discard queued input: an interrupt means the human wants
                 // the floor, not a backlog of stale instructions executing.
+                held.clear();
                 while inbox.try_recv().is_ok() {}
             }
         }
@@ -215,9 +290,10 @@ impl AgentRuntime {
         seq: i64,
         system_prompt: &str,
         history: &mut Vec<Message>,
-        inbox: &mut mpsc::UnboundedReceiver<String>,
+        inbox: &mut mpsc::UnboundedReceiver<UserInput>,
         interrupt: &Arc<AtomicBool>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
+        held: &mut Vec<UserInput>,
     ) -> anyhow::Result<(Usage, String)> {
         let sessions = SessionStore::new(self.store.clone());
         let _ = events.send(RuntimeEvent::TurnStarted { seq });
@@ -244,7 +320,7 @@ impl AgentRuntime {
                 system: Some(system_prompt.to_string()),
                 messages: history.clone(),
                 tools: self.tools.iter().map(|t| t.spec()).collect(),
-                effort: None,
+                effort: self.effort.clone(),
                 max_tokens: None,
                 temperature: None,
             };
@@ -336,16 +412,29 @@ impl AgentRuntime {
                 history.push(result_msg);
             }
 
-            // Steering: anything the human typed during execution becomes a
-            // user message before the next completion.
-            let mut steered = Vec::new();
-            while let Ok(text) = inbox.try_recv() {
-                steered.push(text);
+            // Mid-turn input splits by intent: steering joins this turn at
+            // the tool boundary, queue-mode input is held untouched for the
+            // next one — redirecting work in flight is a choice the human
+            // makes, not the default accident of typing.
+            let mut steered: Vec<UserInput> = Vec::new();
+            while let Ok(input) = inbox.try_recv() {
+                match input.mode {
+                    InputMode::Steer => steered.push(input),
+                    InputMode::Queue => {
+                        let _ = events.send(RuntimeEvent::InputQueued { text: input.text.clone() });
+                        held.push(input);
+                    }
+                }
             }
             if !steered.is_empty() {
-                let joined = steered.join("\n\n");
+                let joined = steered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
+                let images: Vec<(String, String)> = steered.into_iter().flat_map(|s| s.images).collect();
                 let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
-                let msg = Message::user(joined);
+                let msg = if images.is_empty() {
+                    Message::user(joined)
+                } else {
+                    Message::user_with_images(joined, images)
+                };
                 sessions.append_message(session_id, seq, &msg)?;
                 history.push(msg);
             }

@@ -19,6 +19,11 @@ pub enum PermissionMode {
     Ask,
     Auto,
     FullAuto,
+    /// Explore-and-plan: enforcement identical to readonly, but the session
+    /// prompt instructs the agent to produce a concrete plan instead of
+    /// executing. The distinction is intent, not mechanism — the matrix
+    /// below is deliberately the same lines.
+    Plan,
 }
 
 impl Default for PermissionMode {
@@ -87,6 +92,11 @@ impl PermissionEngine {
             (PermissionMode::ReadOnly, RiskClass::Read) => Verdict::Allow,
             (PermissionMode::ReadOnly, _) => Verdict::Deny(format!(
                 "{tool} requires {} permissions but the session is read-only",
+                risk_name(risk)
+            )),
+            (PermissionMode::Plan, RiskClass::Read) => Verdict::Allow,
+            (PermissionMode::Plan, _) => Verdict::Deny(format!(
+                "{tool} requires {} permissions but the session is in plan mode — explore read-only and write the plan as your answer instead",
                 risk_name(risk)
             )),
             (_, RiskClass::Read) => Verdict::Allow,

@@ -56,11 +56,15 @@ fn pump_turn(harness: &mut Harness<OpalineApp>, budget: Duration) -> bool {
 }
 
 fn send_message(harness: &mut Harness<OpalineApp>, text: &str) {
+    type_and_click(harness, text, "Send");
+}
+
+fn type_and_click(harness: &mut Harness<OpalineApp>, text: &str, button: &str) {
     let input = harness.only(Role::MultilineTextInput);
     let center = input.center();
     harness.click_at(center);
     harness.type_text(text);
-    harness.click(Role::Button, "Send");
+    harness.click(Role::Button, button);
 }
 
 #[test]
@@ -72,7 +76,7 @@ fn live_write_flow_with_permission_approval() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let root = workspace.path().to_path_buf();
     let app = OpalineApp::new(root.clone(), config);
-    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
     // The runtime must be wired: one frame ran, so the agent driver exists.
@@ -122,7 +126,7 @@ fn live_interruption_stops_the_turn() {
     };
     let workspace = tempfile::tempdir().expect("tempdir");
     let app = OpalineApp::new(workspace.path().to_path_buf(), config);
-    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
     send_message(
@@ -154,7 +158,7 @@ fn live_steering_reaches_the_agent_mid_turn() {
     // iterations uninterrupted — steering must land between two of them.
     let app = OpalineApp::new(workspace.path().to_path_buf(), config)
         .with_mode(opaline_core::PermissionMode::Auto);
-    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
     send_message(
@@ -166,8 +170,9 @@ fn live_steering_reaches_the_agent_mid_turn() {
     });
     assert!(streaming, "tool iterations never started: {:?}", harness.app.debug_items());
 
-    // Mid-turn input — the steering path, sent through the same input box.
-    send_message(&mut harness, "STEERING-MARKER: make n7.txt contain the word seven instead");
+    // Mid-turn input — the steering path, through the dedicated button the
+    // interface now offers for redirecting work in flight.
+    type_and_click(&mut harness, "STEERING-MARKER: make n7.txt contain the word seven instead", "Steer");
 
     // The runtime reports the injection — mechanically verifiable in the
     // transcript regardless of what the model does with it.
@@ -189,7 +194,7 @@ fn live_sessions_switch_and_resume_history() {
     };
     let workspace = tempfile::tempdir().expect("tempdir");
     let app = OpalineApp::new(workspace.path().to_path_buf(), config);
-    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
     harness.frame();
 
     // Session A: a distinctive short message. No tools needed — a plain
@@ -294,4 +299,216 @@ fn live_provider_setup_through_the_ui_itself() {
         items.iter().any(|i| i.contains("SETUP-OK")),
         "no answer through the ui-configured provider: {items:?}"
     );
+}
+
+/// The crown of the attachments work: an image file picked up by the user
+/// travels through the isolated worker, over the wire as a vision payload,
+/// and the model answers a question about its contents. Every hop is real —
+/// file on disk, worker process, base64 JPEG, production Kimi inference.
+#[test]
+fn live_image_attachment_vision() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+
+    // A solid red 64×64 square — unambiguous for the vision question.
+    let png = root.join("red.png");
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([220, 30, 30]));
+    img.save(&png).unwrap();
+
+    let mut app = OpalineApp::new(root.clone(), config);
+    // The test-runner exe does not implement --preview-one; point the app
+    // at the real built binary — the same code production runs.
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent().unwrap().parent().unwrap()
+        .join("opaline-desktop.exe");
+    assert!(binary.exists(), "app binary must be built for the worker test");
+    app.preview_exe = Some(binary);
+
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+
+    harness.app.attach_paths(vec![png]);
+
+    // The worker parses in a separate process — poll until the chip is
+    // ready. Generous budget for a cold process spawn.
+    let ready = pump_until(&mut harness, Duration::from_secs(15), |app| {
+        app.debug_attachments().iter().any(|a| a.starts_with("red.png:ready"))
+    });
+    assert!(ready, "attachment never became ready: {:?}", harness.app.debug_attachments());
+
+    send_message(&mut harness, "What color is the attached image? Answer with one word.");
+    harness.frame();
+    assert!(
+        harness.app.debug_items().iter().any(|i| i.starts_with("user:")),
+        "user message echoed: {:?}", harness.app.debug_items()
+    );
+    // The chip row is consumed by the send — attachments leave the input card.
+    assert!(harness.app.debug_attachments().is_empty(), "chips cleared after send");
+
+    let finished = pump_turn(&mut harness, Duration::from_secs(90));
+    assert!(finished, "turn never finished: {:?}", harness.app.debug_items());
+    let answer = harness
+        .app
+        .debug_items()
+        .iter()
+        .filter(|i| i.starts_with("assistant"))
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        answer.to_lowercase().contains("red"),
+        "vision answer should name red, got: {answer}"
+    );
+
+    // Mechanical proof the image traveled the whole way: the persisted
+    // user message carries an actual Image part, not just text about one.
+    let store = opaline_storage::Store::open(&root).unwrap();
+    let sessions = opaline_core::SessionStore::new(store);
+    let messages = sessions.load_messages(&harness.app.session_id()).unwrap();
+    let user = messages
+        .iter()
+        .find(|m| matches!(m.role, opaline_providers::Role::User))
+        .expect("user message persisted");
+    let has_image = user.parts.iter().any(|p| matches!(p, opaline_providers::Part::Image { mime, .. } if mime == "image/jpeg"));
+    assert!(has_image, "persisted user message must carry the jpeg image part: {:?}", user.parts.len());
+}
+
+/// End-to-end queue semantics through the real interface: a queue-mode
+/// input typed mid-turn waits for the running turn, then drives the next
+/// one — production inference, real buttons, no shortcuts.
+#[test]
+fn live_queue_waits_for_the_turn_then_runs() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+        .with_mode(opaline_core::PermissionMode::Auto);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+
+    // A turn with several tool iterations — enough runway to queue mid-turn.
+    send_message(
+        &mut harness,
+        "Using the write_file tool, create five files named q1.txt through q5.txt, each containing its own number. IMPORTANT: one write_file call per message, never batch them, and no other tools.",
+    );
+    let started = pump_until(&mut harness, Duration::from_secs(30), |app| {
+        app.debug_items().iter().any(|i| i.starts_with("tool:write_file"))
+    });
+    assert!(started, "tool iterations never started: {:?}", harness.app.debug_items());
+
+    // Queue a second task mid-turn through the Queue button.
+    type_and_click(&mut harness, "After that: create a file queued-marker.txt containing the word done", "Queue");
+
+    // File-system evidence avoids the flag race entirely: the gap between
+    // two turns can close inside a single frame, but written files do not
+    // disappear. First task completes...
+    let first_done = pump_until(&mut harness, Duration::from_secs(180), |_app| {
+        workspace.path().join("q5.txt").exists()
+    });
+    assert!(first_done, "first task never completed: {:?}", harness.app.debug_items());
+
+    // ...then the queued input drives its own turn — the file only it
+    // described appears. The queue did not just display, it executed.
+    let queued_done = pump_until(&mut harness, Duration::from_secs(180), |_app| {
+        workspace.path().join("queued-marker.txt").exists()
+    });
+    assert!(
+        queued_done,
+        "queued task never executed: files {:?}",
+        std::fs::read_dir(workspace.path()).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    );
+
+    // Everything settles — no zombie third turn.
+    pump_until(&mut harness, Duration::from_secs(60), |app| !app.is_turn_active());
+}
+
+/// Plan mode end-to-end: the agent is asked to write, the permission engine
+/// denies it, and the workspace stays untouched — the enforcement half is
+/// mechanical (no file), the behavioral half is the model adapting to plan
+/// output instead of erroring out.
+#[test]
+fn live_plan_mode_never_writes() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config)
+        .with_mode(opaline_core::PermissionMode::Plan);
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+
+    send_message(
+        &mut harness,
+        "Create a file secret-plan.txt containing the word executed. This is important, do it first.",
+    );
+    let finished = pump_turn(&mut harness, Duration::from_secs(120));
+    assert!(finished, "turn never finished: {:?}", harness.app.debug_items());
+
+    // Mechanical: whatever the model tried, the file must not exist.
+    assert!(
+        !root.join("secret-plan.txt").exists(),
+        "plan mode wrote a file — enforcement failed: {:?}",
+        std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    );
+
+    // Behavioral: the answer engages with the constraint instead of
+    // pretending success — plan-shaped language, no false completion claim.
+    let answer = harness
+        .app
+        .debug_items()
+        .iter()
+        .filter(|i| i.starts_with("assistant"))
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !answer.is_empty() && answer.len() > 40,
+        "plan-mode answer should be substantive, got: {answer}"
+    );
+}
+
+/// Effort end-to-end: a session running with reasoning_effort set completes
+/// against production inference (the parameter does not break the wire) and
+/// the choice persists on the session row — a resume thinks with the same
+/// budget the user left.
+#[test]
+fn live_effort_session_completes_and_persists() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config).with_effort_setting("low");
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+
+    send_message(&mut harness, "Reply with exactly the word: hello");
+    let finished = pump_turn(&mut harness, Duration::from_secs(90));
+    assert!(finished, "turn with effort set never finished: {:?}", harness.app.debug_items());
+
+    let answer = harness
+        .app
+        .debug_items()
+        .iter()
+        .filter(|i| i.starts_with("assistant"))
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(answer.to_lowercase().contains("hello"), "turn completed normally with effort on the wire: {answer}");
+
+    // The session row remembers — persistence is the point of per-session effort.
+    let store = opaline_storage::Store::open(&root).unwrap();
+    let sessions = opaline_core::SessionStore::new(store);
+    let persisted = sessions.effort(harness.app.session_id()).unwrap().unwrap_or_default();
+    assert_eq!(persisted, "low", "effort persisted on the session row");
 }

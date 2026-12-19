@@ -39,7 +39,7 @@ fn fixture_app() -> OpalineApp {
     }];
     app.items = vec![
         DisplayItem::System { text: "workspace: fixture".into() },
-        DisplayItem::User { text: "create a fibonacci script".into() },
+        DisplayItem::User { text: "create a fibonacci script".into(), attachments: vec![] },
         DisplayItem::Assistant {
             text: "I will create **fib.py** with a `fib` function.\n\n```python\ndef fib(n):\n    a, b = 0, 1\n```".into(),
             done: true,
@@ -100,4 +100,41 @@ fn onboarding_shows_when_no_driver() {
         harness.find(Role::Button, "Открыть настройки провайдеров").is_some(),
         "onboarding button"
     );
+}
+
+/// The busy-input state: attachments mid-flight and ready, a queue waiting,
+/// Steer/Queue buttons instead of Send — pinned visually because these
+/// states are the easiest to break silently in layout work.
+#[test]
+fn attachments_and_queue_snapshot() {
+    let mut app = fixture_app();
+    app.turn_active = true;
+    app.queued = vec!["create the tests next".into(), "then update the docs".into()];
+    let thumb = cpui::Bitmap::from_rgba(8, 8, vec![220u8, 30, 30, 255].repeat(64));
+    app.attachments = vec![
+        crate::app::PendingAttachment {
+            path: PathBuf::from("red.png"),
+            file_name: "red.png".into(),
+            status: crate::app::AttachmentStatus::Ready(Box::new(crate::preview::Preview {
+                kind: "image".into(),
+                size_bytes: 4200,
+                image_base64: None,
+                image_mime: None,
+                width: Some(64),
+                height: Some(64),
+                excerpt: None,
+                note: "64x64".into(),
+            })),
+            thumb,
+        },
+        crate::app::PendingAttachment {
+            path: PathBuf::from("notes.pdf"),
+            file_name: "notes.pdf".into(),
+            status: crate::app::AttachmentStatus::Processing,
+            thumb: None,
+        },
+    ];
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.assert_snapshot("attachments_queue");
 }

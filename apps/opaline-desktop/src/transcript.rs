@@ -14,7 +14,7 @@ pub enum ToolStatus {
 }
 
 pub enum DisplayItem {
-    User { text: String },
+    User { text: String, attachments: Vec<crate::app::AttachmentRef> },
     Assistant { text: String, done: bool },
     Reasoning { text: String },
     Tool { name: String, summary: String, status: ToolStatus, preview: String },
@@ -23,14 +23,27 @@ pub enum DisplayItem {
 
 pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
     match item {
-        DisplayItem::User { text } => {
+        DisplayItem::User { text, attachments } => {
             // Right-aligned bubble, a faint accent over the surface — the
             // chat idiom: mine on the right, the agent's plain on the left.
             let t = ui.theme();
             let bubble = t.surface.mix(t.accent, 0.22);
             ui.row().w_fill().justify_end().children(|ui| {
-                ui.column().max_w(560).p(10).px(12).bg(bubble).rounded_lg().children(|ui| {
-                    ui.text(text);
+                ui.column().max_w(560).p(10).px(12).bg(bubble).rounded_lg().gap(6).children(|ui| {
+                    if !text.is_empty() {
+                        ui.text(text);
+                    }
+                    for att in attachments {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            if let Some(thumb) = &att.thumb {
+                                ui.image(thumb).size(96, 64).alt(att.file_name.as_str());
+                            }
+                            ui.column().children(|ui| {
+                                ui.text(&att.file_name).text_sm();
+                                ui.text(&att.note).muted().text_sm();
+                            });
+                        });
+                    }
                 });
             });
         }
@@ -112,8 +125,27 @@ pub fn append_historical(items: &mut Vec<DisplayItem>, message: &opaline_provide
     match message.role {
         Role::User => {
             let text = text_of(&message.parts);
-            if !text.is_empty() {
-                items.push(DisplayItem::User { text });
+            let attachments = message
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Image { mime, data } => {
+                        use base64::Engine;
+                        let thumb = base64::engine::general_purpose::STANDARD
+                            .decode(data)
+                            .ok()
+                            .and_then(|jpeg| crate::preview::bitmap_from_jpeg(&jpeg));
+                        Some(crate::app::AttachmentRef {
+                            file_name: format!("изображение ({mime})"),
+                            note: "вложение".into(),
+                            thumb,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !text.is_empty() || !attachments.is_empty() {
+                items.push(DisplayItem::User { text, attachments });
             }
         }
         Role::Assistant => {

@@ -90,6 +90,12 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE sessions ADD COLUMN provider TEXT NOT NULL DEFAULT '';
     "#,
+    // v3 — reasoning effort per session, empty = provider default. Same
+    // argument as provider: the arena compares efforts as much as models,
+    // and a resume must not silently change how the session thinks.
+    r#"
+    ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {

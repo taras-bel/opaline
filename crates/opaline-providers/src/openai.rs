@@ -75,6 +75,9 @@ impl OpenAiCompatible {
         if let Some(temp) = req.temperature {
             body["temperature"] = temp.into();
         }
+        if let Some(effort) = &req.effort {
+            body["reasoning_effort"] = effort.clone().into();
+        }
         body
     }
 
@@ -203,6 +206,7 @@ fn serialize_message(m: &Message, out: &mut Vec<Value>) {
 
     let mut text = String::new();
     let mut tool_calls = Vec::new();
+    let mut images = Vec::new();
     for part in &m.parts {
         match part {
             Part::Text { text: t } => {
@@ -221,6 +225,12 @@ fn serialize_message(m: &Message, out: &mut Vec<Value>) {
                     }
                 }));
             }
+            Part::Image { mime, data } => {
+                images.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{data}")},
+                }));
+            }
             _ => {}
         }
     }
@@ -228,7 +238,18 @@ fn serialize_message(m: &Message, out: &mut Vec<Value>) {
     match m.role {
         Role::Tool => {}
         Role::System => out.push(json!({"role": "system", "content": text})),
-        Role::User => out.push(json!({"role": "user", "content": text})),
+        Role::User => {
+            // Vision wire shape: a content array when images ride along,
+            // the plain string otherwise — some text-only endpoints reject
+            // array content, so the upgrade is strictly need-based.
+            if images.is_empty() {
+                out.push(json!({"role": "user", "content": text}));
+            } else {
+                let mut parts = vec![json!({"type": "text", "text": text})];
+                parts.extend(images);
+                out.push(json!({"role": "user", "content": parts}));
+            }
+        }
         Role::Assistant => {
             let mut msg = json!({"role": "assistant", "content": text});
             if !tool_calls.is_empty() {
@@ -299,6 +320,40 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["role"], "tool");
         assert_eq!(out[0]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn serializes_images_as_content_arrays() {
+        let mut out = Vec::new();
+        serialize_message(
+            &Message::user_with_images("what color", vec![("image/jpeg".into(), "aGVsbG8".into())]),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        let content = &out[0]["content"];
+        assert!(content.is_array(), "image messages ride as content arrays: {content}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "what color");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/jpeg;base64,aGVsbG8");
+    }
+
+    #[test]
+    fn effort_reaches_the_wire_only_when_set() {
+        let base = CompletionRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+        };
+        let without = OpenAiCompatible::body(&base);
+        assert!(without.get("reasoning_effort").is_none(), "absent means absent — no bogus default");
+
+        let with = OpenAiCompatible::body(&CompletionRequest { effort: Some("low".into()), ..base });
+        assert_eq!(with["reasoning_effort"], "low");
     }
 
     #[test]

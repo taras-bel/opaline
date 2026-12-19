@@ -4,7 +4,7 @@ Guidance for agents working in this repository. Project definition and the full 
 
 ## What this is
 
-Opaline — a native Rust/egui agentic development application. The workspace holds the agent runtime crates plus the GUI. `opencode-upstream/` is a read-only reference checkout (excluded from the workspace); `research/` holds study clones of other projects — never modify them, never copy their code (licenses: ELv2/GPL/Apache — ideas only).
+Opaline — a native Rust/cpui agentic development application. The workspace holds the agent runtime crates plus the GUI. `opencode-upstream/` is a read-only reference checkout (excluded from the workspace); `research/` holds study clones of other projects — never modify them, never copy their code (licenses: ELv2/GPL/Apache — ideas only).
 
 ## Verification rules (non-negotiable)
 
@@ -24,6 +24,13 @@ Opaline — a native Rust/egui agentic development application. The workspace ho
 - **Known instability (2025-12-19)**: the b13506 CUDA build loaded Qwen3-30B cleanly once, then reproducibly stalls mid-load on subsequent starts, and crashed mid-session twice. Zombie VRAM was ruled out (820MiB baseline). Unresolved — if the local server is needed, investigate newer builds or the compute cache. Cloud verification (Kimi) is the working path meanwhile.
 - gemma-3 does not reliably tool-call; Qwen4-9B-Preview emits malformed tool JSON. Qwen3/Qwen3.5 families are the reliable local tool-callers.
 - Moonshot/Kimi notes: international endpoint is `https://api.moonshot.ai/v1` (the .cn endpoint rejects international keys). kimi-k3 does clean tool calling with reasoning split into reasoning tokens; prompt caching is automatic and reported in `prompt_tokens_details`.
+
+## GUI verification
+
+- Live GUI tests: `OPALINE_API_KEY=sk-... cargo test -p opaline-desktop --test live` — they drive the real interface (type, click Send/Steer/Queue/Allow) against production Kimi inference. **Without the env var they skip silently and report green in 0.00s — a fast green run is meaningless.**
+- Snapshot tests (`ui_tests`) pin rendering; mismatches write `.new.png` next to references — inspect visually, then copy over or `CPUI_UPDATE_SNAPSHOTS=1`. One theme (`opaline_theme()`) is shared by the binary and the tests, so snapshots pin what the user sees.
+- Attachment previews parse in isolated worker processes: the same binary re-invoked with `--preview-one <path>`, one JSON document on stdout, killed at a 15s deadline. Never parse untrusted files in the UI process. In tests `app.preview_exe` must point at the real built binary (`target/debug/opaline-desktop.exe`) because the test-runner exe does not implement the worker mode.
+- cpui 0.4 decodes only PNG (`Bitmap::from_png`/`from_rgba`); the wire format for images is JPEG (several times smaller) — decode thumbs with the `image` crate (`preview::bitmap_from_jpeg`).
 
 ## Conventions
 

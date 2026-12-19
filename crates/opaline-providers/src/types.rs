@@ -50,6 +50,17 @@ impl Message {
         Message { role: Role::User, parts: vec![Part::text(text)] }
     }
 
+    /// A user message with images attached — vision models read them,
+    /// text-only endpoints never see the array shape (wire adapters decide).
+    pub fn user_with_images(text: impl Into<String>, images: Vec<(String, String)>) -> Self {
+        let mut parts: Vec<Part> = images
+            .into_iter()
+            .map(|(mime, data)| Part::Image { mime, data })
+            .collect();
+        parts.push(Part::text(text));
+        Message { role: Role::User, parts }
+    }
+
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Message { role: Role::Assistant, parts: vec![Part::text(text)] }
     }

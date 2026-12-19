@@ -4,6 +4,7 @@
 pub mod app;
 pub mod bridge;
 pub mod markdown;
+pub mod preview;
 pub mod settings;
 pub mod transcript;
 pub mod wiring;

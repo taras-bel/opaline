@@ -9,7 +9,7 @@ pub mod mentions;
 pub mod permission;
 pub mod session;
 
-pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, PermissionHandler, RuntimeEvent};
+pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, InputMode, PermissionHandler, RuntimeEvent, UserInput};
 pub use journal::Journal;
 pub use permission::{PermissionEngine, PermissionMode, Rule, Verdict};
 pub use session::SessionSummary;

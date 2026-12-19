@@ -6,6 +6,19 @@ use opaline_desktop::app::OpalineApp;
 use std::path::PathBuf;
 
 fn main() -> Result<(), cpui::Error> {
+    // Hidden worker mode: the same binary serves as the isolated preview
+    // parser. One-shot — parse, print JSON, exit. See preview.rs for why
+    // this is a process boundary, not a thread.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--preview-one") {
+        let path = args.get(pos + 1).map(std::path::PathBuf::from);
+        let code = match path {
+            Some(p) => opaline_desktop::preview::run_worker(&p),
+            None => 2,
+        };
+        std::process::exit(code);
+    }
+
     let workspace = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -18,6 +31,10 @@ fn main() -> Result<(), cpui::Error> {
     cpui::run(
         Options::new("opaline")
             .size(1180, 800)
+            // The control row of the input card is dense by design; below
+            // this width the honest answer is a wider window, not a clipped
+            // button row.
+            .min_size(960, 620)
             .theme(opaline_desktop::opaline_theme()),
         app,
     )

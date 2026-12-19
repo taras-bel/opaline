@@ -51,6 +51,7 @@ impl SessionStore {
     }
 
     /// What a session runs on — needed to rebuild its driver on resume.
+    /// The effort half of the selection: empty string means provider default.
     pub fn selection(&self, session_id: &str) -> anyhow::Result<Option<(String, String)>> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare("SELECT provider, model FROM sessions WHERE id = ?1")?;
@@ -59,6 +60,27 @@ impl SessionStore {
             Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
             None => Ok(None),
         }
+    }
+
+    /// Reasoning effort the session runs at — "" when never set, which the
+    /// wire translates to "do not send the parameter" rather than a bogus
+    /// value.
+    pub fn effort(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.store.lock();
+        let mut stmt = conn.prepare("SELECT effort FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query([session_id])?;
+        match rows.next()? {
+            Some(row) => row.get(0).map(Some).map_err(Into::into),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_effort(&self, session_id: &str, effort: &str) -> anyhow::Result<()> {
+        self.store.lock().execute(
+            "UPDATE sessions SET effort = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![session_id, effort, now_millis()],
+        )?;
+        Ok(())
     }
 
     pub fn open_turn(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {

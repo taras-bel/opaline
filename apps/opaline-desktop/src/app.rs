@@ -7,6 +7,7 @@
 
 use crate::bridge::GuiEvent;
 use crate::settings::{self, SettingsState};
+use crate::preview::{Preview, PreviewJob};
 use crate::transcript::{render_item, DisplayItem, ToolStatus};
 use cpui::{App, Ui};
 use opaline_core::config::OpalineConfig;
@@ -14,6 +15,36 @@ use opaline_core::{ConversationControl, PermissionMode, RuntimeEvent};
 use opaline_providers::Usage;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// One file the user attached, in its processing lifecycle. The parse runs
+/// in an isolated worker process — see preview.rs — so `Processing` is the
+/// common state for a moment, and `Failed` is a normal outcome for hostile
+/// files rather than a bug.
+#[derive(Clone)]
+pub struct PendingAttachment {
+    pub path: std::path::PathBuf,
+    pub file_name: String,
+    pub status: AttachmentStatus,
+    /// Decoded once when the worker reports ready — the chip and later the
+    /// transcript share this one small bitmap.
+    pub thumb: Option<cpui::Bitmap>,
+}
+
+#[derive(Clone)]
+pub enum AttachmentStatus {
+    Processing,
+    Ready(Box<Preview>),
+    Failed(String),
+}
+
+/// How an attachment appears in the transcript after sending — the display
+/// keeps the thumbnail (already small), never the full wire payload.
+#[derive(Clone)]
+pub struct AttachmentRef {
+    pub file_name: String,
+    pub note: String,
+    pub thumb: Option<cpui::Bitmap>,
+}
 
 pub struct OpalineApp {
     pub(crate) wiring: Option<crate::wiring::Wiring>,
@@ -41,6 +72,21 @@ pub struct OpalineApp {
     pub(crate) scroll_needed: bool,
     /// Fixture-only: render the real input card without a driver.
     pub force_ready: bool,
+    pub(crate) attachments: Vec<PendingAttachment>,
+    pub(crate) preview_jobs: Vec<PreviewJob>,
+    /// Worker binary for preview parsing. `None` = this very executable —
+    /// production. Tests point it at the real built binary, because the
+    /// test-runner exe does not implement --preview-one.
+    pub preview_exe: Option<std::path::PathBuf>,
+    /// Queue-mode inputs the core is holding for the next turn — shown as a
+    /// strip so waiting work is visible, not imaginary.
+    pub(crate) queued: Vec<String>,
+    /// Reasoning effort of the current session — "" means provider default,
+    /// persisted on the session row like provider and model.
+    pub(crate) effort: String,
+    /// What the running driver was built with — the difference is how a
+    /// selector change is detected.
+    pub(crate) effort_in_driver: String,
 }
 
 impl OpalineApp {
@@ -69,6 +115,12 @@ impl OpalineApp {
             status_line: "готов".into(),
             startup_failed: false,
             force_ready: false,
+            attachments: Vec::new(),
+            preview_jobs: Vec::new(),
+            preview_exe: None,
+            queued: Vec::new(),
+            effort: String::new(),
+            effort_in_driver: String::new(),
             scroll_needed: true,
         }
     }
@@ -80,13 +132,40 @@ impl OpalineApp {
         self
     }
 
+    /// Test fixture: pre-set the reasoning effort before wiring — the first
+    /// session inherits it, exercising the same path the selector drives.
+    pub fn with_effort_setting(mut self, effort: &str) -> Self {
+        self.effort = effort.to_string();
+        self
+    }
+
+    /// Current session id — tests assert against persisted state.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Test/debug view of attachment states: "name:status" per chip.
+    pub fn debug_attachments(&self) -> Vec<String> {
+        self.attachments
+            .iter()
+            .map(|a| {
+                let s = match &a.status {
+                    AttachmentStatus::Processing => "processing".to_string(),
+                    AttachmentStatus::Ready(p) => format!("ready:{}", p.note),
+                    AttachmentStatus::Failed(e) => format!("failed:{e}"),
+                };
+                format!("{}:{}", a.file_name, s)
+            })
+            .collect()
+    }
+
     /// Test/debug view of the display items: one-line summaries, stable
     /// enough for assertions in harness-driven tests.
     pub fn debug_items(&self) -> Vec<String> {
         self.items
             .iter()
             .map(|item| match item {
-                DisplayItem::User { text } => format!("user: {}", text.lines().next().unwrap_or("")),
+                DisplayItem::User { text, .. } => format!("user: {}", text.lines().next().unwrap_or("")),
                 DisplayItem::Assistant { text, done } => format!("assistant{}: {}", if *done { "" } else { "…" }, text.lines().next().unwrap_or("")),
                 DisplayItem::Reasoning { text } => format!("reasoning: {}", text.lines().next().unwrap_or("")),
                 DisplayItem::Tool { name, status, .. } => format!("tool:{name}:{}", match status {
@@ -230,6 +309,9 @@ impl OpalineApp {
             RuntimeEvent::ToolPermissionAsked { .. } => {}
             RuntimeEvent::TurnStarted { seq } => {
                 self.turn_active = true;
+                // A new turn consumes whatever the queue held — the strip
+                // clears because the work is now running, not waiting.
+                self.queued.clear();
                 self.status_line = format!("turn {seq} — работаю");
             }
             RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
@@ -247,6 +329,13 @@ impl OpalineApp {
             RuntimeEvent::Interrupted => {
                 self.items.push(DisplayItem::System { text: "— прервано —".into() });
                 self.turn_active = false;
+                // Interrupt discards the queue in the core — the strip
+                // reflects that honestly instead of promising work that
+                // will never run.
+                self.queued.clear();
+            }
+            RuntimeEvent::InputQueued { text } => {
+                self.queued.push(text);
             }
             RuntimeEvent::SteeringInjected { text } => {
                 self.items.push(DisplayItem::System { text: format!("steering: {text}") });
@@ -263,17 +352,141 @@ impl OpalineApp {
         }
     }
 
-    fn send_input(&mut self) {
+    /// Attach files: enqueue the chips immediately and spawn one worker
+    /// process per file. Parsing anything untrusted in the UI process is
+    /// not on the table — the worker isolation is the design, not a detail.
+    pub fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        let exe = self.preview_exe.clone().or_else(|| std::env::current_exe().ok());
+        for path in paths {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            self.attachments.push(PendingAttachment {
+                path: path.clone(),
+                file_name,
+                status: AttachmentStatus::Processing,
+                thumb: None,
+            });
+            if let Some(exe) = &exe {
+                match PreviewJob::spawn(exe, path.clone()) {
+                    Ok(job) => self.preview_jobs.push(job),
+                    Err(e) => {
+                        if let Some(last) = self.attachments.last_mut() {
+                            last.status = AttachmentStatus::Failed(format!("воркер не запустился: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking sweep of preview workers; called once per frame. While
+    /// any job is still running the caller asks for another frame soon —
+    /// the chips animate themselves without a timer thread.
+    fn poll_previews(&mut self) -> bool {
+        let mut any_pending = false;
+        let mut outcomes = Vec::new();
+        for job in &mut self.preview_jobs {
+            match job.poll() {
+                Some(outcome) => outcomes.push(outcome),
+                None => any_pending = true,
+            }
+        }
+        self.preview_jobs.retain(|j| outcomes.iter().all(|(p, _)| p != j.path()));
+        for (path, result) in outcomes {
+            if let Some(att) = self.attachments.iter_mut().find(|a| a.path == path) {
+                match result {
+                    Ok(preview) => {
+                        att.thumb = preview.image_base64.as_ref().and_then(|b64| {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD
+                                .decode(b64)
+                                .ok()
+                                .and_then(|jpeg| crate::preview::bitmap_from_jpeg(&jpeg))
+                        });
+                        att.status = AttachmentStatus::Ready(Box::new(preview));
+                    }
+                    Err(e) => att.status = AttachmentStatus::Failed(e),
+                }
+            }
+        }
+        any_pending
+    }
+
+    fn send_input(&mut self, steer: bool) {
         let text = self.input.trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        // Attachments still being parsed must not fly half-ready: the send
+        // waits for them, loudly, instead of silently dropping context the
+        // user believes they attached.
+        if self.attachments.iter().any(|a| matches!(a.status, AttachmentStatus::Processing)) {
+            self.items.push(DisplayItem::System {
+                text: "вложения ещё обрабатываются — дождитесь превью или удалите их".into(),
+            });
+            self.scroll_needed = true;
             return;
         }
         if let Some(control) = &self.control {
             // Mentions expand for the model; the transcript shows what the
             // human actually typed.
-            let expanded = opaline_core::mentions::expand(&self.workspace, &text);
-            control.send(expanded);
-            self.items.push(DisplayItem::User { text });
+            let mut expanded = opaline_core::mentions::expand(&self.workspace, &text);
+            let mut images = Vec::new();
+            let mut refs = Vec::new();
+            for att in self.attachments.drain(..) {
+                match att.status {
+                    AttachmentStatus::Ready(preview) => {
+                        if let (Some(b64), Some(mime)) = (&preview.image_base64, &preview.image_mime) {
+                            images.push((mime.clone(), b64.clone()));
+                        } else if let Some(excerpt) = &preview.excerpt {
+                            expanded.push_str(&format!(
+                                "\n\n[вложение: {} — {}]\n{}",
+                                att.file_name, preview.note, excerpt
+                            ));
+                        } else {
+                            expanded.push_str(&format!(
+                                "\n\n[вложение: {} — {}, содержимое не извлекается в текст; путь: {}]",
+                                att.file_name,
+                                preview.note,
+                                att.path.display()
+                            ));
+                        }
+                        refs.push(AttachmentRef {
+                            file_name: att.file_name,
+                            note: preview.note.clone(),
+                            thumb: att.thumb.clone(),
+                        });
+                    }
+                    AttachmentStatus::Failed(e) => {
+                        expanded.push_str(&format!("\n\n[вложение {} не прочиталось: {}]", att.file_name, e));
+                        refs.push(AttachmentRef {
+                            file_name: att.file_name,
+                            note: format!("ошибка: {e}"),
+                            thumb: None,
+                        });
+                    }
+                    AttachmentStatus::Processing => unreachable!("pending attachments block the send"),
+                }
+            }
+            if steer || !self.turn_active {
+                control.send_with_images(expanded, images);
+            } else {
+                // Queue mode: the input waits for the running turn instead
+                // of redirecting it. Images ride along when the turn forms.
+                let _ = control.inbox.send(opaline_core::UserInput {
+                    text: expanded,
+                    images,
+                    mode: opaline_core::InputMode::Queue,
+                });
+                // The strip is fed exclusively by the core's InputQueued
+                // events — one source of truth. An input sent in the seam
+                // between turns skips the strip and becomes the next turn
+                // directly, which is the truth of what happened to it.
+            }
+            self.items.push(DisplayItem::User { text, attachments: refs });
             self.input.clear();
         }
     }
@@ -306,6 +519,16 @@ impl App for OpalineApp {
         self.ensure_wiring(ui);
         self.drain_events();
 
+        // Preview workers: sweep finished jobs; while any parse is still
+        // running keep the frames coming so the chips update themselves.
+        if self.poll_previews() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if let Some(paths) = ui.file_dialog_result("attach") {
+            let paths: Vec<std::path::PathBuf> = paths.to_vec();
+            self.attach_paths(paths);
+        }
+
         // Interactions inside the closures set intent flags; state changes
         // happen after the declarations, when no borrows are live.
         let mut clicked_session: Option<String> = None;
@@ -315,6 +538,9 @@ impl App for OpalineApp {
         let mut send_clicked = false;
         let mut submitted = false;
         let mut stop_clicked = false;
+        let mut steer_clicked = false;
+        let mut attach_clicked = false;
+        let mut remove_attachment: Option<usize> = None;
         let mut answered: Option<bool> = None;
 
         // Everything the input card needs, pulled out before closures so the
@@ -356,6 +582,8 @@ impl App for OpalineApp {
             compact_count(self.usage.output),
             cost_text
         );
+        let attachments = self.attachments.clone();
+        let queued_snapshot = self.queued.clone();
         let no_driver = self.control.is_none() && !self.force_ready;
         let empty_chat = self
             .items
@@ -431,23 +659,29 @@ impl App for OpalineApp {
                             ui.text("opaline").text_size(38).font_light();
                             ui.text("агентная разработка: провайдеры и модели — ваши, сессии и память — локальные")
                                 .muted();
-                            ui.column().w_fill().max_w(720).pt(12).children(|ui| {
+                            ui.column().w_fill().max_w(780).pt(12).children(|ui| {
                                 input_card(
                                     ui,
                                     &self.config,
                                     &mut self.input,
                                     &mut self.mode,
+                                    &mut self.effort,
                                     &providers,
                                     &selected_provider,
                                     &models,
                                     &selected_model,
                                     no_driver,
                                     turn_active,
+                                    &attachments,
+                                    &queued_snapshot,
                                     &mut selection_clicked,
                                     &mut send_clicked,
+                                    &mut steer_clicked,
                                     &mut submitted,
                                     &mut stop_clicked,
                                     &mut open_settings,
+                                    &mut attach_clicked,
+                                    &mut remove_attachment,
                                 );
                             });
                         });
@@ -485,7 +719,7 @@ impl App for OpalineApp {
                     // Permission approval as an inline card above the input.
                     if let Some(req) = &self.pending_permission {
                         ui.row().w_fill().justify_center().children(|ui| {
-                            ui.column().w_fill().max_w(720).m(8).p(12).gap(6).bg_muted().rounded_lg().children(|ui| {
+                            ui.column().w_fill().max_w(780).m(8).p(12).gap(6).bg_muted().rounded_lg().children(|ui| {
                                 ui.rich_text::<()>(|t| {
                                     t.bold("Разрешить ");
                                     t.bold(req.tool.as_str());
@@ -505,23 +739,29 @@ impl App for OpalineApp {
                     }
 
                     ui.row().w_fill().justify_center().pb(12).children(|ui| {
-                        ui.column().w_fill().max_w(720).px(8).children(|ui| {
+                        ui.column().w_fill().max_w(780).px(8).children(|ui| {
                             input_card(
                                 ui,
                                 &self.config,
                                 &mut self.input,
                                 &mut self.mode,
+                                &mut self.effort,
                                 &providers,
                                 &selected_provider,
                                 &models,
                                 &selected_model,
                                 no_driver,
                                 turn_active,
+                                &attachments,
+                                &queued_snapshot,
                                 &mut selection_clicked,
                                 &mut send_clicked,
+                                &mut steer_clicked,
                                 &mut submitted,
                                 &mut stop_clicked,
                                 &mut open_settings,
+                                &mut attach_clicked,
+                                &mut remove_attachment,
                             );
                         });
                     });
@@ -536,6 +776,25 @@ impl App for OpalineApp {
         }
 
         // Apply intents after every declaration.
+        // The mode select writes self.mode through the widget — propagate
+        // to the shared engine cell so enforcement changes live, mid-turn
+        // included. Without this the selector was cosmetic.
+        if let Some(wiring) = &self.wiring {
+            if wiring.engine.mode() != self.mode {
+                wiring.engine.set_mode(self.mode);
+            }
+        }
+        if attach_clicked {
+            ui.show_file_dialog(
+                "attach",
+                cpui::FileDialog::open_files().title("Вложение"),
+            );
+        }
+        if let Some(i) = remove_attachment {
+            if i < self.attachments.len() {
+                self.attachments.remove(i);
+            }
+        }
         if let Some(granted) = answered {
             if let Some(req) = self.pending_permission.take() {
                 req.answer(granted);
@@ -546,8 +805,12 @@ impl App for OpalineApp {
                 control.interrupt();
             }
         }
-        if submitted || send_clicked {
-            self.send_input();
+        if steer_clicked {
+            self.send_input(true);
+        } else if submitted || send_clicked {
+            // Enter and the primary button share semantics: queue while a
+            // turn runs, plain send when idle.
+            self.send_input(false);
         }
         if open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);
@@ -562,6 +825,16 @@ impl App for OpalineApp {
         }
         if let Some((provider, model)) = selection_clicked {
             self.apply_selection(provider, model);
+        }
+        // Effort follows the same rule as provider/model: the session row
+        // remembers, the driver rebuilds — a resume must not silently
+        // change how the session thinks.
+        if self.effort != self.effort_in_driver {
+            if let Some(wiring) = &self.wiring {
+                let sessions = opaline_core::SessionStore::new(wiring.store.clone());
+                let _ = sessions.update_effort(&self.session_id, &self.effort);
+            }
+            self.apply_effort();
         }
         if intents.add {
             self.add_provider_from_form();
@@ -603,17 +876,23 @@ fn input_card(
     config: &opaline_core::config::OpalineConfig,
     input: &mut String,
     mode: &mut PermissionMode,
+    effort: &mut String,
     providers: &[(String, String)],
     selected_provider: &str,
     models: &[(String, String)],
     selected_model: &str,
     no_driver: bool,
     turn_active: bool,
+    attachments: &[PendingAttachment],
+    queued: &[String],
     selection_clicked: &mut Option<(String, String)>,
     send_clicked: &mut bool,
+    steer_clicked: &mut bool,
     submitted: &mut bool,
     stop_clicked: &mut bool,
     open_settings: &mut bool,
+    attach_clicked: &mut bool,
+    remove_attachment: &mut Option<usize>,
 ) {
     if no_driver {
         ui.column().w_fill().p(14).gap(8).bg_surface().rounded_lg().bordered().children(|ui| {
@@ -626,6 +905,37 @@ fn input_card(
         return;
     }
     ui.column().w_fill().p(8).gap(6).bg_surface().rounded_lg().bordered().children(|ui| {
+        if !attachments.is_empty() {
+            let chip_bg = ui.theme().muted;
+            ui.row().w_fill().gap(6).children(|ui| {
+                for (i, att) in attachments.iter().enumerate() {
+                    ui.row().gap(6).items_center().p(4).px(8).bg(chip_bg).rounded_md().children(|ui| {
+                        if let Some(thumb) = &att.thumb {
+                            ui.image(thumb).size(40, 28).alt(att.file_name.as_str());
+                        }
+                        let (label, note) = match &att.status {
+                            AttachmentStatus::Processing => (att.file_name.clone(), "обрабатываю…".to_string()),
+                            AttachmentStatus::Ready(p) => (att.file_name.clone(), p.note.clone()),
+                            AttachmentStatus::Failed(_) => (att.file_name.clone(), "не читается".to_string()),
+                        };
+                        ui.column().children(|ui| {
+                            ui.text(label).text_sm();
+                            ui.text(note).muted().text_sm();
+                        });
+                        if ui.button("×").small().ghost().clicked() {
+                            *remove_attachment = Some(i);
+                        }
+                    });
+                }
+            });
+        }
+        if !queued.is_empty() {
+            ui.column().w_fill().gap(2).children(|ui| {
+                for (i, q) in queued.iter().enumerate() {
+                    ui.text(format!("{}︎ в очереди: {}", i + 1, q)).muted().text_sm();
+                }
+            });
+        }
         *submitted = ui
             .textarea(input)
             .placeholder("Сообщение opaline…")
@@ -635,6 +945,9 @@ fn input_card(
             .w_fill()
             .submitted();
         ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui.button("+").small().ghost().clicked() {
+                *attach_clicked = true;
+            }
             if !providers.is_empty() {
                 let mut current_provider = selected_provider.to_string();
                 let before = current_provider.clone();
@@ -663,13 +976,32 @@ fn input_card(
                 (PermissionMode::FullAuto, "full-auto"),
             ];
             ui.select(mode, &modes);
+            // Compact labels: the control row carries five widgets during a
+            // turn and every pixel is width the card does not have at small
+            // window sizes. The default entry names the control itself so
+            // the purpose is visible exactly when nothing is chosen yet.
+            let efforts = [
+                (String::new(), "effort"),
+                ("low".to_string(), "low"),
+                ("medium".to_string(), "medium"),
+                ("high".to_string(), "high"),
+            ];
+            ui.select(effort, &efforts);
             ui.spacer();
             if turn_active {
-                if ui.button("Stop").danger().clicked() {
+                // Small variants — the row carries five controls during a
+                // turn and a full-size trio would overflow the card.
+                if ui.button("Stop").small().danger().clicked() {
                     *stop_clicked = true;
                 }
+                // Mid-turn input is a choice: redirect the work in flight
+                // (steer) or wait its end (queue — the safe default, the
+                // primary button and what Enter means).
+                *steer_clicked = ui.button("Steer").small().clicked();
+                *send_clicked = ui.button("Queue").small().primary().clicked();
+            } else {
+                *send_clicked = ui.button("Send").primary().clicked();
             }
-            *send_clicked = ui.button("Send").primary().clicked();
         });
     });
 }
@@ -744,17 +1076,24 @@ pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
         PermissionMode::Auto => "auto",
         PermissionMode::ReadOnly => "readonly",
         PermissionMode::FullAuto => "full-auto",
+        PermissionMode::Plan => "plan",
     }
 }
 
-pub(crate) fn system_prompt() -> String {
-    "You are opaline, an agentic development tool operating in a workspace directory.
+pub(crate) fn system_prompt(mode: PermissionMode) -> String {
+    let base = "You are opaline, an agentic development tool operating in a workspace directory.
 
 Working discipline:
 - Prefer tools over guessing: read files before editing them, run tests to verify changes.
 - Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
 - edit_file requires exact strings: include enough surrounding context for uniqueness.
 - Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
-- Be concise in your final answers: report what changed and what you verified."
-        .into()
+- Be concise in your final answers: report what changed and what you verified.";
+    if mode == PermissionMode::Plan {
+        format!("{base}
+
+Plan mode is active. The session is read-only: write and destructive tools are denied by the permission engine. Your job is to explore — read files, search, run read-only shell commands — and produce a concrete, step-by-step implementation plan as your final answer. Do not attempt writes; when a step would require one, describe it in the plan instead. The plan should name exact files, exact changes, and verification commands, so executing it later is mechanical.")
+    } else {
+        base.into()
+    }
 }

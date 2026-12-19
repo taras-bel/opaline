@@ -123,6 +123,22 @@ impl OpalineApp {
             &provider_id,
             crate::app::mode_name(self.mode),
         );
+        // Effort rides the session row like the model does — a resume
+        // rebuilds the driver with the same reasoning budget the user left.
+        // The row wins when it knows; otherwise the session inherits what
+        // the selector currently says — same rule as the permission mode,
+        // so a fresh session feels continuous rather than reset. Resolved
+        // after the row exists: an UPDATE before the INSERT affects nothing.
+        let row_effort = sessions.effort(&session_id).ok().flatten().unwrap_or_default();
+        let effort = if row_effort.is_empty() { self.effort.clone() } else { row_effort.clone() };
+        // The effective choice is always persisted — an inherited effort
+        // the row never knew is written back, so what the driver runs and
+        // what the row remembers can never silently diverge.
+        if effort != row_effort {
+            let _ = sessions.update_effort(&session_id, &effort);
+        }
+        self.effort = effort.clone();
+        self.effort_in_driver = effort.clone();
 
         // Fresh channels for the fresh driver — even when no provider is
         // available, so a later provider fix starts cleanly.
@@ -142,20 +158,24 @@ impl OpalineApp {
                         move || wake()
                     }),
                 });
-                let runtime = Arc::new(AgentRuntime::new(
-                    provider,
-                    opaline_tools::default_tools(),
-                    wiring.store.clone(),
-                    wiring.engine.clone(),
-                    handler,
-                    model.clone(),
-                    self.workspace.clone(),
-                ));
+                let runtime = Arc::new(
+                    AgentRuntime::new(
+                        provider,
+                        opaline_tools::default_tools(),
+                        wiring.store.clone(),
+                        wiring.engine.clone(),
+                        handler,
+                        model.clone(),
+                        self.workspace.clone(),
+                    )
+                    .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) }),
+                );
                 let session_for_driver = session_id.clone();
+                let mode = self.mode;
                 // `run` only spawns and returns — block_on is instant here.
                 let (control, _handle) = wiring
                     .tokio
-                    .block_on(async move { runtime.run(session_for_driver, system_prompt(), events_tx).await });
+                    .block_on(async move { runtime.run(session_for_driver, system_prompt(mode), events_tx).await });
                 self.control = Some(control);
             }
         }
@@ -165,6 +185,10 @@ impl OpalineApp {
         self.pending_permission = None;
         self.turn_active = false;
         self.usage = Usage::default();
+        // The queue lives inside the driver, which switching replaces —
+        // keeping the strip across sessions would promise work the new
+        // driver never heard of.
+        self.queued.clear();
         self.rebuild_transcript(&session_id);
         self.refresh_sessions();
     }
@@ -187,6 +211,17 @@ impl OpalineApp {
             let _ = sessions.update_selection(&id, &provider_id, &model);
         }
         self.selection = Some((provider_id, model));
+        let session = self.session_id.clone();
+        self.switch_session(session);
+    }
+
+    /// Effort change: the driver rebuilds because the wire parameter is
+    /// baked into the runtime, not per-call. Same reasoning as model
+    /// changes — history survives in the database either way.
+    pub(crate) fn apply_effort(&mut self) {
+        if self.session_id.is_empty() {
+            return;
+        }
         let session = self.session_id.clone();
         self.switch_session(session);
     }
