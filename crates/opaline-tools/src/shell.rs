@@ -64,15 +64,11 @@ impl Tool for Shell {
             .map(Duration::from_millis)
             .unwrap_or(self.default_timeout);
 
-        let mut child = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("cmd");
-            c.arg("/c").arg(command);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(command);
-            c
-        };
+        // Shell selection: POSIX sh everywhere it exists — including Windows
+        // machines with git-bash, where `cmd /c` mangles embedded quotes so
+        // badly that agents burn tool calls fighting it (observed live on
+        // Kimi). Probe once per process; fall back to cmd without it.
+        let mut child = shell_command(command);
         child
             .current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())
@@ -113,6 +109,47 @@ impl Tool for Shell {
         };
         Ok(output)
     }
+}
+
+fn shell_command(command: &str) -> tokio::process::Command {
+    use std::sync::OnceLock;
+    #[cfg(windows)]
+    {
+        static SH: OnceLock<Option<String>> = OnceLock::new();
+        let sh = SH.get_or_init(|| {
+            for candidate in ["sh.exe", "bash.exe"] {
+                if which_exists(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+            None
+        });
+        if let Some(sh) = sh {
+            let mut c = tokio::process::Command::new(sh);
+            c.arg("-c").arg(command);
+            return c;
+        }
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/c").arg(command);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
+
+#[cfg(windows)]
+fn which_exists(program: &str) -> bool {
+    // Cheap probe: try to spawn with --version; existence is all we need.
+    std::process::Command::new(program)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// Split a command line into pipeline segments on `|`, `&&`, `||`, `;`

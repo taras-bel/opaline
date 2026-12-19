@@ -21,6 +21,9 @@ Opaline — a native Rust/egui agentic development application. The workspace ho
 - llama-server CUDA build (RTX 5090 requires CUDA 12.8+/13.x — the winget Vulkan build runs 25x too slowly): `/d/llama-cuda/bin/llama-server.exe`
 - Launch: `llama-server.exe -m /d/models/Qwen3-30B-A3B-Q4_K_M.gguf --jinja -ngl 99 -c 16384 --port 8080 --host 127.0.0.1` — `--jinja` is required for tool calling.
 - The endpoint is OpenAI-compatible at `http://127.0.0.1:8080/v1` with streaming usage accounting (wire order: deltas → finish chunk → usage chunk → `[DONE]`).
+- **Known instability (2025-12-19)**: the b13506 CUDA build loaded Qwen3-30B cleanly once, then reproducibly stalls mid-load on subsequent starts, and crashed mid-session twice. Zombie VRAM was ruled out (820MiB baseline). Unresolved — if the local server is needed, investigate newer builds or the compute cache. Cloud verification (Kimi) is the working path meanwhile.
+- gemma-3 does not reliably tool-call; Qwen4-9B-Preview emits malformed tool JSON. Qwen3/Qwen3.5 families are the reliable local tool-callers.
+- Moonshot/Kimi notes: international endpoint is `https://api.moonshot.ai/v1` (the .cn endpoint rejects international keys). kimi-k3 does clean tool calling with reasoning split into reasoning tokens; prompt caching is automatic and reported in `prompt_tokens_details`.
 
 ## Conventions
 
