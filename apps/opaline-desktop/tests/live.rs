@@ -517,6 +517,141 @@ fn live_parallel_workspaces_both_complete() {
     assert!(unread_seen, "unread state never lit for the background completion");
 }
 
+/// Ship panel: the inspector reads real git state and the sidebar offers
+/// the next sensible action — no inference involved, the panel's truth
+/// machinery end to end.
+#[test]
+fn ship_panel_reads_real_git_state() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let fleet_dir = fleet_dir_for("ship");
+
+    // A real repo: one commit on main, the workspace branch ahead and dirty.
+    let repo = workspace.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C").arg(&repo)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "T"]);
+    std::fs::write(repo.join("f.txt"), "one
+").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    git(&["checkout", "-b", "opaline/shipws"]);
+    std::fs::write(repo.join("f.txt"), "one
+two
+").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "branch work"]);
+    // A local bare origin — pushed/unpushed is real git state, testable
+    // without a network: push the branch so never_pushed is false.
+    let bare = workspace.path().join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    let out = std::process::Command::new("git")
+        .arg("-C").arg(&bare)
+        .args(["init", "--bare"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success());
+    git(&["remote", "add", "origin", &bare.display().to_string()]);
+    git(&["push", "-u", "origin", "opaline/shipws"]);
+    git(&["push", "origin", "main"]);
+    // dirty the checkout — the inspector must see it
+    std::fs::write(repo.join("f.txt"), "one
+two
+three
+").unwrap();
+
+    {
+        let fleet = opaline_fleet::FleetStore::open(&fleet_dir).expect("fleet opens");
+        fleet.add_repo("repo-ship", "shiprepo", &repo).expect("repo added");
+        fleet
+            .insert_workspace(&opaline_fleet::Workspace {
+                id: "ws-ship".into(),
+                repo_id: "repo-ship".into(),
+                name: "shipws".into(),
+                kind: opaline_fleet::WorkspaceKind::Local,
+                status: opaline_fleet::WorkspaceStatus::Ready,
+                path: repo.display().to_string(),
+                branch: "opaline/shipws".into(),
+                auto_branch: false,
+                archived_commit: String::new(),
+                lane: opaline_fleet::Lane::InProgress,
+                pinned: false,
+                unread: false,
+                parent_id: String::new(),
+                port: 0,
+                created_at: opaline_fleet::model::now_millis(),
+                archived_at: 0,
+            })
+            .expect("workspace added");
+    }
+
+    let mut config = OpalineConfig::default();
+    config.providers.push(ProviderEntry {
+        id: "moonshot".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.ai/v1".into(),
+        api_key: Some("unused".into()),
+        models: vec!["kimi-k3".into()],
+        enabled: true,
+    });
+    config.default_provider = Some("moonshot".into());
+    config.default_model = Some("kimi-k3".into());
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir);
+    let mut harness = Harness::with(Setup::new().size(1100, 700), app);
+    harness.frame();
+
+    // The inspector runs off-thread — pump until the state lands.
+    let inspected = pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.debug_ship_action_label().is_some()
+    });
+    assert!(inspected, "ship state never arrived");
+    harness.frame();
+
+    // Dirty + ahead — Commit & Push is the next sensible action.
+    assert_eq!(
+        harness.app.debug_ship_action_label().as_deref(),
+        Some("Commit & Push"),
+        "wrong action for dirty+ahead"
+    );
+    assert!(
+        harness.find(Role::Button, "Commit & Push").is_some(),
+        "ship button not rendered"
+    );
+
+    // Commit the dirty file in the fixture — the state transitions to
+    // pushed-branch-without-PR... actually ahead-of-base: Create PR.
+    std::fs::write(repo.join("f.txt"), "one
+two
+three
+").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "finish"]);
+    git(&["push", "origin", "opaline/shipws"]);
+    // Discriminator probe: the inspect logic itself, no app plumbing.
+    let direct = opaline_fleet::ship::inspect_local(&repo, "origin/main");
+    eprintln!("PROBE direct inspect: ahead={} behind={} dirty={} never_pushed={}", direct.ahead, direct.behind, direct.dirty, direct.never_pushed);
+    harness.app.debug_force_ship_refresh();
+    let transitioned = pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.debug_ship_action_label().as_deref() == Some("Create PR")
+    });
+    assert!(
+        transitioned,
+        "action never transitioned to Create PR: {:?} — state: {:?}",
+        harness.app.debug_ship_action_label(),
+        harness.app.debug_ship_state()
+    );
+}
+
 /// Quick-switch: ctrl+k opens the palette, typing filters, Enter jumps —
 /// the control tower's fast travel, keyboard-driven end to end.
 #[test]

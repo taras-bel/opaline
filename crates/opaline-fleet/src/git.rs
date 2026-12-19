@@ -30,19 +30,31 @@ pub fn is_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The branch fresh clones check out — what `git symbolic-ref HEAD` says in
-/// the user's repo, falling back through the remote's HEAD when the local
-/// one is ambiguous.
+/// The repository's principal branch — the base workspaces fork from and
+/// PRs target. Priority matters: the remote's HEAD is the forge's own
+/// answer; main/master by existence is the convention; the currently
+/// checked-out HEAD is ONLY the last fallback — reading it first meant a
+/// repo registered while the user sat on a feature branch treated that
+/// branch as the base forever, which silently zeroed every ahead/behind
+/// comparison the ship inspector makes.
 pub fn default_branch(repo: &Path) -> Option<String> {
+    if let Ok(remote_head) = git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        let stripped = remote_head.trim_start_matches("origin/").to_string();
+        if !stripped.is_empty() {
+            return Some(stripped);
+        }
+    }
+    for candidate in ["main", "master", "trunk", "develop"] {
+        if git(repo, &["rev-parse", "--verify", candidate]).is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
     if let Ok(short) = git(repo, &["symbolic-ref", "--short", "HEAD"]) {
         if !short.is_empty() {
             return Some(short);
         }
     }
-    git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .ok()
-        .map(|s| s.trim_start_matches("origin/").to_string())
-        .filter(|s| !s.is_empty())
+    None
 }
 
 /// Forge detection from the remote URL — the ship actions' whole sense of

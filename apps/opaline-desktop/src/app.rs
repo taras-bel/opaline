@@ -252,6 +252,27 @@ impl OpalineApp {
             .unwrap_or(0)
     }
 
+    /// The sidebar ship action for the active workspace — the inspector's
+    /// verdict as rendered.
+    pub fn debug_ship_action_label(&self) -> Option<String> {
+        let state = self.hosts.get(&self.active_workspace)?.ship.clone()?;
+        opaline_fleet::ship::next_action(&state).map(|a| a.label().to_string())
+    }
+
+    /// Raw ship state of the active workspace — diagnostics.
+    pub fn debug_ship_state(&self) -> String {
+        match self.hosts.get(&self.active_workspace).and_then(|h| h.ship.clone()) {
+            None => "none".into(),
+            Some(s) => format!("dirty={} ahead={} behind={} never_pushed={} pr={} shippable={}", s.dirty, s.ahead, s.behind, s.never_pushed, s.pr.is_some(), s.shippable),
+        }
+    }
+
+    /// Force a ship-state refresh — tests can't wait the staleness window.
+    pub fn debug_force_ship_refresh(&mut self) {
+        let ws = self.active_workspace.clone();
+        self.maybe_refresh_ship(&ws, true);
+    }
+
     /// Active workspace display name — test surface for navigation.
     pub fn debug_workspace_name(&self) -> String {
         self.fleet_workspaces

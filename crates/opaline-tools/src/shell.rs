@@ -73,7 +73,16 @@ impl Tool for Shell {
             .current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            // Non-interactive by construction: the agent can never answer
+            // an editor or a credential prompt, so the honest environment
+            // says so up front instead of hanging the turn on one. Observed
+            // live: `git commit` mid-merge opened an editor and the agent
+            // had to diagnose the hang and recover by hand.
+            .env("GIT_EDITOR", "true")
+            .env("EDITOR", "true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
 
         let spawned = match child.spawn() {
             Ok(c) => c,
