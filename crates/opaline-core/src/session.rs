@@ -7,6 +7,7 @@ use opaline_storage::Store;
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub id: String,
+    pub provider: String,
     pub model: String,
     pub permission_mode: String,
     pub created_at: i64,
@@ -26,13 +27,38 @@ impl SessionStore {
     }
 
     pub fn create_session(&self, id: &str, workspace: &str, model: &str, mode: &str) -> anyhow::Result<()> {
+        self.create_session_full(id, workspace, model, "", mode)
+    }
+
+    pub fn create_session_full(&self, id: &str, workspace: &str, model: &str, provider: &str, mode: &str) -> anyhow::Result<()> {
         let now = now_millis();
         self.store.lock().execute(
-            "INSERT OR IGNORE INTO sessions (id, workspace, model, permission_mode, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            rusqlite::params![id, workspace, model, mode, now],
+            "INSERT OR IGNORE INTO sessions (id, workspace, model, provider, permission_mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            rusqlite::params![id, workspace, model, provider, mode, now],
         )?;
         Ok(())
+    }
+
+    /// Model/provider changes mid-session: the row remembers so a resume
+    /// continues with what the user last picked, not the app default.
+    pub fn update_selection(&self, session_id: &str, provider: &str, model: &str) -> anyhow::Result<()> {
+        self.store.lock().execute(
+            "UPDATE sessions SET provider = ?2, model = ?3, updated_at = ?4 WHERE id = ?1",
+            rusqlite::params![session_id, provider, model, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// What a session runs on — needed to rebuild its driver on resume.
+    pub fn selection(&self, session_id: &str) -> anyhow::Result<Option<(String, String)>> {
+        let conn = self.store.lock();
+        let mut stmt = conn.prepare("SELECT provider, model FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query([session_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
+            None => Ok(None),
+        }
     }
 
     pub fn open_turn(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
@@ -99,8 +125,9 @@ impl SessionStore {
             "SELECT s.id, s.model, s.permission_mode, s.created_at, s.updated_at,
                     s.input_tokens, s.output_tokens,
                     (SELECT parts FROM messages m WHERE m.session_id = s.id AND m.role = 'user'
-                     ORDER BY m.id LIMIT 1)
-             FROM sessions s ORDER BY s.updated_at DESC",
+                     ORDER BY m.id LIMIT 1),
+                    s.provider
+             FROM sessions s ORDER BY s.updated_at DESC, s.rowid DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -112,11 +139,12 @@ impl SessionStore {
                 row.get::<_, i64>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, model, mode, created_at, updated_at, input_tokens, output_tokens, first_user) = row?;
+            let (id, model, mode, created_at, updated_at, input_tokens, output_tokens, first_user, provider) = row?;
             let preview = first_user
                 .and_then(|parts| serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).ok())
                 .and_then(|parts| {
@@ -128,6 +156,7 @@ impl SessionStore {
                 .map(|t| t.chars().take(80).collect());
             out.push(SessionSummary {
                 id,
+                provider,
                 model,
                 permission_mode: mode,
                 created_at,

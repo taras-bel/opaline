@@ -62,3 +62,5 @@ impl Provider for OpenAiCompatible {
     }
 }
 pub mod pricing;
+
+pub mod registry;

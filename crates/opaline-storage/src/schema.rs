@@ -84,6 +84,12 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO evidence_fts(evidence_fts, rowid, content) VALUES('delete', old.id, old.content);
     END;
     "#,
+    // v2 — every session remembers its provider, not just the model: the
+    // same model id on two providers is two different things, and the arena
+    // ("one task, two models") depends on telling them apart.
+    r#"
+    ALTER TABLE sessions ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {

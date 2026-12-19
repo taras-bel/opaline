@@ -4,3 +4,9 @@
 pub mod app;
 pub mod bridge;
 pub mod markdown;
+pub mod settings;
+pub mod transcript;
+pub mod wiring;
+
+#[cfg(test)]
+mod ui_tests;

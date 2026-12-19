@@ -1,0 +1,87 @@
+//! Fixture-driven rendering tests: the app with no runtime (startup marked
+//! failed so wiring is never attempted) and hand-built items. The runtime
+//! itself is exercised for real in tests/live.rs — these pin down how the
+//! interface renders.
+
+use crate::app::OpalineApp;
+use crate::transcript::{DisplayItem, ToolStatus};
+use cpui_test::{Harness, Role, Setup};
+use opaline_core::config::OpalineConfig;
+use std::path::PathBuf;
+
+fn fixture_app() -> OpalineApp {
+    let mut config = OpalineConfig::default();
+    config.providers.push(opaline_core::config::ProviderEntry {
+        id: "moonshot".into(),
+        kind: opaline_core::config::ProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.ai/v1".into(),
+        api_key: Some("key".into()),
+        models: vec!["kimi-k3".into(), "kimi-k3.1-pro".into()],
+        enabled: true,
+    });
+    config.default_provider = Some("moonshot".into());
+    config.default_model = Some("kimi-k3".into());
+    let mut app = OpalineApp::new(PathBuf::from("fixture"), config);
+    app.selection = Some(("moonshot".into(), "kimi-k3".into()));
+    app.startup_failed = true;
+    app.spill_stats = (3, 48_200);
+    app.sessions = vec![opaline_core::SessionSummary {
+        id: "gui-1".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        permission_mode: "ask".into(),
+        created_at: 0,
+        updated_at: 0,
+        input_tokens: 1200,
+        output_tokens: 300,
+        first_user_preview: Some("create a fibonacci script".into()),
+    }];
+    app.items = vec![
+        DisplayItem::System { text: "workspace: fixture".into() },
+        DisplayItem::User { text: "create a fibonacci script".into() },
+        DisplayItem::Assistant {
+            text: "I will create **fib.py** with a `fib` function.\n\n```python\ndef fib(n):\n    a, b = 0, 1\n```".into(),
+            done: true,
+        },
+        DisplayItem::Tool {
+            name: "write_file".into(),
+            summary: "fib.py".into(),
+            status: ToolStatus::Done,
+            preview: "wrote 12 lines (342ms)".into(),
+        },
+        DisplayItem::Tool {
+            name: "shell".into(),
+            summary: "python fib.py".into(),
+            status: ToolStatus::Errored,
+            preview: "exit 1: syntax error".into(),
+        },
+        DisplayItem::System { text: "— прервано —".into() },
+    ];
+    app
+}
+
+#[test]
+fn transcript_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    harness.frame();
+    harness.assert_snapshot("transcript");
+}
+
+#[test]
+fn tool_rows_carry_their_state() {
+    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    harness.frame();
+    assert!(harness.find(Role::Label, "✓").is_some(), "done marker");
+    assert!(harness.find(Role::Label, "✗").is_some(), "error marker");
+}
+
+#[test]
+fn onboarding_shows_when_no_driver() {
+    // No providers configured, no control — the app must guide, not dead-end.
+    let mut harness = Harness::with(Setup::new().size(800, 600), fixture_app());
+    harness.frame();
+    assert!(
+        harness.find(Role::Button, "Открыть настройки провайдеров").is_some(),
+        "onboarding button"
+    );
+}

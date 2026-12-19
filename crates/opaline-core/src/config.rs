@@ -1,0 +1,191 @@
+//! User-level configuration: providers, keys, model choices.
+//!
+//! Lives in `~/.opaline/config.json` — user scope, deliberately separate
+//! from the workspace SQLite (which is project scope). Keys are plaintext
+//! for now, as in most agentic tools; the OS keychain is a deliberate
+//! later hardening, not forgotten — tracked in the roadmap risks.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpalineConfig {
+    #[serde(default)]
+    pub providers: Vec<ProviderEntry>,
+    /// Provider id + model the app uses when a session does not override.
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Where this config persists. Remembered at load, overridable in
+    /// tests — a test must never write the user's real config.
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
+}
+
+impl Default for OpalineConfig {
+    fn default() -> Self {
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, config_path: None }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderEntry {
+    /// User-chosen slug, unique: "moonshot", "local-llama".
+    pub id: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Models fetched from the provider or entered by hand — the picker
+    /// never makes the user type model ids when the provider can list them.
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// OpenAI-compatible chat completions: Moonshot, OpenRouter, DeepSeek,
+    /// Mistral, xAI, Ollama, LM Studio, vLLM, llama-server — one wire,
+    /// many vendors, which is why it is the workhorse.
+    OpenAiCompatible,
+    Anthropic,
+    Gemini,
+}
+
+impl OpalineConfig {
+    pub fn path() -> PathBuf {
+        config_dir().join("config.json")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &PathBuf) -> Self {
+        let mut config: Self = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        };
+        config.config_path = Some(path.clone());
+        config
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(&self.config_path.clone().unwrap_or_else(Self::path))
+    }
+
+    pub fn save_to(&self, path: &PathBuf) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderEntry> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+
+    /// The provider+model a new session should start with.
+    pub fn default_selection(&self) -> Option<(&ProviderEntry, String)> {
+        let provider = self
+            .default_provider
+            .as_deref()
+            .and_then(|id| self.provider(id))
+            .or_else(|| self.providers.iter().find(|p| p.enabled))?;
+        let model = self
+            .default_model
+            .clone()
+            .filter(|m| provider.models.contains(m))
+            .or_else(|| provider.models.first().cloned())?;
+        Some((provider, model))
+    }
+}
+
+fn config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPALINE_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    home().join(".opaline")
+}
+
+fn home() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, models: &[&str]) -> ProviderEntry {
+        ProviderEntry {
+            id: id.into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "https://example.test/v1".into(),
+            api_key: Some("key".into()),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = OpalineConfig::default();
+        config.providers.push(entry("moonshot", &["kimi-k3", "kimi-k3.1-pro"]));
+        config.default_provider = Some("moonshot".into());
+        config.default_model = Some("kimi-k3".into());
+        config.config_path = Some(path.clone());
+        config.save_to(&path).unwrap();
+        let loaded = OpalineConfig::load_from(&path);
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn missing_file_is_empty_config_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = OpalineConfig::load_from(&dir.path().join("nope.json"));
+        assert!(loaded.providers.is_empty());
+    }
+
+    #[test]
+    fn default_selection_falls_back_to_first_enabled() {
+        let mut config = OpalineConfig::default();
+        config.providers.push(entry("a", &["m1"]));
+        config.providers.push(entry("b", &["m2", "m3"]));
+        let (provider, model) = config.default_selection().unwrap();
+        assert_eq!(provider.id, "a");
+        assert_eq!(model, "m1");
+        config.default_provider = Some("b".into());
+        config.default_model = Some("m3".into());
+        let (provider, model) = config.default_selection().unwrap();
+        assert_eq!(provider.id, "b");
+        assert_eq!(model, "m3");
+    }
+
+    #[test]
+    fn empty_config_has_no_selection() {
+        assert!(OpalineConfig::default().default_selection().is_none());
+    }
+}

@@ -7,16 +7,26 @@
 //! Requires OPALINE_API_KEY (Moonshot). Skips silently without it.
 
 use cpui_test::{Harness, Role, Setup};
-use opaline_desktop::app::{OpalineApp, ProviderConfig};
+use opaline_core::config::{OpalineConfig, ProviderEntry, ProviderKind};
+use opaline_desktop::app::OpalineApp;
 use std::time::{Duration, Instant};
 
-fn kimi_config() -> Option<ProviderConfig> {
+fn kimi_config() -> Option<OpalineConfig> {
     let api_key = std::env::var("OPALINE_API_KEY").ok()?;
-    Some(ProviderConfig {
+    let mut config = OpalineConfig::default();
+    config.providers.push(ProviderEntry {
+        id: "moonshot".into(),
+        kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
-        model: "kimi-k3".into(),
         api_key: Some(api_key),
-    })
+        models: vec!["kimi-k3".into()],
+        enabled: true,
+    });
+    config.default_provider = Some("moonshot".into());
+    config.default_model = Some("kimi-k3".into());
+    // Writes go to a throwaway path — never the user's real config.
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    Some(config)
 }
 
 /// Pump frames while real time passes, until the condition holds or the
@@ -218,5 +228,70 @@ fn live_sessions_switch_and_resume_history() {
     assert!(
         !items.iter().any(|i| i.contains("BRAVO-MARKER")),
         "session B leaked into session A: {items:?}"
+    );
+}
+
+#[test]
+fn live_provider_setup_through_the_ui_itself() {
+    // The whole point of the feature: a user who never touched an env var
+    // configures the provider in the running app and is chatting a minute
+    // later. No shortcuts — every step goes through the real interface.
+    let api_key = match std::env::var("OPALINE_API_KEY") {
+        Ok(k) => k,
+        Err(_) => {
+            eprintln!("OPALINE_API_KEY not set — skipping live test");
+            return;
+        }
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    // Deliberately empty: the app must onboard.
+    let mut config = OpalineConfig::default();
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config);
+    let mut harness = Harness::with(Setup::new().size(1000, 760), app);
+    harness.frame();
+
+    // Onboarding, not a dead chat box.
+    harness.click(Role::Button, "Открыть настройки провайдеров");
+    harness.frame();
+
+    // Fill the add-provider form. The id and url inputs are plain text
+    // inputs labeled by their fields; the key input is a password input.
+    let id_input = harness.get(Role::TextInput, "id — например moonshot");
+    let center = id_input.center();
+    harness.click_at(center);
+    harness.type_text("moonshot");
+
+    let url_input = harness.get(Role::TextInput, "base url — https://api.moonshot.ai/v1");
+    let center = url_input.center();
+    harness.click_at(center);
+    harness.type_text("https://api.moonshot.ai/v1");
+
+    let key_input = harness.get(Role::PasswordInput, "api ключ");
+    let center = key_input.center();
+    harness.click_at(center);
+    harness.type_text(&api_key);
+
+    harness.click(Role::Button, "Добавить");
+
+    // Models get fetched for real over the network; when they land the
+    // driver rebuilds itself. The dialog is modal — the main window is
+    // hidden behind it — so assert on app state, not the widget tree.
+    let fetched = pump_until(&mut harness, Duration::from_secs(60), |app| {
+        !app.provider_models("moonshot").is_empty()
+    });
+    assert!(fetched, "models never fetched through the ui flow");
+    let ready = pump_until(&mut harness, Duration::from_secs(30), |app| app.driver_ready());
+    assert!(ready, "driver never came up after configuration");
+
+    // Close the dialog — the main window is interactable again — and run
+    // the crown: a real turn through the provider configured by hand.
+    harness.click(Role::Button, "Закрыть");
+    send_message(&mut harness, "Reply with exactly: SETUP-OK");
+    assert!(pump_turn(&mut harness, Duration::from_secs(90)), "turn never finished");
+    let items = harness.app.debug_items();
+    assert!(
+        items.iter().any(|i| i.contains("SETUP-OK")),
+        "no answer through the ui-configured provider: {items:?}"
     );
 }
