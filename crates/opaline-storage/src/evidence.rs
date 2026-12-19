@@ -53,6 +53,19 @@ impl EvidenceStore {
         })
     }
 
+    /// Spillover totals for one session: how many outputs were spilled and
+    /// how many bytes they were. These bytes are what stayed out of the
+    /// context window — the inspector's headline number.
+    pub fn stats(&self, session_id: &str) -> anyhow::Result<(u64, u64)> {
+        let conn = self.store.lock();
+        let (count, bytes): (i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), SUM(byte_len) FROM evidence WHERE session_id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((count as u64, bytes.unwrap_or(0) as u64))
+    }
+
     /// Fetch a window of one evidence blob. Windows are how the agent pulls
     /// larger excerpts deliberately instead of loading everything at once.
     pub fn fetch(&self, id: i64, offset: usize, limit: usize) -> anyhow::Result<Option<String>> {

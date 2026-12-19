@@ -34,6 +34,17 @@ fn pump_until(harness: &mut Harness<OpalineApp>, budget: Duration, condition: im
     condition(&harness.app)
 }
 
+
+/// Wait for a turn to start and then finish — checking only for the end
+/// races the TurnStarted event and can pass vacuously before anything ran.
+fn pump_turn(harness: &mut Harness<OpalineApp>, budget: Duration) -> bool {
+    let started = pump_until(harness, Duration::from_secs(30), |app| app.is_turn_active());
+    if !started {
+        return false;
+    }
+    pump_until(harness, budget, |app| !app.is_turn_active())
+}
+
 fn send_message(harness: &mut Harness<OpalineApp>, text: &str) {
     let input = harness.only(Role::MultilineTextInput);
     let center = input.center();
@@ -120,4 +131,92 @@ fn live_interruption_stops_the_turn() {
     });
     assert!(interrupted, "never interrupted: {:?}", harness.app.debug_items());
     assert!(!harness.app.is_turn_active());
+}
+
+#[test]
+fn live_steering_reaches_the_agent_mid_turn() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    // Auto mode: writes proceed without approval cards, so the agent chains
+    // iterations uninterrupted — steering must land between two of them.
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+        .with_mode(opaline_core::PermissionMode::Auto);
+    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    harness.frame();
+
+    send_message(
+        &mut harness,
+        "Using the write_file tool, create ten files named n1.txt through n10.txt,          each containing its own number. IMPORTANT: one write_file call per message,          never batch them, and no other tools.",
+    );
+    let streaming = pump_until(&mut harness, Duration::from_secs(30), |app| {
+        app.debug_items().iter().any(|i| i.starts_with("tool:write_file"))
+    });
+    assert!(streaming, "tool iterations never started: {:?}", harness.app.debug_items());
+
+    // Mid-turn input — the steering path, sent through the same input box.
+    send_message(&mut harness, "STEERING-MARKER: make n7.txt contain the word seven instead");
+
+    // The runtime reports the injection — mechanically verifiable in the
+    // transcript regardless of what the model does with it.
+    let injected = pump_until(&mut harness, Duration::from_secs(60), |app| {
+        app.debug_items().iter().any(|i| i.contains("steering: STEERING-MARKER"))
+    });
+    assert!(injected, "steering never injected: {:?}", harness.app.debug_items());
+
+    // And the turn still completes normally.
+    let finished = pump_until(&mut harness, Duration::from_secs(180), |app| !app.is_turn_active());
+    assert!(finished, "turn never finished after steering");
+}
+
+#[test]
+fn live_sessions_switch_and_resume_history() {
+    let Some(config) = kimi_config() else {
+        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        return;
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config);
+    let mut harness = Harness::with(Setup::new().size(900, 700), app);
+    harness.frame();
+
+    // Session A: a distinctive short message. No tools needed — a plain
+    // exchange is enough to persist history.
+    send_message(&mut harness, "ALPHA-MARKER-111. Reply with just the word alpha.");
+    assert!(pump_turn(&mut harness, Duration::from_secs(90)), "turn A never finished");
+
+    // New session: the transcript swaps to the empty-session state.
+    harness.click(Role::Button, "+ Новая сессия");
+    harness.frame();
+    assert!(
+        harness.app.debug_items().iter().any(|i| i.contains("пусто, начните диалог")),
+        "new session transcript: {:?}",
+        harness.app.debug_items()
+    );
+
+    // Session B: a different distinctive message.
+    send_message(&mut harness, "BRAVO-MARKER-222. Reply with just the word bravo.");
+    assert!(pump_turn(&mut harness, Duration::from_secs(90)), "turn B never finished");
+
+    // Switch back: clicking session A in the sidebar rebuilds its transcript
+    // from SQLite. The button label is the first user message preview.
+    let found = harness.find(Role::Button, "ALPHA-MARKER-111. Reply with just the word alpha.");
+    assert!(found.is_some(), "session A not in sidebar");
+    harness.click(Role::Button, "ALPHA-MARKER-111. Reply with just the word alpha.");
+    harness.frame();
+    let items = harness.app.debug_items();
+    assert!(
+        items.iter().any(|i| i.contains("user: ALPHA-MARKER-111")),
+        "session A transcript not restored: {items:?}"
+    );
+    assert!(
+        items.iter().any(|i| i.contains("история восстановлена")),
+        "no rebuild marker: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| i.contains("BRAVO-MARKER")),
+        "session B leaked into session A: {items:?}"
+    );
 }

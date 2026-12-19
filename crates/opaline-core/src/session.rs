@@ -4,6 +4,18 @@ use opaline_providers::{Message, Usage};
 use opaline_storage::evidence::now_millis;
 use opaline_storage::Store;
 
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+    pub id: String,
+    pub model: String,
+    pub permission_mode: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub first_user_preview: Option<String>,
+}
+
 pub struct SessionStore {
     store: Store,
 }
@@ -79,6 +91,55 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Sessions of this workspace, most recently active first, each with a
+    /// preview of its first user message for pickers.
+    pub fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
+        let conn = self.store.lock();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.model, s.permission_mode, s.created_at, s.updated_at,
+                    s.input_tokens, s.output_tokens,
+                    (SELECT parts FROM messages m WHERE m.session_id = s.id AND m.role = 'user'
+                     ORDER BY m.id LIMIT 1)
+             FROM sessions s ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, model, mode, created_at, updated_at, input_tokens, output_tokens, first_user) = row?;
+            let preview = first_user
+                .and_then(|parts| serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).ok())
+                .and_then(|parts| {
+                    parts.into_iter().find_map(|p| match p {
+                        opaline_providers::Part::Text { text } => Some(text),
+                        _ => None,
+                    })
+                })
+                .map(|t| t.chars().take(80).collect());
+            out.push(SessionSummary {
+                id,
+                model,
+                permission_mode: mode,
+                created_at,
+                updated_at,
+                input_tokens: input_tokens as u64,
+                output_tokens: output_tokens as u64,
+                first_user_preview: preview,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn next_turn_seq(&self, session_id: &str) -> anyhow::Result<i64> {
         let seq: i64 = self.store.lock().query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE session_id = ?1",
@@ -86,5 +147,31 @@ impl SessionStore {
             |r| r.get(0),
         )?;
         Ok(seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_sessions_orders_by_recency_with_previews() {
+        let store = opaline_storage::Store::open_memory().unwrap();
+        let sessions = SessionStore::new(store);
+        sessions.create_session("a", "/w", "m", "ask").unwrap();
+        sessions.create_session("b", "/w", "m", "ask").unwrap();
+        sessions.open_turn("a", 1).unwrap();
+        sessions.append_message("a", 1, &Message::user("hello from a")).unwrap();
+        sessions.close_turn("a", 1, "done", Usage::default()).unwrap();
+        sessions.open_turn("b", 1).unwrap();
+        sessions.append_message("b", 1, &Message::user("hello from b")).unwrap();
+        sessions.close_turn("b", 1, "done", Usage::default()).unwrap();
+
+        let list = sessions.list_sessions().unwrap();
+        assert_eq!(list.len(), 2);
+        // b was updated last, so it comes first.
+        assert_eq!(list[0].id, "b");
+        assert_eq!(list[0].first_user_preview.as_deref(), Some("hello from b"));
+        assert_eq!(list[1].first_user_preview.as_deref(), Some("hello from a"));
     }
 }

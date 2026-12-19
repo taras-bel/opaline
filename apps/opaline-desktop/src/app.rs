@@ -14,13 +14,19 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 
-/// Everything needed to keep the runtime alive and reachable.
+/// App-lifetime infrastructure. Drivers come and go with sessions; the
+/// tokio runtime, store and provider are shared. `events`/`permission_rx`
+/// are swapped on every session switch — each driver gets its own channels
+/// so a winding-down previous turn can never leak events into the freshly
+/// opened transcript.
 struct Wiring {
-    control: ConversationControl,
+    tokio: tokio::runtime::Runtime,
+    store: opaline_storage::Store,
+    provider: Arc<dyn opaline_providers::Provider>,
+    engine: PermissionEngine,
     events: std_mpsc::Receiver<GuiEvent>,
     permission_rx: std_mpsc::Receiver<Arc<PermissionRequest>>,
-    engine: PermissionEngine,
-    _tokio: tokio::runtime::Runtime,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +47,11 @@ enum DisplayItem {
 
 pub struct OpalineApp {
     wiring: Option<Wiring>,
+    control: Option<ConversationControl>,
+    session_id: String,
+    sessions: Vec<opaline_core::SessionSummary>,
+    /// (outputs spilled, bytes kept out of context) for the current session.
+    spill_stats: (u64, u64),
     items: Vec<DisplayItem>,
     input: String,
     mode: PermissionMode,
@@ -94,9 +105,20 @@ impl OpalineApp {
         (self.usage.input, self.usage.output)
     }
 
+    /// Builder-style initial permission mode (the selector changes it live
+    /// afterwards; this only sets where the session starts).
+    pub fn with_mode(mut self, mode: PermissionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
     pub fn new(workspace: PathBuf, provider_config: ProviderConfig) -> Self {
         OpalineApp {
             wiring: None,
+            control: None,
+            session_id: String::new(),
+            sessions: Vec::new(),
+            spill_stats: (0, 0),
             items: vec![DisplayItem::System {
                 text: format!("workspace: {}", workspace.display()),
             }],
@@ -123,63 +145,137 @@ impl OpalineApp {
         let waker = ui.waker();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
 
-        let tokio_rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let workspace = self.workspace.clone();
+        let config = self.provider_config.clone();
+        let result = (|| -> anyhow::Result<Wiring> {
+            let tokio_rt = tokio::runtime::Runtime::new()?;
+            let store = opaline_storage::Store::open(&workspace)?;
+            let provider: Arc<dyn opaline_providers::Provider> = Arc::new(
+                opaline_providers::OpenAiCompatible::new(config.base_url.clone(), config.api_key.clone()),
+            );
+            // Placeholder receivers — the real ones arrive with the first
+            // driver below.
+            let (_etx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_ptx, perm_rx) = std_mpsc::channel();
+            let events = spawn_forwarder(tokio_rt.handle(), events_rx, wake.clone());
+            Ok(Wiring {
+                tokio: tokio_rt,
+                store,
+                provider,
+                engine: PermissionEngine::new(self.mode),
+                events,
+                permission_rx: perm_rx,
+                wake,
+            })
+        })();
+        match result {
+            Ok(wiring) => {
+                self.wiring = Some(wiring);
+                // Resume the most recent session when one exists — the app
+                // remembers — else start fresh.
+                let existing = self
+                    .wiring
+                    .as_ref()
+                    .and_then(|w| opaline_core::SessionStore::new(w.store.clone()).list_sessions().ok())
+                    .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) });
+                match existing {
+                    Some(summary) => self.switch_session(summary.id),
+                    None => self.new_session(),
+                }
+            }
+            Err(e) => {
+                self.startup_failed = true;
+                self.items.push(DisplayItem::System { text: format!("startup failed: {e:#}") });
+            }
+        }
+    }
+
+    /// Start a driver for `session_id` (creating the row if needed), wire
+    /// its channels into the app, and rebuild the transcript from storage.
+    /// Any previous driver winds down on its own: its inbox closes when the
+    /// old control drops, and its events die in the replaced channels.
+    fn switch_session(&mut self, session_id: String) {
+        let Some(wiring) = &mut self.wiring else { return };
+
+        let sessions = opaline_core::SessionStore::new(wiring.store.clone());
+        let _ = sessions.create_session(
+            &session_id,
+            &self.workspace.display().to_string(),
+            &self.provider_config.model,
+            mode_name(self.mode),
+        );
+
+        // Fresh channels for the fresh driver.
         let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
         let (perm_tx, perm_rx) = std_mpsc::channel();
+        let events = spawn_forwarder(wiring.tokio.handle(), events_rx, wiring.wake.clone());
+        wiring.events = events;
+        wiring.permission_rx = perm_rx;
 
         let handler = Arc::new(GuiPermissionHandler {
             requests: perm_tx,
             wake: Box::new({
-                let wake = wake.clone();
+                let wake = wiring.wake.clone();
                 move || wake()
             }),
         });
+        let runtime = Arc::new(AgentRuntime::new(
+            wiring.provider.clone(),
+            opaline_tools::default_tools(),
+            wiring.store.clone(),
+            wiring.engine.clone(),
+            handler,
+            self.provider_config.model.clone(),
+            self.workspace.clone(),
+        ));
+        let session_for_driver = session_id.clone();
+        // `run` only spawns and returns — block_on is instant here.
+        let (control, _handle) = wiring
+            .tokio
+            .block_on(async move { runtime.run(session_for_driver, system_prompt(), events_tx).await });
+        self.control = Some(control);
+        self.session_id = session_id.clone();
+        self.pending_permission = None;
+        self.turn_active = false;
+        self.usage = Usage::default();
+        self.rebuild_transcript(&session_id);
+        self.refresh_sessions();
+    }
 
-        let workspace = self.workspace.clone();
-        let config = self.provider_config.clone();
+    fn new_session(&mut self) {
+        let id = format!("gui-{}", now_id());
+        self.items.clear();
+        self.switch_session(id);
+    }
 
-        let engine = PermissionEngine::new(self.mode);
-        let engine_for_app = engine.clone();
-        // `run` spawns the driver and returns immediately, so a brief
-        // block_on here never stalls the UI — and the control handle arrives
-        // synchronously, no handoff needed.
-        let startup = tokio_rt.block_on(async move {
-            let store = opaline_storage::Store::open(&workspace)?;
-            let session_id = format!("gui-{}", now_id());
-            let _ = opaline_core::SessionStore::new(store.clone()).create_session(
-                &session_id,
-                &workspace.display().to_string(),
-                &config.model,
-                "ask",
-            );
-            let provider: Arc<dyn opaline_providers::Provider> = Arc::new(
-                opaline_providers::OpenAiCompatible::new(config.base_url.clone(), config.api_key.clone()),
-            );
-            let runtime = Arc::new(AgentRuntime::new(
-                provider,
-                opaline_tools::default_tools(),
-                store,
-                engine,
-                handler,
-                config.model.clone(),
-                workspace.clone(),
-            ));
-            Ok::<_, anyhow::Error>(runtime.run(session_id, system_prompt(), events_tx).await)
-        });
-        let events = spawn_forwarder(tokio_rt.handle(), events_rx, wake);
-        match startup {
-            Ok((control, _handle)) => {
-                self.wiring = Some(Wiring {
-                    control,
-                    events,
-                    permission_rx: perm_rx,
-                    engine: engine_for_app,
-                    _tokio: tokio_rt,
-                });
-            }
-            Err(e) => {
-                self.startup_failed = true;
-                self.items.push(DisplayItem::System { text: format!("startup failed: {e}") });
+    /// The transcript is a view over the database, not the source of truth:
+    /// rebuilding it from persisted messages is what makes session switching
+    /// and crash recovery the same code path.
+    fn rebuild_transcript(&mut self, session_id: &str) {
+        self.items.clear();
+        let Some(wiring) = &self.wiring else { return };
+        let sessions = opaline_core::SessionStore::new(wiring.store.clone());
+        let messages = sessions.load_messages(session_id).unwrap_or_default();
+        if messages.is_empty() {
+            self.items.push(DisplayItem::System { text: format!("сессия {session_id} — пусто, начните диалог") });
+            return;
+        }
+        for message in &messages {
+            append_historical(&mut self.items, message);
+        }
+        self.items.push(DisplayItem::System { text: "— история восстановлена из базы —".into() });
+        self.scroll_needed = true;
+    }
+
+    fn refresh_sessions(&mut self) {
+        if let Some(wiring) = &self.wiring {
+            self.sessions = opaline_core::SessionStore::new(wiring.store.clone())
+                .list_sessions()
+                .unwrap_or_default();
+            if !self.session_id.is_empty() {
+                self.spill_stats = opaline_storage::evidence::EvidenceStore::new(wiring.store.clone())
+                    .stats(&self.session_id)
+                    .unwrap_or((0, 0));
             }
         }
     }
@@ -257,10 +353,12 @@ impl OpalineApp {
                 self.status_line = format!("turn {seq} — работаю");
             }
             RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
+                self.refresh_sessions();
                 self.turn_active = false;
                 self.usage.input += usage.input;
                 self.usage.output += usage.output;
                 self.usage.cache_read += usage.cache_read;
+                self.usage.cache_write += usage.cache_write;
                 self.status_line = format!("готов — {stop_reason}");
                 if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
                     *done = true;
@@ -290,8 +388,8 @@ impl OpalineApp {
         if text.is_empty() {
             return;
         }
-        if let Some(wiring) = &self.wiring {
-            wiring.control.send(text.clone());
+        if let Some(control) = &self.control {
+            control.send(text.clone());
             self.items.push(DisplayItem::User { text });
             self.input.clear();
         }
@@ -303,10 +401,69 @@ impl App for OpalineApp {
         self.ensure_wiring(ui);
         self.drain_events();
 
+        // Layout: sessions sidebar + the conversation column. Interactions
+        // inside the closures set intent flags; session switching happens
+        // after the declarations, when no borrows are live.
+        let mut clicked_session: Option<String> = None;
+        let mut new_session_clicked = false;
+        ui.row().w_fill().h_fill().children(|ui| {
+            ui.column().w(220).h_fill().p(8).gap(6).children(|ui| {
+                if ui.button("+ Новая сессия").w_fill().clicked() {
+                    new_session_clicked = true;
+                }
+                ui.separator();
+                let sessions = &self.sessions;
+                let current = self.session_id.clone();
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    for session in sessions {
+                        let label = session
+                            .first_user_preview
+                            .clone()
+                            .unwrap_or_else(|| session.id.clone());
+                        let label = if session.id == current {
+                            format!("→ {label}")
+                        } else {
+                            label
+                        };
+                        if ui.button(label).w_fill().ghost().clicked() {
+                            clicked_session = Some(session.id.clone());
+                        }
+                        ui.text(format_args!("{} токенов", session.input_tokens + session.output_tokens))
+                            .muted()
+                            .text_sm();
+                    }
+                });
+
+                // Context inspector: what the caps and the evidence store
+                // saved this session, in bytes and money-adjacent tokens.
+                ui.separator();
+                ui.column().w_fill().children(|ui| {
+                    ui.text("инспектор контекста").text_sm();
+                    let (spills, bytes) = self.spill_stats;
+                    if spills == 0 {
+                        ui.text("усечений не было — весь вывод инструментов помещался в капы")
+                            .muted()
+                            .text_sm();
+                    } else {
+                        ui.text(format_args!(
+                            "вне контекста удержано: {} за {} усеч.",
+                            human_bytes(bytes),
+                            spills
+                        ))
+                        .text_sm();
+                        ui.text("полные выводы — в evidence, читаются по индексу")
+                            .muted()
+                            .text_sm();
+                    }
+                });
+            });
+            ui.vertical_separator();
+            ui.column().w_fill().h_fill().children(|ui| {
+
         // Header: mode selector + usage stats.
         ui.row().w_fill().p(8).gap(12).children(|ui| {
             ui.heading("opaline");
-            ui.separator();
+            ui.vertical_separator();
             let modes = [
                 (PermissionMode::Ask, "ask"),
                 (PermissionMode::Auto, "auto"),
@@ -318,9 +475,15 @@ impl App for OpalineApp {
                     wiring.engine.set_mode(self.mode);
                 }
             }
+            let cost = opaline_providers::pricing::pricing_for(&self.provider_config.model)
+                .map(|p| p.cost(&self.usage));
+            let cost_text = match cost {
+                Some(c) => format!(" — ${:.3}", c),
+                None => String::new(),
+            };
             ui.text(format_args!(
-                "токены: {} in / {} out (кэш {})",
-                self.usage.input, self.usage.output, self.usage.cache_read
+                "токены: {} in / {} out (кэш {}){}",
+                self.usage.input, self.usage.output, self.usage.cache_read, cost_text
             ))
             .muted();
             ui.text(&self.status_line).muted();
@@ -399,15 +562,23 @@ impl App for OpalineApp {
             }
         });
         if stop_clicked {
-            if let Some(wiring) = &self.wiring {
-                wiring.control.interrupt();
+            if let Some(control) = &self.control {
+                control.interrupt();
             }
         }
         if submitted || send_clicked {
             self.send_input();
         }
-
-
+            });
+        });
+        if new_session_clicked {
+            self.new_session();
+        }
+        if let Some(id) = clicked_session {
+            if id != self.session_id {
+                self.switch_session(id);
+            }
+        }
     }
 }
 
@@ -496,11 +667,76 @@ fn summarize_args(args: &serde_json::Value) -> String {
     serde_json::to_string(args).unwrap_or_default().chars().take(80).collect()
 }
 
-fn now_id() -> u64 {
+fn now_id() -> u128 {
+    // Nanoseconds: two sessions created in the same second must never
+    // collide — a fast user (or a test) clicks "new session" quicker than
+    // one second.
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+
+/// Rebuild one persisted message into display items. Tool rows are marked
+/// done — history only knows finished outcomes.
+fn append_historical(items: &mut Vec<DisplayItem>, message: &opaline_providers::Message) {
+    use opaline_providers::{Part, Role};
+    let text_of = |parts: &[Part]| -> String {
+        parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match message.role {
+        Role::User => {
+            let text = text_of(&message.parts);
+            if !text.is_empty() {
+                items.push(DisplayItem::User { text });
+            }
+        }
+        Role::Assistant => {
+            let text = text_of(&message.parts);
+            if !text.is_empty() {
+                items.push(DisplayItem::Assistant { text, done: true });
+            }
+            for part in &message.parts {
+                if let Part::ToolCall { name, arguments, .. } = part {
+                    items.push(DisplayItem::Tool {
+                        name: name.clone(),
+                        summary: summarize_args(arguments),
+                        status: ToolStatus::Done,
+                        preview: String::new(),
+                    });
+                }
+            }
+        }
+        Role::Tool | Role::System => {}
+    }
+}
+
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} МБ", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} КБ", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::Auto => "auto",
+        PermissionMode::ReadOnly => "readonly",
+        PermissionMode::FullAuto => "full-auto",
+    }
 }
 
 fn system_prompt() -> String {
@@ -530,6 +766,17 @@ mod tests {
             ProviderConfig { base_url: String::new(), model: "test-model".into(), api_key: None },
         );
         app.startup_failed = true;
+        app.spill_stats = (3, 48_200);
+        app.sessions = vec![opaline_core::SessionSummary {
+            id: "gui-1".into(),
+            model: "test-model".into(),
+            permission_mode: "ask".into(),
+            created_at: 0,
+            updated_at: 0,
+            input_tokens: 1200,
+            output_tokens: 300,
+            first_user_preview: Some("create a fibonacci script".into()),
+        }];
         app.items = vec![
             DisplayItem::System { text: "workspace: fixture".into() },
             DisplayItem::User { text: "create a fibonacci script".into() },

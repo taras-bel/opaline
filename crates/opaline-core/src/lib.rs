@@ -10,4 +10,5 @@ pub mod session;
 pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, PermissionHandler, RuntimeEvent};
 pub use journal::Journal;
 pub use permission::{PermissionEngine, PermissionMode, Rule, Verdict};
+pub use session::SessionSummary;
 pub use session::SessionStore;
