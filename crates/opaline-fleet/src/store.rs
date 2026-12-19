@@ -45,6 +45,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_workspaces_repo ON workspaces(repo_id, lane);
     "#,
+    // v2 — archive-on-merge is per-repo automation (§2.2): merged work
+    // shelves itself instead of rotting in the sidebar forever. Default
+    // on, because the common case of agentic work is exactly that.
+    r#"
+    ALTER TABLE repos ADD COLUMN archive_on_merge INTEGER NOT NULL DEFAULT 1;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
@@ -134,7 +140,7 @@ impl FleetStore {
     pub fn repo(&self, id: &str) -> anyhow::Result<Option<Repo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at FROM repos WHERE id = ?1",
+            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos WHERE id = ?1",
         )?;
         let mut rows = stmt.query([id])?;
         match rows.next()? {
@@ -146,7 +152,7 @@ impl FleetStore {
     pub fn repo_by_path(&self, path: &str) -> anyhow::Result<Option<Repo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at FROM repos WHERE path = ?1",
+            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos WHERE path = ?1",
         )?;
         let mut rows = stmt.query([path])?;
         match rows.next()? {
@@ -158,7 +164,7 @@ impl FleetStore {
     pub fn repos(&self) -> anyhow::Result<Vec<Repo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at FROM repos ORDER BY name",
+            "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -307,6 +313,7 @@ fn repo_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         forge_api: row.get(5)?,
         forge_slug: row.get(6)?,
         created_at: row.get(7)?,
+        archive_on_merge: row.get::<_, i64>(8).unwrap_or(1) != 0,
     })
 }
 

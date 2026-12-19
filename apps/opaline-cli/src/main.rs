@@ -219,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
             WorkspaceCommands::Archive { address, json } => fleet_cli::workspace_archive(&address, json),
             WorkspaceCommands::Restore { address, json } => fleet_cli::workspace_restore(&address, json),
             WorkspaceCommands::RunAction { address, action, json } => {
-                fleet_cli::workspace_run_action(&address, &action, json)
+                run_action(&address, &action, json).await
             }
         },
     }
@@ -582,6 +582,19 @@ async fn send(
     mode: &PermissionMode,
     json: bool,
 ) -> anyhow::Result<()> {
+    run_headless(address, message, session, mode, json).await
+}
+
+/// The shared headless core: resolve the workspace, build the configured
+/// provider, run one turn to completion. `opaline send` is its thin
+/// wrapper; run-action's agent-dispatched half feeds it template prompts.
+async fn run_headless(
+    address: &str,
+    message: &str,
+    session: Option<String>,
+    mode: &PermissionMode,
+    json: bool,
+) -> anyhow::Result<()> {
     let (fleet, _) = fleet_cli::open_fleet()?;
     let ws = fleet_cli::resolve(&fleet, address)?;
     let path = PathBuf::from(&ws.path);
@@ -659,6 +672,10 @@ async fn send(
                         println!("[error] {e}");
                     }
                 }
+                // The turn is the whole job of a send — waiting for channel
+                // close instead would hang forever: the session driver keeps
+                // its sender alive while idling for input that never comes.
+                RuntimeEvent::TurnFinished { .. } => break,
                 _ => {}
             }
         }
@@ -666,6 +683,12 @@ async fn send(
     });
 
     control.send(message);
+    // One-shot dispatch, same discipline as interactive run: closing the
+    // input channel is what lets the driver end when the turn finishes.
+    // Without this, handle.await waits on a driver idling for input that
+    // never comes — the process hangs with its work already done, which
+    // is exactly the zombie-send regression the Helmor scenario caught.
+    drop(control);
     let _ = handle.await;
     let final_text = renderer.await.unwrap_or_default();
     if json {
@@ -713,5 +736,40 @@ fn kind_wire_name(kind: opaline_core::config::ProviderKind) -> &'static str {
         K::Anthropic => "anthropic",
         K::Gemini => "gemini",
     }
+}
+
+
+/// `opaline workspace run-action`: direct actions execute inline; agent-
+/// dispatched ones become headless turns carrying the ship prompt
+/// templates — the doc's "visible as any session", scripted.
+async fn run_action(address: &str, action_str: &str, json: bool) -> anyhow::Result<()> {
+    use opaline_fleet::ship::ShipAction as A;
+    let action = fleet_cli::parse_action(action_str)
+        .ok_or_else(|| anyhow::anyhow!("unknown action '{action_str}'"))?;
+    if !action.agent_dispatched() {
+        return fleet_cli::workspace_run_action(address, action_str, json).await;
+    }
+    // Template assembly needs the workspace's branch/base facts.
+    let (fleet, _) = fleet_cli::open_fleet()?;
+    let ws = fleet_cli::resolve(&fleet, address)?;
+    let repo = fleet
+        .repo(&ws.repo_id)?
+        .ok_or_else(|| anyhow::anyhow!("repo row missing"))?
+        .clone();
+    let prompt = match action {
+        A::CommitPush => opaline_fleet::ship::commit_push_prompt(&ws.branch),
+        A::CreatePr => opaline_fleet::ship::create_pr_prompt(&repo.default_branch, &ws.branch),
+        A::ResolveConflicts => opaline_fleet::ship::resolve_conflicts_prompt(&repo.default_branch),
+        A::FixCi => {
+            // The PR url is discoverable at runtime by the agent itself —
+            // the template copes with an empty hint.
+            opaline_fleet::ship::fix_ci_prompt("")
+        }
+        _ => unreachable!("agent-dispatched covered"),
+    };
+    // Full-auto: ship steps are deliberate user/script invocations —
+    // interactive permission prompts would defeat scripting. The blast
+    // radius is one workspace directory, isolated by design.
+    run_headless(address, &prompt, None, &PermissionMode::FullAuto, json).await
 }
 

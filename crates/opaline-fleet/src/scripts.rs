@@ -104,6 +104,74 @@ impl RunProcess {
     }
 }
 
+/// Run newline-separated script lines sequentially, to completion, in the
+/// given directory — the execution shape of setup/archive (§2.3), unlike
+/// run actions which are managed long-runners. Returns (success, output);
+/// the first failing line stops the sequence, because a setup that
+/// half-completed is worse than one that never started.
+pub fn run_script_lines(
+    script: &str,
+    cwd: &Path,
+    env: std::collections::HashMap<String, String>,
+) -> (bool, String) {
+    let mut all_output = String::new();
+    for line in script.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        all_output.push_str(&format!("$ {line}
+"));
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", line]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", line]);
+            c
+        };
+        command.current_dir(cwd).envs(&env);
+        match command.output() {
+            Ok(out) => {
+                all_output.push_str(&String::from_utf8_lossy(&out.stdout));
+                all_output.push_str(&String::from_utf8_lossy(&out.stderr));
+                if !out.status.success() {
+                    all_output.push_str(&format!("
+[exit {}]
+", out.status.code().unwrap_or(-1)));
+                    return (false, all_output);
+                }
+            }
+            Err(e) => {
+                all_output.push_str(&format!("
+[spawn failed: {e}]
+"));
+                return (false, all_output);
+            }
+        }
+    }
+    (true, all_output)
+}
+
+/// Append with a tail cap: a dev server running for hours prints
+/// megabytes, and the terminal view only ever shows the end. 64KB of tail
+/// is generous for 24 lines and finite for memory — the trade is explicit.
+fn push_capped(output: &std::sync::Arc<std::sync::Mutex<String>>, bytes: &[u8]) {
+    const CAP: usize = 64 * 1024;
+    let mut guard = output.lock().unwrap();
+    guard.push_str(&String::from_utf8_lossy(bytes));
+    if guard.len() > CAP {
+        let cut = guard.len() - CAP;
+        // Cut on a char boundary — UTF-8 continuation bytes are not text.
+        let mut idx = cut;
+        while idx < guard.len() && !guard.is_char_boundary(idx) {
+            idx += 1;
+        }
+        guard.drain(..idx);
+    }
+}
+
 fn spawn_command(
     command: &str,
     name: &str,
@@ -145,7 +213,7 @@ fn spawn_command(
                         stdout = None;
                     }
                     Ok(n) => {
-                        out_clone.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                        push_capped(&out_clone, &buf[..n]);
                         progressed = true;
                     }
                     Err(_) => stdout = None,
@@ -157,7 +225,7 @@ fn spawn_command(
                         stderr = None;
                     }
                     Ok(n) => {
-                        out_clone.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                        push_capped(&out_clone, &buf[..n]);
                         progressed = true;
                     }
                     Err(_) => stderr = None,
@@ -275,19 +343,40 @@ impl RunTable {
         }
     }
 
-    /// Names of scripts actually alive right now — dead entries are reaped
-    /// as a side effect, so the glow never lies about zombies.
-    pub fn active_names(&mut self) -> Vec<String> {
-        let mut dead = Vec::new();
-        for (name, process) in self.running.iter_mut() {
-            if !process.is_alive() {
-                dead.push(name.clone());
+    /// Per-script snapshot for rendering: (name, alive, output-tail).
+    /// Finished processes keep their rows — their output is exactly what
+    /// the user wants to read after a crash; they leave only when stopped
+    /// explicitly or replaced by a new run of the same name.
+    pub fn snapshot(&mut self) -> Vec<(String, bool, String)> {
+        self.running
+            .iter_mut()
+            .map(|(name, p)| {
+                let alive = p.is_alive();
+                (name.clone(), alive, p.output())
+            })
+            .collect()
+    }
+
+    /// Count of scripts actually alive — the sidebar glow's truth.
+    pub fn active_count(&mut self) -> usize {
+        let mut count = 0;
+        for p in self.running.values_mut() {
+            if p.is_alive() {
+                count += 1;
             }
         }
-        for n in &dead {
-            self.running.remove(n);
+        count
+    }
+
+    /// Names of scripts actually alive right now.
+    pub fn active_names(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (name, p) in self.running.iter_mut() {
+            if p.is_alive() {
+                names.push(name.clone());
+            }
         }
-        self.running.keys().cloned().collect()
+        names
     }
 
     pub fn output(&mut self, name: &str) -> Option<String> {

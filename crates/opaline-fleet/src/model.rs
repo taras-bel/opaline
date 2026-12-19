@@ -116,6 +116,9 @@ pub struct Repo {
     /// Owner/repo slug for the forge API when known.
     pub forge_slug: String,
     pub created_at: i64,
+    /// §2.2 automation: a merged workspace archives itself — shelving,
+    /// never destruction, since restore rebuilds from the recorded commit.
+    pub archive_on_merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

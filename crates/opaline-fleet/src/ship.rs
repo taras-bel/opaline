@@ -159,7 +159,11 @@ pub fn commit_push_prompt(branch: &str) -> String {
         "Ship step: commit and push the work in this workspace.\n\n\
          Instructions:\n\
          1. Run `git status` and `git diff` to review all uncommitted changes.\n\
-         2. Stage the relevant files (never commit build artifacts, .env files, or credentials).\n\
+         2. Stage the workspace's work product: every modified tracked file and every untracked file the sessions \
+         here produced. The workspace is the unit of isolation — its files ARE the work by definition, and whether \
+         the content seems important is not your call to make. The exclusions are exactly these, nothing more: \
+         `.opaline/` (tool-internal state, already git-excluded), files matched by .gitignore, dependency and build \
+         output directories, and anything that looks like credentials or secrets.\n\
          3. Write a commit message that follows the repository's existing style — read `git log --oneline -10` first. \
          The message must say WHY, not WHAT.\n\
          4. Commit, then push the branch `{branch}` to origin with `git push -u origin {branch}`.\n\
@@ -174,8 +178,15 @@ pub fn create_pr_prompt(base: &str, head: &str) -> String {
          Instructions:\n\
          1. Make sure the branch is fully pushed: `git push -u origin {head}` — idempotent when already pushed.\n\
          2. Run `git log {base}..HEAD --oneline` and `git diff {base}...HEAD --stat` to understand what this branch changes.\n\
-         3. Distill the changes into a PR title (imperative, under 70 chars) and body: ## Summary bullets of what and why, \
-         ## Test plan with the verification you can evidence.\n\
+         3. Distill the changes into a PR title (imperative, under 70 chars) and body containing:\n\
+            ## Summary — bullets of what and why.\n\
+            ## Test plan — how the change is verified.\n\
+            ## Evidence receipt — MANDATORY machine-checkable block:\n\
+            - head SHA of the branch (from `git rev-parse HEAD`)\n\
+            - test counts before/after the change: run the project's test command on the base commit \
+            count pass/fail if feasible, then on this branch — report both counts honestly; \
+            if the project has no tests or running them is infeasible, say exactly that instead of inventing numbers\n\
+            - what you reviewed of the diff yourself (files read, behaviors traced)\n\
          4. Create the PR with: gh pr create --base {base} --head {head} --title \"<title>\" --body \"<body>\"\n\
          5. Report the PR URL.\n\n\
          If a PR already exists for this branch (check with `gh pr list --head {head}`), report its URL instead of creating a duplicate."
@@ -191,7 +202,8 @@ pub fn resolve_conflicts_prompt(base: &str) -> String {
          by keeping the intent of BOTH changes wherever possible — never just pick one side blindly.\n\
          3. After editing, run the project's build or tests to verify the resolution compiles and passes.\n\
          4. `git add` each resolved file and complete the merge with `git commit` (the default merge message is fine).\n\
-         5. Report what the conflicts were about and how you resolved them.\n\n\
+         5. Push the branch: `git push` — the resolution is worthless while it only exists locally.\n\
+         6. Report what the conflicts were about and how you resolved them.\n\n\
          The merge in progress is against {base}. If no merge is in progress but conflicts exist, still resolve them and report."
     )
 }
@@ -215,6 +227,9 @@ pub fn fix_ci_prompt(pr_url: &str) -> String {
 /// function — they are a state the inspector will read next, turning the
 /// button into Resolve Conflicts, exactly as the doc describes.
 pub fn pull_latest(workspace_path: &Path, base_branch: &str) -> anyhow::Result<()> {
+    // Fetch first — without it `origin/main` is wherever it was at clone
+    // time, and "pull latest" would merge a stale hallucination.
+    let _ = run_git(workspace_path, &["fetch", "origin"]);
     let dirty = git::is_dirty(workspace_path);
     if dirty {
         run_git(workspace_path, &["stash", "push", "-m", "opaline-pull-latest"])?;

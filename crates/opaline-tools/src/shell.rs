@@ -298,7 +298,17 @@ fn classify_git(args: &[&str]) -> RiskClass {
                 RiskClass::Write
             }
         }
-        "rebase" | "filter-branch" | "filter-repo" | "update-ref" | "reflog" => RiskClass::Destructive,
+        "rebase" | "filter-branch" | "filter-repo" | "update-ref" => RiskClass::Destructive,
+        // Bare reflog is a history READ — only expire/delete mutate it. The
+        // blanket-destructive classification made read-only investigation
+        // trigger permission prompts in headless ship runs.
+        "reflog" => {
+            if rest.iter().any(|a| matches!(*a, "expire" | "delete")) {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Read
+            }
+        }
         "branch" | "tag" => {
             if rest.iter().any(|a| a.starts_with('-') && (a.contains('d') || a.contains('D'))) {
                 RiskClass::Write
@@ -345,6 +355,9 @@ mod tests {
     fn classifies_destructive_commands() {
         assert_eq!(classify_command("rm -rf target/"), RiskClass::Destructive);
         assert_eq!(classify_command("git push --force origin main"), RiskClass::Destructive);
+        assert_eq!(classify_command("git reflog"), RiskClass::Read);
+        assert_eq!(classify_command("git reflog | cat"), RiskClass::Read);
+        assert_eq!(classify_command("git reflog expire --all"), RiskClass::Destructive);
         assert_eq!(classify_command("git push -f"), RiskClass::Destructive);
         assert_eq!(classify_command("git reset --hard HEAD~3"), RiskClass::Destructive);
         assert_eq!(classify_command("git clean -fd"), RiskClass::Destructive);

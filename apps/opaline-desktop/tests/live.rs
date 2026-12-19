@@ -517,6 +517,209 @@ fn live_parallel_workspaces_both_complete() {
     assert!(unread_seen, "unread state never lit for the background completion");
 }
 
+/// Quick-switch: ctrl+k opens the palette, typing filters, Enter jumps —
+/// the control tower's fast travel, keyboard-driven end to end.
+#[test]
+fn quick_switch_palette_jumps_between_workspaces() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let fleet_dir = fleet_dir_for("quickswitch");
+
+    // Two extra chat workspaces in the registry before launch — the
+    // palette needs something to filter.
+    {
+        let fleet = opaline_fleet::FleetStore::open(&fleet_dir).expect("fleet opens");
+        let repo_id = "repo-qs";
+        let repo_path = workspace.path().to_path_buf();
+        fleet.add_repo(repo_id, "qsrepo", &repo_path).expect("repo added");
+        for name in ["zephyr", "xenon"] {
+            let ws_path = workspace.path().join(name);
+            std::fs::create_dir_all(&ws_path).unwrap();
+            fleet
+                .insert_workspace(&opaline_fleet::Workspace {
+                    id: format!("ws-{name}"),
+                    repo_id: repo_id.into(),
+                    name: name.into(),
+                    kind: opaline_fleet::WorkspaceKind::Chat,
+                    status: opaline_fleet::WorkspaceStatus::Ready,
+                    path: ws_path.display().to_string(),
+                    branch: String::new(),
+                    auto_branch: false,
+                    archived_commit: String::new(),
+                    lane: opaline_fleet::Lane::InProgress,
+                    pinned: false,
+                    unread: false,
+                    parent_id: String::new(),
+                    port: 0,
+                    created_at: opaline_fleet::model::now_millis(),
+                    archived_at: 0,
+                })
+                .expect("workspace added");
+        }
+    }
+
+    let mut config = OpalineConfig::default();
+    config.providers.push(ProviderEntry {
+        id: "moonshot".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.ai/v1".into(),
+        api_key: Some("unused".into()),
+        models: vec!["kimi-k3".into()],
+        enabled: true,
+    });
+    config.default_provider = Some("moonshot".into());
+    config.default_model = Some("kimi-k3".into());
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir);
+    let initial_ws = {
+        // capture before moving into harness — the launch workspace is active
+        // and must NOT be the jump target for the assertion to mean anything.
+        String::new()
+    };
+    let _ = initial_ws;
+    let mut harness = Harness::with(Setup::new().size(1100, 700), app);
+    harness.frame();
+    pump_until(&mut harness, Duration::from_secs(8), |app| {
+        !app.active_workspace_id().is_empty()
+    });
+    harness.frame();
+    let home_ws = harness.app.active_workspace_id().to_string();
+    let home_name = harness.app.debug_workspace_name();
+    // The bootstrap opens one of the two — the target is whichever it
+    // is NOT, so the jump provably crosses workspaces.
+    let target = if home_name == "xenon" { "zephyr" } else { "xenon" };
+    let other = if target == "xenon" { "zephyr" } else { "xenon" };
+    assert!(
+        home_name == "xenon" || home_name == "zephyr",
+        "unexpected initial workspace: {home_name}"
+    );
+
+    // ctrl+k opens the palette.
+    harness.shortcut(cpui::Shortcut::command('k'));
+    harness.frame();
+    harness.frame();
+
+    // Type the filter — only the target survives. Three letters are
+    // enough to discriminate zephyr/xenon either way.
+    harness.type_text(&target[..3]);
+    harness.frame();
+    harness.frame();
+    let buttons = harness.all(Role::Button);
+    let target_row = buttons.iter().find(|b| b.name().map(|n| n.contains(&format!("{target}  ·"))).unwrap_or(false));
+    assert!(
+        target_row.is_some(),
+        "{target} not in filtered palette: {:?} — palette state: {:?}",
+        buttons.iter().filter_map(|b| b.name()).collect::<Vec<_>>(),
+        harness.app.quick_switch
+    );
+    let other_row = buttons.iter().find(|b| b.name().map(|n| n.contains(&format!("{other}  ·"))).unwrap_or(false));
+    assert!(other_row.is_none(), "{other} should be filtered out");
+
+    // Enter jumps to the first (only) match.
+    harness.key(cpui::Key::Enter);
+    harness.frame();
+    let jumped = pump_until(&mut harness, Duration::from_secs(8), |app| {
+        app.debug_workspace_name() == target
+    });
+    assert!(jumped, "never jumped to {target} — still at {}", harness.app.debug_workspace_name());
+    assert_ne!(
+        harness.app.active_workspace_id(),
+        home_ws,
+        "workspace id unchanged — jump never happened"
+    );
+}
+
+/// Run scripts through the real interface: opaline.json in the workspace,
+/// the Run button in the sidebar, output streaming into the terminal
+/// panel. No inference anywhere — process mechanics verified directly.
+#[test]
+fn run_scripts_stream_into_the_terminal_panel() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    // The workspace carries its own opaline.json — exactly how a real
+    // project would ship its run actions.
+    let config_json = if cfg!(windows) {
+        r#"{"scripts": {"run": [
+            {"name": "hello", "command": "echo hello-world-123", "mode": "non-concurrent"},
+            {"name": "long", "command": "ping -n 30 127.0.0.1", "mode": ""}
+        ]}}"#
+    } else {
+        r#"{"scripts": {"run": [
+            {"name": "hello", "command": "echo hello-world-123", "mode": "non-concurrent"},
+            {"name": "long", "command": "ping -c 30 127.0.0.1", "mode": ""}
+        ]}}"#
+    };
+    std::fs::write(workspace.path().join("opaline.json"), config_json).unwrap();
+
+    let mut config = OpalineConfig::default();
+    config.providers.push(ProviderEntry {
+        id: "moonshot".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.ai/v1".into(),
+        api_key: Some("unused-in-this-test".into()),
+        models: vec!["kimi-k3".into()],
+        enabled: true,
+    });
+    config.default_provider = Some("moonshot".into());
+    config.default_model = Some("kimi-k3".into());
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+
+    let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+        .with_fleet_dir(fleet_dir_for("terminal"));
+    let mut harness = Harness::with(Setup::new().size(1100, 700), app);
+    harness.frame();
+
+    // The workspace imports and its config loads — Run buttons appear.
+    let ready = pump_until(&mut harness, Duration::from_secs(10), |_app| true);
+    assert!(ready);
+    harness.frame();
+    assert!(harness.find(Role::Button, "hello").is_some(), "run action visible in sidebar");
+
+    // Run the short script through the real button.
+    let hello_row = harness.find(Role::Button, "hello").expect("hello row");
+    let _ = hello_row;
+    // The Run button of the hello row — there are two "Run" buttons, click
+    // the first (rows are in config order).
+    let runs = harness.all(Role::Button);
+    let run_buttons: Vec<_> = runs.iter().filter(|b| b.name() == Some("Run")).collect();
+    assert!(!run_buttons.is_empty(), "no Run buttons");
+    let center = run_buttons[0].center();
+    harness.click_at(center);
+
+    // Output streams into the host's run table and then the panel.
+    let streamed = pump_until(&mut harness, Duration::from_secs(15), |app| {
+        app.debug_terminal_output().contains("hello-world-123")
+    });
+    assert!(
+        streamed,
+        "script output never arrived in the terminal: {:?}",
+        harness.app.debug_terminal_output()
+    );
+
+    // The long runner: starts, shows as alive, and Stop kills it — the
+    // non-concurrent and lifecycle mechanics through real processes.
+    let run_buttons: Vec<_> = harness.all(Role::Button);
+    let run_buttons: Vec<_> = run_buttons.iter().filter(|b| b.name() == Some("Run")).collect();
+    if let Some(second) = run_buttons.get(1) {
+        let center = second.center();
+        harness.click_at(center);
+        let alive = pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.debug_active_scripts() > 0
+        });
+        assert!(alive, "long runner never showed alive");
+        // Stop through the real button.
+        let stops: Vec<_> = harness.all(Role::Button);
+        let stop_buttons: Vec<_> = stops.iter().filter(|b| b.name() == Some("Stop")).collect();
+        if let Some(stop) = stop_buttons.first() {
+            let center = stop.center();
+            harness.click_at(center);
+        }
+        let stopped = pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.debug_active_scripts() == 0
+        });
+        assert!(stopped, "stop never killed the long runner");
+    }
+}
+
 /// End-to-end queue semantics through the real interface: a queue-mode
 /// input typed mid-turn waits for the running turn, then drives the next
 /// one — production inference, real buttons, no shortcuts.

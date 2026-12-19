@@ -187,7 +187,7 @@ pub fn workspace_restore(address: &str, json: bool) -> anyhow::Result<()> {
 /// The direct ship actions a script can fire without any GUI. Agent-
 /// dispatched ones need a live session — `opaline send` is their vehicle,
 /// so this command covers only the mechanical direct half honestly.
-pub fn workspace_run_action(address: &str, action_str: &str, json: bool) -> anyhow::Result<()> {
+pub async fn workspace_run_action(address: &str, action_str: &str, json: bool) -> anyhow::Result<()> {
     let (fleet, _) = open_fleet()?;
     let ws = resolve(&fleet, address)?;
     let repo = fleet.repo(&ws.repo_id)?.context("repo row missing")?;
@@ -198,18 +198,41 @@ pub fn workspace_run_action(address: &str, action_str: &str, json: bool) -> anyh
             report(json, "pulled", &ws)
         }
         "merge" => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
+            {
                 let forge = opaline_fleet::forge::forge_for(&repo)
                     .ok_or_else(|| anyhow::anyhow!("no forge/token for this repo"))?;
                 let pr = forge
                     .find_pr(&ws.branch)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("no open PR for {}", ws.branch))?;
-                forge.merge_pr(pr.number, "").await?;
-                anyhow::Ok(())
-            })?;
-            report(json, "merged", &ws)
+                // GitHub computes mergeability asynchronously after pushes —
+                // a fresh resolution push makes the first merge attempt hit
+                // a stale "not mergeable". Retry briefly: the state is real,
+                // the lag is not a verdict.
+                let mut last_err = anyhow::anyhow!("unreachable");
+                let mut merged = false;
+                for attempt in 0..5 {
+                    match forge.merge_pr(pr.number, "").await {
+                        Ok(()) => {
+                            merged = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            if attempt < 4 {
+                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                            }
+                        }
+                    }
+                }
+                if !merged {
+                    return Err(last_err);
+                }
+            }
+            // Archive-on-merge: the workspace's work is published — it
+            // shelves itself per the repo's automation setting.
+            let archived = lifecycle::archive_after_merge_if_enabled(&fleet, &ws.id)?;
+            report(json, if archived { "merged+archived" } else { "merged" }, &ws)
         }
         other => anyhow::bail!(
             "unknown or agent-dispatched action '{other}' — direct actions: pull-latest, merge; \

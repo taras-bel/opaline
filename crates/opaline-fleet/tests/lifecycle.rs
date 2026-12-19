@@ -181,3 +181,86 @@ fn forge_detection_flows_into_repo_row() {
     let kinds = [WorkspaceKind::Worktree, WorkspaceKind::Local, WorkspaceKind::Chat];
     assert_eq!(kinds.len(), 3);
 }
+
+/// Setup scripts run at provisioning with the contract environment, output
+/// lands in .opaline/setup.log — the doc's "create → setup → ready" as a
+/// real sequence of processes, not just a parser exercise.
+#[test]
+fn setup_script_runs_at_provisioning_and_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+
+    // The project ships its setup in opaline.json — copying an env file
+    // from the root clone is the doc's own example.
+    std::fs::write(repo_path.join(".env.local"), "secret=1
+").unwrap();
+    let setup_cmd = if cfg!(windows) {
+        "echo %OPALINE_WORKSPACE_NAME% > wsname.txt
+echo setup-done > setup-marker.txt"
+    } else {
+        "echo $OPALINE_WORKSPACE_NAME > wsname.txt
+echo setup-done > setup-marker.txt"
+    };
+    // cmd.exe uses %VAR%, sh uses $VAR — the env contract is the same,
+    // only the shell spelling differs.
+    let json = format!(
+        r#"{{"scripts": {{"setup": {:?}}}}}"#,
+        setup_cmd
+    );
+    std::fs::write(repo_path.join("opaline.json"), &json).unwrap();
+    git(&repo_path, &["add", "opaline.json"]);
+    git(&repo_path, &["commit", "-m", "opaline json"]);
+
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "setupws", &root).unwrap();
+    lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
+
+    let ws_path = PathBuf::from(&created.workspace.path);
+    let log = std::fs::read_to_string(ws_path.join(".opaline").join("setup.log")).expect("setup.log written");
+    // The contract environment reached the process — the variable's
+    // VALUE is in the file the first line wrote.
+    let name_file = std::fs::read_to_string(ws_path.join("wsname.txt")).expect("first setup line ran");
+    assert!(
+        name_file.trim() == "setupws",
+        "OPALINE_WORKSPACE_NAME wrong or missing: {name_file:?} — log: {log}"
+    );
+    assert!(ws_path.join("setup-marker.txt").exists(), "second setup line never ran, log: {log}");
+    assert!(log.contains("result: ok"), "log should record success: {log}");
+}
+
+/// Archive cleanup scripts run inside the worktree before removal, and
+/// their failure must not block archiving — the doc is explicit.
+#[test]
+fn archive_script_runs_and_failure_does_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+
+    let archive_cmd = if cfg!(windows) {
+        // first line fails, second never matters — archiving must proceed
+        "exit /b 1"
+    } else {
+        "false"
+    };
+    std::fs::write(
+        repo_path.join("opaline.json"),
+        format!(r#"{{"scripts": {{"archive": {:?}}}}}"#, archive_cmd),
+    )
+    .unwrap();
+    git(&repo_path, &["add", "."]);
+    git(&repo_path, &["commit", "-m", "archive script"]);
+
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "arch", &root).unwrap();
+    lifecycle::provision_blocking(&store, &created.workspace.id).unwrap();
+
+    lifecycle::archive_blocking(&store, &created.workspace.id).unwrap();
+    assert!(!PathBuf::from(&created.workspace.path).exists(), "worktree survived archive");
+    assert_eq!(
+        store.workspace(&created.workspace.id).unwrap().unwrap().status,
+        WorkspaceStatus::Archived
+    );
+}

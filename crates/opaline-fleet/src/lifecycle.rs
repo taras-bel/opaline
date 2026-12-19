@@ -98,8 +98,66 @@ pub fn provision_blocking(store: &FleetStore, workspace_id: &str) -> anyhow::Res
         std::fs::create_dir_all(parent)?;
     }
     git::worktree_add(&repo_path, &ws_path, &ws.branch, &repo.default_branch)?;
+    exclude_tool_state(&repo_path);
+    run_setup_script(&ws, &repo);
     store.set_status(workspace_id, WorkspaceStatus::Ready)?;
     Ok(())
+}
+
+/// The workspace's setup script (§2.3), run with the contract environment,
+/// output captured into `.opaline/setup.log` inside the workspace. The
+/// doc's lifecycle runs setup in the background of creation — failures do
+/// not unmake the worktree, but they are written down where the user and
+/// the agent can both read them, never swallowed.
+fn run_setup_script(ws: &crate::model::Workspace, repo: &crate::model::Repo) {
+    let ws_path = PathBuf::from(&ws.path);
+    let config = crate::scripts::load(&ws_path, &PathBuf::from(&repo.path));
+    if config.scripts.setup.trim().is_empty() {
+        return;
+    }
+    let env = crate::scripts::script_env(
+        &ws_path,
+        &ws.name,
+        &PathBuf::from(&repo.path),
+        &repo.default_branch,
+        ws.port,
+    );
+    let (success, output) = crate::scripts::run_script_lines(&config.scripts.setup, &ws_path, env);
+    let log_dir = ws_path.join(".opaline");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let header = format!(
+        "# setup log — {}
+# result: {}
+
+",
+        ws.name,
+        if success { "ok" } else { "FAILED — workspace usable, setup incomplete" }
+    );
+    let _ = std::fs::write(log_dir.join("setup.log"), format!("{header}{output}"));
+}
+
+/// `.opaline/` is tool-internal state — session databases live there, in
+/// every workspace. Without exclusion every agent burns context rediscover-
+/// ing it as "untracked debris", and one day an agent commits a database.
+/// `.git/info/exclude` is the designed place: local to the clone, invisible
+/// upstream, shared by all worktrees of the repo. Idempotent.
+fn exclude_tool_state(repo_path: &Path) {
+    let exclude = repo_path.join(".git").join("info").join("exclude");
+    // A worktree's .git is a file, not a directory — registered repos are
+    // full clones, but defend cheaply rather than fail provisioning.
+    if !exclude.parent().map(|p| p.exists()).unwrap_or(false) {
+        return;
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == ".opaline/") {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".opaline/\n");
+    let _ = std::fs::write(&exclude, updated);
 }
 
 /// Archive (§2.2): record HEAD, remove the worktree, delete the branch
@@ -124,7 +182,15 @@ pub fn archive_blocking(store: &FleetStore, workspace_id: &str) -> anyhow::Resul
         git::head_commit(&ws_path).unwrap_or_default()
     };
 
+    // Archive cleanup script (§2.3): runs inside the worktree before it
+    // goes, errors explicitly non-blocking — the doc says so, and a cleanup
+    // script must never be able to hold a workspace hostage.
     if ws.kind == WorkspaceKind::Worktree && ws_path.exists() {
+        let config = crate::scripts::load(&ws_path, &repo_path);
+        if !config.scripts.archive.trim().is_empty() {
+            let env = crate::scripts::script_env(&ws_path, &ws.name, &repo_path, &repo.default_branch, ws.port);
+            let _ = crate::scripts::run_script_lines(&config.scripts.archive, &ws_path, env);
+        }
         git::worktree_remove(&repo_path, &ws_path)?;
     }
     if ws.auto_branch && !ws.branch.is_empty() {
@@ -176,6 +242,11 @@ pub fn restore_blocking(
         ws.archived_commit.clone()
     };
     git::worktree_add_at(&repo_path, &ws_path, &branch, &base)?;
+    // A restored worktree is a fresh checkout — dependencies and env files
+    // the setup script provides are gone with the old directory.
+    let mut restored = ws.clone();
+    restored.path = ws_path.display().to_string();
+    run_setup_script(&restored, &repo);
     store.mark_restored(workspace_id, &ws_path.display().to_string(), &branch)?;
     Ok(())
 }
@@ -204,4 +275,21 @@ pub fn delete_blocking(store: &FleetStore, workspace_id: &str) -> anyhow::Result
     }
     store.delete_workspace(workspace_id)?;
     Ok(())
+}
+
+/// §2.2 automation: after a successful merge, the workspace shelves itself
+/// when the repo opts in (default). Returns true when archival happened —
+/// callers report it because a shelving is never a silent event.
+pub fn archive_after_merge_if_enabled(store: &FleetStore, workspace_id: &str) -> anyhow::Result<bool> {
+    let ws = store
+        .workspace(workspace_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown workspace"))?;
+    let repo = store
+        .repo(&ws.repo_id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown repo"))?;
+    if !repo.archive_on_merge {
+        return Ok(false);
+    }
+    archive_blocking(store, workspace_id)?;
+    Ok(true)
 }

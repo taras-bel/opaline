@@ -62,6 +62,23 @@ pub struct WorkspaceHost {
     pub run_table: RunTable,
     /// Permission questions parked for sessions of this workspace.
     pub parked_permissions: HashMap<String, Vec<Arc<crate::bridge::PermissionRequest>>>,
+    /// The workspace's opaline.json — run actions and scripts. Loaded at
+    /// host open; edits mid-session are reread on workspace re-entry,
+    /// which is the honest cadence for a file the agent itself may write.
+    pub project_config: opaline_fleet::scripts::OpalineConfig,
+    /// Plain-data snapshot of the run table, swept at frame start —
+    /// rendering never touches process handles directly.
+    pub run_snapshot: Vec<(String, bool, String)>,
+    /// Which run action's output the terminal panel shows — the user
+    /// picks by clicking; default is the most recently started.
+    pub terminal_focus: Option<String>,
+    /// Terminal panel visibility — output takes vertical space the chat
+    /// usually wants, so it is a deliberate toggle, not a permanent split.
+    pub terminal_open: bool,
+    /// Edge-trigger memory for attention requests — flashing must happen
+    /// on the transition, not on every frame the condition stays true.
+    pub attention_asked_input: bool,
+    pub attention_asked_unread: bool,
     /// Last known ship state — the inspector's input. Refreshed off-thread.
     pub ship: Option<opaline_fleet::ship::ShipState>,
     /// Millis timestamp of the last refresh — staleness drives re-fetch.
@@ -73,6 +90,11 @@ pub struct WorkspaceHost {
 impl WorkspaceHost {
     fn open(workspace_id: &str, path: &Path) -> anyhow::Result<WorkspaceHost> {
         let store = opaline_storage::Store::open(path)?;
+        // Config layering per §2.3: workspace first, repo root second.
+        // The repo root is the workspace's parent-of-convenience here —
+        // for worktrees the config almost always lives in the checkout
+        // itself, so the workspace read is the one that matters.
+        let project_config = opaline_fleet::scripts::load(path, path);
         Ok(WorkspaceHost {
             workspace_id: workspace_id.to_string(),
             store,
@@ -85,6 +107,12 @@ impl WorkspaceHost {
             queued: Vec::new(),
             run_table: RunTable::default(),
             parked_permissions: HashMap::new(),
+            project_config,
+            run_snapshot: Vec::new(),
+            terminal_focus: None,
+            terminal_open: false,
+            attention_asked_input: false,
+            attention_asked_unread: false,
             ship: None,
             ship_fetched: 0,
             ship_busy: false,
@@ -603,6 +631,64 @@ impl OpalineApp {
 }
 
 impl OpalineApp {
+    /// The contract environment a workspace's scripts run with (§2.3).
+    pub(crate) fn script_env_for(&self, workspace_id: &str) -> std::collections::HashMap<String, String> {
+        let Some(workspace) = self.fleet_workspaces.iter().find(|w| w.id == workspace_id) else {
+            return Default::default();
+        };
+        let repo = self.fleet_repos.iter().find(|r| r.id == workspace.repo_id);
+        opaline_fleet::scripts::script_env(
+            std::path::Path::new(&workspace.path),
+            &workspace.name,
+            repo.map(|r| std::path::Path::new(&r.path)).unwrap_or_else(|| std::path::Path::new(&workspace.path)),
+            repo.map(|r| r.default_branch.as_str()).unwrap_or("main"),
+            workspace.port,
+        )
+    }
+
+    /// Start a run action in a workspace — process reality lives in the
+    /// host's RunTable, the sidebar glow reads it from there.
+    pub(crate) fn run_action_start(&mut self, workspace_id: &str, action_name: &str) {
+        let env = self.script_env_for(workspace_id);
+        let Some(host) = self.hosts.get_mut(workspace_id) else { return };
+        let Some(action) = host
+            .project_config
+            .scripts
+            .run
+            .iter()
+            .find(|a| a.name == action_name)
+            .cloned()
+        else {
+            return;
+        };
+        let path = self
+            .fleet_workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .map(|w| std::path::PathBuf::from(&w.path));
+        let Some(path) = path else { return };
+        match host.run_table.start(&action, &path, env) {
+            Ok(()) => {
+                host.terminal_focus = Some(action_name.to_string());
+                host.terminal_open = true;
+            }
+            Err(e) => {
+                if workspace_id == self.active_workspace {
+                    self.items.push(crate::transcript::DisplayItem::System {
+                        text: format!("run: {e:#}"),
+                    });
+                    self.scroll_needed = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run_action_stop(&mut self, workspace_id: &str, action_name: &str) {
+        if let Some(host) = self.hosts.get_mut(workspace_id) {
+            host.run_table.stop(action_name);
+        }
+    }
+
     /// Ask for a ship-state refresh of the given workspace when stale.
     /// The actual work — git subprocesses, forge HTTP — runs on tokio
     /// tasks; the frame loop only ever reads the cached row.

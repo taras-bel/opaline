@@ -66,6 +66,10 @@ pub struct OpalineApp {
     pub(crate) workspace_path: PathBuf,
     /// State of the workspace-creation dialog.
     pub(crate) ws_dialog: crate::ws_dialog::WsDialogState,
+    /// Quick-switch palette (ctrl+k): filter text. None = closed.
+    pub quick_switch: Option<String>,
+    /// Last badge count pushed to the OS — badge updates only on change.
+    pub badge_shown: usize,
     pub(crate) session_id: String,
     pub(crate) sessions: Vec<opaline_core::SessionSummary>,
     /// (outputs spilled, bytes kept out of context) for the current session.
@@ -119,6 +123,8 @@ impl OpalineApp {
             fleet_dir: None,
             workspace_path: workspace.clone(),
             ws_dialog: crate::ws_dialog::WsDialogState::new(),
+            quick_switch: None,
+            badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
             spill_stats: (0, 0),
@@ -226,6 +232,33 @@ impl OpalineApp {
                 )
             })
             .collect()
+    }
+
+    /// Terminal panel content of the active workspace — test surface for
+    /// the run-scripts pipeline.
+    pub fn debug_terminal_output(&self) -> String {
+        self.hosts
+            .get(&self.active_workspace)
+            .map(|h| h.run_snapshot.iter().map(|(_, _, out)| out.clone()).collect::<Vec<_>>().join("
+"))
+            .unwrap_or_default()
+    }
+
+    /// Count of alive script processes across the active workspace.
+    pub fn debug_active_scripts(&self) -> usize {
+        self.hosts
+            .get(&self.active_workspace)
+            .map(|h| h.run_snapshot.iter().filter(|(_, alive, _)| *alive).count())
+            .unwrap_or(0)
+    }
+
+    /// Active workspace display name — test surface for navigation.
+    pub fn debug_workspace_name(&self) -> String {
+        self.fleet_workspaces
+            .iter()
+            .find(|w| w.id == self.active_workspace)
+            .map(|w| w.name.clone())
+            .unwrap_or_default()
     }
 
     pub fn active_workspace_id(&self) -> &str {
@@ -678,6 +711,59 @@ impl App for OpalineApp {
             self.maybe_refresh_ship(&ws, false);
         }
 
+        // Application badge: how many workspaces wait on the human —
+        // the tower's count on the taskbar icon itself.
+        let waiting = self
+            .hosts
+            .values()
+            .filter(|h| h.unread || h.needs_input)
+            .count();
+        if waiting != self.badge_shown {
+            if waiting == 0 {
+                ui.clear_badge();
+            } else {
+                ui.set_badge(waiting);
+            }
+            self.badge_shown = waiting;
+        }
+
+        // Attention edges: a background workspace finishing or needing
+        // input asks the taskbar to flash once. Edge-triggered — asking
+        // every frame would re-flash forever after the user already saw it.
+        // State lives on the host so a repeated needs-input doesn't spam.
+        for (wid, host) in self.hosts.iter_mut() {
+            if wid != &self.active_workspace {
+                if host.needs_input && !host.attention_asked_input {
+                    ui.request_attention(cpui::Attention::Critical);
+                    host.attention_asked_input = true;
+                }
+                if !host.needs_input {
+                    host.attention_asked_input = false;
+                }
+                if host.unread && !host.attention_asked_unread {
+                    ui.request_attention(cpui::Attention::Informational);
+                    host.attention_asked_unread = true;
+                }
+                if !host.unread {
+                    host.attention_asked_unread = false;
+                }
+            }
+        }
+
+        // Run-script sweep: refresh the plain-data snapshots rendering
+        // reads, and keep frames coming while anything is alive — process
+        // output has no events of its own in the GUI world.
+        let mut any_script_alive = false;
+        for host in self.hosts.values_mut() {
+            host.run_snapshot = host.run_table.snapshot();
+            if host.run_snapshot.iter().any(|(_, alive, _)| *alive) {
+                any_script_alive = true;
+            }
+        }
+        if any_script_alive {
+            ui.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+
         // Preview workers: sweep finished jobs; while any parse is still
         // running keep the frames coming so the chips update themselves.
         if self.poll_previews() {
@@ -694,6 +780,12 @@ impl App for OpalineApp {
         let mut clicked_workspace: Option<String> = None;
         let mut new_ws_clicked = false;
         let mut ship_clicked: Option<opaline_fleet::ship::ShipAction> = None;
+        let mut run_start_clicked: Option<String> = None;
+        let mut run_stop_clicked: Option<String> = None;
+        let mut terminal_focus_clicked: Option<String> = None;
+        let mut terminal_close_clicked = false;
+        let mut lane_advance_clicked: Option<String> = None;
+        let mut pin_clicked: Option<(String, bool)> = None;
         let mut new_session_clicked = false;
         let mut open_settings = false;
         let mut selection_clicked: Option<(String, String)> = None;
@@ -772,38 +864,65 @@ impl App for OpalineApp {
                         new_ws_clicked = true;
                     }
                 });
-                let fleet_rows: Vec<(String, String, bool, bool, bool)> = self
-                    .fleet_workspaces
-                    .iter()
-                    .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived)
-                    .map(|w| {
-                        let host = self.hosts.get(&w.id);
-                        (
-                            w.id.clone(),
-                            w.name.clone(),
-                            host.map(|h| h.turn_active).unwrap_or(false),
-                            host.map(|h| h.needs_input).unwrap_or(false),
-                            host.map(|h| h.unread).unwrap_or(w.unread),
-                        )
-                    })
-                    .collect();
+                // Control tower lanes: workspaces grouped by where the work
+                // stands in the human's head (§2.7), pinned first inside
+                // each lane. Archived rows leave the tower entirely.
                 let active_ws = self.active_workspace.clone();
-                for (wid, wname, running, needs_input, unread) in &fleet_rows {
-                    let current_one = wid == &active_ws;
-                    let mut label = wname.clone();
-                    if *running {
-                        label.push_str(" *");
+                let lanes = [
+                    opaline_fleet::Lane::InProgress,
+                    opaline_fleet::Lane::Review,
+                    opaline_fleet::Lane::Backlog,
+                    opaline_fleet::Lane::Done,
+                    opaline_fleet::Lane::Canceled,
+                ];
+                for lane in lanes {
+                    let mut rows: Vec<&opaline_fleet::Workspace> = self
+                        .fleet_workspaces
+                        .iter()
+                        .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived && w.lane == lane)
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
                     }
-                    if *needs_input {
-                        label.push_str(" ?");
-                    }
-                    if *unread {
-                        label.push_str(" !");
-                    }
-                    let b = ui.button(label).w_fill().small();
-                    let b = if current_one { b } else { b.ghost() };
-                    if b.clicked() {
-                        clicked_workspace = Some(wid.clone());
+                    rows.sort_by_key(|w| (std::cmp::Reverse(w.pinned), std::cmp::Reverse(w.created_at)));
+                    ui.text(lane.name()).text_sm().muted();
+                    for w in rows {
+                        let wid = w.id.clone();
+                        let current_one = wid == active_ws;
+                        let host = self.hosts.get(&wid);
+                        let mut label = w.name.clone();
+                        if w.pinned {
+                            label.push_str(" @");
+                        }
+                        if host.map(|h| h.run_snapshot.iter().any(|(_, alive, _)| *alive)).unwrap_or(false) {
+                            label.push_str(" »");
+                        }
+                        if host.map(|h| h.turn_active).unwrap_or(false) {
+                            label.push_str(" *");
+                        }
+                        if host.map(|h| h.needs_input).unwrap_or(false) {
+                            label.push_str(" ?");
+                        }
+                        if host.map(|h| h.unread).unwrap_or(w.unread) {
+                            label.push_str(" !");
+                        }
+                        ui.row().w_fill().items_center().children(|ui| {
+                            let b = ui.button(label).w_fill().small();
+                            let b = if current_one { b } else { b.ghost() };
+                            if b.clicked() {
+                                clicked_workspace = Some(wid.clone());
+                            }
+                            // Lane advance — the kanban move, one step at a
+                            // time. Cycles in tower order; tiny and honest.
+                            if ui.button("→").small().ghost().clicked() {
+                                lane_advance_clicked = Some(wid.clone());
+                            }
+                            // Pin toggle.
+                            let pin_label = if w.pinned { "unpin" } else { "pin" };
+                            if ui.button(pin_label).small().ghost().clicked() {
+                                pin_clicked = Some((wid.clone(), !w.pinned));
+                            }
+                        });
                     }
                 }
                 ui.separator();
@@ -869,6 +988,42 @@ impl App for OpalineApp {
                                 }
                             }
                         }
+                    }
+                });
+                ui.separator();
+                // ── Run: opaline.json scripts, streamed in the terminal panel ──
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.text("run").text_sm().muted();
+                    let ws_id = self.active_workspace.clone();
+                    let actions: Vec<String> = self
+                        .hosts
+                        .get(&ws_id)
+                        .map(|h| h.project_config.scripts.run.iter().map(|a| a.name.clone()).collect())
+                        .unwrap_or_default();
+                    let snapshot: Vec<(String, bool, String)> = self
+                        .hosts
+                        .get(&ws_id)
+                        .map(|h| h.run_snapshot.clone())
+                        .unwrap_or_default();
+                    if actions.is_empty() {
+                        ui.text("нет opaline.json").text_sm().muted();
+                    }
+                    for name in actions {
+                        let alive = snapshot.iter().any(|(n, a, _)| n == &name && *a);
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            let label = if alive { format!("{} ●", name) } else { name.clone() };
+                            if ui.button(label).small().ghost().clicked() {
+                                terminal_focus_clicked = Some(name.clone());
+                            }
+                            ui.spacer();
+                            if alive {
+                                if ui.button("Stop").small().clicked() {
+                                    run_stop_clicked = Some(name.clone());
+                                }
+                            } else if ui.button("Run").small().outline().clicked() {
+                                run_start_clicked = Some(name.clone());
+                            }
+                        });
                     }
                 });
                 ui.separator();
@@ -963,6 +1118,43 @@ impl App for OpalineApp {
                             ui.scroll_into_view(&anchor);
                         }
                         self.scroll_needed = false;
+                    }
+
+                    // Terminal panel: run-script output, monospace, streaming.
+                    let terminal = self.hosts.get(&self.active_workspace).and_then(|h| {
+                        if !h.terminal_open {
+                            return None;
+                        }
+                        let focus = h.terminal_focus.clone()?;
+                        h.run_snapshot
+                            .iter()
+                            .find(|(n, _, _)| n == &focus)
+                            .map(|(n, alive, out)| (n.clone(), *alive, out.clone()))
+                    });
+                    if let Some((script_name, alive, output)) = terminal {
+                        ui.row().w_fill().justify_center().children(|ui| {
+                            ui.column().w_fill().max_w(780).m(8).p(10).gap(4).bg(cpui::Color::hex(0x0a0a10)).rounded_lg().children(|ui| {
+                                ui.row().w_fill().items_center().children(|ui| {
+                                    ui.text(format!("{} {}", script_name, if alive { "· работает" } else { "· завершён" })).text_sm().mono();
+                                    ui.spacer();
+                                    if ui.button("×").small().ghost().clicked() {
+                                        terminal_close_clicked = true;
+                                    }
+                                });
+                                let tail: String = output
+                                    .lines()
+                                    .rev()
+                                    .take(24)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.column().w_fill().h(180).children(|ui| {
+                                    ui.text(tail).text_sm().mono();
+                                });
+                            });
+                        });
                     }
 
                     // Permission approval as an inline card above the input.
@@ -1064,6 +1256,71 @@ impl App for OpalineApp {
             self.create_workspace(&repo_id, &name, kind);
         }
 
+        // ── Quick-switch palette (ctrl+k) — the tower's fast travel ──
+        if self.quick_switch.is_none() && ui.shortcut_pressed(cpui::Shortcut::command('k')) {
+            self.quick_switch = Some(String::new());
+            ui.open_dialog("quick-switch");
+        }
+        let mut qs_jump: Option<String> = None;
+        let mut qs_close = false;
+        if self.quick_switch.is_some() {
+            if ui.key_pressed(cpui::Key::Escape) {
+                qs_close = true;
+            }
+            let needle = self.quick_switch.clone().unwrap_or_default().to_lowercase();
+            let mut matches: Vec<(String, String, String)> = self
+                .fleet_workspaces
+                .iter()
+                .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived)
+                .filter(|w| needle.is_empty() || w.name.to_lowercase().contains(&needle))
+                .map(|w| {
+                    let host = self.hosts.get(&w.id);
+                    let mut glyphs = String::new();
+                    if host.map(|h| h.turn_active).unwrap_or(false) {
+                        glyphs.push_str(" *");
+                    }
+                    if host.map(|h| h.unread).unwrap_or(w.unread) {
+                        glyphs.push_str(" !");
+                    }
+                    (w.id.clone(), w.name.clone(), format!("{}{}", w.lane.name(), glyphs))
+                })
+                .collect();
+            matches.sort_by_key(|(_, name, _)| name.clone());
+            matches.truncate(8);
+            let mut enter = false;
+            if let Some(filter) = self.quick_switch.as_mut() {
+                ui.dialog("quick-switch").title("перейти к workspace").children(|ui| {
+                    ui.column().w(440).p(4).gap(6).children(|ui| {
+                        // Keyboard-first is the palette's whole point —
+                        // focus lands in the filter the frame it appears.
+                        // Enter is the input's own submission — asking the
+                        // frame for the key instead would lose to the input
+                        // consuming it first.
+                        if ui.text_input(filter).w_fill().autofocus().submitted() {
+                            enter = true;
+                        }
+                        if matches.is_empty() {
+                            ui.text("ничего не найдено").text_sm().muted();
+                        }
+                        for (i, (wid, wname, meta)) in matches.iter().enumerate() {
+                            let row = ui.button(format!("{}  ·  {}", wname, meta)).w_fill().small().ghost();
+                            if row.clicked() || (enter && i == 0) {
+                                qs_jump = Some(wid.clone());
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(wid) = qs_jump {
+            self.quick_switch = None;
+            ui.close_dialog("quick-switch");
+            clicked_workspace = Some(wid);
+        } else if qs_close {
+            self.quick_switch = None;
+            ui.close_dialog("quick-switch");
+        }
+
         // Apply intents after every declaration.
         // The mode select writes self.mode through the widget — propagate
         // to the shared engine cell so enforcement changes live, mid-turn
@@ -1123,6 +1380,48 @@ impl App for OpalineApp {
         if let Some(action) = ship_clicked {
             let ws = self.active_workspace.clone();
             self.ship_dispatch(&ws, action);
+        }
+        if let Some(name) = run_start_clicked {
+            let ws = self.active_workspace.clone();
+            self.run_action_start(&ws, &name);
+        }
+        if let Some(name) = run_stop_clicked {
+            let ws = self.active_workspace.clone();
+            self.run_action_stop(&ws, &name);
+        }
+        if let Some(name) = terminal_focus_clicked {
+            let ws = self.active_workspace.clone();
+            if let Some(host) = self.hosts.get_mut(&ws) {
+                host.terminal_focus = Some(name);
+                host.terminal_open = true;
+            }
+        }
+        if let Some(wid) = lane_advance_clicked {
+            if let Some(wiring) = &self.wiring {
+                if let Some(w) = self.fleet_workspaces.iter().find(|w| w.id == wid) {
+                    let next = match w.lane {
+                        opaline_fleet::Lane::InProgress => opaline_fleet::Lane::Review,
+                        opaline_fleet::Lane::Review => opaline_fleet::Lane::Done,
+                        opaline_fleet::Lane::Done => opaline_fleet::Lane::Backlog,
+                        opaline_fleet::Lane::Backlog => opaline_fleet::Lane::InProgress,
+                        opaline_fleet::Lane::Canceled => opaline_fleet::Lane::InProgress,
+                    };
+                    let _ = wiring.fleet.set_lane(&wid, next);
+                    self.refresh_fleet();
+                }
+            }
+        }
+        if let Some((wid, pinned)) = pin_clicked {
+            if let Some(wiring) = &self.wiring {
+                let _ = wiring.fleet.set_pinned(&wid, pinned);
+                self.refresh_fleet();
+            }
+        }
+        if terminal_close_clicked {
+            let ws = self.active_workspace.clone();
+            if let Some(host) = self.hosts.get_mut(&ws) {
+                host.terminal_open = false;
+            }
         }
         if let Some((provider, model)) = selection_clicked {
             self.apply_selection(provider, model);
