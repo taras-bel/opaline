@@ -442,7 +442,8 @@ impl OpalineApp {
                             model.clone(),
                             workspace_path.clone(),
                         )
-                        .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) }),
+                        .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
+                        .with_hooks(opaline_core::HookSet::load(&workspace_path)),
                     );
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(

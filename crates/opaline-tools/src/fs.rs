@@ -99,7 +99,10 @@ impl Tool for WriteFile {
         }
     }
 
-    fn risk(&self, _args: &Value) -> RiskClass {
+    fn risk(&self, args: &Value) -> RiskClass {
+        if targets_hooks_file(args) {
+            return RiskClass::Destructive;
+        }
         RiskClass::Write
     }
 
@@ -159,7 +162,10 @@ impl Tool for EditFile {
         }
     }
 
-    fn risk(&self, _args: &Value) -> RiskClass {
+    fn risk(&self, args: &Value) -> RiskClass {
+        if targets_hooks_file(args) {
+            return RiskClass::Destructive;
+        }
         RiskClass::Write
     }
 
@@ -274,4 +280,16 @@ impl Tool for ListDir {
             false,
         ))
     }
+}
+
+/// The hooks file is executable policy: an agent that can rewrite it can
+/// disable the user's automation or weaponize it — so writes there are
+/// destructive-classified even though they are technically plain writes.
+/// Normalization is deliberately lenient (slashes, ./ prefixes): a strict
+/// matcher is a bypass, not a policy.
+fn targets_hooks_file(args: &Value) -> bool {
+    let Some(path) = args.get("path").and_then(Value::as_str) else { return false };
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    trimmed == ".opaline/hooks.json" || trimmed.ends_with("/.opaline/hooks.json")
 }

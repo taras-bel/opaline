@@ -13,6 +13,7 @@
 //! - the turn ends when a completion finishes without tool calls; queued
 //!   messages then start the next turn
 
+use crate::hooks::HookSet;
 use crate::journal::Journal;
 use crate::permission::{PermissionEngine, Verdict};
 use crate::session::SessionStore;
@@ -89,6 +90,9 @@ pub struct AgentRuntime {
     /// loop must burn at most this many iterations, never the budget — the
     /// gnhf lesson that autonomy without a leash is a liability.
     max_tool_iterations: usize,
+    /// User-configured hooks — empty by default, loaded from disk by the
+    /// app wiring so tests stay hermetic unless they opt in.
+    hooks: HookSet,
     /// Reasoning effort hint for providers that support it — None leaves
     /// the parameter off the wire entirely, which is not the same thing as
     /// sending a default.
@@ -174,7 +178,13 @@ impl AgentRuntime {
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
             max_tool_iterations: 100,
             effort: None,
+            hooks: HookSet::default(),
         }
+    }
+
+    pub fn with_hooks(mut self, hooks: HookSet) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     pub fn with_effort(mut self, effort: Option<String>) -> Self {
@@ -327,7 +337,17 @@ impl AgentRuntime {
             match result {
                 Ok((usage, stop)) => {
                     sessions.close_turn(&session_id, seq, "done", usage)?;
-                    let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop });
+                    let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
+                    if !self.hooks.is_empty() {
+                        let payload = serde_json::json!({
+                            "event": "turn-complete",
+                            "turn_seq": seq,
+                            "stop_reason": stop,
+                            "session_id": session_id,
+                            "workspace": self.workspace,
+                        });
+                        self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
+                    }
                 }
                 Err(e) => {
                     sessions.close_turn(&session_id, seq, "error", Usage::default())?;
@@ -551,6 +571,25 @@ impl AgentRuntime {
             Verdict::Allow => {}
         }
 
+        // Pre-tool hooks — the user's automation can still block what the
+        // permission engine allowed. The hook's stderr IS the denial
+        // reason: it must reach the model verbatim, because "do not commit
+        // on master" only changes behavior when the model reads it.
+        if !self.hooks.is_empty() {
+            let payload = serde_json::json!({
+                "event": "pre-tool",
+                "tool": name,
+                "args": args,
+                "session_id": session_id,
+                "turn_seq": seq,
+                "workspace": self.workspace,
+            });
+            if let Some(reason) = self.hooks.pre_tool(name, &payload) {
+                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
+                return opaline_tools::error_output(format!("blocked by hook: {reason}"));
+            }
+        }
+
         // Journal mutations before they happen.
         if matches!(risk, RiskClass::Write | RiskClass::Destructive) && matches!(name, "write_file" | "edit_file") {
             if let Some(rel) = args.get("path").and_then(Value::as_str) {
@@ -595,6 +634,19 @@ impl AgentRuntime {
             is_error: output.is_error,
             millis: started.elapsed().as_millis(),
         });
+        if !self.hooks.is_empty() {
+            let payload = serde_json::json!({
+                "event": "post-tool",
+                "tool": name,
+                "args": args,
+                "output_preview": output.content.chars().take(2000).collect::<String>(),
+                "is_error": output.is_error,
+                "session_id": session_id,
+                "turn_seq": seq,
+                "workspace": self.workspace,
+            });
+            self.hooks.fire(crate::hooks::HookEvent::PostTool, Some(name), &payload);
+        }
         output
     }
 

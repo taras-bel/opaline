@@ -4062,6 +4062,8 @@ dependencies = [
  "opaline-providers",
  "opaline-storage",
  "opaline-tools",
+ "opaline-vault",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

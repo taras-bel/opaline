@@ -16,6 +16,8 @@ futures.workspace = true
 opaline-providers = { path = "../opaline-providers" }
 opaline-tools = { path = "../opaline-tools" }
 opaline-storage = { path = "../opaline-storage" }
+opaline-vault = { path = "../opaline-vault" }
+regex.workspace = true
 rusqlite.workspace = true
 sha2 = "0.10"
 

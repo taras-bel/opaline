@@ -92,6 +92,14 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Honest calibration**: on the real 38-note vault, zero-overlap conceptual queries hit top-1 for 2/3 cases (verification, TDD); a diffuse debugging paraphrase missed its target in top-5. Small-model semantics are a ranking HINT fused with FTS, not an oracle — in production the FTS half covers exact terms, the vector half covers paraphrase. The gated quality test (`OPALINE_REAL_VAULT=... cargo test -p opaline-vault real_vault -- --nocapture`) is the regression floor, not a quality guarantee — never tune it to the test queries.
 - Long notes truncate at the model's 512-token input — chunking is a parked follow-up if quality data demands it.
 
+## Hooks operational facts
+
+- **Hook files**: `%APPDATA%/opaline/hooks.json` (user) + `<workspace>/.opaline/hooks.json` (project, committable). Keys: `pre-tool` / `post-tool` / `turn-complete`, entries `{matches: <tool-name regex>, command: <shell>}`. Payload is one JSON doc on stdin — never parse flags.
+- **pre-tool exit 2 blocks; stderr IS the denial reason the model reads** — automation that can't explain itself can't change behavior. Any other failure shape (nonzero, timeout at 10s, missing shell) is a broken hook, not a blocked action: allow and continue.
+- **cmd.exe redirect targets must go UNQUOTED** — `echo x > "path"` fails with a volume-label syntax error regardless of slash direction, verified against raw cmd.exe. Bash-layer repros of this lie (the mangling changes what cmd receives); verify shell behavior by spawning the exact target shell.
+- Writes to `.opaline/hooks.json` are destructive-classified in the write/edit tools — hooks are executable policy, and an agent that rewrites them escapes the user's automation contract.
+- Hermetic tests: `HookSet::absorb` is public so tests never inherit the host's real user-level hooks.
+
 ## Unicode + panic hard-won lessons
 
 - **`String::truncate`/`str` byte-indexing panics mid-character — Cyrillic sessions make this deterministic, not rare.** The compaction tombstone truncating at byte 2048 panicked on a tokio worker, the driver task died SILENTLY (nobody awaits the JoinHandle), and the session bricked with zombie 'running' turns while the GUI showed nothing. Correct idiom: `floor_char_boundary` or the walk-back loop in `opaline-tools::framework::cap_output`. Any byte cap on user/model text must be boundary-checked, and the regression test must use multibyte fixtures — ASCII test data is exactly what lets this class ship.

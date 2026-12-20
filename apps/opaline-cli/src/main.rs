@@ -370,8 +370,9 @@ async fn run(
         PermissionEngine::new(*mode),
         Arc::new(CliPermissionHandler),
         model,
-        workspace,
-    ));
+        workspace.clone(),
+    )
+    .with_hooks(opaline_core::HookSet::load(&workspace)));
 
     let system_prompt = format!("{}{}", system_prompt(), prompt_extra);
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();

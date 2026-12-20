@@ -4,12 +4,14 @@
 
 pub mod agent;
 pub mod config;
+pub mod hooks;
 pub mod journal;
 pub mod mentions;
 pub mod permission;
 pub mod session;
 
 pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, InputMode, PermissionHandler, RuntimeEvent, UserInput};
+pub use hooks::{HookEvent, HookSet};
 pub use journal::Journal;
 pub use permission::{PermissionEngine, PermissionMode, Rule, Verdict};
 pub use session::SessionSummary;
