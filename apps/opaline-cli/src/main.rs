@@ -363,18 +363,37 @@ async fn run(
     let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&workspace, None);
     tools.extend(skill_tools);
     prompt_extra.push_str(&skill_catalog);
+
+    // Subagent wiring: the child's toolset is the parent's own MINUS the
+    // task tool — depth-1 is structural, not a counter. Everything else
+    // (engine, handler, hooks, vault-armed prompt) is shared verbatim:
+    // delegation must not weaken the control plane nor disarm the memory.
+    let system_prompt = format!("{}{}", system_prompt(), prompt_extra);
+    let engine = PermissionEngine::new(*mode);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
+    let hooks = opaline_core::HookSet::load(&workspace);
+    let child_tools = tools.clone();
+    tools.push(Arc::new(opaline_core::SubagentTool::new(
+        provider.clone(),
+        child_tools,
+        store.clone(),
+        engine.clone(),
+        handler.clone(),
+        model.into(),
+        workspace.clone(),
+        system_prompt.clone(),
+        hooks.clone(),
+    )));
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         tools,
         store,
-        PermissionEngine::new(*mode),
-        Arc::new(CliPermissionHandler),
+        engine,
+        handler,
         model,
         workspace.clone(),
     )
-    .with_hooks(opaline_core::HookSet::load(&workspace)));
-
-    let system_prompt = format!("{}{}", system_prompt(), prompt_extra);
+    .with_hooks(hooks));
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime
         .run(session_id.clone(), system_prompt, events_tx)

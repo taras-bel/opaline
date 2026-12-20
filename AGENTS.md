@@ -92,6 +92,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Honest calibration**: on the real 38-note vault, zero-overlap conceptual queries hit top-1 for 2/3 cases (verification, TDD); a diffuse debugging paraphrase missed its target in top-5. Small-model semantics are a ranking HINT fused with FTS, not an oracle — in production the FTS half covers exact terms, the vector half covers paraphrase. The gated quality test (`OPALINE_REAL_VAULT=... cargo test -p opaline-vault real_vault -- --nocapture`) is the regression floor, not a quality guarantee — never tune it to the test queries.
 - Long notes truncate at the model's 512-token input — chunking is a parked follow-up if quality data demands it.
 
+## Subagent operational facts
+
+- **The child runs on the parent's tool-execution future — no spawn.** Interrupting the parent drops the whole subtree at the next poll; orphaned children are impossible by construction. This is why `run_delegated` (single-turn, no inbox) exists instead of reusing the multi-turn driver: the inbox is exactly what forces a spawn boundary.
+- **Depth-1 is structural**: the wiring assembles the child toolset without `task` — absence, not a counter.
+- **Everything else is shared verbatim**: permission engine (clones share mode through Arc), handler (approval asks reach the user transparently), hooks, vault-armed system prompt + subagent addendum. Delegation must not weaken the control plane nor disarm memory.
+- Child transcripts are real sessions (`<parent>-sub-<millis>`), inspectable in the store; the parent receives only the final report — that asymmetry IS the context firewall.
+- The scripted test distinguishes child requests by the "SUBAGENT" addendum in the system prompt — same signal the wire carries in production.
+- Small-model reality (gemma4 live run): children on weak models explore shallowly — fine for verification, but delegated exploration quality tracks model strength; route real work accordingly.
+
 ## Hooks operational facts
 
 - **Hook files**: `%APPDATA%/opaline/hooks.json` (user) + `<workspace>/.opaline/hooks.json` (project, committable). Keys: `pre-tool` / `post-tool` / `turn-complete`, entries `{matches: <tool-name regex>, command: <shell>}`. Payload is one JSON doc on stdin — never parse flags.

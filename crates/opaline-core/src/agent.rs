@@ -374,6 +374,62 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// One delegated turn for the subagent machinery: no inbox, no
+    /// steering, no multi-turn loop — exactly one user prompt in, the
+    /// final assistant report out. Runs entirely on the caller's future,
+    /// which is what makes interruption structurally clean: dropping the
+    /// future drops the child with it, so orphaned subagents are
+    /// impossible by construction. Events sink into a void channel; the
+    /// transcript in the store is the inspectable record.
+    pub async fn run_delegated(
+        &self,
+        session_id: &str,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> anyhow::Result<(String, Usage)> {
+        let sessions = SessionStore::new(self.store.clone());
+        let mut history: Vec<Message> = Vec::new();
+        let seq = sessions.next_turn_seq(session_id)?;
+        sessions.open_turn(session_id, seq)?;
+        let user_msg = Message::user(prompt);
+        sessions.append_message(session_id, seq, &user_msg)?;
+        history.push(user_msg);
+
+        let (_void_tx, mut void_inbox) = mpsc::unbounded_channel();
+        drop(_void_tx);
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut held = Vec::new();
+
+        let result = self
+            .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held)
+            .await;
+
+        match result {
+            Ok((usage, _stop)) => {
+                sessions.close_turn(session_id, seq, "done", usage)?;
+                // The report is the last assistant text in the persisted
+                // transcript — the store is the truth, never the stream.
+                let messages = sessions.load_messages(session_id).unwrap_or_default();
+                let report = messages
+                    .iter()
+                    .rev()
+                    .filter(|m| matches!(m.role, opaline_providers::Role::Assistant))
+                    .flat_map(|m| m.parts.iter())
+                    .find_map(|p| match p {
+                        Part::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
+                Ok((report, usage))
+            }
+            Err(e) => {
+                sessions.close_turn(session_id, seq, "error", Usage::default())?;
+                Err(e)
+            }
+        }
+    }
+
     /// One turn: stream completions and execute tools until the model stops
     /// calling tools or the turn is interrupted.
     async fn run_turn(

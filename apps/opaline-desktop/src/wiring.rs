@@ -432,18 +432,37 @@ impl OpalineApp {
                     );
                     tools.extend(skill_tools);
                     prompt_extra.push_str(&skill_catalog);
+                    // Subagent wiring — same contract as the CLI: the
+                    // child inherits the parent's tools minus task itself,
+                    // the shared engine and handler (approval asks reach
+                    // the user transparently), and the vault-armed prompt.
+                    let full_prompt = format!("{}{}", system_prompt(self.mode), prompt_extra);
+                    let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
+                    let hooks = opaline_core::HookSet::load(&workspace_path);
+                    let child_tools = tools.clone();
+                    tools.push(Arc::new(opaline_core::SubagentTool::new(
+                        provider.clone(),
+                        child_tools,
+                        host.store.clone(),
+                        wiring.engine.clone(),
+                        handler_dyn.clone(),
+                        model.clone(),
+                        workspace_path.clone(),
+                        full_prompt.clone(),
+                        hooks.clone(),
+                    )));
                     let runtime = Arc::new(
                         AgentRuntime::new(
                             provider,
                             tools,
                             host.store.clone(),
                             wiring.engine.clone(),
-                            handler,
+                            handler_dyn,
                             model.clone(),
                             workspace_path.clone(),
                         )
                         .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
-                        .with_hooks(opaline_core::HookSet::load(&workspace_path)),
+                        .with_hooks(hooks),
                     );
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(
@@ -455,8 +474,8 @@ impl OpalineApp {
                         wiring.wake.clone(),
                     );
                     let session_for_driver = session_id.clone();
-                    let mode = self.mode;
-                    let full_prompt = format!("{}{}", system_prompt(mode), prompt_extra);
+                    // full_prompt is already computed above — the subagent
+                    // factory needed it before runtime construction.
                     let events_for_monitor = events_tx.clone();
                     let (ctrl, driver_handle) = wiring
                         .tokio

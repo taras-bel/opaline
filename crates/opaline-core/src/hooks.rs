@@ -50,7 +50,7 @@ pub struct HookEntry {
     pub source: PathBuf,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct HookSet {
     pub entries: Vec<HookEntry>,
 }

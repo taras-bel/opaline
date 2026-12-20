@@ -1,0 +1,190 @@
+//! Subagents: the `task` tool delegates a self-contained subtask to a
+//! child agent run whose context window is NOT the parent's. That is the
+//! entire point of the feature — exploration and grunt work pollute the
+//! delegating context with every file read and every grep, while the
+//! parent needs only the distilled answer. A subagent is a context
+//! firewall with a report at the end.
+//!
+//! Structural decisions, each with its reason:
+//!
+//! - **The child runs on the parent's tool-execution future** — no
+//!   tokio::spawn, no detached driver. Interrupting the parent drops the
+//!   whole subtree at the next poll, so orphaned children burning tokens
+//!   in the background are impossible BY CONSTRUCTION, not by cleanup
+//!   discipline. This is why the multi-turn driver is not reused: one
+//!   delegated turn needs no inbox machinery, and the inbox is exactly
+//!   what forces a spawn boundary.
+//! - **Depth is 1, hard**: the child's toolset simply never contains
+//!   `task`. No counter, no configuration — absence is the limit.
+//! - **Permissions are inherited, not copied**: the same engine instance
+//!   (clones share mode through Arc) and the same handler, so a child
+//!   action that needs approval asks the user transparently — nothing
+//!   about the delegation weakens the control plane.
+//! - **The transcript is real**: the child gets its own session row
+//!   (`<parent>-sub-<n>`), inspectable like any session. The parent only
+//!   receives the final report — everything else is the firewall working.
+//! - **Risk classification is Read**: the tool itself performs no action
+//!   beyond what the child does, and every child action is independently
+//!   adjudicated. Classifying the delegation itself as risky would only
+//!   double every prompt in ask mode without adding control.
+
+use crate::agent::AgentRuntime;
+use crate::permission::PermissionEngine;
+use crate::session::SessionStore;
+use opaline_providers::{Provider, ToolSpec};
+use opaline_storage::Store;
+use opaline_tools::{RiskClass, Tool, ToolContext, ToolOutput};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const TASK_TOOL_NAME: &str = "task";
+
+/// Everything needed to construct a child runtime — assembled by the app
+/// wiring once, so the tool itself is a thin shell over the factory.
+pub struct SubagentTool {
+    provider: Arc<dyn Provider>,
+    /// The child's toolset — deliberately assembled WITHOUT the task tool
+    /// by the wiring; depth-1 is structural.
+    tools: Vec<Arc<dyn Tool>>,
+    store: Store,
+    permissions: PermissionEngine,
+    handler: Arc<dyn crate::agent::PermissionHandler>,
+    model: String,
+    workspace: PathBuf,
+    /// The parent's full system prompt (memory catalog, skills, all of
+    /// it) plus the subagent addendum — a child that cannot see the
+    /// vault's lessons re-learns them at token cost.
+    system_prompt: String,
+    hooks: crate::hooks::HookSet,
+}
+
+const ADDENDUM: &str = "\n\nYou are a SUBAGENT completing one delegated task inside a larger session. \
+Work autonomously to completion — there is no user to ask questions; make reasonable assumptions and note them. \
+Your final message is the entire deliverable: the parent sees nothing else of your work. \
+Make it a distilled report — findings, decisions, file paths — not a narration of steps.";
+
+impl SubagentTool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Vec<Arc<dyn Tool>>,
+        store: Store,
+        permissions: PermissionEngine,
+        handler: Arc<dyn crate::agent::PermissionHandler>,
+        model: String,
+        workspace: PathBuf,
+        system_prompt: String,
+        hooks: crate::hooks::HookSet,
+    ) -> Self {
+        SubagentTool {
+            provider,
+            tools,
+            store,
+            permissions,
+            handler,
+            model,
+            workspace,
+            system_prompt: format!("{system_prompt}{ADDENDUM}"),
+            hooks,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for SubagentTool {
+    fn name(&self) -> &'static str {
+        TASK_TOOL_NAME
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: TASK_TOOL_NAME.into(),
+            description: "Delegate a self-contained subtask to a subagent with its own context window. \
+                The subagent has the same tools and permissions; it works autonomously and returns a distilled report. \
+                Use for exploration or implementation work whose details would clutter your own context. \
+                Subagents cannot spawn further subagents."
+                .into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "The complete delegated task — self-contained, with all context the subagent needs, because it does not see this conversation"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Short label for the interface — what this subagent is doing"
+                    }
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn risk(&self, _args: &Value) -> RiskClass {
+        // The delegation itself performs no action; everything the child
+        // does is independently adjudicated by the shared engine.
+        RiskClass::Read
+    }
+
+    async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+            return Ok(opaline_tools::error_output("missing required argument: prompt"));
+        };
+        let description = args.get("description").and_then(Value::as_str).unwrap_or("subtask");
+
+        // Child session: real row, inspectable transcript. The counter is
+        // time-based because ctx carries no per-session sequence for this.
+        let child_id = format!(
+            "{}-sub-{}",
+            ctx.session_id,
+            opaline_storage::evidence::now_millis() % 1_000_000
+        );
+        let sessions = SessionStore::new(self.store.clone());
+        if let Err(e) = sessions.create_session(
+            &child_id,
+            &self.workspace.display().to_string(),
+            &self.model,
+            "inherited",
+        ) {
+            return Ok(opaline_tools::error_output(format!("subagent session setup failed: {e:#}")));
+        }
+
+        let runtime = AgentRuntime::new(
+            self.provider.clone(),
+            self.tools.clone(),
+            self.store.clone(),
+            self.permissions.clone(),
+            self.handler.clone(),
+            self.model.clone(),
+            self.workspace.clone(),
+        )
+        .with_hooks(self.hooks.clone());
+
+        // The whole design in one line: awaited directly on this future,
+        // so dropping it (parent interrupted) kills the child with it.
+        let outcome = runtime
+            .run_delegated(&child_id, &self.system_prompt, prompt)
+            .await;
+
+        match outcome {
+            Ok((report, usage)) => {
+                let footer = format!(
+                    "\n\n---\n[subagent `{description}` finished — tokens in={} out={}; full transcript in session {child_id}]",
+                    usage.input, usage.output
+                );
+                Ok(opaline_tools::framework::cap_output(
+                    format!("{report}{footer}"),
+                    6 * 1024,
+                    "task",
+                    ctx,
+                    false,
+                ))
+            }
+            Err(e) => Ok(opaline_tools::error_output(format!(
+                "subagent `{description}` failed: {e:#} — its partial transcript is in session {child_id}"
+            ))),
+        }
+    }
+}
