@@ -126,7 +126,13 @@ impl Container {
                     return Err(format!("refused: mount of {host} — {reason}"));
                 }
                 let resolved = ctx.resolve(host);
-                let mut spec = format!("{}:{}", resolved.display(), container);
+                // docker does not understand \\?\ verbatim paths, and
+                // opaline canonicalizes workspace roots into exactly that
+                // shape — strip the prefix or the mount spec is garbage
+                // with a colon in it. Same incident class as the kern
+                // sandbox path conversion.
+                let host_clean = crate::framework::strip_verbatim(&resolved);
+                let mut spec = format!("{}:{}", host_clean.display(), container);
                 if m.get("readonly").and_then(Value::as_bool).unwrap_or(false) {
                     spec.push_str(":ro");
                 }

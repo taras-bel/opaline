@@ -34,13 +34,22 @@ impl Tool for Shell {
             name: self.name().into(),
             description: "Run a shell command in the workspace directory. Use for builds, tests, \
                  git, package managers and data processing. Output is capped at 8KB with the full \
-                 output stored as evidence."
+                 output stored as evidence. Set sandbox=true to run inside an isolated Linux \
+                 container instead (kern): the workspace is mounted at /ws and the command is \
+                 Linux sh inside the container — NOT the Windows toolchain, cargo/git/npm of the \
+                 host are not in there. Use the sandbox for untrusted or portable payloads \
+                 (scripts you wrote, downloaded code), the host for the machine's own builds. \
+                 egress restricts outbound network to a comma-separated domain allowlist when \
+                 sandboxed."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The command line to execute"},
-                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000}
+                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000},
+                    "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
+                    "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Use python:3-slim etc. when the payload needs a runtime"},
+                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound allowlist, e.g. \"pypi.org,files.pythonhosted.org\". Omit for unrestricted"}
                 },
                 "required": ["command"]
             }),
@@ -68,7 +77,15 @@ impl Tool for Shell {
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
         // badly that agents burn tool calls fighting it (observed live on
         // Kimi). Probe once per process; fall back to cmd without it.
-        let mut child = shell_command(command);
+        let sandbox = args.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
+        let mut child = if sandbox {
+            match sandbox_command(command, &args, ctx) {
+                Ok(cmd) => cmd,
+                Err(msg) => return Ok(error_output(msg)),
+            }
+        } else {
+            shell_command(command)
+        };
         child
             .current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())
@@ -165,6 +182,106 @@ impl Tool for Shell {
         };
         Ok(output)
     }
+}
+
+/// kern binary resolution, external-binary discipline: explicit env,
+/// PATH, then the documented install dir. No managed install — kern owns
+/// its distro and self-update; opaline drives whatever is there.
+fn resolve_kern() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("OPALINE_KERN") {
+        let p = std::path::PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if which_exists("kern.exe") || which_exists("kern") {
+        return Some(std::path::PathBuf::from("kern"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local).join("kern").join("kern.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// `D:\foo\bar` → `/mnt/d/foo/bar` — the path the same directory carries
+/// inside any WSL2 distro, kern's included. Already-posix paths pass
+/// through for the day opaline itself runs inside Linux.
+///
+/// The verbatim prefix is the trap this function exists for: Rust's
+/// canonicalize on Windows produces `\\?\C:\...`, and naively slash-
+/// flipped that is `//?/C:/...` — which STARTS WITH `/` and would pass
+/// the posix passthrough straight into kern as garbage with a colon in
+/// the `-v` spec. Strip the prefix first, always.
+fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
+    let clean = crate::framework::strip_verbatim(p);
+    let s = clean.to_string_lossy().replace('\\', "/");
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        return Some(format!("/mnt/{drive}{}", &s[2..]));
+    }
+    if s.starts_with('/') {
+        return Some(s);
+    }
+    None
+}
+
+/// Build the sandboxed execution: the host command never runs — kern.exe
+/// is the process we spawn, and it carries the command as a single
+/// `sh -c` argv entry inside the box. No shell parsing anywhere in the
+/// chain we control. The box is ephemeral by kern's own default (`kern
+/// box` keeps nothing), so there is no cleanup debt regardless of how
+/// the run ends.
+fn sandbox_command(
+    command: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<tokio::process::Command, String> {
+    let Some(kern) = resolve_kern() else {
+        return Err("sandbox requested but kern is not installed — install from https://getkern.dev \
+             (irm https://getkern.dev/install.ps1 | iex) or set OPALINE_KERN"
+            .into());
+    };
+    let Some(ws) = host_path_to_wsl(&ctx.cwd) else {
+        return Err(format!(
+            "sandbox cannot map workspace path {:?} into the WSL filesystem — drive-letter paths only",
+            ctx.cwd
+        ));
+    };
+    let image = args.get("sandbox_image").and_then(Value::as_str).unwrap_or("alpine");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = format!("opaline-sb-{}-{nanos}", std::process::id());
+
+    let mut argv = vec![
+        "box".to_string(),
+        name,
+        "--image".to_string(),
+        image.to_string(),
+        "-v".to_string(),
+        format!("{ws}:/ws"),
+        "-w".to_string(),
+        "/ws".to_string(),
+    ];
+    if let Some(egress) = args.get("egress").and_then(Value::as_str) {
+        if !egress.trim().is_empty() {
+            argv.push("--egress-allow".to_string());
+            argv.push(egress.to_string());
+        }
+    }
+    argv.push("--".to_string());
+    argv.push("sh".to_string());
+    argv.push("-c".to_string());
+    argv.push(command.to_string());
+
+    let mut cmd = tokio::process::Command::new(kern);
+    cmd.args(&argv);
+    Ok(cmd)
 }
 
 fn shell_command(command: &str) -> tokio::process::Command {

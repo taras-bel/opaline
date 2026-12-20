@@ -102,6 +102,20 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput>;
 }
 
+/// Strip the `\\?\` verbatim prefix Rust's canonicalize produces on
+/// Windows. External tools — docker, kern, anything parsing `host:guest`
+/// mount specs — do not understand verbatim paths, and the drive colon
+/// inside them corrupts spec parsing downstream. Paths without the
+/// prefix pass through unchanged.
+pub fn strip_verbatim(p: &std::path::Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(stripped)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 /// Apply the spillover discipline: small outputs pass through; oversized ones
 /// land in the evidence index and the model gets the head plus a pointer.
 pub fn cap_output(
