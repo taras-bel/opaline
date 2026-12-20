@@ -4,3 +4,9 @@ opencode-upstream/
 
 research/
 sandbox/
+# Dev-machine browser binaries (70MB+, not repo content)
+.tools/
+# Machine state: sqlite databases and derived vault index — knowledge lives
+# in the vault MARKDOWN files (tracked); indexes re-derive from them.
+.opaline/opaline.db*
+.opaline/vault/.vault-index.db

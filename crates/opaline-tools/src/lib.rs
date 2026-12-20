@@ -5,6 +5,7 @@
 //! closes the output-cap loop. Tools never decide permissions themselves —
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
+pub mod browser;
 pub mod evidence;
 pub mod memory;
 pub mod skill;
@@ -30,5 +31,8 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(search::Glob),
         Arc::new(evidence::EvidenceFetch),
         Arc::new(evidence::EvidenceSearch),
+        Arc::new(browser::BrowserFetch),
+        Arc::new(browser::BrowserScreenshot),
+        Arc::new(browser::BrowserEval),
     ]
 }

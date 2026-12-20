@@ -59,6 +59,13 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Rendered notes open with a blank line after the frontmatter fence** — `lines().next()` on a note body is empty, not the headline. Skip leading blank lines when extracting one-liners.
 - Reflection design: resume the work session rather than starting fresh — the reflector IS the transcript's continuation, no re-narration cost.
 
+## Browser (obscura) operational facts
+
+- The browser is **obscura** (h4ckf0r0day/obscura, Rust, Apache-2.0) driven as an external binary — same discipline as git/gh, no linked engine. Resolution: `OPALINE_BROWSER` env → PATH → `%APPDATA%/opaline/bin/obscura.exe`. Install = download the release zip, **keep the bundled vcruntime DLLs beside both exes** (obscura + obscura-worker) or it silently won't start.
+- **SSRF guard is on by default and blocks 127.0.0.1** — the tool layer passes `--allow-private-network` because dev-server verification on localhost is the browser's primary use case; the permission engine is the control plane, not the network perimeter.
+- Vendor speed claims check out: ~60ms per localhost page load measured. `fetch --dump markdown` for extraction, `--screenshot` writes PNG, `--eval` executes JS in the settled page. Evidence index is TEXT-ONLY — screenshots land in `<workspace>/.opaline/shots/` and the path is the reference.
+- The JS-hydration marker pattern (script-injected div text) is how you test a real browser vs an HTTP fetch — plain HTTP never sees injected content.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
