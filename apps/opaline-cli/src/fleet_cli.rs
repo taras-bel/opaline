@@ -315,6 +315,20 @@ pub async fn workspace_run_action(address: &str, action_str: &str, json: bool) -
                     eprintln!("stack retargeted onto {}: {}", pr.base_branch, retargeted.join(", "));
                 }
             }
+            // Reflection BEFORE archive (§3.3): the archive is the
+            // workspace's death — whatever its sessions learned must cross
+            // into the repo vault now or never. Best-effort by design: a
+            // reflection failure warns but never blocks the archive,
+            // because memory is an enhancement, not a gate. One turn per
+            // workspace lifetime is the honest token cost of a fleet that
+            // learns.
+            if repo.archive_on_merge {
+                let addr = format!("{}/{}", repo.name, ws.name);
+                match crate::reflect(&addr, None, &opaline_core::permission::PermissionMode::Auto, true).await {
+                    Ok(()) => eprintln!("[reflect] session distilled into the vault before archiving"),
+                    Err(e) => eprintln!("[reflect] archive-time reflection skipped: {e:#}"),
+                }
+            }
             // Archive-on-merge: the workspace's work is published — it
             // shelves itself per the repo's automation setting.
             let archived = lifecycle::archive_after_merge_if_enabled(&fleet, &ws.id)?;

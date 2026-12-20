@@ -94,6 +94,10 @@ enum Commands {
         mode: String,
         #[arg(long)]
         json: bool,
+        /// Chain a reflection turn (§3.3) after the work turn completes —
+        /// the session distills what it learned while the facts are hot.
+        #[arg(long)]
+        reflect: bool,
     },
     /// Reflect on a finished session (§3.3): resume it and have the agent
     /// distill what happened into vault episodes/lessons — or honestly say
@@ -242,8 +246,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
             run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
-        Commands::Send { workspace, message, session, mode, json } => {
-            send(&workspace, &message, session, &parse_mode(&mode)?, json).await
+        Commands::Send { workspace, message, session, mode, json, reflect } => {
+            send(&workspace, &message, session, &parse_mode(&mode)?, json, reflect).await
         }
         Commands::Reflect { workspace, session, mode, json } => {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
@@ -637,8 +641,21 @@ async fn send(
     session: Option<String>,
     mode: &PermissionMode,
     json: bool,
+    reflect: bool,
 ) -> anyhow::Result<()> {
-    run_headless(address, message, session, mode, json).await
+    // The session id is minted here rather than inside run_headless so the
+    // reflection chain lands in the SAME session — the reflector continues
+    // the transcript instead of starting a stranger's one.
+    let session_id = session.unwrap_or_else(|| format!("send-{}", now_id()));
+    run_headless(address, message, Some(session_id.clone()), mode, json).await?;
+    if reflect {
+        if !json {
+            println!("\n[reflect] work turn done — distilling what this session learned");
+        }
+        let prompt = reflection_prompt(&session_id);
+        run_headless(address, &prompt, Some(session_id), mode, json).await?;
+    }
+    Ok(())
 }
 
 /// Reflection rides the RESUMED session rather than a fresh one: the agent
@@ -646,7 +663,7 @@ async fn send(
 /// as a re-narrated digest — the facts the episode is built from are the
 /// facts of the transcript because the reflector IS the transcript's
 /// continuation.
-async fn reflect(
+pub(crate) async fn reflect(
     address: &str,
     session: Option<String>,
     mode: &PermissionMode,
@@ -667,35 +684,43 @@ async fn reflect(
                 .context("no sessions in this workspace yet — nothing to reflect on")?
         }
     };
-    // Provenance is machinery-injected, not model-recalled: the agent
-    // cannot observe its own session id from inside the transcript, so
-    // asking it to "include the session id" without providing it is
-    // asking for a hallucination. Facts the episode must carry are facts
-    // the prompt must state.
-    let date = {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // civil-from-days, no chrono in this binary's dependency set
-        let days = (secs / 86400) as i64;
-        let z = days + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = z - era * 146097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        // Inverse of days-before-month (153*mp+2)/5 — the constant is 2,
-        // not the 456 of the forward direction; verified against 811
-        // calendar anchors when the first version produced "2026-03--73".
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        format!("{y:04}-{m:02}-{d:02}")
-    };
-    let prompt = format!("{REFLECTION_PROMPT}\n\nProvenance facts for this reflection: session id is `{session_id}`, today's date is {date}.");
+    let prompt = reflection_prompt(&session_id);
     run_headless(address, &prompt, Some(session_id), mode, json).await
+}
+
+/// The prompt every reflection trigger shares — the manual command, the
+/// --reflect chain, the pre-archive lifecycle hook. Provenance facts are
+/// machinery-injected here because the agent cannot observe its own
+/// session id or today's date from inside the transcript: asking for
+/// them without providing them is asking for hallucination.
+pub(crate) fn reflection_prompt(session_id: &str) -> String {
+    format!(
+        "{REFLECTION_PROMPT}\n\nProvenance facts for this reflection: session id is `{session_id}`, today's date is {}.",
+        today_utc()
+    )
+}
+
+fn today_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // civil-from-days, no chrono in this binary's dependency set
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    // Inverse of days-before-month (153*mp+2)/5 — the constant is 2,
+    // not the 456 of the forward direction; verified against 811
+    // calendar anchors when the first version produced "2026-03--73".
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// The reflection prompt is the entire mechanism (§3.3): what the agent is

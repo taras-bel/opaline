@@ -637,6 +637,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod secret_guard_tests {
     use super::*;
 
@@ -679,6 +680,7 @@ stuff").is_some());
     }
 }
 
+#[cfg(test)]
 mod injection_tests {
     use super::*;
 
