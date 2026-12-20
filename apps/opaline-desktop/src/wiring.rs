@@ -456,9 +456,26 @@ impl OpalineApp {
                     let session_for_driver = session_id.clone();
                     let mode = self.mode;
                     let full_prompt = format!("{}{}", system_prompt(mode), prompt_extra);
-                    let (ctrl, _handle) = wiring
+                    let events_for_monitor = events_tx.clone();
+                    let (ctrl, driver_handle) = wiring
                         .tokio
                         .block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await });
+                    // The final safety net. Panics inside the driver are
+                    // already caught at the turn boundary and the supervisor
+                    // boundary, and both report through the events channel —
+                    // but the supervisor's own glue is the residual risk, and
+                    // a JoinHandle nobody awaits is exactly how the unicode
+                    // incident stayed invisible. This monitor converts even
+                    // that death into a transcript-visible event.
+                    wiring.tokio.spawn(async move {
+                        if let Err(join) = driver_handle.await {
+                            if join.is_panic() {
+                                let _ = events_for_monitor.send(opaline_core::RuntimeEvent::Error(format!(
+                                    "driver supervisor itself panicked — the session cannot continue, start a new one: {join}"
+                                )));
+                            }
+                        }
+                    });
                     control = Some(ctrl);
                 }
             }

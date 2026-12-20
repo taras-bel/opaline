@@ -16,7 +16,8 @@
 use crate::journal::Journal;
 use crate::permission::{PermissionEngine, Verdict};
 use crate::session::SessionStore;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use std::panic::AssertUnwindSafe;
 use opaline_providers::{CompletionRequest, Message, Part, Provider, ProviderEvent, Usage};
 use opaline_storage::{EvidenceStore, Store};
 use opaline_tools::{render, RiskClass, Tool, ToolContext, ToolOutput};
@@ -205,7 +206,45 @@ impl AgentRuntime {
         let control = ConversationControl { inbox: tx, interrupt: interrupt.clone() };
         let runtime = self.clone();
         let handle = tokio::spawn(async move {
-            runtime.drive(session_id, system_prompt, rx, interrupt, events).await
+            // Supervision, born of the unicode incident: a panic anywhere in
+            // the driver used to kill this task silently — nobody awaited
+            // the JoinHandle in the GUI path, and the session bricked with
+            // zombie turns while showing nothing. Turn-level panics are
+            // already caught inside drive(); this loop is the boundary for
+            // everything else. A restart is semantically clean because
+            // drive() BEGINS by reloading state from the store and sweeping
+            // stale turns — the initialization logic IS the recovery logic.
+            // The receiver is owned here and lent per attempt, so a dead
+            // driver never takes the input channel down with it.
+            let mut inbox = rx;
+            let mut consecutive_panics = 0u32;
+            loop {
+                let outcome = AssertUnwindSafe(runtime.drive(
+                    session_id.clone(),
+                    system_prompt.clone(),
+                    &mut inbox,
+                    interrupt.clone(),
+                    events.clone(),
+                ))
+                .catch_unwind()
+                .await;
+                match outcome {
+                    Ok(result) => return result,
+                    Err(payload) => {
+                        consecutive_panics += 1;
+                        let detail = panic_payload(&payload);
+                        if consecutive_panics >= 3 {
+                            let _ = events.send(RuntimeEvent::Error(format!(
+                                "driver panicked 3 times without completing — giving up, start a new session: {detail}"
+                            )));
+                            return Err(anyhow::anyhow!("driver panicked repeatedly: {detail}"));
+                        }
+                        let _ = events.send(RuntimeEvent::Error(format!(
+                            "driver panic outside the turn boundary — restarting, state reloads from the store: {detail}"
+                        )));
+                    }
+                }
+            }
         });
         (control, handle)
     }
@@ -214,7 +253,7 @@ impl AgentRuntime {
         &self,
         session_id: String,
         system_prompt: String,
-        mut inbox: mpsc::UnboundedReceiver<UserInput>,
+        inbox: &mut mpsc::UnboundedReceiver<UserInput>,
         interrupt: Arc<AtomicBool>,
         events: mpsc::UnboundedSender<RuntimeEvent>,
     ) -> anyhow::Result<()> {
@@ -259,9 +298,31 @@ impl AgentRuntime {
             sessions.append_message(&session_id, seq, &user_msg)?;
             history.push(user_msg);
 
-            let result = self
-                .run_turn(&session_id, seq, &system_prompt, &mut history, &mut inbox, &interrupt, &events, &mut held)
-                .await;
+            // The turn-level panic boundary — the heart of the supervision
+            // design. A panic inside run_turn (the unicode truncation was
+            // the original) must end THIS turn, loudly, and nothing more:
+            // the driver continues with the next input. The transcript gets
+            // a user-role bracketed note — the compaction-note precedent,
+            // the only shape that survives every provider adapter
+            // (Role::System mid-transcript is dropped outright by the
+            // Anthropic and Gemini wires — a system-role panic record
+            // would be invisible on those providers, the same bug one
+            // layer up). Afterwards history is rebuilt from the store:
+            // unwinding mid-turn leaves the in-memory Vec in no state
+            // worth trusting, and the store is the truth anyway.
+            let outcome = AssertUnwindSafe(self.run_turn(
+                &session_id, seq, &system_prompt, &mut history, inbox, &interrupt, &events, &mut held,
+            ))
+            .catch_unwind()
+            .await;
+
+            let result = match outcome {
+                Ok(result) => result,
+                Err(payload) => Err(anyhow::anyhow!(
+                    "panic in the agent loop: {}",
+                    panic_payload(&payload)
+                )),
+            };
 
             match result {
                 Ok((usage, stop)) => {
@@ -271,6 +332,13 @@ impl AgentRuntime {
                 Err(e) => {
                     sessions.close_turn(&session_id, seq, "error", Usage::default())?;
                     let _ = events.send(RuntimeEvent::Error(format!("{e:#}")));
+                    let note = Message::user(format!(
+                        "[opaline runtime — not the user] turn {seq} died before completing: {e:#}. \
+                         Partial work may exist; the evidence index holds what tools produced. \
+                         Acknowledge briefly and continue the task."
+                    ));
+                    let _ = sessions.append_message(&session_id, seq, &note);
+                    history = sessions.load_messages(&session_id).unwrap_or_default();
                 }
             }
 
@@ -755,3 +823,15 @@ mod compaction_tests {
     }
 }
 
+
+/// Extract a human-readable payload from a caught panic — the assertion
+/// message is the actionable part; non-string payloads admit their shape.
+fn panic_payload(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".into()
+    }
+}

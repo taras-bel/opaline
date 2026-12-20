@@ -49,8 +49,18 @@ impl Store {
 
     /// Lock the underlying connection. Locking is scoped and never held
     /// across `.await` in the runtime.
+    ///
+    /// Poison recovery is deliberate: a sqlite Connection carries no
+    /// Rust-side invariants that unwinding can tear — sqlite itself is
+    /// transactional, a statement interrupted by a panic either committed
+    /// or didn't. What poisoning DOES do here is convert one panic into
+    /// total cascading death: every later lock() panics too, so a driver
+    /// that survived the original panic dies on its next store access.
+    /// That cascade is exactly what bricked sessions in the unicode
+    /// incident — the panic boundary in the agent loop cannot help if the
+    /// store it recovers into is poisoned.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap()
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn path(&self) -> &Path {
