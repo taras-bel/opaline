@@ -219,6 +219,9 @@ impl AgentRuntime {
         events: mpsc::UnboundedSender<RuntimeEvent>,
     ) -> anyhow::Result<()> {
         let sessions = SessionStore::new(self.store.clone());
+        // A driver starting means nothing from before is actually running —
+        // sweep the corpses before the transcript rebuild reads them.
+        let _ = sessions.interrupt_stale_turns(&session_id);
         let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
         // Queue-mode inputs held during a turn. They prepend the next turn
         // in arrival order — first queued, first run.
@@ -557,7 +560,13 @@ impl AgentRuntime {
                         *content = "[compacted — full output is in the evidence index; use evidence_search/evidence_fetch]".into();
                     }
                     Part::Text { text } if text.len() > 2048 && matches!(msg.role, opaline_providers::Role::Assistant) => {
-                        text.truncate(2048);
+                        // Byte caps must land on char boundaries: truncate()
+                        // panics mid-character, and non-ASCII sessions are
+                        // the norm, not the edge — a panic here kills the
+                        // driver task silently and bricks the session with
+                        // zombie 'running' turns.
+                        let boundary = text.floor_char_boundary(2048);
+                        text.truncate(boundary);
                         text.push_str("\n[compacted]");
                     }
                     _ => {}
@@ -664,3 +673,85 @@ fn summarize_args(args: &Value) -> String {
         _ => String::new(),
     }
 }
+
+#[cfg(test)]
+mod compaction_tests {
+    //! Regression for the Cyrillic compaction panic: byte-cap truncation
+    //! hit mid-character, String::truncate panicked on a tokio worker, the
+    //! driver task died silently, and the session bricked with zombie
+    //! 'running' turns — invisible in the GUI. Non-ASCII sessions are the
+    //! norm for this product, not the edge.
+
+    use super::*;
+    use opaline_providers::{CompletionRequest, EventStream, ProviderEvent};
+
+    struct ScriptedProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for ScriptedProvider {
+        async fn stream_completion(&self, _req: CompletionRequest) -> anyhow::Result<EventStream> {
+            Ok(Box::pin(futures::stream::iter(vec![
+                ProviderEvent::TextDelta("summary".into()),
+                ProviderEvent::Done { stop_reason: "end_turn".into() },
+            ])))
+        }
+        fn name(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_survives_multibyte_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        // Tiny window: compaction fires on a small history — the test
+        // exercises the logic, not the default constant.
+        .with_context_window(4096);
+
+        // "x" + 1024 Cyrillic 'а' (2 bytes each) = 2049 bytes where byte
+        // 2048 is the SECOND byte of the final character — the exact input
+        // class that panicked String::truncate.
+        let cyrillic = format!("x{}", "а".repeat(1024));
+        assert_eq!(cyrillic.len(), 2049);
+        assert!(!cyrillic.is_char_boundary(2048), "fixture must sit mid-character");
+
+        let mut history = vec![Message::user("задача")];
+        for _ in 0..6 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::Text { text: cyrillic.clone() }],
+            });
+        }
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        // The regression assertion is that this RETURNS rather than
+        // panicking — before the fix the driver died exactly here.
+        rt.maybe_compact("s", 1, &mut history, &events_tx).await.unwrap();
+
+        let compacted_any = history.iter().any(|m| {
+            m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.ends_with("[compacted]")))
+        });
+        assert!(compacted_any, "tombstones written into oversized assistant text");
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::Text { text } = part {
+                    // String is utf8 by construction — the meaningful check
+                    // is that truncation preserved the cyrillic content
+                    // instead of destroying the message.
+                    if text.ends_with("[compacted]") {
+                        assert!(text.contains('а'), "cyrillic content survives compaction");
+                    }
+                }
+            }
+        }
+    }
+}
+

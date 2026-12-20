@@ -72,6 +72,11 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - Snapshots in ui_tests must pin `app.editors` — detection probes the real machine otherwise and rendering becomes host-dependent.
 - **cpui ≠ GPUI**: opaline's immediate-mode CPU framework and the GPUI family (Zed/RSCode) are different paradigms — embedding GPUI components inside cpui windows is not component reuse. Integration happens at the process boundary (open-in-editor, future extension API), never by framework mixing.
 
+## Unicode + panic hard-won lessons
+
+- **`String::truncate`/`str` byte-indexing panics mid-character — Cyrillic sessions make this deterministic, not rare.** The compaction tombstone truncating at byte 2048 panicked on a tokio worker, the driver task died SILENTLY (nobody awaits the JoinHandle), and the session bricked with zombie 'running' turns while the GUI showed nothing. Correct idiom: `floor_char_boundary` or the walk-back loop in `opaline-tools::framework::cap_output`. Any byte cap on user/model text must be boundary-checked, and the regression test must use multibyte fixtures — ASCII test data is exactly what lets this class ship.
+- Zombie 'running' turns are corpses by definition when a driver (re)starts — `interrupt_stale_turns` sweeps them at drive start; never trust the status column across process boundaries.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.

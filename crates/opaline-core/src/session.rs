@@ -91,6 +91,19 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Sweep zombie turns at driver (re)start: a 'running' row when no
+    /// driver was alive is a corpse — the process died or the task panicked
+    /// mid-turn, and the row would otherwise spin in the transcript
+    /// forever. The driver starting NOW is the proof that nothing from
+    /// before is running.
+    pub fn interrupt_stale_turns(&self, session_id: &str) -> anyhow::Result<u64> {
+        let n = self.store.lock().execute(
+            "UPDATE turns SET status = 'interrupted', finished_at = ?2 WHERE session_id = ?1 AND status = 'running'",
+            rusqlite::params![session_id, now_millis()],
+        )?;
+        Ok(n as u64)
+    }
+
     pub fn close_turn(&self, session_id: &str, seq: i64, status: &str, usage: Usage) -> anyhow::Result<()> {
         self.store.lock().execute(
             "UPDATE turns SET status = ?3, finished_at = ?4, input_tokens = ?5, output_tokens = ?6
