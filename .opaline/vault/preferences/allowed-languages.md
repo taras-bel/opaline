@@ -8,6 +8,17 @@ tags:
 ---
 
 
+
+
+
+
+
+
+
+
+
+
+
 # Разрешённые языки и технологии
 
 Пользователь разрешает писать код **только** на следующих языках:
@@ -36,3 +47,25 @@ tags:
 *Источник: явное указание пользователя в чате.*
 
 See also [[preferences/rewrite-policy]].
+
+See also [[procedures/lang-rust]].
+
+See also [[procedures/lang-cuda]].
+
+See also [[procedures/lang-mojo]].
+
+See also [[procedures/lang-zig]].
+
+See also [[procedures/lang-dotnet]].
+
+See also [[procedures/lang-c-cpp-python]].
+
+See also [[procedures/lang-rattle]].
+
+See also [[procedures/lang-java]].
+
+See also [[procedures/lang-kotlin]].
+
+See also [[procedures/lang-swift]].
+
+See also [[procedures/lang-scala]].

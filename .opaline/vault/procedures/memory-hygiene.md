@@ -6,7 +6,9 @@ tags:
 - meta
 - self-learning
 confidence: medium
+superseded_by: project-notes/skill-sources-catalog
 ---
+
 
 # Правила ведения памяти (адаптация self-learning-skills)
 

@@ -6,6 +6,7 @@
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
 pub mod browser;
+pub mod cqs;
 pub mod evidence;
 pub mod memory;
 pub mod skill;
@@ -34,5 +35,8 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(browser::BrowserFetch),
         Arc::new(browser::BrowserScreenshot),
         Arc::new(browser::BrowserEval),
+        Arc::new(cqs::CodeSearch),
+        Arc::new(cqs::CodeGather),
+        Arc::new(cqs::CodeImpact),
     ]
 }

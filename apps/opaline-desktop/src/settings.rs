@@ -18,6 +18,24 @@ pub struct SettingsState {
     pub status: HashMap<String, String>,
     /// The key being replaced on an existing provider, per provider id.
     pub edit_keys: HashMap<String, String>,
+    /// Local inference servers discovered on this machine — free models
+    /// the user can add in one click instead of knowing ports by heart.
+    pub local_candidates: Vec<LocalCandidate>,
+    /// The probe runs once per dialog opening; probing again is a click.
+    pub probe_done: bool,
+    pub probing: bool,
+}
+
+/// A local OpenAI-compatible server found alive on a well-known port:
+/// Docker Model Runner, Ollama, llama-server, LM Studio. Inference on
+/// these costs the user nothing — discovery is what makes them visible.
+#[derive(Debug, Clone)]
+pub struct LocalCandidate {
+    /// Suggested provider id in the config: "dmr", "ollama".
+    pub id: String,
+    pub title: String,
+    pub base_url: String,
+    pub models: Vec<String>,
 }
 
 impl SettingsState {
@@ -29,6 +47,9 @@ impl SettingsState {
             form_key: String::new(),
             status: HashMap::new(),
             edit_keys: HashMap::new(),
+            local_candidates: Vec::new(),
+            probe_done: false,
+            probing: false,
         }
     }
 }
@@ -37,6 +58,7 @@ impl SettingsState {
 pub enum SettingsEvent {
     PingResult { provider_id: String, outcome: Result<usize, String> },
     Models { provider_id: String, outcome: Result<Vec<String>, String> },
+    Probe { outcome: Vec<LocalCandidate> },
 }
 
 pub const DIALOG_KEY: &str = "settings";
@@ -50,12 +72,23 @@ pub struct Intents {
     pub ping: Option<String>,
     pub fetch_models: Option<String>,
     pub save_key: Option<String>,
+    pub add_local: Option<usize>,
+    pub reprobe: bool,
     pub close: bool,
 }
 
 impl Intents {
     fn new() -> Self {
-        Intents { add: false, delete: None, ping: None, fetch_models: None, save_key: None, close: false }
+        Intents {
+            add: false,
+            delete: None,
+            ping: None,
+            fetch_models: None,
+            save_key: None,
+            add_local: None,
+            reprobe: false,
+            close: false,
+        }
     }
 }
 
@@ -78,6 +111,39 @@ pub fn render_dialog(
                 render_provider_row(ui, provider, state, &mut intents);
                 ui.separator();
             }
+
+            // Local free inference: servers discovered on this machine.
+            // Inference on these costs nothing — the whole point of the
+            // section is that the user should never need to know ports.
+            ui.row().gap(8).children(|ui| {
+                ui.text("Локальные провайдеры — инференс бесплатный").text_sm();
+                if ui.button("сканировать").clicked() {
+                    intents.reprobe = true;
+                }
+            });
+            if state.probing {
+                ui.text("сканирую порты…").text_sm().muted();
+            } else if state.probe_done && state.local_candidates.is_empty() {
+                ui.text("ничего не найдено. Docker Model Runner, Ollama, llama-server и LM Studio \
+                         появляются здесь, когда запущены — ни портов, ни id моделей знать не нужно.")
+                    .text_sm()
+                    .muted();
+            }
+            for (idx, cand) in state.local_candidates.iter().enumerate() {
+                let already = config.providers.iter().any(|p| p.base_url == cand.base_url);
+                ui.row().gap(8).children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        ui.text(&cand.title).text_sm();
+                        ui.text(format!("{} — моделей: {}", cand.base_url, cand.models.len())).text_sm().muted();
+                    });
+                    if already {
+                        ui.text("уже добавлен").text_sm().muted();
+                    } else if ui.button("добавить").primary().clicked() {
+                        intents.add_local = Some(idx);
+                    }
+                });
+            }
+            ui.separator();
 
             ui.text("Добавить провайдера").text_sm();
             ui.column().w_fill().gap(6).children(|ui| {

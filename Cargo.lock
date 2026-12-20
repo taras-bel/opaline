@@ -3573,6 +3573,7 @@ dependencies = [
  "opaline-providers",
  "opaline-storage",
  "opaline-tools",
+ "opaline-vault",
  "pdf-extract",
  "serde",
  "serde_json",

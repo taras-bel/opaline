@@ -495,6 +495,11 @@ impl OpalineApp {
                     }
                 }
             }
+            settings::SettingsEvent::Probe { outcome } => {
+                self.settings.probing = false;
+                self.settings.probe_done = true;
+                self.settings.local_candidates = outcome;
+            }
         }
     }
 
@@ -731,6 +736,44 @@ impl OpalineApp {
                 settings::SettingsEvent::PingResult { provider_id, outcome: outcome.map(|m| m.len()) }
             };
             let _ = tx.send(event);
+            wake();
+        });
+    }
+
+    /// Probe the well-known local inference servers. Dead ports on
+    /// loopback refuse instantly, so the scan is cheap; live ones answer
+    /// GET /models, which doubles as the model-list source. Inference on
+    /// these servers is free — that is the entire reason this exists.
+    fn spawn_local_probe(&mut self) {
+        let Some(wiring) = &self.wiring else { return };
+        if self.settings.probing {
+            return;
+        }
+        self.settings.probing = true;
+        let tx = self.settings_tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            let candidates = [
+                ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
+                ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+                ("llama-server", "llama-server (llama.cpp)", "http://127.0.0.1:8080/v1"),
+                ("lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"),
+            ];
+            let mut found = Vec::new();
+            for (id, title, base_url) in candidates {
+                let probe = opaline_providers::registry::fetch_models(base_url, None);
+                if let Ok(Ok(models)) = tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+                    if !models.is_empty() {
+                        found.push(settings::LocalCandidate {
+                            id: id.into(),
+                            title: title.into(),
+                            base_url: base_url.into(),
+                            models,
+                        });
+                    }
+                }
+            }
+            let _ = tx.send(settings::SettingsEvent::Probe { outcome: found });
             wake();
         });
     }
@@ -1441,6 +1484,11 @@ impl App for OpalineApp {
         }
         if open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);
+            // The probe runs on opening rather than on a timer: the scan
+            // is cheap, but the user should never wait for it unprompted.
+            if !self.settings.probe_done {
+                self.spawn_local_probe();
+            }
         }
         if new_session_clicked {
             self.new_session();
@@ -1570,6 +1618,42 @@ impl App for OpalineApp {
         }
         if let Some(id) = intents.fetch_models {
             self.spawn_settings_work(id, true);
+        }
+        if intents.reprobe {
+            self.settings.probe_done = false;
+            self.spawn_local_probe();
+        }
+        if let Some(idx) = intents.add_local {
+            if let Some(cand) = self.settings.local_candidates.get(idx).cloned() {
+                // Id collision means the user already has a provider with
+                // this slug — fall back to a suffixed one rather than
+                // failing the one-click path.
+                let mut id = cand.id.clone();
+                let mut n = 2;
+                while self.config.provider(&id).is_some() {
+                    id = format!("{}-{n}", cand.id);
+                    n += 1;
+                }
+                self.config.providers.push(opaline_core::config::ProviderEntry {
+                    id: id.clone(),
+                    kind: opaline_core::config::ProviderKind::OpenAiCompatible,
+                    base_url: cand.base_url,
+                    api_key: None,
+                    models: cand.models,
+                    enabled: true,
+                });
+                if self.config.default_provider.is_none() {
+                    self.config.default_provider = Some(id.clone());
+                }
+                let _ = self.config.save();
+                self.settings.status.insert(id, "добавлен — локальный инференс бесплатный".into());
+                // A session waiting driverless since startup gets its
+                // driver now — configuration unblocked it.
+                if self.active_control().is_none() && !self.session_id.is_empty() {
+                    let session = self.session_id.clone();
+                    self.switch_session(session);
+                }
+            }
         }
         if let Some(id) = intents.save_key {
             let key = self.settings.edit_keys.get(&id).cloned().unwrap_or_default();
@@ -1829,6 +1913,7 @@ pub(crate) fn system_prompt(mode: PermissionMode) -> String {
 Working discipline:
 - Prefer tools over guessing: read files before editing them, run tests to verify changes.
 - Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
+- Exploring unfamiliar code: start with code_gather or code_search — they understand the codebase semantically and through the call graph, replacing grep chains and sequential file reads. Use code_impact before editing a function anything else calls.
 - edit_file requires exact strings: include enough surrounding context for uniqueness.
 - Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
 - Be concise in your final answers: report what changed and what you verified.";

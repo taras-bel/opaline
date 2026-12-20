@@ -23,6 +23,7 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - The endpoint is OpenAI-compatible at `http://127.0.0.1:8080/v1` with streaming usage accounting (wire order: deltas → finish chunk → usage chunk → `[DONE]`).
 - **Known instability (2025-12-19)**: the b13506 CUDA build loaded Qwen3-30B cleanly once, then reproducibly stalls mid-load on subsequent starts, and crashed mid-session twice. Zombie VRAM was ruled out (820MiB baseline). Unresolved — if the local server is needed, investigate newer builds or the compute cache. Cloud verification (Kimi) is the working path meanwhile.
 - gemma-3 does not reliably tool-call; Qwen4-9B-Preview emits malformed tool JSON. Qwen3/Qwen3.5 families are the reliable local tool-callers.
+- **Docker Model Runner is the free verification path** (the user's GPU is often busy with their own inference-engine testing — NEVER start llama-server or load big models locally without asking). DMR exposes an OpenAI-compatible endpoint at `http://127.0.0.1:12434/engines/v1` (no API key). Verified tool-callers among the downloaded models: `docker.io/ai/gemma4:latest` (7.5B, fast) and `huggingface.co/jackrong/qwopus3.5-9b-coder-gguf:Q4_K_M` (~15s/turn). deepseek-r1-70b and qwen3.6-35b time out on this hardware — do not probe heavy models. The GUI settings dialog auto-discovers DMR/Ollama/llama-server/LM Studio on their well-known ports, so free providers are one click away.
 - Moonshot/Kimi notes: international endpoint is `https://api.moonshot.ai/v1` (the .cn endpoint rejects international keys). kimi-k3 does clean tool calling with reasoning split into reasoning tokens; prompt caching is automatic and reported in `prompt_tokens_details`.
 
 ## GUI verification
@@ -71,6 +72,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **RSCode** (rokartur/rscode — VS Code rebuilt in Rust on GPUI) is the preferred editor in the detection chain (`opaline-fleet::editor`), VS Code second, `OPALINE_EDITOR` env overrides outright. RSCode's layout mirrors upstream exactly: `rscode.exe` at root + `bin/rscode.cmd` shim; CLI contract is upstream-compatible — positional paths open folders, `--diff a b`, `-g file:line` exist for future deep-linking.
 - Snapshots in ui_tests must pin `app.editors` — detection probes the real machine otherwise and rendering becomes host-dependent.
 - **cpui ≠ GPUI**: opaline's immediate-mode CPU framework and the GPUI family (Zed/RSCode) are different paradigms — embedding GPUI components inside cpui windows is not component reuse. Integration happens at the process boundary (open-in-editor, future extension API), never by framework mixing.
+
+## Code intelligence (cqs) operational facts
+
+- cqs (jamie8johnson/cqs, MIT) is driven as an external binary — same discipline as git/gh/obscura. Resolution: `OPALINE_CQS` env → PATH → `%APPDATA%/opaline/bin/cqs.exe`. First-run model download is **~1.3GB** (embeddinggemma-300m ONNX into the HF cache); `CQS_DISABLE_TENSORRT=1` is set for every subprocess because gemma is on the TRT incompatibility list and the probe chain is pure cost.
+- **cqs anchors its project root at `.git`, NOT `.cqs`** — outside a git repo it falls back to a slot at `$HOME` and indexes THE ENTIRE USER PROFILE (observed: 45223 files, 16GB RAM, hours of CPU on a 4-file fixture missing git init). The tools guard on `.git` presence before ever running cqs; never bypass that guard.
+- **Output is the truth, not the exit code**: `cqs` exits 2 for "No results found" (a legitimate empty answer), and v1.54.0 on Windows fails the HNSW fsync (os error 5) AFTER printing "Index complete" — the index is fully written and usable. Both are upstream quirks encoded in the tools' result handling.
+- Index lifecycle is free: `cqs index` is mtime-incremental (~70ms no-op), so tools reindex before every query and staleness never exists. Cold full index on THIS repo: ~7 minutes CPU (GPU EP DLLs are missing from the release zip — CUDA acceleration is a parked follow-up). Query latency ~2s cold (model load dominates), brute-force fallback because the fsync bug leaves HNSW without a manifest — fine at this scale.
+- Semantic calibration honesty: queries must be conceptual but not over-abstract — "surviving flaky unreliable network communication" scored below threshold on a retry-logic fixture while "resilient fetching when remote calls fail" hit 0.52. Test queries are calibrated against the real binary, never wished.
+- `.cqs/` is machine state: the tools auto-add it to the common git dir's `info/exclude` (covers all worktree lanes at once); the repo's own `.gitignore` carries it too.
 
 ## Unicode + panic hard-won lessons
 
