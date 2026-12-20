@@ -275,6 +275,12 @@ impl AgentRuntime {
         // Queue-mode inputs held during a turn. They prepend the next turn
         // in arrival order — first queued, first run.
         let mut held: Vec<UserInput> = Vec::new();
+        // Quality-pipeline leash: consecutive fix-me injections without a
+        // human input in between. The pipeline exists to close the loop,
+        // not to burn the budget arguing with a linter — two consecutive
+        // failed repair attempts means the gate and the agent disagree,
+        // and that is a human conversation, not a fourth injection.
+        let mut quality_chain: usize = 0;
 
         loop {
             // Held queue items prepend the next turn — first queued, first
@@ -292,6 +298,11 @@ impl AgentRuntime {
                 while let Ok(extra) = inbox.try_recv() {
                     pending.push(extra);
                 }
+            }
+            // Human-sourced input breaks the injection chain — the leash
+            // counts only uninterrupted agent↔gate arguments.
+            if pending.iter().any(|p| !p.text.starts_with("[opaline quality gate]")) {
+                quality_chain = 0;
             }
             if interrupt.load(Ordering::SeqCst) {
                 interrupt.store(false, Ordering::SeqCst);
@@ -347,6 +358,40 @@ impl AgentRuntime {
                             "workspace": self.workspace,
                         });
                         self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
+                        // The loop-closing half: inject-capable hooks that
+                        // failed yield fix-me tasks. They ride as queued
+                        // input — the NEXT turn, first in line — and the
+                        // leash caps the argument at two unanswered rounds.
+                        // Interrupted and leash-limited turns are not
+                        // completions — injecting after either would fight
+                        // the human's interruption or compound the runaway
+                        // the leash just stopped. Gates judge finished
+                        // work, not aborted work.
+                        let failures = if matches!(stop.as_str(), "interrupted" | "leash-limit") {
+                            Vec::new()
+                        } else {
+                            self.hooks.injections(&payload)
+                        };
+                        if !failures.is_empty() && quality_chain >= 2 {
+                            let _ = events.send(RuntimeEvent::Error(
+                                "quality gate still failing after two repair rounds — stopping the loop here; this needs a human decision".into()
+                            ));
+                        } else {
+                            for (command, output) in failures {
+                                if quality_chain >= 2 {
+                                    break;
+                                }
+                                quality_chain += 1;
+                                let task = format!(
+                                    "[opaline quality gate] `{command}` failed after your turn — fix the root cause, then it re-verifies automatically:
+```
+{output}
+```"
+                                );
+                                held.push(UserInput::queued(task));
+                                let _ = events.send(RuntimeEvent::InputQueued { text: "quality gate feedback".into() });
+                            }
+                        }
                     }
                 }
                 Err(e) => {

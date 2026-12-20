@@ -48,6 +48,7 @@ pub struct HookEntry {
     pub matcher: Option<regex::Regex>,
     pub command: String,
     pub source: PathBuf,
+    pub inject: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -71,6 +72,11 @@ struct HookSpec {
     #[serde(default)]
     matches: Option<String>,
     command: String,
+    /// turn-complete only: a nonzero exit INJECTS the hook's output back
+    /// to the agent as a fix-me task — the quality-pipeline loop closure.
+    /// Default false: observational, exactly the pre-injection behavior.
+    #[serde(default)]
+    inject: bool,
 }
 
 impl HookSet {
@@ -114,7 +120,7 @@ impl HookSet {
                 if spec.matches.is_some() && matcher.is_none() {
                     continue;
                 }
-                self.entries.push(HookEntry { event, matcher, command: spec.command, source: path.to_path_buf() });
+                self.entries.push(HookEntry { event, matcher, command: spec.command, source: path.to_path_buf(), inject: spec.inject });
             }
         };
         take(HookEvent::PreTool, parsed.pre_tool);
@@ -150,8 +156,40 @@ impl HookSet {
     /// observational automation never propagates into the agent loop.
     pub fn fire(&self, event: HookEvent, tool: Option<&str>, payload: &serde_json::Value) {
         for entry in self.matching(event, tool.unwrap_or("")) {
+            // Inject-marked turn-complete hooks are owned by injections():
+            // running them here too would double-fire every gate per turn.
+            if event == HookEvent::TurnComplete && entry.inject {
+                continue;
+            }
             let _ = run_hook(entry, payload);
         }
+    }
+
+    /// The quality-pipeline half: turn-complete hooks marked `inject`
+    /// whose exit is nonzero yield their output back as fix-me tasks.
+    /// Returns (command, capped combined output) pairs. A hook that times
+    /// out or fails to spawn is broken automation, not a quality signal —
+    /// it yields nothing, consistent with the never-brick-the-agent rule.
+    pub fn injections(&self, payload: &serde_json::Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for entry in self.matching(HookEvent::TurnComplete, "") {
+            if !entry.inject {
+                continue;
+            }
+            if let Some(outcome) = run_hook(entry, payload) {
+                let failed = match outcome.code {
+                    Some(0) => false,
+                    Some(_) => true,
+                    None => false,
+                };
+                if failed {
+                    let combined = format!("{}{}", outcome.stdout, outcome.stderr);
+                    let capped: String = combined.chars().take(4096).collect();
+                    out.push((entry.command.clone(), capped));
+                }
+            }
+        }
+        out
     }
 
     fn matching<'a>(&'a self, event: HookEvent, tool: &str) -> impl Iterator<Item = &'a HookEntry> {
@@ -163,6 +201,7 @@ impl HookSet {
 
 struct HookOutcome {
     code: Option<i32>,
+    stdout: String,
     stderr: String,
 }
 
@@ -176,7 +215,7 @@ fn run_hook(entry: &HookEntry, payload: &serde_json::Value) -> Option<HookOutcom
     let mut child = std::process::Command::new(shell)
         .args([flag, &entry.command])
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .current_dir(payload.get("workspace").and_then(|w| w.as_str()).unwrap_or("."))
         .spawn()
@@ -185,6 +224,26 @@ fn run_hook(entry: &HookEntry, payload: &serde_json::Value) -> Option<HookOutcom
         use std::io::Write;
         let _ = stdin.write_all(body.as_bytes());
     }
+    // Drain both pipes on their own threads — the pipe-buffer deadlock is
+    // the classic mistake here: a hook that writes more than the pipe
+    // holds blocks on write while we block on wait, and the timeout kill
+    // becomes the ONLY way anything ever finishes. Output is capped at
+    // read time so a chatty hook cannot grow memory unbounded. The two
+    // pipe types are distinct; erasing to Box<dyn Read> is how both ride
+    // one drain path.
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let stdout_handle = drain(child.stdout.take());
+    let stderr_handle = drain(child.stderr.take());
+
     // Synchronous wait with a manual timeout. Hooks run at async
     // boundaries where a brief block is already the shape (permission
     // asks block too), and a fully-async rewrite buys nothing until hook
@@ -193,18 +252,16 @@ fn run_hook(entry: &HookEntry, payload: &serde_json::Value) -> Option<HookOutcom
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut stderr = String::new();
-                use std::io::Read;
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                return Some(HookOutcome { code: status.code(), stderr });
+                let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default()).into_owned();
+                let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
+                return Some(HookOutcome { code: status.code(), stdout, stderr });
             }
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some(HookOutcome { code: None, stderr: "hook timed out".into() });
+                    let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default()).into_owned();
+                    return Some(HookOutcome { code: None, stdout, stderr: "hook timed out".into() });
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
