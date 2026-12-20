@@ -27,6 +27,11 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **kern is the sandboxed-execution layer** (v0.63.7, `%LOCALAPPDATA%\kern\kern.exe`, own minimal WSL2 distro — independent of Docker Desktop entirely). The `shell` tool's `sandbox=true` runs commands in an ephemeral kern box with the workspace bind-mounted at /ws. Measured: warm box roundtrip ~130ms including the wsl.exe crossing; 9P bridge cost negligible at agent workloads — but host toolchain builds (cargo/npm) belong on the host regardless: inside the box is Linux sh, NOT Windows. The egress allowlist is real enforcement through kern's filtering proxy (verified live: allowlisted host passes, others refused). WSL path conversion: `D:\x` → `/mnt/d/x`; MSYS path mangling in git-bash eats `/mnt/...` unless MSYS_NO_PATHCONV=1.
 - Moonshot/Kimi notes: international endpoint is `https://api.moonshot.ai/v1` (the .cn endpoint rejects international keys). kimi-k3 does clean tool calling with reasoning split into reasoning tokens; prompt caching is automatic and reported in `prompt_tokens_details`.
 
+## GUI state-machine lessons
+
+- **An unanswered permission card must never die on navigation** — `pending_permission = None` on a switch path used to drop the request into the void while the driver blocked on it forever. `repark_unanswered()` runs first in switch_workspace/switch_session; the FIFO drains on ANSWER (`answer_pending_permission`), not only on navigation. Regression lock: `ui_tests::unanswered_permission_survives_navigation_and_drains_on_answer`.
+- Resurfacing keys off `host.active_session` — tests that bypass driver startup must set it by hand or the adopt path never fires.
+
 ## GUI verification
 
 - Live GUI tests: `OPALINE_API_KEY=sk-... cargo test -p opaline-desktop --test live` — they drive the real interface (type, click Send/Steer/Queue/Allow) against production Kimi inference. **Without the env var they skip silently and report green in 0.00s — a fast green run is meaningless.**

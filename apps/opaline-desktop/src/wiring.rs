@@ -256,10 +256,31 @@ impl OpalineApp {
         Ok(())
     }
 
+    /// Re-park a displayed-but-unanswered permission card before any
+    /// navigation. THE bug this exists for: `pending_permission = None`
+    /// on a navigation path used to drop the request into the void while
+    /// the driver blocked on it forever — the session bricked invisibly,
+    /// a quieter cousin of the unicode incident. The request returns to
+    /// the FRONT of its session's FIFO (asked first, answered first) and
+    /// needs-input lights the way back.
+    fn repark_unanswered(&mut self) {
+        let Some(req) = self.pending_permission.take() else { return };
+        let workspace = self.active_workspace.clone();
+        let session = self.session_id.clone();
+        if workspace.is_empty() || session.is_empty() {
+            return;
+        }
+        if let Some(host) = self.hosts.get_mut(&workspace) {
+            host.parked_permissions.entry(session).or_default().insert(0, req);
+            host.needs_input = true;
+        }
+    }
+
     /// Switch the visible workspace. The previous host keeps its driver —
     /// its turns continue, its events keep arriving tagged, and the
     /// sidebar shows the activity. Only the view changes.
     pub(crate) fn switch_workspace(&mut self, workspace_id: &str) {
+        self.repark_unanswered();
         let Some(workspace) = self.fleet_workspaces.iter().find(|w| w.id == workspace_id).cloned() else {
             return;
         };
@@ -352,6 +373,7 @@ impl OpalineApp {
         if self.active_workspace.is_empty() {
             return;
         }
+        self.repark_unanswered();
         let ws_id = self.active_workspace.clone();
         let workspace_path = self.workspace_path.clone();
 

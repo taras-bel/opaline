@@ -21,6 +21,21 @@ pub struct PermissionRequest {
 }
 
 impl PermissionRequest {
+    /// In-crate test constructor: a request wired to a real oneshot, so
+    /// answering it is observable end-to-end.
+    #[allow(dead_code)]
+    pub(crate) fn for_test(tool: &str) -> (std::sync::Arc<Self>, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            std::sync::Arc::new(PermissionRequest {
+                tool: tool.into(),
+                explanation: "test question".into(),
+                responder: Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
     pub fn answer(&self, granted: bool) {
         if let Some(tx) = self.responder.lock().unwrap().take() {
             let _ = tx.send(granted);

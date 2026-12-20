@@ -396,11 +396,40 @@ impl OpalineApp {
         workspace == self.active_workspace && session == self.session_id
     }
 
+    /// Answer the displayed permission card and drain the session's FIFO:
+    /// the next parked question surfaces immediately. The queue deepens in
+    /// practice exactly when the user navigates back and forth — the
+    /// re-park path feeding it — so draining on ANSWER, not only on
+    /// navigation, is what makes the queue real.
+    pub(crate) fn answer_pending_permission(&mut self, granted: bool) {
+        if let Some(req) = self.pending_permission.take() {
+            req.answer(granted);
+        } else {
+            return;
+        }
+        let workspace = self.active_workspace.clone();
+        let session = self.session_id.clone();
+        if let Some(host) = self.hosts.get_mut(&workspace) {
+            if let Some(mut queue) = host.parked_permissions.remove(&session) {
+                if !queue.is_empty() {
+                    let next = queue.remove(0);
+                    self.pending_permission = Some(next);
+                    if !queue.is_empty() {
+                        host.parked_permissions.insert(session.clone(), queue);
+                    }
+                }
+            }
+            // needs-input ends only when nothing is left for any session
+            // of this workspace.
+            host.needs_input = host.parked_permissions.values().any(|q| !q.is_empty());
+        }
+    }
+
     /// Permission routing: visible session surfaces the card immediately;
     /// anything else parks in the host and lights the needs-input state —
     /// the control tower's whole reason to exist. FIFO per session, so
     /// questions answer in the order the agent asked them.
-    fn route_permission(&mut self, workspace: &str, session: &str, request: Arc<crate::bridge::PermissionRequest>) {
+    pub(crate) fn route_permission(&mut self, workspace: &str, session: &str, request: Arc<crate::bridge::PermissionRequest>) {
         if self.is_visible(workspace, session) && self.pending_permission.is_none() {
             self.pending_permission = Some(request);
             return;
@@ -1466,9 +1495,7 @@ impl App for OpalineApp {
             }
         }
         if let Some(granted) = answered {
-            if let Some(req) = self.pending_permission.take() {
-                req.answer(granted);
-            }
+            self.answer_pending_permission(granted);
         }
         if stop_clicked {
             if let Some(control) = self.active_control().cloned() {

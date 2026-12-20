@@ -235,3 +235,77 @@ fn vault_rows_are_visible() {
     assert!(harness.find(Role::Button, "Never trust lenient parsing").is_some(), "note row is a button");
     assert!(harness.find(Role::Label, "уроки").is_some(), "type group header");
 }
+
+/// The permission-queue navigation cycle, end to end through the real
+/// state machine: an unanswered card must NEVER die on navigation — it
+/// re-parks, needs-input lights, resurfacing works on return, and the
+/// answer drains the FIFO. Regression lock for the silent-drop bug that
+/// bricked sessions invisibly.
+#[test]
+fn unanswered_permission_survives_navigation_and_drains_on_answer() {
+    let mut app = fixture_app();
+    // Real hosts in real tempdirs — Store::open is the heavy part and it
+    // is exactly what the production path exercises.
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    for row in app.fleet_workspaces.iter_mut() {
+        if row.id == "ws-a" {
+            row.path = dir_a.path().display().to_string();
+        } else if row.id == "ws-b" {
+            row.path = dir_b.path().display().to_string();
+        }
+    }
+    let ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    let ws_b = app.fleet_workspaces.iter().find(|w| w.id == "ws-b").cloned().unwrap();
+    app.host_open(&ws_a).unwrap();
+    app.host_open(&ws_b).unwrap();
+    app.active_workspace = "ws-a".into();
+    app.session_id = "gui-1".into();
+    // Mirror production: the host tracks its live session because the
+    // driver set it — surfacing-on-return keys off exactly this.
+    app.hosts.get_mut("ws-a").unwrap().active_session = "gui-1".into();
+
+    // A permission question arrives for the visible session — surfaces.
+    let (req1, rx1) = crate::bridge::PermissionRequest::for_test("shell");
+    app.route_permission("ws-a", "gui-1", req1);
+    assert!(app.pending_permission.is_some(), "visible session surfaces the card");
+
+    // The user navigates away WITHOUT answering — the death scenario.
+    app.switch_workspace("ws-b");
+    assert!(app.pending_permission.is_none(), "the card leaves the screen");
+    let host_a = app.hosts.get("ws-a").unwrap();
+    assert!(
+        host_a.parked_permissions.get("gui-1").map(|q| q.len()).unwrap_or(0) == 1,
+        "the question is parked, not dead: {:?}",
+        host_a.parked_permissions.keys()
+    );
+    assert!(host_a.needs_input, "needs-input lights the way back");
+
+    // Meanwhile a second question arrives for the same backgrounded
+    // session — the FIFO deepens behind the first.
+    let (req2, _rx2) = crate::bridge::PermissionRequest::for_test("write_file");
+    app.route_permission("ws-a", "gui-1", req2);
+    assert_eq!(app.hosts.get("ws-a").unwrap().parked_permissions["gui-1"].len(), 2, "FIFO deepens in order");
+
+    // The user returns — the FIRST question resurfaces, the second waits.
+    app.switch_workspace("ws-a");
+    assert!(app.pending_permission.is_some(), "the question resurfaces on return");
+    assert_eq!(
+        app.pending_permission.as_ref().unwrap().tool, "shell",
+        "FIFO order: asked first, surfaced first"
+    );
+
+    // Answering drains: the second question surfaces immediately.
+    app.answer_pending_permission(true);
+    assert!(rx1.blocking_recv().is_ok(), "the answer reached the waiter");
+    assert_eq!(
+        app.pending_permission.as_ref().map(|r| r.tool.as_str()),
+        Some("write_file"),
+        "the FIFO drained onto the screen, not into the void"
+    );
+
+    // Answering the second empties everything — needs-input clears.
+    app.answer_pending_permission(false);
+    assert!(app.pending_permission.is_none(), "queue empty");
+    assert!(!app.hosts.get("ws-a").unwrap().needs_input, "attention state clears when nothing is left");
+}
