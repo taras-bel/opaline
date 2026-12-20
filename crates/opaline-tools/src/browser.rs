@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn ok(text: String) -> ToolOutput {
-    ToolOutput { content: text, evidence: None, is_error: false }
+    ToolOutput { content: text, evidence: None, is_error: false , images: Vec::new() }
 }
 
 /// Binary resolution order: explicit env, PATH, the managed install dir.
@@ -195,7 +195,8 @@ impl Tool for BrowserScreenshot {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "The URL to capture"},
-                    "wait": {"type": "number", "description": "Extra settle seconds before capture"}
+                    "wait": {"type": "number", "description": "Extra settle seconds before capture"},
+                    "return_image": {"type": "boolean", "description": "Attach the capture as an image you can SEE (default false — images are expensive context; opt in when you need to verify layout, color, or rendering rather than just the DOM). Requires a vision-capable model to be useful."}
                 },
                 "required": ["url"]
             }),
@@ -243,11 +244,25 @@ impl Tool for BrowserScreenshot {
                     let _ = std::fs::remove_file(&shot);
                     return Ok(error_output("screenshot capture produced an empty file"));
                 }
-                Ok(ok(format!(
+                let mut out = ok(format!(
                     "screenshot captured: {} ({} bytes PNG)\nThis file path is the reference — cite it when reporting what the UI looks like.",
                     shot.display(),
                     bytes_len
-                )))
+                ));
+                // The vision channel: opt-in because images are expensive
+                // context. The bytes are already on disk — attaching them
+                // is a read + base64, no second capture.
+                if args.get("return_image").and_then(Value::as_bool).unwrap_or(false) {
+                    match std::fs::read(&shot) {
+                        Ok(bytes) => {
+                            use base64::Engine;
+                            out.images.push(("image/png".into(), base64::engine::general_purpose::STANDARD.encode(&bytes)));
+                            out.content.push_str("\nThe capture is attached as an image — describe what you actually see in it.");
+                        }
+                        Err(e) => out.content.push_str(&format!("\n[image attach failed: {e}]")),
+                    }
+                }
+                Ok(out)
             }
             Ok(out) => Ok(error_output(format!(
                 "screenshot failed: {}",

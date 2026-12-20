@@ -87,7 +87,8 @@ impl Tool for EvidenceSearch {
                 content: format!("no evidence matches '{query}'"),
                 evidence: None,
                 is_error: false,
-            }),
+                        images: Vec::new(),
+        }),
             Ok(hits) => {
                 let lines: Vec<String> = hits
                     .iter()

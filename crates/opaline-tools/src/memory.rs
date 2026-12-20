@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn ok(text: String) -> ToolOutput {
-    ToolOutput { content: text, evidence: None, is_error: false }
+    ToolOutput { content: text, evidence: None, is_error: false , images: Vec::new() }
 }
 
 /// Shared vault handle every memory tool carries. Arc'd because tools

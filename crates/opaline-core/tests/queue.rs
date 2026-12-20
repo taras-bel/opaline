@@ -75,7 +75,8 @@ impl Tool for Latch {
         let _ = self.started.send(());
         let mut rx = self.release.lock().await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await;
-        Ok(ToolOutput { content: "latched".into(), evidence: None, is_error: false })
+        Ok(ToolOutput { content: "latched".into(), evidence: None, is_error: false, images: Vec::new(),
+        })
     }
 }
 

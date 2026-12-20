@@ -66,6 +66,25 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Rendered notes open with a blank line after the frontmatter fence** — `lines().next()` on a note body is empty, not the headline. Skip leading blank lines when extracting one-liners.
 - Reflection design: resume the work session rather than starting fresh — the reflector IS the transcript's continuation, no re-narration cost.
 
+## Vision channel operational facts
+
+- **The wire shape that works everywhere is images in USER-role messages** — tool-result image parts are a provider-by-provider minefield, so `ToolOutput.images` is injected by the runtime as a synthetic user message right after the tool result, with a bracketed provenance note naming the tool (the compaction/supervision precedent). Regression lock: `vision_channel` tests.
+- **DMR gemma4 IS vision-capable** — verified live: correct colors off a canvas-rendered checkerboard whose pixels are invisible to DOM extraction. Free local vision exists; the first empty-answer probe was just max_tokens eaten by reasoning_content — budget vision probes generously.
+- **Images are opt-in expensive context**: `browser_screenshot(return_image=true)` — default off. MCP image parts ride always (a screenshot tool stripped of its image is pointless). A small screenshot costs single-digit thousands of input tokens.
+- **Native tools shadow MCP equivalents in model choice**: given both `browser_screenshot` and `mcp_obscura_browser_screenshot`, the model picks the native. MCP's unique value is the stateful session surface natives lack (click/type/persist across calls), not duplication.
+- **`opaline browser-install`** installs/upgrades obscura from GitHub releases: asset matrix per platform, extraction through the system bsdtar (present since Windows 10 2018 — no archive crates for a twice-a-year operation), verified by a `--version` probe of the placed binary, never by hope.
+- **Session rows are ensured in `drive()` itself now** — the FK silent-death bit twice (run_delegated's caller, then the vision test), so the runtime INSERT-OR-IGNOREs at startup; first proper writer wins, nothing is overwritten.
+
+## MCP client operational facts
+
+- **opaline is an MCP CLIENT now** (`opaline-tools::mcp_client`) — every MCP server in the ecosystem mounts as namespaced tool proxies (`mcp_<server>_<tool>`) with zero per-server code. Config: `.opaline/mcp.json` in workspace (per-key wins) over `~/.opaline/mcp.json`, tolerates both bare shape and claude-desktop `{"mcpServers": ...}` envelope.
+- **Protocol truth**: newline-delimited JSON-RPC 2.0 on stdio, server picks the protocol version (offer 2025-06-18, accept what returns). stderr MUST drain on its own task or the server deadlocks mid-handshake on a full pipe; the demux reader failing means the server died — every waiter is failed loudly, not left to time out.
+- **Verified live**: obscura mcp exposes **38 browser tools** — navigate THEN read in separate calls against the same live page (the persistent-session capability one-shot tools never had). gemma4 drove navigate→markdown correctly on first run.
+- **Context cost is real**: 38 extra tool specs pushed the system turn to ~23k input tokens on a small model. `obscura mcp --slim` exists; per-server tool filtering config is a parked follow-up. Mount servers deliberately, not by the dozen.
+- **Risk honesty for opaque external actions**: unannotated MCP tools classify Write, readOnlyHint→Read, destructiveHint→Destructive. obscura tools are mostly UNANNOTATED — they cost Write-class permission even for reads until upstream annotates.
+- **kill_on_drop + Arc-in-proxy**: servers live exactly as long as the toolset — no orphaned chromium, no premature death mid-conversation.
+- The desktop wiring mirrors the CLI (wiring.rs, spawned on the wiring runtime inside the sync closure).
+
 ## Browser (obscura) operational facts
 
 - The browser is **obscura** (h4ckf0r0day/obscura, Rust, Apache-2.0) driven as an external binary — same discipline as git/gh, no linked engine. Resolution: `OPALINE_BROWSER` env → PATH → `%APPDATA%/opaline/bin/obscura.exe`. Install = download the release zip, **keep the bundled vcruntime DLLs beside both exes** (obscura + obscura-worker) or it silently won't start.

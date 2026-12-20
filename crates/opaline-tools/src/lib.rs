@@ -9,6 +9,7 @@ pub mod browser;
 pub mod container;
 pub mod cqs;
 pub mod evidence;
+pub mod mcp_client;
 pub mod memory;
 pub mod skill;
 pub mod todo;

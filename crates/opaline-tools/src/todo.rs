@@ -111,6 +111,7 @@ impl Tool for TodoWrite {
             content: format!("task list updated: {} items, {done} completed", normalized.len()),
             evidence: None,
             is_error: false,
+                    images: Vec::new(),
         })
     }
 }

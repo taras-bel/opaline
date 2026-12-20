@@ -129,7 +129,8 @@ impl Tool for WriteFile {
                 content: format!("wrote {} ({} bytes)", full.display(), content.len()),
                 evidence: None,
                 is_error: false,
-            }),
+                        images: Vec::new(),
+        }),
             Err(e) => Ok(error_output(format!("cannot write {}: {e}", full.display()))),
         }
     }
@@ -221,7 +222,8 @@ impl Tool for EditFile {
                 ),
                 evidence: None,
                 is_error: false,
-            }),
+                        images: Vec::new(),
+        }),
             Err(e) => Ok(error_output(format!("cannot write {}: {e}", full.display()))),
         }
     }

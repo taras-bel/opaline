@@ -90,6 +90,15 @@ enum Commands {
         #[arg(long)]
         extensions_dir: Option<PathBuf>,
     },
+    /// Install or upgrade the obscura browser into the managed bin dir —
+    /// the external-binary discipline made one command: fetch the latest
+    /// release asset for this platform, extract with the system bsdtar,
+    /// place binaries and their runtime DLLs side by side.
+    BrowserInstall {
+        /// Pin a release tag instead of latest, e.g. "v0.2.9".
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Serve the fleet state as HTTP+JSON on loopback — the integration
     /// surface for editor extensions and any non-Rust consumer.
     Serve {
@@ -312,6 +321,7 @@ async fn main() -> anyhow::Result<()> {
             run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
+        Commands::BrowserInstall { tag } => browser_install(tag).await,
         Commands::Serve { port } => serve::serve(port).await,
         Commands::Review { workspace, base, diff_cap, model, base_url, api_key, outside_base_url, outside_model, outside_api_key } => {
             review(&workspace, base, diff_cap, &model, &base_url, api_key, outside_base_url, outside_model, outside_api_key).await
@@ -425,6 +435,124 @@ fn editor_install(extensions_dir: Option<PathBuf>) -> anyhow::Result<()> {
     println!("installed into {}", dest.display());
     println!("restart the editor to pick up the fleet panel");
     Ok(())
+}
+
+/// Install or upgrade obscura from its GitHub releases. The asset matrix
+/// is per-platform; the plain (not stealth, not no-render) variant is the
+/// one the browser tools need because rendering IS the product here.
+/// Extraction goes through the system bsdtar — present on Windows since
+/// 2018 and on every unix — so no archive crates enter the dependency
+/// tree for a twice-a-year operation.
+async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
+    let api = match &tag {
+        Some(t) => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{t}"),
+        None => "https://api.github.com/repos/h4ckf0r0day/obscura/releases/latest".to_string(),
+    };
+    let client = reqwest::Client::builder().user_agent("opaline-browser-install").build()?;
+    let release: serde_json::Value = client.get(&api).send().await?.error_for_status()?.json().await?;
+    let tag_name = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
+
+    let wanted = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "obscura-x86_64-windows.zip"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "obscura-x86_64-linux.tar.gz"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "obscura-aarch64-linux.tar.gz"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "obscura-aarch64-macos.tar.gz"
+    } else {
+        anyhow::bail!("no obscura asset mapping for this platform — install manually from the releases page");
+    };
+
+    let url = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                (a.get("name").and_then(|n| n.as_str()) == Some(wanted))
+                    .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+                    .flatten()
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("asset {wanted} not found in release {tag_name}"))?;
+
+    println!("[browser-install] downloading {wanted} ({tag_name})");
+    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+
+    let staging = std::env::temp_dir().join(format!("opaline-obscura-install-{}", std::process::id()));
+    std::fs::create_dir_all(&staging)?;
+    let archive = staging.join(wanted);
+    std::fs::write(&archive, &bytes)?;
+
+    // bsdtar autodetects zip and tar.gz by content — one command shape
+    // for both archive kinds, which is why the asset matrix above can
+    // name them without a format branch here.
+    let out = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .current_dir(&staging)
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // The managed bin dir: everything the archive carried (binaries plus
+    // the vcruntime DLLs they silently need) lands side by side — the
+    // DLL adjacency lesson from the first manual install.
+    let bin_dir = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dirs_home())
+        .join("opaline")
+        .join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let mut placed = 0usize;
+    for entry in walk_files(&staging)? {
+        let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let wanted_file = name.starts_with("obscura") || name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib");
+        if !wanted_file || name == wanted {
+            continue;
+        }
+        if let Err(e) = std::fs::copy(&entry, bin_dir.join(&name)) {
+            eprintln!("[browser-install] copy of {name} failed ({e}) — if obscura is running, kill it and re-run");
+        } else {
+            placed += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let exe = bin_dir.join(if cfg!(windows) { "obscura.exe" } else { "obscura" });
+    if !exe.exists() {
+        anyhow::bail!("obscura binary missing after install — the archive layout may have changed in {tag_name}");
+    }
+    // Proof, not hope: the installed binary must answer its version.
+    let probe = std::process::Command::new(&exe).arg("--version").output();
+    match probe {
+        Ok(o) if o.status.success() => {
+            println!("[browser-install] {placed} files into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
+        }
+        _ => println!("[browser-install] {placed} files into {} — WARNING: --version probe failed, DLLs may be missing", bin_dir.display()),
+    }
+    Ok(())
+}
+
+fn walk_files(dir: &PathBuf) -> anyhow::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            out.extend(walk_files(&entry.path())?);
+        } else {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn copy_dir_all(src: &PathBuf, dst: &PathBuf) -> anyhow::Result<()> {
@@ -578,6 +706,17 @@ async fn run(
     tools.extend(skill_tools);
     prompt_extra.push_str(&skill_catalog);
     tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(store.clone())));
+
+    // MCP servers: external tool ecosystems (obscura's browser automation
+    // first, game engines and design tools behind it) join the toolset as
+    // namespaced proxies. Spawned BEFORE the subagent wiring so children
+    // inherit the same capabilities — the control plane is shared verbatim,
+    // and a child that cannot reach the browser is a lesser agent for no
+    // reason. The connections MUST outlive the run: dropped connections
+    // kill their servers mid-conversation.
+    let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace);
+    let (_mcp_connections, mcp_tools) = opaline_tools::mcp_client::spawn_all(mcp_specs).await;
+    tools.extend(mcp_tools);
 
     // Subagent wiring: the child's toolset is the parent's own MINUS the
     // task tool — depth-1 is structural, not a counter. Everything else

@@ -9,7 +9,7 @@ use crate::framework::{error_output, RiskClass, Tool, ToolContext, ToolOutput};
 use opaline_providers::ToolSpec;
 
 fn ok(text: String) -> ToolOutput {
-    ToolOutput { content: text, evidence: None, is_error: false }
+    ToolOutput { content: text, evidence: None, is_error: false , images: Vec::new() }
 }
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

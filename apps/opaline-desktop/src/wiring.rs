@@ -455,6 +455,17 @@ impl OpalineApp {
                     tools.extend(skill_tools);
                     prompt_extra.push_str(&skill_catalog);
                     tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(host.store.clone())));
+                    // MCP wiring — same contract as the CLI: external
+                    // tool ecosystems join as namespaced proxies, children
+                    // inherit them. Spawned on the wiring runtime because
+                    // this closure is synchronous but the handshake is not.
+                    // The proxies hold Arcs to their connections, so the
+                    // servers live exactly as long as the toolset does.
+                    let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace_path);
+                    let (_mcp_conn, mcp_tools) = wiring
+                        .tokio
+                        .block_on(opaline_tools::mcp_client::spawn_all(mcp_specs));
+                    tools.extend(mcp_tools);
                     // Subagent wiring — same contract as the CLI: the
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach

@@ -72,7 +72,8 @@ impl Tool for Probe {
     }
 
     async fn execute(&self, _args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
-        Ok(ToolOutput { content: "probe-executed".into(), evidence: None, is_error: false })
+        Ok(ToolOutput { content: "probe-executed".into(), evidence: None, is_error: false, images: Vec::new(),
+        })
     }
 }
 

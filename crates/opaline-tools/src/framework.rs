@@ -35,6 +35,13 @@ pub struct ToolOutput {
     /// Present when the full output exceeded the cap and was spilled.
     pub evidence: Option<EvidenceRefMeta>,
     pub is_error: bool,
+    /// Image payloads (mime, base64) the tool produced for the model to
+    /// SEE — screenshots first among them. The runtime injects these as a
+    /// synthetic user message after the tool result, because the wire
+    /// shape that every provider honors is images in user-role messages.
+    /// Empty in the overwhelmingly common case: images are expensive
+    /// context and a tool must opt in deliberately.
+    pub images: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -126,7 +133,7 @@ pub fn cap_output(
     is_error: bool,
 ) -> ToolOutput {
     if text.len() <= cap {
-        return ToolOutput { content: text, evidence: None, is_error };
+        return ToolOutput { content: text, evidence: None, is_error, images: Vec::new() };
     }
     let evidence = ctx
         .evidence
@@ -156,11 +163,11 @@ pub fn cap_output(
             total = text.len(),
         ),
     };
-    ToolOutput { content: format!("{head}{note}"), evidence, is_error }
+    ToolOutput { content: format!("{head}{note}"), evidence, is_error, images: Vec::new() }
 }
 
 pub fn error_output(message: impl Into<String>) -> ToolOutput {
-    ToolOutput { content: message.into(), evidence: None, is_error: true }
+    ToolOutput { content: message.into(), evidence: None, is_error: true , images: Vec::new() }
 }
 
 /// Serialize a `ToolOutput` into the single string a tool-result message

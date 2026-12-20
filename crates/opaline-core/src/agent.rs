@@ -268,6 +268,18 @@ impl AgentRuntime {
         events: mpsc::UnboundedSender<RuntimeEvent>,
     ) -> anyhow::Result<()> {
         let sessions = SessionStore::new(self.store.clone());
+        // The session row is ensured, not assumed: the FK constraint
+        // kills the driver silently when a caller skips creation, and
+        // this boundary has now bitten twice (run_delegated's caller,
+        // the vision-channel test). INSERT OR IGNORE makes the ensure
+        // free for callers who created the row properly with titles —
+        // first writer wins, nobody is overwritten.
+        let _ = sessions.create_session(
+            &session_id,
+            &self.workspace.display().to_string(),
+            &self.model,
+            &format!("{:?}", self.permissions.mode()),
+        );
         // A driver starting means nothing from before is actually running —
         // sweep the corpses before the transcript rebuild reads them.
         let _ = sessions.interrupt_stale_turns(&session_id);
@@ -612,9 +624,24 @@ impl AgentRuntime {
                     return Ok((total_usage, "interrupted".into()));
                 }
                 let output = self.execute_one(session_id, seq, name, args, events, interrupt).await;
+                let has_images = !output.images.is_empty();
                 let result_msg = Message::tool_result(id.clone(), render(&output), output.is_error);
                 sessions.append_message(session_id, seq, &result_msg)?;
                 history.push(result_msg);
+                // Vision channel: a tool that produced images (screenshots
+                // first among them) gets them to the model through the one
+                // wire shape every provider honors — image parts in a
+                // user-role message. The bracketed-note precedent of
+                // compaction/supervision applies: the annotation says where
+                // the image came from so the model does not hallucinate the
+                // provenance. This rides AFTER the tool result so the
+                // pairing of image to producing call is unambiguous.
+                if has_images {
+                    let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
+                    let msg = Message::user_with_images(note, output.images);
+                    sessions.append_message(session_id, seq, &msg)?;
+                    history.push(msg);
+                }
             }
 
             // Mid-turn input splits by intent: steering joins this turn at
