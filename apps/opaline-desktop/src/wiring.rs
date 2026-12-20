@@ -454,6 +454,7 @@ impl OpalineApp {
                     );
                     tools.extend(skill_tools);
                     prompt_extra.push_str(&skill_catalog);
+                    tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(host.store.clone())));
                     // Subagent wiring — same contract as the CLI: the
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach
@@ -592,6 +593,9 @@ impl OpalineApp {
             append_historical(&mut self.items, message);
         }
         self.items.push(DisplayItem::System { text: "— история восстановлена из базы —".into() });
+        // The task list is current state, not history — it re-reads from
+        // the store and belongs at the very tail of the transcript.
+        self.refresh_todos_item();
         self.scroll_needed = true;
     }
 

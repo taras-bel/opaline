@@ -363,6 +363,7 @@ async fn run(
     let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&workspace, None);
     tools.extend(skill_tools);
     prompt_extra.push_str(&skill_catalog);
+    tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(store.clone())));
 
     // Subagent wiring: the child's toolset is the parent's own MINUS the
     // task tool — depth-1 is structural, not a counter. Everything else

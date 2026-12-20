@@ -7,6 +7,7 @@
 
 pub mod evidence;
 pub mod schema;
+pub mod todos;
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};

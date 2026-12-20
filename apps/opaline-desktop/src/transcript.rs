@@ -19,6 +19,10 @@ pub enum DisplayItem {
     Reasoning { text: String },
     Tool { name: String, summary: String, status: ToolStatus, preview: String },
     System { text: String },
+    /// The agent's working task list — one updatable item per transcript,
+    /// not a log: the list IS the state. (content, status) pairs straight
+    /// from the store payload.
+    Todos { items: Vec<(String, String)> },
 }
 
 pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
@@ -103,6 +107,28 @@ pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
         DisplayItem::System { text } => {
             ui.row().w_fill().justify_center().children(|ui| {
                 ui.text(text).muted().text_sm();
+            });
+        }
+        DisplayItem::Todos { items } => {
+            let done = items.iter().filter(|(_, st)| st == "completed").count();
+            ui.collapsible(&format!("задачи — {done}/{}", items.len())).children(|ui| {
+                for (content, status) in items {
+                    let mark = match status.as_str() {
+                        "completed" => "✓",
+                        "in_progress" => "▸",
+                        _ => "○",
+                    };
+                    ui.row().gap(8).children(|ui| {
+                        ui.text(mark).muted();
+                        if status == "in_progress" {
+                            ui.rich_text::<()>(|t| {
+                                t.bold(content.as_str());
+                            });
+                        } else {
+                            ui.text(content).muted().text_sm();
+                        }
+                    });
+                }
             });
         }
     }

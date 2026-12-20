@@ -225,6 +225,7 @@ impl OpalineApp {
                     ToolStatus::Denied => "denied",
                 }),
                 DisplayItem::System { text } => format!("system: {text}"),
+                DisplayItem::Todos { items } => format!("todos: {} items", items.len()),
             })
             .collect()
     }
@@ -396,6 +397,41 @@ impl OpalineApp {
         workspace == self.active_workspace && session == self.session_id
     }
 
+    /// Re-read the session's task list from the store and upsert the
+    /// single Todos transcript item — update-in-place semantics because
+    /// the list is current state, not history: twenty todo_write calls in
+    /// a turn must not produce twenty checklist entries.
+    pub(crate) fn refresh_todos_item(&mut self) {
+        let workspace = self.active_workspace.clone();
+        let session = self.session_id.clone();
+        let payload = self
+            .hosts
+            .get(&workspace)
+            .and_then(|h| opaline_storage::todos::TodoStore::new(h.store.clone()).get(&session).ok().flatten());
+        let items: Vec<(String, String)> = payload
+            .and_then(|p| serde_json::from_str::<Vec<serde_json::Value>>(&p).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                Some((v.get("content")?.as_str()?.to_string(), v.get("status")?.as_str()?.to_string()))
+            })
+            .collect();
+        // An emptied list removes the item — state, not history.
+        let existing = self.items.iter().position(|i| matches!(i, DisplayItem::Todos { .. }));
+        match (existing, items.is_empty()) {
+            (Some(pos), true) => {
+                self.items.remove(pos);
+            }
+            (Some(pos), false) => {
+                self.items[pos] = DisplayItem::Todos { items };
+            }
+            (None, false) => {
+                self.items.push(DisplayItem::Todos { items });
+            }
+            (None, true) => {}
+        }
+    }
+
     /// Answer the displayed permission card and drain the session's FIFO:
     /// the next parked question surfaces immediately. The queue deepens in
     /// practice exactly when the user navigates back and forth — the
@@ -555,7 +591,9 @@ impl OpalineApp {
                     *status = if is_error { ToolStatus::Errored } else { ToolStatus::Done };
                     *p = format!("{} ({}ms)", preview.lines().next().unwrap_or(""), millis);
                 }
-                let _ = name;
+                if name == "todo_write" && !is_error {
+                    self.refresh_todos_item();
+                }
             }
             RuntimeEvent::ToolDenied { name, reason } => {
                 self.items.push(DisplayItem::Tool { name, summary: String::new(), status: ToolStatus::Denied, preview: reason });

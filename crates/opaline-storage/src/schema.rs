@@ -96,6 +96,16 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT '';
     "#,
+    // v4 — the agent's working task list, one JSON payload per session.
+    // Full-replacement semantics: partial updates corrupt, atomic rewrite
+    // is idempotent — the list IS the state, not a log of edits.
+    r#"
+    CREATE TABLE todos (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        payload TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {

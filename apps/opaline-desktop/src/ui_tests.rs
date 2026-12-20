@@ -309,3 +309,40 @@ fn unanswered_permission_survives_navigation_and_drains_on_answer() {
     assert!(app.pending_permission.is_none(), "queue empty");
     assert!(!app.hosts.get("ws-a").unwrap().needs_input, "attention state clears when nothing is left");
 }
+
+/// The todos transcript item is state, not history: repeated todo_write
+/// completions update ONE item in place, emptying removes it. This is the
+/// upsert contract the live transcript depends on.
+#[test]
+fn todos_item_upserts_in_place_and_removes_when_emptied() {
+    let mut app = fixture_app();
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    row.path = dir.path().display().to_string();
+    app.host_open(&row).unwrap();
+    app.active_workspace = "ws-a".into();
+    app.session_id = "gui-1".into();
+
+    // Seed the store the way the tool does.
+    let store = app.hosts.get("ws-a").unwrap().store.clone();
+    opaline_core::SessionStore::new(store.clone())
+        .create_session("gui-1", "w", "m", "ask")
+        .unwrap();
+    let todos = opaline_storage::todos::TodoStore::new(store.clone());
+    todos.set("gui-1", r#"[{"content":"step one","status":"completed"},{"content":"step two","status":"in_progress"}]"#).unwrap();
+
+    app.refresh_todos_item();
+    let count = app.items.iter().filter(|i| matches!(i, crate::transcript::DisplayItem::Todos { .. })).count();
+    assert_eq!(count, 1, "one item appears");
+
+    // A second refresh with changed state updates IN PLACE — no duplicates.
+    todos.set("gui-1", r#"[{"content":"step one","status":"completed"},{"content":"step two","status":"completed"},{"content":"step three","status":"in_progress"}]"#).unwrap();
+    app.refresh_todos_item();
+    let count = app.items.iter().filter(|i| matches!(i, crate::transcript::DisplayItem::Todos { .. })).count();
+    assert_eq!(count, 1, "still one item — state, not history");
+    let items_len = app.items.iter().find_map(|i| match i {
+        crate::transcript::DisplayItem::Todos { items } => Some(items.len()),
+        _ => None,
+    });
+    assert_eq!(items_len, Some(3), "the new truth is what renders");
+}
