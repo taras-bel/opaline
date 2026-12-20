@@ -12,6 +12,7 @@ use opaline_storage::Store;
 mod eval;
 mod fleet_cli;
 mod mcp;
+mod serve;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +79,22 @@ enum Commands {
         model: String,
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
+    },
+    /// Install the opaline editor integration: copies the RSCode/VS Code
+    /// extension into the editor's extensions home and invalidates the
+    /// scan cache (RSCode's scanner caches aggressively — without this the
+    /// extension is invisible until manual intervention).
+    EditorInstall {
+        /// Extensions home override — default ~/.rscode/extensions,
+        /// falling back to ~/.vscode-oss/extensions when RSCode is absent.
+        #[arg(long)]
+        extensions_dir: Option<PathBuf>,
+    },
+    /// Serve the fleet state as HTTP+JSON on loopback — the integration
+    /// surface for editor extensions and any non-Rust consumer.
+    Serve {
+        #[arg(long, default_value_t = serve::DEFAULT_PORT)]
+        port: u16,
     },
     /// Run the review panel over a workspace's changes: specialist
     /// subagents in parallel, evidence gate in deterministic code, outside
@@ -294,6 +311,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
             run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
+        Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
+        Commands::Serve { port } => serve::serve(port).await,
         Commands::Review { workspace, base, diff_cap, model, base_url, api_key, outside_base_url, outside_model, outside_api_key } => {
             review(&workspace, base, diff_cap, &model, &base_url, api_key, outside_base_url, outside_model, outside_api_key).await
         }
@@ -352,6 +371,73 @@ async fn ping(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::R
         }
     }
     println!("{out}");
+    Ok(())
+}
+
+/// The extension source ships inside the repo at integrations/rscode-extension
+/// — in dev builds, next to the binary's manifest dir; install = copy +
+/// cache invalidation + the serve binary placed at the well-known location
+/// the extension probes first.
+fn editor_install(extensions_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(PathBuf::from)?;
+    let target_home = match extensions_dir {
+        Some(d) => d,
+        None => {
+            let rscode = home.join(".rscode").join("extensions");
+            if rscode.exists() || home.join(".rscode").exists() {
+                rscode
+            } else {
+                home.join(".vscode-oss").join("extensions")
+            }
+        }
+    };
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("integrations")
+        .join("rscode-extension");
+    if !source.join("extension.js").exists() {
+        anyhow::bail!("extension source missing at {}", source.display());
+    }
+    let dest = target_home.join("opaline.fleet-0.1.0");
+    std::fs::create_dir_all(&dest)?;
+    copy_dir_all(&source, &dest)?;
+    // Scanner cache invalidation — RSCode caches aggressively; upstream
+    // mtime invalidation is one of the unreliably ported parts.
+    let cache = target_home.join("extensions.json");
+    if cache.exists() {
+        std::fs::remove_file(&cache)?;
+    }
+    // The serve binary at the well-known location — same discipline as
+    // obscura/cqs. Copying over a RUNNING binary fails on Windows; the
+    // error says exactly what to do.
+    let bin_dir = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.clone())
+        .join("opaline")
+        .join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let exe = std::env::current_exe()?;
+    let bin_dest = bin_dir.join("opaline.exe");
+    if let Err(e) = std::fs::copy(&exe, &bin_dest) {
+        eprintln!("[editor-install] binary copy failed ({e}) — if opaline serve is running, kill it and re-run");
+    }
+    println!("installed into {}", dest.display());
+    println!("restart the editor to pick up the fleet panel");
+    Ok(())
+}
+
+fn copy_dir_all(src: &PathBuf, dst: &PathBuf) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
     Ok(())
 }
 

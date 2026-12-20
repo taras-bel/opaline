@@ -73,6 +73,17 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - Vendor speed claims check out: ~60ms per localhost page load measured. `fetch --dump markdown` for extraction, `--screenshot` writes PNG, `--eval` executes JS in the settled page. Evidence index is TEXT-ONLY — screenshots land in `<workspace>/.opaline/shots/` and the path is the reference.
 - The JS-hydration marker pattern (script-injected div text) is how you test a real browser vs an HTTP fetch — plain HTTP never sees injected content.
 
+## Fleet API + RSCode extension facts
+
+- **`opaline serve` is the integration surface**: HTTP+JSON on 127.0.0.1:4701, read-only in this slice. `/health` + `/api/fleet` (control-tower snapshot). Ownership discipline: a second spawn exits quietly when the port already answers as opaline-serve — the editor extension spawns BLINDLY and relies on exactly this.
+- **Snapshot assembly lives in `opaline-fleet::snapshot`, NOT the binary** — the first version assembled in serve.rs and the test copied the logic into a harness, which is false confidence by construction; the fleet crate owns it and the HTTP shell is thin. The move immediately caught a real bug: `ahead_behind` returns **(AHEAD, BEHIND)** — reordered from raw rev-list — and the first assembly destructured them swapped, inverting the control tower's arrows.
+- **open_fleet returns the WORKSPACES ROOT as its PathBuf, not the store dir** — confusing them opens a fresh empty fleet.db in the wrong place and the API goes silently empty (stray at `~/opaline/workspaces/fleet.db` was exactly this).
+- **RSCode extension host is real**: Bun-based, VS Code API largely intact (652/678 parts). Empirically verified: scan → activation → commands/window APIs live. BUT the scanner cache (`~/.rscode/extensions/extensions.json`) does NOT reliably invalidate — `opaline editor install` deletes it as part of install. Webview has 9 open gaps — UI in extensions goes through TreeView, not webview.
+- **opaline.exe binary resolution everywhere follows one discipline**: env override → `%APPDATA%/opaline/bin/opaline.exe` → PATH. The extension spawns serve itself when unreachable; verified cold-start end-to-end (evidence file carries the data-plane result, not just activation).
+- **Extension verification discipline**: activation evidence file with data-plane contents (repos/workspaces counts) — an extension that activated but can't reach the API is indistinguishable from a dead one visually.
+- **The bin-name collision is dead**: opaline-gui (legacy OpenCode client) and opaline-cli both emitted `opaline.exe` — target dir was a coin flip, build-order-dependent staleness haunted this whole session. gui binary is now opaline-gui.exe.
+- **tungstenite is already in the tree** (opaline-gui dep) — the CDP client slice for obscura serve does not need dependency archaeology.
+
 ## Editor integration facts
 
 - **RSCode** (rokartur/rscode — VS Code rebuilt in Rust on GPUI) is the preferred editor in the detection chain (`opaline-fleet::editor`), VS Code second, `OPALINE_EDITOR` env overrides outright. RSCode's layout mirrors upstream exactly: `rscode.exe` at root + `bin/rscode.cmd` shim; CLI contract is upstream-compatible — positional paths open folders, `--diff a b`, `-g file:line` exist for future deep-linking.

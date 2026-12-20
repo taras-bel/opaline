@@ -25,6 +25,8 @@ opaline-skills = { path = "../../crates/opaline-skills" }
 opaline-storage = { path = "../../crates/opaline-storage" }
 clap = { version = "4", features = ["derive", "env"] }
 serde_yaml = "0.9"
+reqwest.workspace = true
+axum = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

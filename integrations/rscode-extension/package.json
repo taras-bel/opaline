@@ -1,0 +1,43 @@
+{
+  "name": "opaline-fleet",
+  "displayName": "Opaline Fleet",
+  "description": "Opaline fleet control tower inside the editor — workspaces, lanes, git state, one-click jump into any workspace.",
+  "publisher": "opaline",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.80.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "opaline-fleet",
+          "title": "Opaline Fleet",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "opaline-fleet": [
+        {
+          "id": "opaline.fleetTree",
+          "name": "Fleet"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "opaline.fleet.refresh", "title": "Opaline: Refresh Fleet", "icon": "$(refresh)" },
+      { "command": "opaline.fleet.openWorkspace", "title": "Opaline: Open Workspace", "icon": "$(folder-opened)" },
+      { "command": "opaline.fleet.openInNewWindow", "title": "Opaline: Open Workspace in New Window", "icon": "$(empty-window)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "opaline.fleet.refresh", "when": "view == opaline.fleetTree", "group": "navigation" }
+      ],
+      "view/item/context": [
+        { "command": "opaline.fleet.openWorkspace", "when": "view == opaline.fleetTree && viewItem == workspace", "group": "inline" },
+        { "command": "opaline.fleet.openInNewWindow", "when": "view == opaline.fleetTree && viewItem == workspace" }
+      ]
+    }
+  }
+}

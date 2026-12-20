@@ -15,6 +15,7 @@ pub mod model;
 pub mod scripts;
 pub mod ship;
 pub mod stack;
+pub mod snapshot;
 pub mod store;
 
 pub use model::{Lane, Repo, Workspace, WorkspaceKind, WorkspaceStatus};

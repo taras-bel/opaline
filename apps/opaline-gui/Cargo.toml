@@ -5,8 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The legacy OpenCode-server client. Binary named after the package, not
+# bare "opaline" — the collision with opaline-cli's binary made the target
+# dir a coin flip where whichever crate linked last owned opaline.exe.
 [[bin]]
-name = "opaline"
+name = "opaline-gui"
 path = "src/main.rs"
 
 [dependencies]
