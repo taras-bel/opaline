@@ -7,6 +7,7 @@
 //! control tower, the CLI fleet commands, and the MCP surface all speak
 //! to this crate.
 
+pub mod editor;
 pub mod forge;
 pub mod git;
 pub mod lifecycle;

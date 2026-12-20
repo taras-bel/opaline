@@ -116,6 +116,10 @@ pub struct OpalineApp {
     /// Query text as of the last scan — the change detector that retriggers
     /// search without rescanning on every frame.
     pub(crate) vault_query_applied: String,
+    /// Detected editors, probed once — installations don't appear
+    /// mid-session in any reality the UI needs to track, and probing PATH
+    /// is filesystem IO that has no business running per frame.
+    pub(crate) editors: Option<Vec<opaline_fleet::editor::Editor>>,
 }
 
 impl OpalineApp {
@@ -159,6 +163,7 @@ impl OpalineApp {
             vault: crate::vault_view::VaultView::default(),
             vault_open: false,
             vault_query_applied: String::new(),
+            editors: None,
             scroll_needed: true,
         }
     }
@@ -828,6 +833,7 @@ impl App for OpalineApp {
         let mut attach_clicked = false;
         let mut remove_attachment: Option<usize> = None;
         let mut answered: Option<bool> = None;
+        let mut open_editor_clicked = false;
         let mut vault_toggle_clicked = false;
         let mut vault_intents = crate::vault_view::VaultIntents::default();
 
@@ -1043,6 +1049,24 @@ impl App for OpalineApp {
                     }
                 });
                 ui.separator();
+                // ── Editor: the workspace handed over to a real editor — where
+                // the human reviews what the agent actually wrote. Hidden
+                // entirely when no known editor exists: an absent capability
+                // is not a disabled button.
+                {
+                    if self.editors.is_none() {
+                        self.editors = Some(opaline_fleet::editor::detect_editors());
+                    }
+                    if let Some(editor) = self.editors.as_ref().and_then(|v| v.first()) {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.text("редактор").text_sm().muted();
+                            if ui.button(format!("открыть в {}", editor.name)).small().w_fill().clicked() {
+                                open_editor_clicked = true;
+                            }
+                        });
+                        ui.separator();
+                    }
+                }
                 // ── Run: opaline.json scripts, streamed in the terminal panel ──
                 ui.column().w_fill().gap(3).children(|ui| {
                     ui.text("run").text_sm().muted();
@@ -1432,6 +1456,17 @@ impl App for OpalineApp {
                 self.switch_session(id);
             }
             self.vault_open = false;
+        }
+        // Open-in-editor: the active workspace's path in the preferred
+        // editor. Failure is loud in the status line — a silent no-op is
+        // how integrations rot.
+        if open_editor_clicked {
+            if let Some(editor) = self.editors.as_ref().and_then(|v| v.first()) {
+                match editor.open(&self.workspace_path.clone()) {
+                    Ok(()) => self.status_line = format!("открыто в {}", editor.name),
+                    Err(e) => self.status_line = format!("редактор не запустился: {e:#}"),
+                }
+            }
         }
         // Vault mode: toggle, close, scan, select. The vault belongs to the
         // REPO of the active workspace — every lane of the fleet shares one

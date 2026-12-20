@@ -66,6 +66,12 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - Vendor speed claims check out: ~60ms per localhost page load measured. `fetch --dump markdown` for extraction, `--screenshot` writes PNG, `--eval` executes JS in the settled page. Evidence index is TEXT-ONLY — screenshots land in `<workspace>/.opaline/shots/` and the path is the reference.
 - The JS-hydration marker pattern (script-injected div text) is how you test a real browser vs an HTTP fetch — plain HTTP never sees injected content.
 
+## Editor integration facts
+
+- **RSCode** (rokartur/rscode — VS Code rebuilt in Rust on GPUI) is the preferred editor in the detection chain (`opaline-fleet::editor`), VS Code second, `OPALINE_EDITOR` env overrides outright. RSCode's layout mirrors upstream exactly: `rscode.exe` at root + `bin/rscode.cmd` shim; CLI contract is upstream-compatible — positional paths open folders, `--diff a b`, `-g file:line` exist for future deep-linking.
+- Snapshots in ui_tests must pin `app.editors` — detection probes the real machine otherwise and rendering becomes host-dependent.
+- **cpui ≠ GPUI**: opaline's immediate-mode CPU framework and the GPUI family (Zed/RSCode) are different paradigms — embedding GPUI components inside cpui windows is not component reuse. Integration happens at the process boundary (open-in-editor, future extension API), never by framework mixing.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.

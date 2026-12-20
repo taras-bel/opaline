@@ -58,6 +58,13 @@ fn fixture_app() -> OpalineApp {
         created_at: 0,
         archived_at: 0,
     };
+    // Editor detection is machine-dependent — fixtures pin it so snapshots
+    // are identical on every host.
+    app.editors = Some(vec![opaline_fleet::editor::Editor {
+        id: "rscode".into(),
+        name: "RSCode".into(),
+        exe: PathBuf::from("rscode.exe"),
+    }]);
     app.fleet_workspaces = vec![ws_row("ws-a", "opaline", false), ws_row("ws-b", "fix-auth", true)];
     // A stacked child of ws-b — the sidebar's nesting glyph (§2.5) pins
     // visually like everything else the tower shows.
