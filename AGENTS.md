@@ -41,11 +41,14 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Git assumptions that bite**: `default_branch` must never trust the checked-out HEAD (origin/HEAD → main/master existence → HEAD as last resort); `git rev-list --left-right --count base...HEAD` yields `behind ahead` in that order; push updates remote-tracking refs locally, so ahead-of-origin/base comparisons work without a fetch only for refs you pushed yourself.
 - **Agent-resourcefulness boundary**: agents CAN recover from hangs (the Helmor resolver diagnosed a git-editor hang and recovered with GIT_EDITOR=true) — but every such recovery is burned tokens; the shell tool's non-interactive env exists precisely so they never have to.
 
+- **Never run concurrent cargo test invocations against the same target dir when tests execute `CARGO_BIN_EXE` subprocesses** — the binary may be mid-relink when a parallel test executes it, producing surreal failures like "unknown argument" for commands that demonstrably exist. The fleet-test "regression" in the contracts session was exactly this artifact: 0.73s failures, perfect standalone passes, clean serial workspace run (302/302).
+
 ## Skills (M4) operational lessons
 
 - **Injection bugs are invisible from outside**: an empty skills catalog and an ignored one produce identical transcripts. `OPALINE_DEBUG_PROMPT=1` dumps the composed system prompt — probe with a FAKE key, the print happens before any inference. This separated mechanism (catalog reached the prompt byte-perfect) from model behavior (activation attention is stochastic) in one step.
 - **Memory and skills are redundant doors to the same knowledge** — a promoted procedure still exists as a vault note, and agents WILL sometimes retrieve it through memory_read instead of skill_use. The PROMOTED redirect line prepended by `opaline promote` teaches the distinction at read-time. Tests of skill activation must allow retries across independent attempts and treat memory-path retrieval as a statistic, not a failure.
-- **Never trim note/skill bodies by character set** — `trim_start_matches(['','
+- **Never trim note/skill bodies by character set** — `trim_start_matches(['
+','
 ','-'])` eats the leading dashes of markdown lists. Slice past the exact fence instead.
 - FTS5 trigram search does not stem and ANDs terms: a query word absent from the note ("version" vs "releases") sinks the whole search. When an agent's memory_search misses, check term overlap before suspecting the index.
 

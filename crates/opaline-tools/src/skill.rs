@@ -71,9 +71,24 @@ impl Tool for SkillUse {
                 if available.is_empty() { "(none)".into() } else { available.join(", ") }
             )));
         };
+        // Activation is a fact the machine keeps: the contract check at
+        // turn end reads this record. Without it, enforcement would have
+        // to guess which skills fired from the transcript — the record
+        // is what makes the contract machine-checkable instead of
+        // prompt-impressionistic.
+        opaline_skills::record_activation(&_ctx.cwd, &skill.slug);
+        let contract_note = if skill.requires.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nCONTRACT — machine-enforced: when this turn ends, these outputs MUST exist in the workspace: {}. \
+                 The machine checks, not your conscience — produce them or the turn does not pass.",
+                skill.requires.join(", ")
+            )
+        };
         Ok(ok(format!(
             "# Skill: {}\n\n{}\n\n---\nThis procedure is now active — follow it for the task at hand, \
-             and say where you deviate and why if you do.",
+             and say where you deviate and why if you do.{contract_note}",
             skill.name, skill.body
         )))
     }

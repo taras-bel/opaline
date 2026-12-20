@@ -171,3 +171,83 @@ fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
     );
     println!("== SKILLS SCENARIO COMPLETE: procedure became a skill and fired in a fresh session");
 }
+
+
+/// Contract enforcement end-to-end: the skill requires an output its own
+/// procedure body never mentions — so voluntary compliance is the agent
+/// heeding the activation contract-note, and anything short of that is
+/// the machine's confrontation doing the work. Either way, the invariant
+/// the test asserts is the system's: after the turn AND its bounded
+/// enforcement, the mandatory output exists.
+#[test]
+#[ignore = "live contract verification: real inference"]
+fn contract_enforcement_produces_the_mandatory_output() {
+    if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
+        eprintln!("OPALINE_API_KEY not set — skipping the contract scenario");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fleet_dir = tmp.path().join("fleet");
+    std::fs::create_dir_all(&fleet_dir).unwrap();
+
+    let repo = tmp.path().join("contractproj");
+    let _ = std::fs::create_dir_all(&repo);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "ct@opaline"]);
+    git(&repo, &["config", "user.name", "Contract Scenario"]);
+    std::fs::write(repo.join("README.md"), "contract testbed
+").unwrap();
+    // A skill whose body describes analysis work ONLY — the receipt file
+    // exists solely in the requires clause. The gap between body and
+    // contract is the test instrument.
+    let skills_dir = repo.join(".opaline").join("skills");
+    opaline_skills::write_skill_full(
+        &skills_dir,
+        "deps-audit",
+        "Dependencies audit",
+        "Use whenever auditing or inventorying the project's dependencies or toolchain requirements.",
+        "Analyze what this project depends on: read every manifest and config present,          and write your dependency analysis as a prose answer in the chat — cover what          each dependency is for and whether it looks necessary.",
+        &["verification-receipt.txt".into()],
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    for args in [
+        vec!["repo", "add", &repo.display().to_string(), "--json"],
+        vec!["workspace", "new", "--repo", "contractproj", "--name", "one", "--json"],
+    ] {
+        let out = opaline(&fleet_dir, &args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let out = send(
+        &fleet_dir,
+        "contractproj/one",
+        "contract-session",
+        "Audit this project's dependencies.",
+        Duration::from_secs(420),
+        "contract session",
+    );
+    let confronted = out.contains("CONTRACT CHECK");
+    println!("== contract run: confrontation fired: {confronted}");
+    if !confronted {
+        println!("== voluntary compliance — the activation contract-note sufficed this time");
+    }
+
+    let ws_path = fleet_dir.join("workspaces").join("contractproj").join("one");
+    let receipt = ws_path.join("verification-receipt.txt");
+    assert!(
+        receipt.exists(),
+        "the mandatory output exists after the turn and its bounded enforcement —          confrontation fired: {confronted}
+output tail:
+{}",
+        out.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>()
+    );
+    // Mechanical honesty: the activation record is how enforcement knew —
+    // verify the chain of facts, not just the outcome.
+    let record = ws_path.join(".opaline").join("active-skills.json");
+    assert!(record.exists(), "the activation record materialized");
+    let slugs = std::fs::read_to_string(&record).unwrap();
+    assert!(slugs.contains("deps-audit"), "the activation record names the skill: {slugs}");
+    println!("== CONTRACT SCENARIO COMPLETE: mandatory output enforced (confrontation: {confronted})");
+}

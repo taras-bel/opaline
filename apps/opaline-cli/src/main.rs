@@ -845,6 +845,20 @@ async fn run_headless(
     mode: &PermissionMode,
     json: bool,
 ) -> anyhow::Result<()> {
+    run_headless_impl(address, message, session, mode, json, true).await
+}
+
+/// The implementation, split so the contract-confrontation turn can
+/// recurse with enforcement OFF: one confrontation is the honest bound —
+/// a loop that re-confronts forever is a machine nagging, not enforcing.
+async fn run_headless_impl(
+    address: &str,
+    message: &str,
+    session: Option<String>,
+    mode: &PermissionMode,
+    json: bool,
+    enforce_contracts: bool,
+) -> anyhow::Result<()> {
     let (fleet, _) = fleet_cli::open_fleet()?;
     let ws = fleet_cli::resolve(&fleet, address)?;
     let path = PathBuf::from(&ws.path);
@@ -899,7 +913,7 @@ async fn run_headless(
         PermissionEngine::new(*mode),
         Arc::new(CliPermissionHandler),
         model,
-        path,
+        path.clone(),
     ));
 
     let full_prompt = format!("{}{}", system_prompt(), prompt_extra);
@@ -974,6 +988,43 @@ async fn run_headless(
                 "response_tail": final_text.chars().rev().take(500).collect::<String>().chars().rev().collect::<String>(),
             }))?
         );
+    }
+
+    // Skill-contract enforcement: whatever the session activated declared
+    // machine-checkable outputs, and the machine checks them HERE — not
+    // the model's conscience. Missing outputs earn exactly one
+    // confrontation turn in the same session; the outcome of that turn is
+    // reported as-is, because enforcement that loops forever is a nag,
+    // not a contract.
+    if enforce_contracts {
+        let activated = opaline_skills::activated_slugs(&path);
+        if !activated.is_empty() {
+            let skills_dir = opaline_tools::skill::skills_dir_for_workspace(&path, repo_path.as_deref());
+            let catalog = opaline_skills::scan(&skills_dir);
+            let mut missing_report = Vec::new();
+            for slug in &activated {
+                if let Some(skill) = catalog.iter().find(|s| &s.slug == slug) {
+                    let missing = opaline_skills::missing_requires(&path, &skill.requires);
+                    if !missing.is_empty() {
+                        missing_report.push(format!("skill '{slug}' requires missing: {}", missing.join(", ")));
+                    }
+                }
+            }
+            if !missing_report.is_empty() {
+                if !json {
+                    println!("\n[contract] missing mandatory outputs — confronting the session");
+                }
+                let confront = format!(
+                    "CONTRACT CHECK — machine enforcement, not a request:\n{}\n\n\
+                     You activated these skills and their mandatory outputs do not exist in the workspace. \
+                     Either produce them now (the usual case — finish the procedure), or state precisely \
+                     why the requirement does not apply to this task. One of the two — the turn does not \
+                     pass on silence.",
+                    missing_report.join("\n")
+                );
+                Box::pin(run_headless_impl(address, &confront, Some(session_id.clone()), mode, json, false)).await?;
+            }
+        }
     }
     Ok(())
 }

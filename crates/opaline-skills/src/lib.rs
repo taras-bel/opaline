@@ -26,6 +26,10 @@ pub struct Skill {
     pub description: String,
     pub body: String,
     pub path: PathBuf,
+    /// Machine-enforced mandatory outputs: workspace-relative paths or
+    /// glob patterns that must exist at turn end. Empty means the skill
+    /// is advisory — most are, and that is fine.
+    pub requires: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -34,6 +38,11 @@ struct SkillFrontmatter {
     name: String,
     #[serde(default)]
     description: String,
+    /// Mandatory outputs: workspace-relative paths or globs that MUST
+    /// exist when the turn ends. The machine checks these, not the
+    /// model's conscience — a contract that is not enforced is a wish.
+    #[serde(default)]
+    requires: Vec<String>,
 }
 
 impl Skill {
@@ -68,6 +77,7 @@ impl Skill {
             description: fm.description,
             body: body.trim().to_string(),
             path,
+            requires: fm.requires,
         })
     }
 }
@@ -119,6 +129,11 @@ pub fn catalog(skills: &[Skill], byte_budget: usize) -> String {
 /// Write a skill to disk — the promotion path's mechanical half. The body
 /// is the procedure; frontmatter carries the activation surface.
 pub fn write_skill(dir: &Path, slug: &str, name: &str, description: &str, body: &str) -> anyhow::Result<PathBuf> {
+    write_skill_full(dir, slug, name, description, body, &[])
+}
+
+/// The full writer: requires clauses ride the frontmatter as a yaml list.
+pub fn write_skill_full(dir: &Path, slug: &str, name: &str, description: &str, body: &str, requires: &[String]) -> anyhow::Result<PathBuf> {
     if slug.is_empty() || slug.contains(['/', '\\', '.']) {
         anyhow::bail!("skill slug '{slug}' must be a single path segment");
     }
@@ -126,7 +141,14 @@ pub fn write_skill(dir: &Path, slug: &str, name: &str, description: &str, body: 
     std::fs::create_dir_all(&skill_dir)?;
     let file = skill_dir.join("SKILL.md");
     let yaml_description = description.replace('\n', " ");
-    let text = format!("---\nname: {name}\ndescription: {yaml_description}\n---\n\n{}\n", body.trim());
+    let mut text = format!("---\nname: {name}\ndescription: {yaml_description}\n");
+    if !requires.is_empty() {
+        text.push_str("requires:\n");
+        for r in requires {
+            text.push_str(&format!("  - {r}\n"));
+        }
+    }
+    text.push_str(&format!("---\n\n{}\n", body.trim()));
     std::fs::write(&file, text)?;
     Ok(file)
 }
@@ -196,5 +218,71 @@ name: x
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].description, "when procedures matter");
         assert!(skills[0].body.contains("step two"));
+    }
+}
+
+/// The activation record: which skills a session has activated. Lives in
+/// the workspace's own `.opaline/` — a worktree-local fact, not project
+/// knowledge — because activation is a property of THIS conversation,
+/// not of the project.
+pub fn activation_file(workspace: &Path) -> PathBuf {
+    workspace.join(".opaline").join("active-skills.json")
+}
+
+pub fn record_activation(workspace: &Path, slug: &str) {
+    let file = activation_file(workspace);
+    let mut slugs: Vec<String> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if !slugs.iter().any(|s| s == slug) {
+        slugs.push(slug.to_string());
+    }
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&slugs) {
+        let _ = std::fs::write(file, json);
+    }
+}
+
+pub fn activated_slugs(workspace: &Path) -> Vec<String> {
+    std::fs::read_to_string(activation_file(workspace))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Contract check: which mandatory outputs are MISSING in the workspace.
+/// v1 is literal paths only — a requires entry is a file or directory the
+/// procedure promised to produce; glob support lands when a real skill
+/// needs it, not before.
+pub fn missing_requires(workspace: &Path, requires: &[String]) -> Vec<String> {
+    requires
+        .iter()
+        .filter(|r| !workspace.join(r).exists())
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn activation_records_and_dedupes() {
+        let tmp = tempfile::tempdir().unwrap();
+        record_activation(tmp.path(), "qa");
+        record_activation(tmp.path(), "qa");
+        record_activation(tmp.path(), "ship");
+        assert_eq!(activated_slugs(tmp.path()), vec!["qa", "ship"]);
+    }
+
+    #[test]
+    fn missing_requires_reports_only_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("report.md"), "done").unwrap();
+        let missing = missing_requires(tmp.path(), &["report.md".into(), "coverage/".into()]);
+        assert_eq!(missing, vec!["coverage/"]);
     }
 }
