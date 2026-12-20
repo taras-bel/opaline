@@ -8,6 +8,7 @@ members = [
     "crates/opaline-storage",
     "crates/opaline-fleet",
     "crates/opaline-vault",
+    "crates/opaline-skills",
     "apps/opaline-gui",
     "apps/opaline-cli",
     "apps/opaline-desktop",

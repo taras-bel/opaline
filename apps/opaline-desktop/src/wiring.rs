@@ -426,6 +426,12 @@ impl OpalineApp {
                         tools.extend(opaline_tools::memory::memory_tools(v.clone()));
                         prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
                     }
+                    let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(
+                        std::path::Path::new(&workspace_path),
+                        repo_path.as_deref(),
+                    );
+                    tools.extend(skill_tools);
+                    prompt_extra.push_str(&skill_catalog);
                     let runtime = Arc::new(
                         AgentRuntime::new(
                             provider,

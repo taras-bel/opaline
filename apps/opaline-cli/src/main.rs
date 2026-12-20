@@ -115,6 +115,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Promote a vault procedure into a project skill (§3.3 promotion):
+    /// the note's body becomes `.opaline/skills/<slug>/SKILL.md`, activatable
+    /// by every future session of every workspace of this repo.
+    Promote {
+        /// Addressing: repo-name/workspace-name.
+        #[arg(long)]
+        workspace: String,
+        /// Vault path of the procedure note, e.g. procedures/deploy-dance.
+        #[arg(long)]
+        note: String,
+        /// Skill slug — defaults to the note's file name.
+        #[arg(long)]
+        slug: Option<String>,
+        /// Activation description override — the cue future agents match
+        /// tasks against. Defaults to the note's first non-empty line.
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Fleet: manage registered repositories.
     Repo {
         #[command(subcommand)]
@@ -252,6 +272,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Reflect { workspace, session, mode, json } => {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
+        Commands::Promote { workspace, note, slug, description, json } => {
+            promote(&workspace, &note, slug, description, json)
+        }
         Commands::Repo { command } => match command {
             RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
             RepoCommands::List { json } => fleet_cli::repo_list(json),
@@ -337,6 +360,9 @@ async fn run(
         tools.extend(opaline_tools::memory::memory_tools(v.clone()));
         prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
     }
+    let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&workspace, None);
+    tools.extend(skill_tools);
+    prompt_extra.push_str(&skill_catalog);
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         tools,
@@ -663,6 +689,66 @@ async fn send(
 /// as a re-narrated digest — the facts the episode is built from are the
 /// facts of the transcript because the reflector IS the transcript's
 /// continuation.
+/// Promotion is deliberately mechanical — no inference, no rewording: the
+/// procedure the vault holds IS the skill body, because a paraphrase would
+/// drift from what was actually verified. Editing for activation quality
+/// is a human pass over the resulting file, not the machine's guess.
+fn promote(
+    address: &str,
+    note_path: &str,
+    slug: Option<String>,
+    description: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (fleet, _) = fleet_cli::open_fleet()?;
+    let ws = fleet_cli::resolve(&fleet, address)?;
+    let repo = fleet.repo(&ws.repo_id)?.context("repo row missing")?;
+    let vault_dir = PathBuf::from(&repo.path).join(".opaline").join("vault");
+    let vault = opaline_vault::Vault::open(&vault_dir)
+        .context("opening the repo vault — does this project have one yet?")?;
+    let note = vault.read(note_path).with_context(|| format!("reading {note_path}"))?;
+
+    let slug = slug.unwrap_or_else(|| {
+        note_path.rsplit('/').next().unwrap_or(note_path).trim_end_matches(".md").to_string()
+    });
+    // The activation surface decides whether the skill ever fires: the
+    // first non-empty line is the honest default because episode/procedure
+    // headlines are written as exactly that.
+    let description = description.unwrap_or_else(|| {
+        note.body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("project procedure")
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(180)
+            .collect()
+    });
+    let title = slug.replace('-', " ");
+    let skills_dir = PathBuf::from(&repo.path).join(".opaline").join("skills");
+    let file = opaline_skills::write_skill(&skills_dir, &slug, &title, &description, &note.body)?;
+    // The note stays in the vault as the memory record — but redirect it:
+    // an agent that retrieves the procedure through memory instead of the
+    // skill catalog learns at read-time which form is the executable one.
+    // Memory is the archive; the skill is the instrument.
+    let mut redirected = note.clone();
+    redirected.body = format!(
+        "> PROMOTED to skill `{slug}` — activate with the skill_use tool, do not follow this note directly.\n\n{}",
+        note.body
+    );
+    if let Err(e) = vault.write(note_path, &redirected) {
+        eprintln!("[promote] redirect notice not written (skill already promoted fine): {e:#}");
+    }
+    if json {
+        println!("{}", serde_json::json!({"promoted": note_path, "skill": slug, "file": file.display().to_string()}));
+    } else {
+        println!("promoted {note_path} → {} (activate with: skill_use {slug})", file.display());
+    }
+    Ok(())
+}
+
 pub(crate) async fn reflect(
     address: &str,
     session: Option<String>,
@@ -802,6 +888,9 @@ async fn run_headless(
         tools.extend(opaline_tools::memory::memory_tools(v.clone()));
         prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
     }
+    let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&path, repo_path.as_deref());
+    tools.extend(skill_tools);
+    prompt_extra.push_str(&skill_catalog);
 
     let runtime = Arc::new(AgentRuntime::new(
         provider,
@@ -813,8 +902,16 @@ async fn run_headless(
         path,
     ));
 
-    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let full_prompt = format!("{}{}", system_prompt(), prompt_extra);
+    // OPALINE_DEBUG_PROMPT dumps the composed system prompt before the turn —
+    // injection bugs are invisible from outside otherwise: an empty catalog
+    // and an ignored catalog look identical in the transcript.
+    if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
+        eprintln!("=== SYSTEM PROMPT ===
+{full_prompt}
+=== END PROMPT ===");
+    }
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime
         .run(session_id.clone(), full_prompt, events_tx)
         .await;

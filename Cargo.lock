@@ -3516,8 +3516,10 @@ dependencies = [
  "opaline-core",
  "opaline-fleet",
  "opaline-providers",
+ "opaline-skills",
  "opaline-storage",
  "opaline-tools",
+ "opaline-vault",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3624,6 +3626,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opaline-skills"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+]
+
+[[package]]
 name = "opaline-storage"
 version = "0.1.0"
 dependencies = [
@@ -3645,6 +3658,7 @@ dependencies = [
  "globset",
  "ignore",
  "opaline-providers",
+ "opaline-skills",
  "opaline-storage",
  "opaline-vault",
  "regex",

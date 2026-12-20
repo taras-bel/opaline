@@ -7,6 +7,7 @@
 
 pub mod evidence;
 pub mod memory;
+pub mod skill;
 pub mod framework;
 pub mod fs;
 pub mod search;

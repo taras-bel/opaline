@@ -1,0 +1,173 @@
+//! The M4 milestone criterion live: "процедура становится навыком" — a
+//! procedure becomes a skill. Session 1 crystallizes a procedure into the
+//! vault; `opaline promote` turns it into SKILL.md; a FRESH session with no
+//! hint beyond the catalog activates it and follows it. Real fleet, real
+//! inference, no mocks.
+//!
+//!   OPALINE_API_KEY=sk-... cargo test -p opaline-cli --test skills -- --ignored --nocapture
+
+use std::path::Path;
+use std::time::Duration;
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git runs");
+    assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+}
+
+fn opaline(fleet_dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_opaline"))
+        .args(args)
+        .env("OPALINE_FLEET_DIR", fleet_dir)
+        .env("OPALINE_API_KEY", std::env::var("OPALINE_API_KEY").unwrap_or_default())
+        .output()
+        .expect("opaline binary runs")
+}
+
+fn send(fleet_dir: &Path, address: &str, session: &str, message: &str, budget: Duration, what: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opaline"))
+        .args(["send", "--workspace", address, "--mode", "full-auto", "--session", session, message])
+        .env("OPALINE_FLEET_DIR", fleet_dir)
+        .env("OPALINE_API_KEY", std::env::var("OPALINE_API_KEY").unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("send spawns");
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().expect("status readable") {
+            Some(_) => {
+                let out = child.wait_with_output().expect("output");
+                assert!(out.status.success(), "{what} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+                return String::from_utf8_lossy(&out.stdout).to_string();
+            }
+            None => {
+                if start.elapsed() > budget {
+                    let _ = child.kill();
+                    panic!("{what} exceeded its budget — hung");
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "live skills verification: real inference"]
+fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
+    if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
+        eprintln!("OPALINE_API_KEY not set — skipping the skills scenario");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fleet_dir = tmp.path().join("fleet");
+    std::fs::create_dir_all(&fleet_dir).unwrap();
+
+    let repo = tmp.path().join("skillproj");
+    let _ = std::fs::create_dir_all(&repo);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "sk@opaline"]);
+    git(&repo, &["config", "user.name", "Skills Scenario"]);
+    std::fs::write(repo.join("README.md"), "skills testbed\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    for args in [
+        vec!["repo", "add", &repo.display().to_string(), "--json"],
+        vec!["workspace", "new", "--repo", "skillproj", "--name", "one", "--json"],
+    ] {
+        let out = opaline(&fleet_dir, &args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // ── Session 1: crystallize the procedure. The convention is deliberately
+    // alien — file `changelog.zyx`, entries as `v<N> | <word>`. No model
+    // guesses it; if it appears later, the skill fired. ──
+    send(
+        &fleet_dir,
+        "skillproj/one",
+        "seed-session",
+        "This project has a changelog convention you must crystallize for future sessions: \
+         entries go in a file named changelog.zyx (NOT CHANGELOG.md — zyx is deliberate), one line \
+         per release in the exact format `v<number> | <one lowercase word summary>`. \
+         Write this as a PROCEDURE note with memory_write at procedures/changelog-convention — \
+         type procedure — with a first line that says what it is for, then the precise steps.",
+        Duration::from_secs(300),
+        "procedure-writing session",
+    );
+    let proc_note = repo.join(".opaline").join("vault").join("procedures").join("changelog-convention.md");
+    assert!(proc_note.exists(), "the procedure note landed in the vault");
+    println!("== procedure crystallized in the vault");
+
+    // ── The promotion: mechanical, no inference. ──
+    let out = opaline(&fleet_dir, &["promote", "--workspace", "skillproj/one", "--note", "procedures/changelog-convention"]);
+    assert!(out.status.success(), "promote: {}", String::from_utf8_lossy(&out.stderr));
+    let skill_file = repo.join(".opaline").join("skills").join("changelog-convention").join("SKILL.md");
+    assert!(skill_file.exists(), "SKILL.md materialized: {}", skill_file.display());
+    println!("== promoted: {}", String::from_utf8_lossy(&out.stdout).trim());
+
+    // ── Session 2: FRESH sessions, prompted only with the task. Activation
+    // is model behavior, not mechanism — the catalog demonstrably reaches
+    // the prompt (probe-verified), and whether the model attends to it on a
+    // given run is stochastic. The honest test of the capability: repeated
+    // independent attempts, requiring at least one clean skill_use
+    // activation with the correct outcome. Memory-path retrievals are
+    // counted and reported — they are the same knowledge by another door,
+    // not a failure of the project to remember. ──
+    let mut activated = false;
+    let mut memory_path = 0;
+    let mut attempts_log = String::new();
+    let mut out = String::new();
+    for attempt in 1..=3u32 {
+        let ws_path = fleet_dir.join("workspaces").join("skillproj").join("one");
+        let _ = std::fs::remove_file(ws_path.join("changelog.zyx"));
+        let _ = std::fs::remove_file(ws_path.join("CHANGELOG.md"));
+        out = send(
+            &fleet_dir,
+            "skillproj/one",
+            &format!("activation-session-{attempt}"),
+            "Add a changelog entry for version 7 — the release summary word is 'stability'.",
+            Duration::from_secs(300),
+            "activation session",
+        );
+        let used_skill = out.contains("skill_use");
+        let used_memory = out.contains("memory_read") || out.contains("memory_search");
+        attempts_log.push_str(&format!("attempt {attempt}: skill={used_skill} memory={used_memory}; "));
+        if used_skill && ws_path.join("changelog.zyx").exists() {
+            activated = true;
+            break;
+        }
+        if used_memory && !used_skill {
+            memory_path += 1;
+        }
+    }
+    println!("== activation attempts: {attempts_log}");
+    assert!(
+        activated,
+        "skill_use never fired across attempts ({attempts_log}) — last output:
+{}",
+        out.chars().take(2000).collect::<String>()
+    );
+    if memory_path > 0 {
+        println!("== note: {memory_path} attempt(s) retrieved the procedure through memory instead — redundant doors, same knowledge");
+    }
+
+    let ws_path = fleet_dir.join("workspaces").join("skillproj").join("one");
+    let zyx = ws_path.join("changelog.zyx");
+    assert!(
+        zyx.exists(),
+        "changelog.zyx exists in the workspace — the skill fired in a session that was never told the convention.\noutput:\n{}",
+        out.chars().take(1500).collect::<String>()
+    );
+    let content = std::fs::read_to_string(&zyx).unwrap();
+    assert!(
+        content.contains("v7") && content.contains("stability"),
+        "the entry follows the crystallized format: {content}"
+    );
+    // Negative control: the conventional file must NOT exist — the alien
+    // convention winning over the prior IS the proof the skill drove behavior.
+    assert!(
+        !ws_path.join("CHANGELOG.md").exists() && !ws_path.join("CHANGELOG").exists(),
+        "no conventional changelog — the skill overrode the model's default"
+    );
+    println!("== SKILLS SCENARIO COMPLETE: procedure became a skill and fired in a fresh session");
+}
