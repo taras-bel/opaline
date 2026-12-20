@@ -170,3 +170,133 @@ fn hand_written_obsidian_notes_without_frontmatter_index_fine() {
     let outgoing = vault.outgoing("random-note").unwrap();
     assert_eq!(outgoing, vec!["architecture"]);
 }
+
+/// The semantic proof, same discipline as the cqs tests: the query's
+/// vocabulary deliberately shares NO tokens with the target note, so a
+/// correct ranking can only come from embeddings. The model is real —
+/// fastembed downloads it once into the opaline cache dir, which is
+/// exactly what the product does on first use.
+#[test]
+fn semantic_search_finds_by_concept_with_zero_lexical_overlap() {
+    opaline_vault::embeddings::warm();
+    if !opaline_vault::embeddings::is_ready() {
+        eprintln!("embedding model unavailable (offline?) — skipping semantic proof");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    // Two notes with disjoint topics, Russian-language like the real
+    // vault. Neither contains anything about "движок" or "двоеточие".
+    vault
+        .write(
+            "lessons/embeddings-offline",
+            &lesson_note(&["memory"], "fastembed гоняет onnx локально, multilingual e5-small, без сети и ключей. Модель греется в фоне, поиск не блокируется."),
+        )
+        .unwrap();
+    vault
+        .write(
+            "lessons/verbatim-paths",
+            &lesson_note(&["windows"], "verbatim префикс канонизированных путей ломает маунты внешних инструментов. strip перед передачей в docker или kern."),
+        )
+        .unwrap();
+    // Embed synchronously — the test cannot use the background-warmup
+    // contract, it IS the warmup path.
+    let embedded = vault.embed_pending(32).unwrap();
+    assert!(embedded >= 2, "both notes must embed: {embedded}");
+
+    // The query shares ZERO tokens with the target note's text — FTS
+    // finds nothing here at all; only the vector half can rank it.
+    let hits = vault.search("движок контейнеров не понимает двоеточие в спецификации", 4).unwrap();
+    assert!(!hits.is_empty(), "semantic half must surface something");
+    assert_eq!(
+        hits[0].path, "lessons/verbatim-paths.md",
+        "the path/mount lesson must rank first for a mount-spec query: {:?}",
+        hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn fts_still_carries_exact_terms_through_fusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault
+        .write(
+            "lessons/verbatim-paths",
+            &lesson_note(&["windows"], "verbatim префикс ломает маунты. strip перед передачей."),
+        )
+        .unwrap();
+    // Exact-term query: FTS precision must survive the fusion regardless
+    // of whether the semantic half is warm in this process.
+    let hits = vault.search("verbatim", 4).unwrap();
+    assert!(!hits.is_empty(), "exact term must hit through any retrieval shape");
+    assert_eq!(hits[0].path, "lessons/verbatim-paths.md");
+}
+
+#[test]
+fn missing_embeddings_degrade_to_fts_not_errors() {
+    // No warm() call in this test — searches must answer with whatever
+    // exists, never error. This is the resilience contract locked.
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.write("lessons/anything", &lesson_note(&[], "some lesson content about retries")).unwrap();
+    let hits = vault.search("retries", 4).unwrap();
+    assert!(!hits.is_empty(), "FTS alone still answers");
+    // embed_pending without a warm model is a no-op, not a failure.
+    assert_eq!(vault.embed_pending(8).unwrap(), 0);
+}
+
+/// Quality verification against the REAL opaline vault — gated behind the
+/// env var because a test must never depend on host paths. Copies the
+/// vault into a tempdir (real data is read-only for us), embeds all of
+/// it, and checks that conceptual Russian queries surface the lessons
+/// they are ABOUT. Run: OPALINE_REAL_VAULT=D:/rust_projects/opaline/.opaline/vault cargo test -p opaline-vault real_vault -- --nocapture
+#[test]
+fn real_vault_semantic_quality() {
+    let Some(real) = std::env::var_os("OPALINE_REAL_VAULT") else { return };
+    if !opaline_vault::embeddings::is_ready() {
+        opaline_vault::embeddings::warm();
+        for _ in 0..300 {
+            if opaline_vault::embeddings::is_ready() { break }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    if !opaline_vault::embeddings::is_ready() {
+        eprintln!("model not ready — skipping real-vault quality check");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(std::path::Path::new(&real), tmp.path());
+    let vault = Vault::open(tmp.path()).unwrap();
+    let embedded = vault.embed_pending(256).unwrap();
+    eprintln!("embedded {embedded} real notes");
+
+    // (query, expected path fragment) — queries deliberately paraphrase
+    // rather than quote the lessons.
+    let cases: &[(&str, &str)] = &[
+        ("не утверждай что задача выполнена пока сам не увидел результат", "verification-before-completion"),
+        ("сначала падающий тест и только потом реализация", "tdd-iron-law"),
+        ("воспроизведи и сузь причину вместо случайных исправлений вслепую", "systematic-debugging"),
+    ];
+    let mut passes = 0;
+    for (query, expect) in cases {
+        let hits = vault.search(query, 5).unwrap();
+        let top: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
+        let found = top.iter().any(|p| p.contains(expect));
+        eprintln!("query `{query}` → {top:?} [{}]", if found { "HIT" } else { "miss" });
+        if found { passes += 1 }
+    }
+    assert!(passes >= 2, "semantic quality on real data: {passes}/{} queries hit", cases.len());
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}

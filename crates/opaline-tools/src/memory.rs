@@ -443,7 +443,31 @@ pub fn vault_for_workspace(workspace_path: &std::path::Path, repo_path: Option<&
     let base = repo_path.unwrap_or(workspace_path);
     let dir = base.join(".opaline").join("vault");
     match opaline_vault::Vault::open(&dir) {
-        Ok(v) => Some(Arc::new(v)),
+        Ok(v) => {
+            let shared = Arc::new(v);
+            // Semantic warmup in the background: the embedding model's
+            // first-ever load downloads ~120MB, and no user-facing action
+            // may pay that — so the search contract is "embed only when
+            // warm" and this thread is the only warmer. It loads the
+            // model, then catches up note vectors until the index is
+            // semantically current. Failure is silent degradation to
+            // FTS-only, by design.
+            let warmer = shared.clone();
+            std::thread::Builder::new()
+                .name("vault-embed-warmup".into())
+                .spawn(move || {
+                    opaline_vault::embeddings::warm();
+                    loop {
+                        match warmer.embed_pending(32) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+            Some(shared)
+        }
         Err(e) => {
             eprintln!("[memory] vault at {} unavailable: {e:#}", dir.display());
             None

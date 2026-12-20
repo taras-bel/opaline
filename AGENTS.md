@@ -83,6 +83,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - Semantic calibration honesty: queries must be conceptual but not over-abstract — "surviving flaky unreliable network communication" scored below threshold on a retry-logic fixture while "resilient fetching when remote calls fail" hit 0.52. Test queries are calibrated against the real binary, never wished.
 - `.cqs/` is machine state: the tools auto-add it to the common git dir's `info/exclude` (covers all worktree lanes at once); the repo's own `.gitignore` carries it too.
 
+## Semantic memory (embeddings) operational facts
+
+- **fastembed + MultilingualE5Small, fully local** — no network, no key, no cost. The model (~120MB) downloads once into `%APPDATA%/opaline/fastembed` on first use; `warm()` runs on a background thread at session start (`vault_for_workspace` does it — every consumer gets it free).
+- **The resilience contract is the load-bearing piece**: searches embed ONLY when the model is already warm. First-run download or an offline machine degrades to FTS-only forever — never a user-facing stall, never an error. `embed_pending` without a warm model is a no-op.
+- **e5 prefixes are not optional**: documents embed as `passage: ...`, queries as `query: ...` — the family degrades measurably without them.
+- Search is RRF fusion of FTS5 + cosine over the vectors. Brute-force scan is correct at vault scale (hundreds of notes = microseconds); sqlite-vec indexing pays only at evidence scale.
+- **Honest calibration**: on the real 38-note vault, zero-overlap conceptual queries hit top-1 for 2/3 cases (verification, TDD); a diffuse debugging paraphrase missed its target in top-5. Small-model semantics are a ranking HINT fused with FTS, not an oracle — in production the FTS half covers exact terms, the vector half covers paraphrase. The gated quality test (`OPALINE_REAL_VAULT=... cargo test -p opaline-vault real_vault -- --nocapture`) is the regression floor, not a quality guarantee — never tune it to the test queries.
+- Long notes truncate at the model's 512-token input — chunking is a parked follow-up if quality data demands it.
+
 ## Unicode + panic hard-won lessons
 
 - **`String::truncate`/`str` byte-indexing panics mid-character — Cyrillic sessions make this deterministic, not rare.** The compaction tombstone truncating at byte 2048 panicked on a tokio worker, the driver task died SILENTLY (nobody awaits the JoinHandle), and the session bricked with zombie 'running' turns while the GUI showed nothing. Correct idiom: `floor_char_boundary` or the walk-back loop in `opaline-tools::framework::cap_output`. Any byte cap on user/model text must be boundary-checked, and the regression test must use multibyte fixtures — ASCII test data is exactly what lets this class ship.

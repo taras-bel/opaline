@@ -99,16 +99,19 @@ impl Vault {
         Ok(())
     }
 
-    /// Full-text search with the doc's filter grammar (§3.1): tokens
-    /// shaped `type:lesson`, `tag:fleet`, `path:adr/` narrow the result;
-    /// everything else is the FTS match. BM25 ranks, trigram tokenization
-    /// makes substring reality work — the same engine the evidence index
-    /// uses, shared per the M4 closing criteria.
+    /// Hybrid retrieval: BM25 over the trigram FTS index fused with
+    /// cosine over the embeddings by reciprocal rank fusion — the
+    /// parameter-free merge that keeps exact-term precision AND gains
+    /// conceptual recall. Either half may be absent: no vectors yet
+    /// (warmup pending, offline machine) degrades to pure FTS, and a
+    /// query matching nothing literal still surfaces conceptually-near
+    /// notes — which is the entire point of the semantic half.
     pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         let mut type_filter = String::new();
         let mut tag_filter = String::new();
         let mut path_filter = String::new();
         let mut fts_terms = Vec::new();
+        let mut free_text = Vec::new();
         for token in query.split_whitespace() {
             if let Some(v) = token.strip_prefix("type:") {
                 type_filter = v.to_string();
@@ -117,6 +120,7 @@ impl Vault {
             } else if let Some(v) = token.strip_prefix("path:") {
                 path_filter = v.to_string();
             } else if !token.is_empty() {
+                free_text.push(token.to_string());
                 // FTS5 quoting: double quotes inside are escaped by doubling.
                 fts_terms.push(format!("\"{}\"", token.replace('"', "\"\"")));
             }
@@ -150,26 +154,33 @@ impl Vault {
             return Ok(rows.flatten().collect());
         }
 
+        let filter_sql = |alias: &str| {
+            let mut s = String::new();
+            if !type_filter.is_empty() {
+                s.push_str(&format!(" AND {alias}.note_type = '{}'", type_filter.replace('\'', "''")));
+            }
+            if !tag_filter.is_empty() {
+                s.push_str(&format!(" AND {alias}.tags LIKE '%\"{}\"%'", tag_filter.replace('\'', "''")));
+            }
+            if !path_filter.is_empty() {
+                s.push_str(&format!(" AND {alias}.path LIKE '{}%'", path_filter.replace('\'', "''")));
+            }
+            s
+        };
+
+        // Half one: BM25 over trigram FTS — exact-term precision.
+        let deep = limit * 3;
         let mut sql = String::from(
             "SELECT n.path, n.note_type, n.title, bm25(notes_fts) AS score,
                     snippet(notes_fts, 1, '', '', '…', 24) AS snip
              FROM notes_fts f JOIN notes n ON n.rowid = f.rowid
              WHERE notes_fts MATCH ?1",
         );
-        // Filter tokens are bound as literals the boring way — the values
-        // are single-quoted with internal quotes doubled. (They never
-        // interpolate into the FTS MATCH itself, which is the injection-
-        // sensitive part and stays parameterized.)
-        if !type_filter.is_empty() {
-            sql.push_str(&format!(" AND n.note_type = '{}'", type_filter.replace('\'', "''")));
-        }
-        if !tag_filter.is_empty() {
-            sql.push_str(&format!(" AND n.tags LIKE '%\"{}\"%'", tag_filter.replace('\'', "''")));
-        }
-        if !path_filter.is_empty() {
-            sql.push_str(&format!(" AND n.path LIKE '{}%'", path_filter.replace('\'', "''")));
-        }
-        sql.push_str(&format!(" ORDER BY score LIMIT {limit}"));
+        // Filter literals are single-quoted with internal quotes doubled;
+        // they never interpolate into the FTS MATCH itself, which is the
+        // injection-sensitive part and stays parameterized.
+        sql.push_str(&filter_sql("n"));
+        sql.push_str(&format!(" ORDER BY score LIMIT {deep}"));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([&fts_query], |row| {
             Ok(SearchHit {
@@ -180,7 +191,78 @@ impl Vault {
                 snippet: row.get(4)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        let fts_hits: Vec<SearchHit> = rows.flatten().collect();
+
+        // Half two: cosine over stored vectors — conceptual recall.
+        // Absent model means absent half, never an error.
+        let vec_hits: Vec<SearchHit> = match crate::embeddings::embed_query(&free_text.join(" ")) {
+            Some(qv) => {
+                let mut vsql = String::from(
+                    "SELECT n.path, n.note_type, n.title, e.vector, substr(n.body, 1, 160)
+                     FROM note_embeddings e JOIN notes n ON n.path = e.path WHERE 1=1",
+                );
+                vsql.push_str(&filter_sql("n"));
+                let mut vstmt = conn.prepare(&vsql)?;
+                let rows = vstmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                let mut scored: Vec<(f32, SearchHit)> = rows
+                    .flatten()
+                    .map(|(path, note_type, title, blob, preview)| {
+                        let sim = crate::embeddings::cosine(&qv, &crate::embeddings::blob_to_vector(&blob));
+                        (
+                            sim,
+                            SearchHit {
+                                path,
+                                note_type,
+                                title,
+                                score: f64::from(sim),
+                                snippet: preview,
+                            },
+                        )
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.truncate(deep);
+                scored.into_iter().map(|(_, h)| h).collect()
+            }
+            None => Vec::new(),
+        };
+
+        // Reciprocal rank fusion: 1/(k+rank) summed across the lists a
+        // note appears in. k=60 is the literature standard; the fusion
+        // needs no weight tuning, which is exactly why it is here.
+        const RRF_K: f64 = 60.0;
+        let mut fused: std::collections::HashMap<String, (f64, SearchHit)> = std::collections::HashMap::new();
+        for (rank, hit) in fts_hits.iter().enumerate() {
+            let entry = fused.entry(hit.path.clone()).or_insert((0.0, hit.clone()));
+            entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+        for (rank, hit) in vec_hits.iter().enumerate() {
+            let entry = fused.entry(hit.path.clone()).or_insert((0.0, hit.clone()));
+            entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+            // The semantic hit's preview snippet is better than nothing
+            // when the FTS half never matched.
+            if entry.1.snippet.is_empty() {
+                entry.1.snippet = hit.snippet.clone();
+            }
+        }
+        let mut merged: Vec<(f64, SearchHit)> = fused.into_values().collect();
+        merged.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        merged.truncate(limit);
+        Ok(merged
+            .into_iter()
+            .map(|(score, mut hit)| {
+                hit.score = score;
+                hit
+            })
+            .collect())
     }
 
     /// Notes linking TO the target — the backlinks half of the Obsidian
@@ -275,9 +357,72 @@ impl Vault {
                 let conn = self.conn.lock().unwrap();
                 conn.execute("DELETE FROM notes WHERE path = ?1", [path.as_str()])?;
                 conn.execute("DELETE FROM links WHERE source = ?1", [path.as_str()])?;
+                conn.execute("DELETE FROM note_embeddings WHERE path = ?1", [path.as_str()])?;
             }
         }
         Ok(())
+    }
+
+    /// The embedding catch-up pass: compute vectors for notes whose
+    /// content changed since their stored vector (or never had one).
+    /// Batched because the caller is a background warmup, not a user-
+    /// facing action — writes never embed inline, so this pass is the
+    /// ONLY way vectors appear, and it must be cheap enough to run
+    /// until clean. Returns how many vectors were (re)computed; zero
+    /// means the index is semantically current. Model-unavailable is
+    /// not an error — it is the FTS-only degradation doing its job.
+    pub fn embed_pending(&self, batch_limit: usize) -> anyhow::Result<usize> {
+        if !crate::embeddings::is_ready() {
+            return Ok(0);
+        }
+        // Notes needing (re)embedding: hash mismatch or no vector row.
+        let pending: Vec<(String, String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT n.path, n.title, n.body,
+                        (SELECT e.content_hash FROM note_embeddings e WHERE e.path = n.path)
+                 FROM notes n ORDER BY n.updated DESC LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)? + "\n" + &row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?.unwrap_or(-1),
+                    ))
+                })?
+                .flatten()
+                .collect();
+            rows
+        };
+        let needs: Vec<(String, String)> = pending
+            .into_iter()
+            .filter(|(_, text, stored)| {
+                *stored != crate::embeddings::content_hash(text) as i64
+            })
+            .take(batch_limit)
+            .map(|(path, text, _)| (path, text))
+            .collect();
+        if needs.is_empty() {
+            return Ok(0);
+        }
+        let texts: Vec<String> = needs.iter().map(|(_, t)| t.chars().take(1500).collect()).collect();
+        let Some(vectors) = crate::embeddings::embed_passages(&texts) else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock().unwrap();
+        for ((path, text), vector) in needs.iter().zip(vectors.iter()) {
+            conn.execute(
+                "INSERT INTO note_embeddings (path, content_hash, vector) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, vector=excluded.vector",
+                rusqlite::params![
+                    path,
+                    crate::embeddings::content_hash(text) as i64,
+                    crate::embeddings::vector_to_blob(vector),
+                ],
+            )?;
+        }
+        Ok(vectors.len())
     }
 
     fn index_note(&self, rel: &str, note: &Note) -> anyhow::Result<()> {
@@ -393,7 +538,16 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
             INSERT INTO notes_fts(notes_fts, rowid, title, body) VALUES('delete', old.rowid, old.title, old.body);
             INSERT INTO notes_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
-        END;",
+        END;
+        -- Semantic half of retrieval: one vector per note, keyed to the
+        -- content hash so staleness is detectable without re-reading
+        -- files. A cache like everything in this file — markdown is
+        -- truth, the vectors are recomputed from it whenever missing.
+        CREATE TABLE IF NOT EXISTS note_embeddings (
+            path TEXT PRIMARY KEY,
+            content_hash INTEGER NOT NULL,
+            vector BLOB NOT NULL
+        );",
     )?;
     Ok(())
 }
