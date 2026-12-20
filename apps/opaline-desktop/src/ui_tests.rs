@@ -165,3 +165,66 @@ fn attachments_and_queue_snapshot() {
     harness.frame();
     harness.assert_snapshot("attachments_queue");
 }
+
+/// The vault view: grouped knowledge list, selected note with provenance
+/// meta line and backlinks — pinned visually because this is the interface
+/// through which the human learns to trust what the fleet remembers.
+#[test]
+fn vault_snapshot() {
+    let mut app = fixture_app();
+    app.vault_open = true;
+    app.vault.scanned = true;
+    app.vault.total = 4;
+    app.vault.rows = vec![
+        crate::vault_view::VaultRow {
+            path: "lessons/strict-parsing".into(),
+            note_type: "lesson".into(),
+            title: "Never trust lenient parsing".into(),
+            snippet: String::new(),
+        },
+        crate::vault_view::VaultRow {
+            path: "lessons/env-races".into(),
+            note_type: "lesson".into(),
+            title: "Env vars race between parallel tests".into(),
+            snippet: String::new(),
+        },
+        crate::vault_view::VaultRow {
+            path: "procedures/review-loop".into(),
+            note_type: "procedure".into(),
+            title: "Review loop".into(),
+            snippet: String::new(),
+        },
+        crate::vault_view::VaultRow {
+            path: "episodes/midpoint-rounding".into(),
+            note_type: "episode".into(),
+            title: "Midpoint rounding was off by one".into(),
+            snippet: String::new(),
+        },
+    ];
+    app.vault.selected = Some("lessons/strict-parsing".into());
+    app.vault.meta_line = "lesson · уверенность: high · 2026-12-19 · сессия session-".into();
+    app.vault.content = "# Never trust lenient parsing\n\nStrictness is the default. Lenient parsers hide corruption behind best-effort output.\n\n```rust\nassert!(parsed.is_exact());\n```".into();
+    app.vault.backlinks = vec!["procedures/review-loop".into()];
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.assert_snapshot("vault");
+}
+
+/// Vault rows are clickable entries into knowledge — the mechanic the
+/// whole view exists for.
+#[test]
+fn vault_rows_are_visible() {
+    let mut app = fixture_app();
+    app.vault_open = true;
+    app.vault.scanned = true;
+    app.vault.rows = vec![crate::vault_view::VaultRow {
+        path: "lessons/strict-parsing".into(),
+        note_type: "lesson".into(),
+        title: "Never trust lenient parsing".into(),
+        snippet: String::new(),
+    }];
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::Button, "Never trust lenient parsing").is_some(), "note row is a button");
+    assert!(harness.find(Role::Label, "уроки").is_some(), "type group header");
+}

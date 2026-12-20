@@ -108,6 +108,14 @@ pub struct OpalineApp {
     /// What the running driver was built with — the difference is how a
     /// selector change is detected.
     pub(crate) effort_in_driver: String,
+    /// The vault view: fleet knowledge visible to the human. `vault_open`
+    /// is the mode switch — the main column shows knowledge instead of
+    /// the transcript while it is true.
+    pub vault: crate::vault_view::VaultView,
+    pub vault_open: bool,
+    /// Query text as of the last scan — the change detector that retriggers
+    /// search without rescanning on every frame.
+    pub(crate) vault_query_applied: String,
 }
 
 impl OpalineApp {
@@ -148,6 +156,9 @@ impl OpalineApp {
             queued: Vec::new(),
             effort: String::new(),
             effort_in_driver: String::new(),
+            vault: crate::vault_view::VaultView::default(),
+            vault_open: false,
+            vault_query_applied: String::new(),
             scroll_needed: true,
         }
     }
@@ -817,6 +828,8 @@ impl App for OpalineApp {
         let mut attach_clicked = false;
         let mut remove_attachment: Option<usize> = None;
         let mut answered: Option<bool> = None;
+        let mut vault_toggle_clicked = false;
+        let mut vault_intents = crate::vault_view::VaultIntents::default();
 
         // Everything the input card needs, pulled out before closures so the
         // borrow checker sees disjoint locals instead of overlapping selfs.
@@ -877,6 +890,17 @@ impl App for OpalineApp {
                         open_settings = true;
                     }
                 });
+                // Vault: what the fleet has learned, visible to the human.
+                // The mode switch lives in the sidebar because knowledge is
+                // a first-class place to BE, not a panel inside chat.
+                {
+                    let open = self.vault_open;
+                    let b = ui.button(if open { "vault ✓" } else { "vault" }).w_fill();
+                    let b = if open { b } else { b.ghost() };
+                    if b.clicked() {
+                        vault_toggle_clicked = true;
+                    }
+                }
                 // ── Fleet: workspaces with control-tower states ──
                 ui.row().w_fill().items_center().children(|ui| {
                     ui.text("workspaces").text_sm().muted();
@@ -1076,7 +1100,9 @@ impl App for OpalineApp {
 
             // Main column
             ui.column().w_fill().h_fill().children(|ui| {
-                if empty_chat {
+                if self.vault_open {
+                    vault_intents = crate::vault_view::vault_ui(&mut self.vault, ui);
+                } else if empty_chat {
                     // Hero: the empty state is the product's front page —
                     // centered title, one line of orientation, input card
                     // right under it, like the references the design follows.
@@ -1399,10 +1425,39 @@ impl App for OpalineApp {
             if id != self.active_workspace {
                 self.switch_workspace(&id);
             }
+            self.vault_open = false;
         }
         if let Some(id) = clicked_session {
             if id != self.session_id {
                 self.switch_session(id);
+            }
+            self.vault_open = false;
+        }
+        // Vault mode: toggle, close, scan, select. The vault belongs to the
+        // REPO of the active workspace — every lane of the fleet shares one
+        // memory — with the launch dir as the honest fallback for a fleet
+        // of loose local folders.
+        if vault_toggle_clicked {
+            self.vault_open = !self.vault_open;
+        }
+        if vault_intents.close {
+            self.vault_open = false;
+        }
+        if self.vault_open {
+            let root = self
+                .fleet_workspaces
+                .iter()
+                .find(|w| w.id == self.active_workspace)
+                .and_then(|w| self.fleet_repos.iter().find(|r| r.id == w.repo_id))
+                .map(|r| PathBuf::from(&r.path))
+                .unwrap_or_else(|| self.launch_dir.clone());
+            let query_changed = self.vault.query != self.vault_query_applied;
+            if !self.vault.scanned || vault_intents.refresh || query_changed {
+                self.vault.scan(&root);
+                self.vault_query_applied = self.vault.query.clone();
+            }
+            if let Some(path) = vault_intents.select {
+                self.vault.select(&root, &path);
             }
         }
         if new_ws_clicked && !ui.is_dialog_open(crate::ws_dialog::DIALOG_KEY) {

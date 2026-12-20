@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod preview;
 pub mod settings;
 pub mod transcript;
+pub mod vault_view;
 pub mod wiring;
 pub mod ws_dialog;
 

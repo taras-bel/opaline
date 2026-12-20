@@ -22,6 +22,7 @@ opaline-core = { path = "../../crates/opaline-core" }
 opaline-providers = { path = "../../crates/opaline-providers" }
 opaline-tools = { path = "../../crates/opaline-tools" }
 opaline-storage = { path = "../../crates/opaline-storage" }
+opaline-vault = { path = "../../crates/opaline-vault" }
 image = "0.25.10"
 pdf-extract = "0.12.1"
 base64 = "0.23.1"

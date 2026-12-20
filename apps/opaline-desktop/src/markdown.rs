@@ -59,6 +59,17 @@ pub fn parse(markdown: &str) -> Vec<Block> {
             flush_paragraph(&mut blocks, &mut paragraph_lines);
             continue;
         }
+        // Headings render as bold lead-ins without the hash — vault notes
+        // are built on them, and a literal `#` in prose is the parser
+        // admitting defeat, not a style.
+        if line.starts_with('#') {
+            let after = line.trim_start_matches('#');
+            if let Some(text) = after.strip_prefix(' ') {
+                flush_paragraph(&mut blocks, &mut paragraph_lines);
+                blocks.push(Block::Paragraph(vec![Run::Bold(text.trim().to_string())]));
+                continue;
+            }
+        }
         paragraph_lines.push(line);
     }
     if in_code {
