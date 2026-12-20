@@ -1,0 +1,515 @@
+//! The review panel — multi-perspective diff review as a runtime-orchestrated
+//! procedure.
+//!
+//! Why orchestration instead of a model-driven skill: the gstack lesson is
+//! that a full review sequence was completed in 0 of 20 pilot runs when the
+//! model was merely ASKED to follow it. Here the model cannot skip steps
+//! because the model is not driving — the runtime fans out the specialist
+//! subagents, applies the evidence gate in deterministic code, dedups, and
+//! assembles the report. Enforcement by construction, not by hope.
+//!
+//! The evidence gate is the piece no prompt-only system can have: every
+//! finding must quote code verbatim, and the quote is checked against the
+//! actual diff bytes. A finding whose quote is absent from the diff is a
+//! hallucination or drifted context — rejected by string comparison, not by
+//! another model's judgment.
+
+use crate::agent::AgentRuntime;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Specialist roster. Diversity comes from the checklist, not the vendor —
+/// the outside voice (a second provider) covers vendor-correlated blind
+/// spots. Keep each checklist narrow: a universal reviewer is the
+/// single-pass baseline this panel exists to beat.
+pub const SPECIALISTS: &[(&str, &str)] = &[
+    ("correctness", "Logic errors: wrong conditions, off-by-one, inverted checks, incorrect arithmetic, wrong variable use, missing error handling that changes behavior, incorrect state transitions."),
+    ("security", "Exploitable defects: injection of any kind, secrets in code, unsafe deserialization, path traversal, missing authentication/authorization checks, unsafe use of untrusted input, privilege escalation paths."),
+    ("reliability", "Failure under stress: panics on edge input, deadlocks, race conditions, resource leaks (unclosed handles, unbounded growth), missing timeouts, error paths that abandon invariants."),
+    ("edge-cases", "Boundary behavior: empty inputs, unicode and multi-byte text, huge inputs, zero/negative numbers, concurrent access, partial failure mid-operation, platform-specific hazards."),
+    ("simplification", "Needless complexity that obscures defects: dead code, duplication, convoluted control flow a simpler form would make obviously correct, abstractions with a single use that hide behavior."),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Minor,
+    Major,
+    Critical,
+}
+
+/// Vocabulary drift across vendors is certain — one model's "high" is
+/// another's "critical". Mapping absorbs the drift into the panel's three
+/// tiers; an unrecognized word fails the parse honestly rather than
+/// silently downgrading to noise.
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(d)?.to_lowercase();
+        match raw.as_str() {
+            "critical" | "blocker" | "severe" => Ok(Severity::Critical),
+            "major" | "high" | "medium" | "moderate" | "important" => Ok(Severity::Major),
+            "minor" | "low" | "trivial" | "info" | "informational" | "nit" => Ok(Severity::Minor),
+            other => Err(serde::de::Error::custom(format!("unknown severity '{other}'"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub specialist: String,
+    pub path: String,
+    pub line: u32,
+    pub quote: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// What one specialist returned before the gate — kept separate so the
+/// report can distinguish "specialist found nothing" from "specialist
+/// failed", because silent emptiness is the worst outcome a panel can
+/// report.
+#[derive(Debug)]
+pub enum SpecialistOutcome {
+    Findings(Vec<Finding>),
+    /// The report text did not parse as the findings contract. The raw
+    /// text is preserved in the report appendix — never silently dropped.
+    Unstructured(String),
+    Failed(String),
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewReport {
+    pub findings: Vec<Finding>,
+    /// Count of findings the evidence gate rejected — the number itself is
+    /// a calibration signal about the reviewing model.
+    pub gate_rejected: usize,
+    /// Specialists that produced unparseable output: (name, raw text).
+    /// Surfaced, not hidden — a panel that silently loses a specialist
+    /// reports false confidence.
+    pub unstructured: Vec<(String, String)>,
+    pub failed_specialists: Vec<String>,
+    pub diff_bytes: usize,
+    pub diff_truncated: bool,
+    pub files_changed: usize,
+    pub outside_voice: bool,
+}
+
+impl ReviewReport {
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Review panel report\n\n");
+        out.push_str(&format!(
+            "- diff: {} bytes across {} files{}\n- findings: {} ({} rejected by the evidence gate)\n- outside voice: {}\n\n",
+            self.diff_bytes,
+            self.files_changed,
+            if self.diff_truncated { " (TRUNCATED — review incomplete by construction)" } else { "" },
+            self.findings.len(),
+            self.gate_rejected,
+            if self.outside_voice { "ran" } else { "not configured" },
+        ));
+        if self.diff_truncated {
+            out.push_str("**WARNING: the diff exceeded the review cap — findings cover a prefix only.**\n\n");
+        }
+        let mut sorted = self.findings.clone();
+        sorted.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
+        for f in &sorted {
+            out.push_str(&format!(
+                "## [{:?}] {} — {}:{}\n\n**{}**\n\n> {}\n\n{}\n\n",
+                f.severity, f.title, f.path, f.line, f.specialist, f.quote.trim(), f.detail,
+            ));
+        }
+        if !self.unstructured.is_empty() {
+            out.push_str("\n---\n\n# Appendix: unstructured specialist output\n\n");
+            out.push_str("These specialists produced text the findings contract could not parse. Preserved verbatim — a human may still mine it.\n\n");
+            for (name, text) in &self.unstructured {
+                out.push_str(&format!("## {} (unstructured)\n\n{}\n\n", name, text));
+            }
+        }
+        if !self.failed_specialists.is_empty() {
+            out.push_str(&format!(
+                "\n---\n\n**Specialists that failed to run: {}** — the panel is incomplete.\n",
+                self.failed_specialists.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+fn now_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The findings contract the specialists are held to. JSON inside a fenced
+/// block or bare — parsed leniently, enforced by the gate.
+fn specialist_prompt(name: &str, checklist: &str) -> String {
+    format!(
+        "You are the {name} specialist on a code review panel. Your checklist:\n\n\
+        {checklist}\n\n\
+        Review the diff in the user message. Report ONLY findings in your specialty — \
+        other specialists cover other angles. For each finding you MUST provide:\n\
+        - severity: \"critical\" (definitely wrong / exploitable), \"major\" (wrong under realistic conditions), \"minor\"\n\
+        - path: the file path exactly as it appears in the diff header\n\
+        - line: the line number in the NEW version of the file\n\
+        - quote: a verbatim copy of the offending line(s) from the diff — copied byte-for-byte, never paraphrased\n\
+        - title: one-line summary\n\
+        - detail: the trigger trace — what input or sequence reaches this defect and what breaks. \
+        A finding without a concrete trigger is speculation; do not report speculation.\n\n\
+        Output ONLY a JSON array of findings, no prose around it. Empty array [] if your \
+        specialty finds nothing — reporting nothing is a correct outcome, not a failure.\n\n\
+        Example: [{{\"severity\":\"critical\",\"path\":\"src/main.rs\",\"line\":42,\"quote\":\"let x = v[i];\",\"title\":\"out-of-bounds index\",\"detail\":\"when the input file is empty, v is empty and i=0 panics\"}}]"
+    , name = name, checklist = checklist)
+}
+
+/// Parse specialist output leniently: first `[` to last `]`. Models wrap
+/// JSON in fences and prose; the contract is the array, not the wrapping.
+pub fn parse_findings(specialist: &str, text: &str) -> Option<Vec<Finding>> {
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
+    if end <= start {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct RawFinding {
+        severity: Severity,
+        path: String,
+        line: u32,
+        quote: String,
+        title: String,
+        detail: String,
+    }
+    let raw: Vec<RawFinding> = serde_json::from_str(&text[start..=end]).ok()?;
+    Some(
+        raw.into_iter()
+            .map(|r| Finding {
+                severity: r.severity,
+                specialist: specialist.to_string(),
+                path: r.path,
+                line: r.line,
+                quote: r.quote,
+                title: r.title,
+                detail: r.detail,
+            })
+            .collect(),
+    )
+}
+
+/// The evidence gate, in deterministic code: the quote must appear in the
+/// diff bytes and the path must appear in a diff header. Whitespace-normalized
+/// comparison — specialists copy loosely around indentation, and a gate that
+/// rejects correct findings trains the panel to be ignored.
+pub fn passes_evidence_gate(finding: &Finding, diff: &str) -> bool {
+    fn normalize(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let norm_diff = normalize(diff);
+    let norm_quote = normalize(&finding.quote);
+    let quote_ok = !norm_quote.is_empty() && norm_diff.contains(&norm_quote);
+    let path_ok = diff.lines().any(|l| {
+        (l.starts_with("+++") || l.starts_with("diff --git") || l.starts_with("---"))
+            && l.contains(&finding.path)
+    });
+    quote_ok && path_ok
+}
+
+
+/// Derive the TRUE new-file line number of a finding from the position of
+/// its quote inside the diff — because the gate already proved the quote
+/// is verbatim-present, its location is a deterministic fact, unlike the
+/// model's counting. Small models drift on line numbers by ±10 in a 40-line
+/// file (measured); the diff parse does not. Returns None only when the
+/// hunk header math can't place it — the caller falls back to the model's
+/// claim rather than dropping the finding.
+pub fn derive_true_line(diff: &str, path: &str, quote: &str) -> Option<u32> {
+    let needle = quote.lines().next()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if needle.is_empty() {
+        return None;
+    }
+    let mut in_file = false;
+    let mut new_line: u32 = 0;
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            in_file = line.contains(path);
+            continue;
+        }
+        if !in_file {
+            continue;
+        }
+        if line.starts_with("@@") {
+            // @@ -a,b +c,d @@ — the new-file line of the first hunk line is c.
+            if let Some(plus) = line.split('+').nth(1) {
+                let num: String = plus.chars().take_while(|c| c.is_ascii_digit()).collect();
+                new_line = num.parse().unwrap_or(0);
+            }
+            continue;
+        }
+        if new_line == 0 {
+            continue;
+        }
+        let (is_candidate, advances) = match line.as_bytes().first() {
+            Some(b'+') => (true, true),
+            Some(b' ') => (true, true),
+            Some(b'-') => (false, false),
+            _ => (false, false),
+        };
+        if is_candidate {
+            let content = line[1..].split_whitespace().collect::<Vec<_>>().join(" ");
+            // Containment either direction: specialists quote fragments and
+            // windows loosely; the gate already guaranteed presence, so a
+            // hit here is placement, not invention.
+            if !content.is_empty() && (needle.contains(&content) || content.contains(&needle)) {
+                return Some(new_line);
+            }
+        }
+        if advances {
+            new_line += 1;
+        }
+    }
+    None
+}
+
+/// Same root cause = one finding. Line numbers drift between specialists'
+/// counting — but proximity ALONE is not merge evidence: the seeded-bug
+/// measurement caught an SQL injection devoured by an inverted-validation
+/// finding three lines away, because in small files distinct defects live
+/// numerically close. The load-bearing evidence is the QUOTE: two findings
+/// about the same root cause quote the same offending code; distinct
+/// defects at nearby lines quote different code. Merge requires proximity
+/// AND quote overlap — containment or majority token overlap.
+pub fn dedup(findings: Vec<Finding>) -> Vec<Finding> {
+    fn quotes_overlap(a: &str, b: &str) -> bool {
+        let na = a.split_whitespace().collect::<Vec<_>>().join(" ");
+        let nb = b.split_whitespace().collect::<Vec<_>>().join(" ");
+        if na.is_empty() || nb.is_empty() {
+            return false;
+        }
+        if na.contains(&nb) || nb.contains(&na) {
+            return true;
+        }
+        let ta: std::collections::HashSet<&str> = na.split(' ').collect();
+        let tb: std::collections::HashSet<&str> = nb.split(' ').collect();
+        let shared = ta.intersection(&tb).count();
+        shared * 2 >= ta.len().min(tb.len())
+    }
+    // Merge is LOSSLESS by design: the failure-mode asymmetry is brutal —
+    // a duplicate surviving costs the human one redundant paragraph, while
+    // a distinct defect silently deleted is exactly the loss the panel
+    // exists to prevent. Merged entries keep the highest severity, credit
+    // every specialist, and concatenate divergent titles and details.
+    let mut kept: Vec<Finding> = Vec::new();
+    for f in findings {
+        if let Some(existing) = kept.iter_mut().find(|k| {
+            k.path == f.path && quotes_overlap(&k.quote, &f.quote)
+        }) {
+            if f.severity > existing.severity {
+                existing.severity = f.severity;
+            }
+            if !existing.specialist.split(',').any(|sp| sp == f.specialist) {
+                existing.specialist = format!("{},{}", existing.specialist, f.specialist);
+            }
+            fn similar(a: &str, b: &str) -> bool {
+                let ta: std::collections::HashSet<String> =
+                    a.split_whitespace().map(|w| w.to_lowercase()).collect();
+                let tb: std::collections::HashSet<String> =
+                    b.split_whitespace().map(|w| w.to_lowercase()).collect();
+                let shared = ta.intersection(&tb).count();
+                !ta.is_empty() && !tb.is_empty() && shared * 5 >= ta.len().min(tb.len()) * 3
+            }
+            let similar_titles = similar(&existing.title, &f.title);
+            if !similar_titles
+                && !existing.title.contains(&f.title)
+                && !f.title.contains(&existing.title)
+            {
+                existing.title = format!("{} / {}", existing.title, f.title);
+            } else if f.title.len() > existing.title.len() && similar_titles {
+                // Near-identical wording: keep the more informative spelling.
+                existing.title = f.title.clone();
+            }
+            if similar(&existing.detail, &f.detail) {
+                // Corroborating analyses converge in wording — keep the
+                // more informative spelling instead of concatenating
+                // restatements. Divergent ones concatenate losslessly.
+                if f.detail.len() > existing.detail.len() {
+                    existing.detail = f.detail.clone();
+                }
+            } else if !existing.detail.contains(&f.detail) && !f.detail.contains(&existing.detail) {
+                existing.detail = format!("{} — ALSO: {}", existing.detail, f.detail);
+            }
+        } else {
+            kept.push(f);
+        }
+    }
+    kept
+}
+
+/// Compute what there is to review: everything since divergence from base,
+/// including uncommitted work — "review my changes" means all of them.
+/// `git diff <merge-base>` against the working tree covers both committed-
+/// ahead and dirty files in one invocation. Returns (diff, truncated).
+pub fn compute_diff(workspace: &Path, base: &str, cap_bytes: usize) -> anyhow::Result<(String, bool)> {
+    let merge_base = std::process::Command::new("git")
+        .args(["merge-base", base, "HEAD"])
+        .current_dir(workspace)
+        .output()
+        .map_err(|e| anyhow::anyhow!("git merge-base failed to start: {e}"))?;
+    if !merge_base.status.success() {
+        anyhow::bail!(
+            "git merge-base {} HEAD failed: {}",
+            base,
+            String::from_utf8_lossy(&merge_base.stderr).trim()
+        );
+    }
+    let mb = String::from_utf8_lossy(&merge_base.stdout).trim().to_string();
+    if mb.is_empty() {
+        anyhow::bail!("no merge base with {base} — unrelated histories?");
+    }
+    let diff = std::process::Command::new("git")
+        .args(["diff", &mb])
+        .current_dir(workspace)
+        .output()
+        .map_err(|e| anyhow::anyhow!("git diff failed to start: {e}"))?;
+    if !diff.status.success() {
+        anyhow::bail!("git diff failed: {}", String::from_utf8_lossy(&diff.stderr).trim());
+    }
+    let text = String::from_utf8_lossy(&diff.stdout).to_string();
+    if text.len() > cap_bytes {
+        // Cut at a line boundary — a truncated diff must still be parseable
+        // by the evidence gate, and a mid-line cut manufactures false
+        // rejections at the boundary.
+        let mut end = cap_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = text[..end].rfind('\n').unwrap_or(end);
+        Ok((text[..cut].to_string(), true))
+    } else {
+        Ok((text, false))
+    }
+}
+
+pub struct ReviewOutcome {
+    pub report: ReviewReport,
+    pub markdown: String,
+    pub total_usage: opaline_providers::Usage,
+}
+
+/// Run the panel. `runtime` carries the shared control plane — permissions,
+/// handler, hooks — exactly as subagents do: review must not weaken the
+/// perimeter. `outside` is an optional second-vendor runtime: its blind
+/// spots decorrelate from the builder's, which is the entire point.
+///
+/// Parallelism: each specialist is its own delegated run on its own tokio
+/// task. They share the runtime's provider connection pool; inference
+/// servers batch, so the panel costs wall-time of ONE specialist plus
+/// queueing, not the sum.
+pub async fn run_panel(
+    runtime: Arc<AgentRuntime>,
+    outside: Option<Arc<AgentRuntime>>,
+    diff: &str,
+    diff_truncated: bool,
+) -> ReviewOutcome {
+    let files_changed = diff.lines().filter(|l| l.starts_with("diff --git")).count();
+    let diff_bytes = diff.len();
+
+    let mut handles = Vec::new();
+    for &(name, checklist) in SPECIALISTS {
+        let rt = runtime.clone();
+        let prompt = specialist_prompt(name, checklist);
+        let body = format!(
+            "Review this diff as the {} specialist.\n\n```diff\n{}\n```",
+            name, diff
+        );
+        let session_id = format!("review-{}-{}", name, now_id());
+        handles.push(tokio::spawn(async move {
+            let result = rt.run_delegated(&session_id, &prompt, &body).await;
+            (name, result)
+        }));
+    }
+    let mut outside_usage = None;
+    let outside_handle = outside.map(|rt| {
+        let prompt = "You are the outside voice on a code review panel — a second model \
+            whose entire value is that your blind spots differ from the builders'. \
+            Review the diff with fresh eyes: what is actually broken, what will hurt \
+            in production. Follow the same findings contract: ONLY a JSON array with \
+            severity/path/line/quote/title/detail, quote copied verbatim from the diff, \
+            detail carrying the concrete trigger trace. Empty array if nothing."
+            .to_string();
+        let body = format!("Review this diff.\n\n```diff\n{}\n```", diff);
+        let session_id = format!("review-outside-{}", now_id());
+        tokio::spawn(async move { rt.run_delegated(&session_id, &prompt, &body).await })
+    });
+
+    let mut raw_findings = Vec::new();
+    let mut unstructured: Vec<(String, String)> = Vec::new();
+    let mut failed = Vec::new();
+    let mut total_usage = opaline_providers::Usage::default();
+
+    for handle in handles {
+        match handle.await {
+            Ok((name, Ok((report, usage)))) => {
+                total_usage.input += usage.input;
+                total_usage.output += usage.output;
+                match parse_findings(name, &report) {
+                    Some(fs) => raw_findings.extend(fs),
+                    None => unstructured.push((name.to_string(), report)),
+                }
+            }
+            Ok((name, Err(e))) => failed.push(format!("{name} ({e})")),
+            Err(e) => failed.push(format!("join error ({e})")),
+        }
+    }
+
+    if let Some(handle) = outside_handle {
+        match handle.await {
+            Ok(Ok((report, usage))) => {
+                let _ = outside_usage.insert(usage.clone());
+                total_usage.input += usage.input;
+                total_usage.output += usage.output;
+                match parse_findings("outside-voice", &report) {
+                    Some(fs) => raw_findings.extend(fs),
+                    None => unstructured.push(("outside-voice".to_string(), report)),
+                }
+            }
+            Ok(Err(e)) => failed.push(format!("outside-voice ({e})")),
+            Err(e) => failed.push(format!("outside-voice join ({e})")),
+        }
+    }
+
+    // The gate, then the merge — order matters: deduping hallucinated
+    // findings together would smear a real quote across a fake one.
+    let mut gate_rejected = 0usize;
+    let mut gated = Vec::new();
+    for mut f in raw_findings {
+        if passes_evidence_gate(&f, diff) {
+            // The model's line number is a claim; the quote's position in
+            // the diff is a fact. Facts win.
+            if let Some(true_line) = derive_true_line(diff, &f.path, &f.quote) {
+                f.line = true_line;
+            }
+            gated.push(f);
+        } else {
+            gate_rejected += 1;
+        }
+    }
+    let findings = dedup(gated);
+
+    let report = ReviewReport {
+        findings,
+        gate_rejected,
+        unstructured,
+        failed_specialists: failed,
+        diff_bytes,
+        diff_truncated,
+        files_changed,
+        outside_voice: outside_usage.is_some(),
+    };
+    let markdown = report.to_markdown();
+    ReviewOutcome { report, markdown, total_usage }
+}

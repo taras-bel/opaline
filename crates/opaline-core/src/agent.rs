@@ -433,6 +433,18 @@ impl AgentRuntime {
         prompt: &str,
     ) -> anyhow::Result<(String, Usage)> {
         let sessions = SessionStore::new(self.store.clone());
+        // Session record is created HERE, not by callers: the subagent path
+        // used to own it, the review panel duplicated it, and any future
+        // delegator would rediscover the FOREIGN KEY failure independently.
+        // create-or-resume semantics: a fresh id inserts, an existing one
+        // is the resume path.
+        // INSERT OR IGNORE inside — unconditionally safe.
+        let _ = sessions.create_session(
+            session_id,
+            &self.workspace.display().to_string(),
+            &self.model,
+            "delegated",
+        );
         let mut history: Vec<Message> = Vec::new();
         let seq = sessions.next_turn_seq(session_id)?;
         sessions.open_turn(session_id, seq)?;

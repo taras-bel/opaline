@@ -79,6 +79,34 @@ enum Commands {
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
     },
+    /// Run the review panel over a workspace's changes: specialist
+    /// subagents in parallel, evidence gate in deterministic code, outside
+    /// voice optional. The report lands in .opaline/reviews/ and stdout.
+    Review {
+        /// Workspace root (must be a git repository).
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Base ref to diff against — detected from the repo by default.
+        #[arg(long)]
+        base: Option<String>,
+        /// Cap on diff bytes sent to reviewers; larger diffs are truncated
+        /// at a line boundary and the report says so.
+        #[arg(long, default_value = "60000")]
+        diff_cap: usize,
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
+        /// Outside voice: second-vendor endpoint. Both or neither.
+        #[arg(long)]
+        outside_base_url: Option<String>,
+        #[arg(long)]
+        outside_model: Option<String>,
+        #[arg(long, env = "OPALINE_OUTSIDE_API_KEY")]
+        outside_api_key: Option<String>,
+    },
     /// Send a message into a fleet workspace and run the turn headlessly —
     /// the scripting vehicle for agent-dispatched ship actions.
     Send {
@@ -266,6 +294,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
             run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
         }
+        Commands::Review { workspace, base, diff_cap, model, base_url, api_key, outside_base_url, outside_model, outside_api_key } => {
+            review(&workspace, base, diff_cap, &model, &base_url, api_key, outside_base_url, outside_model, outside_api_key).await
+        }
         Commands::Send { workspace, message, session, mode, json, reflect } => {
             send(&workspace, &message, session, &parse_mode(&mode)?, json, reflect).await
         }
@@ -321,6 +352,103 @@ async fn ping(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::R
         }
     }
     println!("{out}");
+    Ok(())
+}
+
+/// The review panel command: compute the workspace diff, fan the
+/// specialists out in parallel, gate their findings against the diff
+/// bytes, and write the report where the fleet can surface it.
+///
+/// Reviewers carry a READ-ONLY toolset — they need file context around
+/// the diff hunks, and they must never be able to "fix" what they find:
+/// the panel reports, the fix loop is a separate decision of the user's.
+async fn review(
+    workspace: &PathBuf,
+    base: Option<String>,
+    diff_cap: usize,
+    model: &str,
+    base_url: &str,
+    api_key: Option<String>,
+    outside_base_url: Option<String>,
+    outside_model: Option<String>,
+    outside_api_key: Option<String>,
+) -> anyhow::Result<()> {
+    let workspace = workspace
+        .canonicalize()
+        .with_context(|| format!("workspace {} does not exist", workspace.display()))?;
+    if outside_base_url.is_some() != outside_model.is_some() {
+        anyhow::bail!("outside voice needs BOTH --outside-base-url and --outside-model");
+    }
+    let base = match base {
+        Some(b) => b,
+        None => opaline_fleet::git::default_branch(&workspace)
+            .ok_or_else(|| anyhow::anyhow!("no base ref given and none detectable — pass --base"))?,
+    };
+    let (diff, truncated) = opaline_core::compute_diff(&workspace, &base, diff_cap)?;
+    if diff.trim().is_empty() {
+        println!("Nothing to review — no changes since merge-base with {base}.");
+        return Ok(());
+    }
+    let files = diff.lines().filter(|l| l.starts_with("diff --git")).count();
+    eprintln!("[review] {} bytes across {} files since {base}{}",
+        diff.len(), files, if truncated { " (TRUNCATED at cap)" } else { "" });
+
+    let store = Store::open(&workspace)?;
+    let reviewer_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+        Arc::new(opaline_tools::fs::ReadFile),
+        Arc::new(opaline_tools::fs::ListDir),
+        Arc::new(opaline_tools::search::Grep),
+        Arc::new(opaline_tools::search::Glob),
+    ];
+    let engine = PermissionEngine::new(PermissionMode::Auto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
+    let provider: Arc<dyn opaline_providers::Provider> =
+        Arc::new(OpenAiCompatible::new(base_url, api_key));
+    let runtime = Arc::new(AgentRuntime::new(
+        provider,
+        reviewer_tools.clone(),
+        store.clone(),
+        engine.clone(),
+        handler.clone(),
+        model,
+        workspace.clone(),
+    ));
+    let outside = match (outside_base_url, outside_model) {
+        (Some(url), Some(om)) => {
+            let op: Arc<dyn opaline_providers::Provider> =
+                Arc::new(OpenAiCompatible::new(url, outside_api_key));
+            Some(Arc::new(AgentRuntime::new(
+                op,
+                reviewer_tools,
+                store.clone(),
+                engine,
+                handler,
+                om,
+                workspace.clone(),
+            )))
+        }
+        _ => None,
+    };
+
+    eprintln!("[review] panel in session — {} specialists{}", opaline_core::SPECIALISTS.len(),
+        if outside.is_some() { " + outside voice" } else { "" });
+    let outcome = opaline_core::run_panel(runtime, outside, &diff, truncated).await;
+
+    let reviews_dir = workspace.join(".opaline").join("reviews");
+    std::fs::create_dir_all(&reviews_dir)?;
+    let report_path = reviews_dir.join(format!("review-{}.md", now_id()));
+    std::fs::write(&report_path, &outcome.markdown)?;
+
+    println!("{}", outcome.markdown);
+    eprintln!(
+        "[review done] {} findings, {} gate-rejected, {} unstructured, in={} out={} — {}",
+        outcome.report.findings.len(),
+        outcome.report.gate_rejected,
+        outcome.report.unstructured.len(),
+        outcome.total_usage.input,
+        outcome.total_usage.output,
+        report_path.display()
+    );
     Ok(())
 }
 

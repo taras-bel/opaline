@@ -106,6 +106,16 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - The scripted test distinguishes child requests by the "SUBAGENT" addendum in the system prompt — same signal the wire carries in production.
 - Small-model reality (gemma4 live run): children on weak models explore shallowly — fine for verification, but delegated exploration quality tracks model strength; route real work accordingly.
 
+## Review panel operational facts
+
+- **The panel is runtime-orchestrated, not model-driven** — the gstack lesson (0/20 full-sequence completion when the model merely follows a skill) dissolves by construction: the runtime fans out specialist subagents in parallel, gates, dedups, assembles. `opaline review --workspace <path> [--base ref] [--outside-base-url ... --outside-model ...]`, report in `.opaline/reviews/`.
+- **Measurement-driven machinery fixes, preregistered on a 5-seeded-bug fixture (gemma4, free)**:
+  1. Proximity-only dedup ATE an SQL injection (merged into an inverted-validation finding 3 lines away) — small files host distinct defects numerically close. Merge key is now QUOTE overlap, and merge is LOSSLESS (both titles/details concatenated) because the asymmetry is brutal: a surviving duplicate costs one redundant paragraph, a deleted distinct defect is exactly what the panel exists to prevent.
+  2. Small models CANNOT count lines — the control run drifted on every single line (3-4 off in a 37-line file). `derive_true_line` computes the real new-file line from the quote's position in the diff hunks (the gate already proved presence, so position is a fact). Result: every report line exact.
+- **Published measurement numbers (both, as preregistered)**: panel 5/5 seeds with exact lines; single-pass control 4/5 seeds with every line wrong — the miss was the path-traversal write, the second-most-severe security seed. Fixture is small and dense (46 lines, 5 bugs — unrealistic density), so the delta understates: single-pass degrades with diff size, the panel's fan-out does not. Larger-fixture measurement is a parked follow-up.
+- **The evidence gate's value is real but asymmetric**: it rejected 1 hallucination in run 1, 0 in later runs — its presence disciplines what we trust, not how often it fires.
+- Reviewers carry a READ-ONLY toolset (ReadFile/ListDir/Grep/Grep) — the panel reports, fixing is the user's separate decision. `run_delegated` creates its own session record now (INSERT OR IGNORE inside) — the caller-creates boundary produced the FOREIGN KEY failure mode twice independently.
+
 ## Hooks operational facts
 
 - **Hook files**: `%APPDATA%/opaline/hooks.json` (user) + `<workspace>/.opaline/hooks.json` (project, committable). Keys: `pre-tool` / `post-tool` / `turn-complete`, entries `{matches: <tool-name regex>, command: <shell>}`. Payload is one JSON doc on stdin — never parse flags.

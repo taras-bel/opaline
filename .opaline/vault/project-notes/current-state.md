@@ -31,3 +31,15 @@ confidence: high
 - RSCode установлен в `%LOCALAPPDATA%\Programs\RSCode\` — детекция работает
 - `.tools/rscode*` в репо — дубль ~400МБ, пользователь может удалить, сам не трогать
 - Docker зоопарк libr4 пользователя — не трогать никогда
+
+## Review panel landed (2026-12-20)
+
+`opaline review` CLI: runtime-orchestrated multi-specialist panel — 5 specialists in parallel + optional outside voice (--outside-base-url/--outside-model), evidence gate in deterministic code, lossless quote-keyed dedup, true-line derivation from diff positions. Report in `.opaline/reviews/`. Measurement on 5-seeded-bug fixture (preregistered): panel 5/5 exact lines vs single-pass control 4/5 all lines drifted — machinery lessons in AGENTS.md "Review panel operational facts".
+
+## Queue after this slice
+
+1. Review panel GUI surface — reports list + detail view in desktop; fleet ship-path integration (review before PR)
+2. Larger-fixture measurement (small dense fixture understates the panel delta — single-pass degrades with diff size)
+3. RSCode level 2: editor extension (fleet panel via opaline API)
+4. Browser next layer: CDP serve, opaline browser install, vision integration
+5. M3 minors: drag-reorder lanes, quick panel, interactive terminals vt.rs, /add-dir
