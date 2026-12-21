@@ -50,6 +50,8 @@ pub struct Intents {
     pub toggle_sidebar: bool,
     pub appearance: Option<&'static str>,
     pub open_palette: bool,
+    pub studio_page: Option<crate::studio_view::StudioPage>,
+    pub view_mode: Option<crate::app::ViewMode>,
 }
 
 pub const LANES: [Lane; 5] = [Lane::InProgress, Lane::Review, Lane::Backlog, Lane::Done, Lane::Canceled];
@@ -137,9 +139,24 @@ pub fn sidebar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             });
 
             ui.column().w_fill().px(8).gap(1).children(|ui| {
-                let mut nav = if app.vault_open { 1 } else { 0 };
+                use crate::studio_view::StudioPage;
+                let mut nav = if app.vault_open {
+                    1
+                } else {
+                    match app.studio {
+                        Some(StudioPage::Hub) => 2,
+                        Some(StudioPage::Review) => 3,
+                        None => 0,
+                    }
+                };
                 if ui.sidebar_item(&mut nav, 99, "Новая сессия").icon(IconName::Edit).badge("Ctrl N").clicked() {
                     it.new_session = true;
+                }
+                if ui.sidebar_item(&mut nav, 2, "Студии").icon(IconName::Palette).clicked() {
+                    it.studio_page = Some(StudioPage::Hub);
+                }
+                if ui.sidebar_item(&mut nav, 3, "Ревью").icon(IconName::ShieldCheck).clicked() {
+                    it.studio_page = Some(StudioPage::Review);
                 }
                 if ui.sidebar_item(&mut nav, 1, "Знания").icon(IconName::Lightbulb).clicked() {
                     it.vault_toggle = true;
@@ -319,6 +336,12 @@ pub fn rail(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             if icon_button(ui, IconName::Edit, "Новая сессия") {
                 it.new_session = true;
             }
+            if icon_button(ui, IconName::Palette, "Студии") {
+                it.studio_page = Some(crate::studio_view::StudioPage::Hub);
+            }
+            if icon_button(ui, IconName::ShieldCheck, "Ревью") {
+                it.studio_page = Some(crate::studio_view::StudioPage::Review);
+            }
             if icon_button(ui, IconName::Lightbulb, "Знания") {
                 it.vault_toggle = true;
             }
@@ -356,6 +379,11 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
     let ws = app.fleet_workspaces.iter().find(|w| w.id == app.active_workspace).cloned();
     let title = if app.vault_open {
         "Знания".to_string()
+    } else if let Some(page) = app.studio {
+        match page {
+            crate::studio_view::StudioPage::Hub => "Студии".to_string(),
+            crate::studio_view::StudioPage::Review => "Ревью".to_string(),
+        }
     } else {
         app.sessions
             .iter()
@@ -390,6 +418,18 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                 });
             });
 
+            // Chat or editor — the workspace as a conversation, or as code
+            // with the conversation docked (RSCode's layout, natively).
+            if !app.vault_open && app.studio.is_none() {
+                let mut mode = app.view_mode;
+                let changed = ui.segmented(&mut mode).small().aria_label("Вид").children(|g| {
+                    g.item(crate::app::ViewMode::Chat, "Чат").icon(IconName::MessageSquare);
+                    g.item(crate::app::ViewMode::Editor, "Редактор").icon(IconName::Code);
+                });
+                if changed {
+                    it.view_mode = Some(mode);
+                }
+            }
             if let Some(fps) = app.fps_text.as_deref().filter(|s| !s.is_empty()) {
                 widgets::chip(ui, fps, Some(tk.success));
             }
@@ -467,6 +507,7 @@ pub fn inspector(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
         ui.column().w(theme::INSPECTOR_W).h_fill().bg(tk.sidebar).children(|ui| {
             ui.scroll().w_fill().h_fill().children(|ui| {
                 ui.column().w_fill().p(12).gap(4).children(|ui| {
+                    crate::studio_view::studio_inspector(ui, app);
                     git_section(ui, app, it);
                     run_section(ui, app, it);
                     context_section(ui, app);
@@ -890,6 +931,11 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
               });
             });
         });
+    // The hint line only where there is room — docked beside the editor
+    // the composer is narrow and the hint would wrap into noise.
+    if ui.available_width() < 560.0 {
+        return;
+    }
     ui.row().w_fill().px(6).pt(6).gap(14).items_center().children(|ui| {
         ui.text("Enter — отправить · Shift+Enter — новая строка").text_size(11).text_color(tk.faint);
         ui.spacer();
@@ -1026,6 +1072,10 @@ enum PaletteAction {
     NewSession,
     NewWorkspace,
     Vault,
+    Studios,
+    Review,
+    Editor,
+    Chat,
     Settings,
     Inspector,
     Theme,
@@ -1083,6 +1133,10 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
         ("Новая сессия", IconName::Edit, PaletteAction::NewSession),
         ("Новый workspace", IconName::Plus, PaletteAction::NewWorkspace),
         ("Знания", IconName::Lightbulb, PaletteAction::Vault),
+        ("Студии", IconName::Palette, PaletteAction::Studios),
+        ("Ревью изменений", IconName::ShieldCheck, PaletteAction::Review),
+        ("Режим редактора", IconName::Code, PaletteAction::Editor),
+        ("Режим чата", IconName::MessageSquare, PaletteAction::Chat),
         ("Настройки", IconName::Settings, PaletteAction::Settings),
         ("Инспектор: показать / скрыть", IconName::PanelRight, PaletteAction::Inspector),
         ("Тема: светлая / тёмная", IconName::Contrast, PaletteAction::Theme),
@@ -1181,6 +1235,10 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 PaletteAction::NewSession => it.new_session = true,
                 PaletteAction::NewWorkspace => it.new_ws = true,
                 PaletteAction::Vault => it.vault_toggle = true,
+                PaletteAction::Studios => it.studio_page = Some(crate::studio_view::StudioPage::Hub),
+                PaletteAction::Review => it.studio_page = Some(crate::studio_view::StudioPage::Review),
+                PaletteAction::Editor => it.view_mode = Some(crate::app::ViewMode::Editor),
+                PaletteAction::Chat => it.view_mode = Some(crate::app::ViewMode::Chat),
                 PaletteAction::Settings => it.open_settings = true,
                 PaletteAction::Inspector => it.toggle_inspector = true,
                 PaletteAction::Theme => it.appearance = Some(if tk.dark { "light" } else { "dark" }),

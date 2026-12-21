@@ -31,8 +31,20 @@ impl Editor {
     /// waiting on it would be a category error. Stdio is null rather than
     /// inherited so a closing terminal never takes the editor with it.
     pub fn open(&self, path: &Path) -> anyhow::Result<()> {
+        self.spawn(&[path.as_os_str().to_owned()])
+    }
+
+    /// Open a file at a line — the upstream-compatible `-g file:line`
+    /// contract both RSCode and VS Code honor. `folder` opens alongside so
+    /// the file lands inside its workspace window, not a loose one.
+    pub fn open_at(&self, folder: &Path, file: &Path, line: usize) -> anyhow::Result<()> {
+        let target = format!("{}:{}", file.display(), line.max(1));
+        self.spawn(&[folder.as_os_str().to_owned(), "-g".into(), target.into()])
+    }
+
+    fn spawn(&self, args: &[std::ffi::OsString]) -> anyhow::Result<()> {
         let mut cmd = std::process::Command::new(&self.exe);
-        cmd.arg(path);
+        cmd.args(args);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

@@ -991,3 +991,116 @@ fn live_effort_session_completes_and_persists() {
     let persisted = sessions.effort(harness.app.session_id()).unwrap().unwrap_or_default();
     assert_eq!(persisted, "low", "effort persisted on the session row");
 }
+
+/// The video studio end to end WITHOUT a model: create the project through
+/// the hub's real form, land in its workspace, drop a timeline the way the
+/// agent would, and render it through the inspector's button with the real
+/// ffmpeg. Skips (loudly) when ffmpeg is not installed.
+#[test]
+fn video_studio_project_renders_through_the_ui() {
+    if opaline_video::ffmpeg::resolve_ffmpeg().is_none() {
+        eprintln!("ffmpeg missing — video studio e2e skipped (opaline ffmpeg-install)");
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut config = OpalineConfig::default();
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-video-{}.json", std::process::id())));
+    let mut app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("video-studio"));
+    app.studio = Some(opaline_desktop::studio_view::StudioPage::Hub);
+    let mut harness = Harness::with(Setup::new().size(1440, 900), app);
+    harness.frame();
+    assert!(pump_until(&mut harness, Duration::from_secs(10), |app| !app.active_workspace_id().is_empty()));
+    harness.frame();
+
+    // The real form: video kind, a name, create.
+    harness.click(Role::RadioButton, "Видео");
+    harness.frame();
+    harness.app.studio_state.form_name = "трейлер теста".into();
+    harness.frame();
+    harness.click(Role::Button, "Создать проект");
+    let landed = pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.debug_workspace_path().join("studio.json").exists()
+    });
+    assert!(landed, "the new project's workspace becomes active: {:?}", harness.app.debug_workspace_path());
+    let root = harness.app.debug_workspace_path();
+    assert!(root.join("media").is_dir(), "video projects get their media folder");
+
+    // What the agent would write.
+    let mut t = opaline_video::timeline::Timeline::new(64, 64, opaline_video::time::Rational::integer(8));
+    let clip = |id: &str, hex: &str, pos, dur| opaline_video::timeline::Clip {
+        id: id.into(),
+        source: opaline_video::timeline::Source::Color { hex: hex.into() },
+        position: pos,
+        duration: dur,
+        layer: 0,
+        trim_start: 0.0,
+        scale_x: opaline_video::keyframe::Keyframe::one(),
+        scale_y: opaline_video::keyframe::Keyframe::one(),
+        location_x: opaline_video::keyframe::Keyframe::half(),
+        location_y: opaline_video::keyframe::Keyframe::half(),
+        rotation: opaline_video::keyframe::Keyframe::zero(),
+        alpha: opaline_video::keyframe::Keyframe::one(),
+        volume: opaline_video::keyframe::Keyframe::one(),
+        transition_in: None,
+    };
+    t.clips = vec![clip("red", "#ff0000", 0, 8), clip("blue", "#0000ff", 8, 8)];
+    std::fs::write(root.join("timeline.json"), t.to_json()).unwrap();
+    harness.frame();
+    harness.frame();
+    harness.click(Role::Button, "Рендер в MP4");
+    let rendered = pump_until(&mut harness, Duration::from_secs(60), |app| {
+        app.studio_state.render_result.as_ref().map(|(_, r)| r.is_ok()).unwrap_or(false)
+    });
+    assert!(rendered, "render result: {:?}", harness.app.studio_state.render_result.as_ref().map(|r| r.1.clone()));
+    let facts = opaline_video::verify::facts(&root.join("render.mp4")).expect("the render is a real video");
+    assert_eq!((facts.width, facts.height), (64, 64));
+    assert!((facts.duration_seconds - 2.0).abs() < 0.2, "2 seconds at 8 fps: {}", facts.duration_seconds);
+}
+
+/// The design studio end to end without a model: create through the hub,
+/// write the artifact the way the agent would (token contract pasted, hook
+/// present), watch the inspector's contract turn green, then take a real
+/// screenshot through obscura via the preview server.
+#[test]
+fn design_studio_project_checks_and_screenshot() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut config = OpalineConfig::default();
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-design-{}.json", std::process::id())));
+    let mut app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("design-studio"));
+    app.studio = Some(opaline_desktop::studio_view::StudioPage::Hub);
+    let mut harness = Harness::with(Setup::new().size(1440, 900), app);
+    harness.frame();
+    assert!(pump_until(&mut harness, Duration::from_secs(10), |app| !app.active_workspace_id().is_empty()));
+    harness.frame();
+    harness.app.studio_state.form_name = "лендинг теста".into();
+    harness.frame();
+    harness.click(Role::Button, "Создать проект");
+    assert!(pump_until(&mut harness, Duration::from_secs(10), |app| app.debug_workspace_path().join("studio.json").exists()));
+    let root = harness.app.debug_workspace_path();
+    let project = opaline_studio::project::StudioProject::open(&root).unwrap();
+    let system_id = project.manifest.design_system.clone().expect("the hub's chosen system is recorded");
+    let system = opaline_desktop::studio_view::find_system(&system_id).expect("system resolves");
+
+    let html = format!(
+        "<!doctype html><html><head><style>{}</style></head><body style=\"background:var(--bg, #f5efe6)\"><h1>The Marginalia Review</h1><script>window.__ostudio={{}};</script></body></html>",
+        system.root_block()
+    );
+    std::fs::write(root.join("index.html"), html).unwrap();
+    let green = pump_until(&mut harness, Duration::from_secs(6), |app| {
+        app.studio_state.checks.as_ref().map(|c| c.2.iter().all(|(_, ok)| *ok)).unwrap_or(false)
+    });
+    assert!(green, "contract checks: {:?}", harness.app.studio_state.checks.as_ref().map(|c| c.2.clone()));
+
+    if opaline_tools::browser::resolve_browser().is_none() {
+        eprintln!("obscura missing — screenshot half skipped (opaline browser-install)");
+        return;
+    }
+    harness.click(Role::Button, "Снимок");
+    // The first click may only start the preview server; click again once up.
+    pump_until(&mut harness, Duration::from_secs(5), |app| app.studio_state.preview.is_some());
+    if harness.app.studio_state.shot_error.is_some() {
+        harness.click(Role::Button, "Снимок");
+    }
+    let shot = pump_until(&mut harness, Duration::from_secs(30), |app| app.studio_state.shot.is_some());
+    assert!(shot, "screenshot never arrived: {:?}", harness.app.studio_state.shot_error);
+}

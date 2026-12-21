@@ -92,3 +92,23 @@ pub fn user_studios_root() -> Option<PathBuf> {
                 .map(|h| PathBuf::from(h).join(".opaline").join("studios"))
         })
 }
+
+/// The bundled studios content (design systems, templates): `OPALINE_STUDIOS`
+/// overrides; otherwise the nearest `studios/` holding `design-systems`
+/// walking up from the executable — the repo layout in development, the
+/// install layout (`studios/` beside the binary) when packaged.
+pub fn bundled_studios_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("OPALINE_STUDIOS").map(PathBuf::from) {
+        return Some(dir);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        let candidate = dir.join("studios");
+        if candidate.join("design-systems").is_dir() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}

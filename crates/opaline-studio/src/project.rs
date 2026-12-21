@@ -18,6 +18,8 @@ pub enum ProjectKind {
     DesignSystem,
     /// A game — playable HTML/JS with the hook contract.
     Game,
+    /// A video — `timeline.json` compiled to ffmpeg by opaline-video.
+    Video,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

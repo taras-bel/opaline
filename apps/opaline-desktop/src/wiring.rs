@@ -470,7 +470,12 @@ impl OpalineApp {
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach
                     // the user transparently), and the vault-armed prompt.
-                    let full_prompt = format!("{}{}", system_prompt(self.mode), prompt_extra);
+                    // Studio workspaces speak their studio first: the design
+                    // charter and system, or the video timeline model.
+                    let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
+                        .map(|p| format!("{p}\n\n---\n\n"))
+                        .unwrap_or_default();
+                    let full_prompt = format!("{studio}{}{}", system_prompt(self.mode), prompt_extra);
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
                     let child_tools = tools.clone();
@@ -719,6 +724,42 @@ impl OpalineApp {
                 self.switch_workspace_pending(&ws.id);
             }
         }
+    }
+
+    /// Register an existing directory as a chat workspace (studio projects
+    /// are exactly this) and return its id.
+    pub(crate) fn insert_chat_workspace(&mut self, name: &str, dir: &Path) -> Option<String> {
+        let wiring = self.wiring.as_ref()?;
+        let repo_rid = format!("repo-{}", now_id());
+        let _ = wiring.fleet.add_repo(&repo_rid, name.trim(), dir);
+        let ws = Workspace {
+            id: format!("ws-{}", now_id()),
+            repo_id: repo_rid,
+            name: name.trim().to_string(),
+            kind: WorkspaceKind::Chat,
+            status: WorkspaceStatus::Ready,
+            path: dir.display().to_string(),
+            branch: String::new(),
+            auto_branch: false,
+            archived_commit: String::new(),
+            lane: opaline_fleet::Lane::InProgress,
+            pinned: false,
+            unread: false,
+            parent_id: String::new(),
+            port: wiring.fleet.allocate_port().unwrap_or(4100),
+            created_at: opaline_fleet::model::now_millis(),
+            archived_at: 0,
+        };
+        if let Err(e) = wiring.fleet.insert_workspace(&ws) {
+            self.status_line = format!("не удалось создать: {e:#}");
+            return None;
+        }
+        self.refresh_fleet();
+        Some(ws.id)
+    }
+
+    pub(crate) fn switch_workspace_now(&mut self, workspace_id: &str) {
+        self.switch_workspace_pending(workspace_id);
     }
 
     /// Switch after creation: the row may still say `creating` — opening
@@ -1031,7 +1072,7 @@ impl OpalineApp {
     }
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
@@ -1048,7 +1089,7 @@ fn open_in_browser(url: &str) {
 
 /// Build the live provider for a config entry through the registry's wire
 /// names. Returns None when the entry lacks what its wire needs.
-fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
+pub(crate) fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
     opaline_providers::registry::build(
         crate::settings::kind_wire_name(entry.kind),
         &entry.base_url,

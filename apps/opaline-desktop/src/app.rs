@@ -47,6 +47,14 @@ pub struct AttachmentRef {
     pub thumb: Option<cpui::Bitmap>,
 }
 
+/// The two ways to look at a workspace: the conversation, or the code
+/// with the conversation docked beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Chat,
+    Editor,
+}
+
 pub struct OpalineApp {
     pub(crate) wiring: Option<crate::wiring::Wiring>,
     /// One host per opened fleet workspace — the parallel-execution unit.
@@ -79,6 +87,12 @@ pub struct OpalineApp {
     /// OPALINE_FPS=1: frame timing shown in the top bar — the honest way
     /// to judge the renderer on this machine, in this build.
     pub(crate) fps_text: Option<String>,
+    /// Chat or editor layout for the active workspace.
+    pub view_mode: ViewMode,
+    /// A studio page in the main column (hub or review); None = workspace.
+    pub studio: Option<crate::studio_view::StudioPage>,
+    pub studio_state: crate::studio_view::StudioState,
+    pub editor: crate::editor::EditorState,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -152,6 +166,10 @@ impl OpalineApp {
             appearance_applied: None,
             run_swept_at: None,
             fps_text: None,
+            view_mode: ViewMode::Chat,
+            studio: None,
+            studio_state: crate::studio_view::StudioState::default(),
+            editor: crate::editor::EditorState::default(),
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
@@ -307,6 +325,10 @@ impl OpalineApp {
     }
 
     /// Active workspace display name — test surface for navigation.
+    pub fn debug_workspace_path(&self) -> PathBuf {
+        self.workspace_path.clone()
+    }
+
     pub fn debug_workspace_name(&self) -> String {
         self.fleet_workspaces
             .iter()
@@ -724,7 +746,7 @@ impl OpalineApp {
         any_pending
     }
 
-    fn send_input(&mut self, steer: bool) {
+    pub(crate) fn send_input(&mut self, steer: bool) {
         let text = self.input.trim().to_string();
         if text.is_empty() {
             return;
@@ -856,6 +878,27 @@ impl OpalineApp {
                     }
                 }
             }
+            // TensorHive picks the first free port in 8489..=8509 when its
+            // GUI spawns the engine (mobile/src-tauri/src/engine.rs), so one
+            // fixed URL cannot find it. Dead loopback ports refuse instantly;
+            // the short timeout guards a port that accepts but never answers.
+            for port in 8489u16..=8509 {
+                let base_url = format!("http://127.0.0.1:{port}/v1");
+                let probe = opaline_providers::registry::fetch_models(&base_url, None);
+                if let Ok(Ok(models)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(800), probe).await
+                {
+                    if !models.is_empty() {
+                        found.push(settings::LocalCandidate {
+                            id: "tensorhive".into(),
+                            title: "TensorHive".into(),
+                            base_url,
+                            models,
+                        });
+                        break;
+                    }
+                }
+            }
             let _ = tx.send(settings::SettingsEvent::Probe { outcome: found });
             wake();
         });
@@ -970,6 +1013,8 @@ impl App for OpalineApp {
             }
         }
 
+        self.poll_studio();
+
         // Interactions inside the views set intents; state changes happen
         // after the declarations, when no borrows are live.
         let mut it = crate::shell::Intents::default();
@@ -980,9 +1025,14 @@ impl App for OpalineApp {
         // Responsive shell: the inspector steps aside first, then the
         // sidebar folds to a rail; explicit choices win over the width.
         let (win_w, _) = ui.window_size();
-        let inspector_open =
-            self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN) && !self.vault_open;
-        let rail = !self.sidebar_pref.unwrap_or(win_w > crate::theme::AUTO_RAIL_MAX);
+        let editor_mode = self.view_mode == ViewMode::Editor && !self.vault_open && self.studio.is_none();
+        let inspector_open = self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN)
+            && !self.vault_open
+            && !editor_mode;
+        // The editor wants width: below 1500px it folds the sidebar to the
+        // rail on its own, unless the user chose otherwise.
+        let rail_threshold = if editor_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
+        let rail = !self.sidebar_pref.unwrap_or(win_w > rail_threshold);
         let empty_chat = self
             .items
             .iter()
@@ -1004,6 +1054,10 @@ impl App for OpalineApp {
                     ui.column().w_fill().h_fill().children(|ui| {
                         if self.vault_open {
                             it.vault = crate::vault_view::vault_ui(&mut self.vault, ui);
+                        } else if let Some(page) = self.studio {
+                            crate::studio_view::studio_page(ui, self, &mut it, page);
+                        } else if editor_mode {
+                            crate::editor::editor_view(ui, self, &mut it);
                         } else if empty_chat {
                             crate::shell::hero(ui, self, &mut it);
                         } else {
@@ -1087,6 +1141,18 @@ impl App for OpalineApp {
             ui.set_appearance(wanted);
             self.appearance_applied = Some(wanted);
         }
+        if let Some(page) = it.studio_page.take() {
+            self.studio = if self.studio == Some(page) { None } else { Some(page) };
+            self.vault_open = false;
+            if page == crate::studio_view::StudioPage::Hub {
+                self.studio_state.loaded = false;
+            }
+        }
+        if let Some(mode) = it.view_mode.take() {
+            self.view_mode = mode;
+            self.studio = None;
+            self.vault_open = false;
+        }
         if it.toggle_inspector {
             self.inspector_pref = Some(!inspector_open);
         }
@@ -1151,12 +1217,14 @@ impl App for OpalineApp {
                 self.switch_workspace(&id);
             }
             self.vault_open = false;
+            self.studio = None;
         }
         if let Some(id) = it.clicked_session.take() {
             if id != self.session_id {
                 self.switch_session(id);
             }
             self.vault_open = false;
+            self.studio = None;
         }
         // Open-in-editor: the active workspace's path in the preferred
         // editor. Failure is loud in the status line — a silent no-op is
@@ -1175,6 +1243,7 @@ impl App for OpalineApp {
         // of loose local folders.
         if it.vault_toggle {
             self.vault_open = !self.vault_open;
+            self.studio = None;
         }
         if it.vault.close {
             self.vault_open = false;

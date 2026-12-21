@@ -1,0 +1,1039 @@
+//! Studios and review in the interface: the backend verticals made usable.
+//!
+//! - **Студии** hub: new design / video projects, the design-system gallery,
+//!   the user's projects. A studio project is a real workspace — its own
+//!   directory with `studio.json`, its own sessions — whose agent gets the
+//!   studio's system prompt (design charter + system, or the video timeline
+//!   model). Nothing is a mock-up: the chat is the same runtime.
+//! - The **inspector** of a studio workspace gains the studio panel: design
+//!   preview (live server, screenshot, contract checks) or the video
+//!   timeline (validation, visual track view, render through ffmpeg).
+//! - **Ревью**: the multi-specialist panel on the workspace's changes, with
+//!   findings as cards that jump into the editor at the exact line.
+//!
+//! Background work (preview server, screenshots, renders, review) runs on
+//! the wiring's tokio runtime and reports through one channel polled per
+//! frame — the UI thread never blocks.
+
+use crate::app::OpalineApp;
+use crate::shell::Intents;
+use crate::theme::tokens;
+use crate::widgets::{self, section_label};
+use cpui::{IconName, Ui};
+use opaline_studio::project::{ProjectKind, ProjectManifest, StudioProject};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioPage {
+    Hub,
+    Review,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemCard {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub swatches: Vec<cpui::Color>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectRow {
+    pub name: String,
+    pub kind: ProjectKind,
+    pub root: PathBuf,
+}
+
+pub enum StudioEvent {
+    Shot(PathBuf, Result<Vec<u8>, String>),
+    Rendered(PathBuf, Result<String, String>),
+    Review(Result<opaline_core::review::ReviewOutcome, String>),
+    Preview(Result<Arc<opaline_studio::preview::PreviewServer>, String>),
+}
+
+/// The video panel's cached view of `timeline.json`.
+pub struct TimelineView {
+    pub root: PathBuf,
+    pub mtime: Option<std::time::SystemTime>,
+    pub timeline: Option<opaline_video::timeline::Timeline>,
+    pub errors: Vec<String>,
+}
+
+pub struct StudioState {
+    pub loaded: bool,
+    pub systems: Vec<SystemCard>,
+    pub projects: Vec<ProjectRow>,
+    pub form_video: bool,
+    pub form_name: String,
+    pub form_brief: String,
+    pub form_system: String,
+    pub status: String,
+    pub preview: Option<Arc<opaline_studio::preview::PreviewServer>>,
+    pub preview_starting: bool,
+    pub pending_open: Option<PathBuf>,
+    pub shot: Option<(PathBuf, cpui::Bitmap)>,
+    pub shot_busy: bool,
+    pub shot_error: Option<String>,
+    pub checks: Option<(PathBuf, Instant, Vec<(String, bool)>)>,
+    pub timeline: Option<TimelineView>,
+    pub render_busy: bool,
+    pub render_result: Option<(PathBuf, Result<String, String>)>,
+    pub review_base: String,
+    pub review_busy: Option<Instant>,
+    pub review: Option<Result<opaline_core::review::ReviewOutcome, String>>,
+    pub tx: mpsc::Sender<StudioEvent>,
+    pub rx: mpsc::Receiver<StudioEvent>,
+}
+
+impl Default for StudioState {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        StudioState {
+            loaded: false,
+            systems: Vec::new(),
+            projects: Vec::new(),
+            form_video: false,
+            form_name: String::new(),
+            form_brief: String::new(),
+            form_system: String::new(),
+            status: String::new(),
+            preview: None,
+            preview_starting: false,
+            pending_open: None,
+            shot: None,
+            shot_busy: false,
+            shot_error: None,
+            checks: None,
+            timeline: None,
+            render_busy: false,
+            render_result: None,
+            review_base: String::new(),
+            review_busy: None,
+            review: None,
+            tx,
+            rx,
+        }
+    }
+}
+
+fn systems_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(b) = opaline_studio::registry::bundled_studios_root() {
+        dirs.push(b.join("design-systems"));
+    }
+    if let Some(u) = opaline_studio::registry::user_studios_root() {
+        dirs.push(u.join("design-systems"));
+    }
+    dirs
+}
+
+pub fn find_system(id: &str) -> Option<opaline_design::system::DesignSystem> {
+    systems_dirs()
+        .into_iter()
+        .rev()
+        .map(|d| d.join(id))
+        .find(|d| d.is_dir())
+        .and_then(|d| opaline_design::system::DesignSystem::load(&d).ok())
+}
+
+fn hex_color(v: &str) -> Option<cpui::Color> {
+    let h = v.trim().strip_prefix('#')?;
+    if h.len() == 6 {
+        u32::from_str_radix(h, 16).ok().map(cpui::Color::hex)
+    } else {
+        None
+    }
+}
+
+impl StudioState {
+    pub fn load(&mut self, workspaces_root: Option<&Path>) {
+        self.loaded = true;
+        self.systems.clear();
+        for dir in systems_dirs() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                if let Ok(sys) = opaline_design::system::DesignSystem::load(&e.path()) {
+                    let swatches = opaline_design::tokens::parse_root_tokens(&sys.tokens_css)
+                        .iter()
+                        .filter_map(|(_, v)| hex_color(v))
+                        .take(6)
+                        .collect();
+                    let card = SystemCard {
+                        id: sys.manifest.id.clone(),
+                        name: sys.manifest.name.clone(),
+                        description: sys.manifest.description.clone(),
+                        swatches,
+                    };
+                    self.systems.retain(|c| c.id != card.id);
+                    self.systems.push(card);
+                }
+            }
+        }
+        if self.form_system.is_empty() {
+            self.form_system = self.systems.first().map(|s| s.id.clone()).unwrap_or_default();
+        }
+        self.projects = workspaces_root
+            .map(|r| opaline_studio::project::scan_projects(&r.join("studio")))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ProjectRow { name: p.manifest.name.clone(), kind: p.manifest.kind, root: p.root })
+            .collect();
+    }
+}
+
+/// The studio system prompt for a workspace directory, when it is a studio
+/// project — prepended to the normal working discipline by the wiring.
+pub fn studio_prompt_for(dir: &Path) -> Option<String> {
+    let project = StudioProject::open(dir).ok()?;
+    match project.manifest.kind {
+        ProjectKind::DesignPrototype | ProjectKind::DesignSystem => {
+            let system = project.manifest.design_system.as_deref().and_then(find_system);
+            let layers = opaline_design::compose::compose_design_prompt(system.as_ref(), &[], None);
+            Some(opaline_design::compose::render(&layers))
+        }
+        ProjectKind::Video => Some(opaline_video::agent::agent_prompt()),
+        ProjectKind::Game => None,
+    }
+}
+
+fn slugify(name: &str) -> String {
+    let s: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() { "project".into() } else { s }
+}
+
+impl OpalineApp {
+    fn wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wiring.as_ref().map(|w| w.wake.clone())
+    }
+
+    /// Create a studio project as a real workspace and hand the brief to its
+    /// agent as the first message.
+    pub(crate) fn create_studio_project(&mut self) {
+        let Some(wiring) = &self.wiring else {
+            self.studio_state.status = "рантайм ещё не готов".into();
+            return;
+        };
+        let name = self.studio_state.form_name.trim().to_string();
+        if name.is_empty() {
+            self.studio_state.status = "Нужно название проекта".into();
+            return;
+        }
+        let video = self.studio_state.form_video;
+        let base = wiring.workspaces_root.join("studio");
+        let slug = slugify(&name);
+        let mut root = base.join(&slug);
+        let mut n = 2;
+        while root.exists() {
+            root = base.join(format!("{slug}-{n}"));
+            n += 1;
+        }
+        let kind = if video { ProjectKind::Video } else { ProjectKind::DesignPrototype };
+        let mut manifest = ProjectManifest::new(kind, &name);
+        if !video && !self.studio_state.form_system.is_empty() {
+            manifest.design_system = Some(self.studio_state.form_system.clone());
+        }
+        manifest.domain = serde_json::json!({ "brief": self.studio_state.form_brief.trim() });
+        if let Err(e) = StudioProject::create(&root, manifest) {
+            self.studio_state.status = format!("не удалось создать проект: {e:#}");
+            return;
+        }
+        if video {
+            let _ = std::fs::create_dir_all(root.join("media"));
+        }
+        let Some(ws_id) = self.insert_chat_workspace(&name, &root) else { return };
+        let brief = self.studio_state.form_brief.trim().to_string();
+        self.studio_state.form_name.clear();
+        self.studio_state.form_brief.clear();
+        self.studio_state.status.clear();
+        self.studio_state.loaded = false;
+        self.studio = None;
+        self.view_mode = crate::app::ViewMode::Chat;
+        self.inspector_pref = Some(true);
+        self.switch_workspace_now(&ws_id);
+        let first = if video {
+            format!(
+                "Новый видеопроект «{name}».\n\n{}\n\nМедиа лежат в папке media/ (если её пополнят). Собери timeline.json.",
+                if brief.is_empty() { "Бриф будет следующим сообщением." } else { brief.as_str() }
+            )
+        } else {
+            let system = self.studio_state.systems.iter().find(|s| Some(&s.id) == Some(&self.studio_state.form_system)).map(|s| s.name.clone()).unwrap_or_default();
+            format!(
+                "Новый дизайн-проект «{name}» в системе {system}.\n\n{}\n\nСоздай index.html в корне проекта.",
+                if brief.is_empty() { "Бриф будет следующим сообщением." } else { brief.as_str() }
+            )
+        };
+        if self.active_control().is_some() {
+            self.input = first;
+            self.send_input(false);
+        } else {
+            self.input = first;
+        }
+    }
+
+    /// Start the preview server once, in the background.
+    fn ensure_preview(&mut self) {
+        if self.studio_state.preview.is_some() || self.studio_state.preview_starting {
+            return;
+        }
+        let Some(wiring) = &self.wiring else { return };
+        self.studio_state.preview_starting = true;
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            let r = opaline_studio::preview::PreviewServer::start().await.map(Arc::new).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(StudioEvent::Preview(r));
+            wake();
+        });
+    }
+
+    fn preview_url(&mut self, root: &Path) -> Option<String> {
+        let server = self.studio_state.preview.clone()?;
+        let id = slugify(&root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        let _ = server.mount(&id, root.to_path_buf());
+        Some(format!("{}index.html", server.project_url(&id)))
+    }
+
+    fn take_screenshot(&mut self, root: PathBuf) {
+        self.ensure_preview();
+        let Some(url) = self.preview_url(&root) else {
+            self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
+            return;
+        };
+        let Some(wiring) = &self.wiring else { return };
+        let Some(host) = self.hosts.get(&self.active_workspace) else { return };
+        let store = host.store.clone();
+        self.studio_state.shot_busy = true;
+        self.studio_state.shot_error = None;
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            use opaline_tools::Tool;
+            let mut ctx = opaline_tools::ToolContext {
+                cwd: root.clone(),
+                session_id: "studio-shot".into(),
+                turn_seq: 0,
+                evidence: opaline_storage::EvidenceStore::new(store),
+            };
+            let out = opaline_tools::browser::BrowserScreenshot
+                .execute(serde_json::json!({"url": url, "wait": 1.2, "return_image": true}), &mut ctx)
+                .await;
+            let r = match out {
+                Ok(o) if !o.images.is_empty() => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD.decode(&o.images[0].1).map_err(|e| e.to_string())
+                }
+                Ok(o) => Err(o.content.chars().take(300).collect()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(StudioEvent::Shot(root, r));
+            wake();
+        });
+    }
+
+    fn start_render(&mut self, root: PathBuf) {
+        let Some(wiring) = &self.wiring else { return };
+        self.studio_state.render_busy = true;
+        self.studio_state.render_result = None;
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            let r = async {
+                let timeline = opaline_video::agent::load_project_timeline(&root)?;
+                let out = root.join("render.mp4");
+                let compiled = opaline_video::compile::compile(&timeline, &out)?;
+                opaline_video::ffmpeg::run(compiled.args).await?;
+                let facts = opaline_video::verify::facts(&out)?;
+                anyhow::Ok(format!(
+                    "{} · {}×{} · {:.1} с",
+                    out.display(),
+                    facts.width,
+                    facts.height,
+                    facts.duration_seconds
+                ))
+            }
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(StudioEvent::Rendered(root, r));
+            wake();
+        });
+    }
+
+    fn start_review(&mut self) {
+        let Some(wiring) = &self.wiring else { return };
+        let Some((provider_id, model)) = self.selection.clone() else {
+            self.studio_state.review = Some(Err("не выбрана модель — выберите провайдера в композере".into()));
+            return;
+        };
+        let Some(entry) = self.config.provider(&provider_id).cloned() else { return };
+        let Some(provider) = crate::wiring::build_provider(&entry) else {
+            self.studio_state.review = Some(Err("провайдер не собран — проверьте ключ в настройках".into()));
+            return;
+        };
+        let Some(host) = self.hosts.get(&self.active_workspace) else { return };
+        let workspace = self.workspace_path.clone();
+        let base = if self.studio_state.review_base.trim().is_empty() {
+            opaline_fleet::git::default_branch(&workspace).unwrap_or_else(|| "HEAD".into())
+        } else {
+            self.studio_state.review_base.trim().to_string()
+        };
+        let store = host.store.clone();
+        self.studio_state.review_busy = Some(Instant::now());
+        self.studio_state.review = None;
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            let r = async {
+                let (diff, truncated) = opaline_core::compute_diff(&workspace, &base, 120_000)?;
+                if diff.trim().is_empty() {
+                    anyhow::bail!("Нечего ревьюить — изменений относительно {base} нет");
+                }
+                let tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+                    Arc::new(opaline_tools::fs::ReadFile),
+                    Arc::new(opaline_tools::fs::ListDir),
+                    Arc::new(opaline_tools::search::Grep),
+                    Arc::new(opaline_tools::search::Glob),
+                ];
+                let runtime = Arc::new(opaline_core::AgentRuntime::new(
+                    provider,
+                    tools,
+                    store,
+                    opaline_core::PermissionEngine::new(opaline_core::PermissionMode::ReadOnly),
+                    Arc::new(opaline_core::ApproveAll),
+                    model,
+                    workspace.clone(),
+                ));
+                let outcome = opaline_core::run_panel(runtime, None, &diff, truncated).await;
+                let dir = workspace.join(".opaline").join("reviews");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("review-{}.md", crate::app::now_id())), &outcome.markdown);
+                anyhow::Ok(outcome)
+            }
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(StudioEvent::Review(r));
+            wake();
+        });
+    }
+
+    /// Drain background results; called once per frame.
+    pub(crate) fn poll_studio(&mut self) {
+        while let Ok(ev) = self.studio_state.rx.try_recv() {
+            match ev {
+                StudioEvent::Preview(r) => {
+                    self.studio_state.preview_starting = false;
+                    match r {
+                        Ok(s) => {
+                            self.studio_state.preview = Some(s);
+                            if let Some(root) = self.studio_state.pending_open.take() {
+                                if let Some(url) = self.preview_url(&root) {
+                                    crate::wiring::open_in_browser(&url);
+                                }
+                            }
+                        }
+                        Err(e) => self.studio_state.shot_error = Some(format!("сервер превью: {e}")),
+                    }
+                }
+                StudioEvent::Shot(root, r) => {
+                    self.studio_state.shot_busy = false;
+                    match r.ok().and_then(|png| {
+                        let img = image::load_from_memory(&png).ok()?.to_rgba8();
+                        let (w, h) = img.dimensions();
+                        cpui::Bitmap::from_rgba(w, h, img.into_raw())
+                    }) {
+                        Some(bmp) => self.studio_state.shot = Some((root, bmp)),
+                        None => self.studio_state.shot_error = Some("снимок не получен — установлен ли браузер (opaline browser-install)?".into()),
+                    }
+                }
+                StudioEvent::Rendered(root, r) => {
+                    self.studio_state.render_busy = false;
+                    self.studio_state.render_result = Some((root, r));
+                }
+                StudioEvent::Review(r) => {
+                    self.studio_state.review_busy = None;
+                    self.studio_state.review = Some(r);
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────────── pages ─────────────────────────────
+
+pub fn studio_page(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, page: StudioPage) {
+    match page {
+        StudioPage::Hub => hub(ui, app, it),
+        StudioPage::Review => review_page(ui, app),
+    }
+}
+
+fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
+    if !app.studio_state.loaded {
+        let root = app.wiring.as_ref().map(|w| w.workspaces_root.clone());
+        app.studio_state.load(root.as_deref());
+    }
+    let tk = tokens(ui);
+    let t = ui.theme();
+    let mut create = false;
+    let mut open_project: Option<PathBuf> = None;
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        ui.row().w_fill().justify_center().px(28).py(26).children(|ui| {
+            ui.column().w_fill().max_w(960).gap(14).children(|ui| {
+                ui.column().gap(4).children(|ui| {
+                    ui.text("Студии").text_size(24).font_semibold();
+                    ui.text("Дизайн и видео — проекты-workspace со своим агентом, превью и проверками.")
+                        .text_sm()
+                        .text_color(t.muted_foreground);
+                });
+
+                // ── New project ──
+                let st = &mut app.studio_state;
+                ui.column()
+                    .w_fill()
+                    .p(16)
+                    .gap(12)
+                    .rounded(14)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            ui.text("Новый проект").font_semibold();
+                            ui.spacer();
+                            let mut video = st.form_video;
+                            ui.segmented(&mut video).small().aria_label("Тип проекта").children(|g| {
+                                g.item(false, "Дизайн").icon(IconName::Palette);
+                                g.item(true, "Видео").icon(IconName::Film);
+                            });
+                            st.form_video = video;
+                        });
+                        ui.field("Название").children(|ui| {
+                            ui.text_input(&mut st.form_name).w_fill().placeholder(if st.form_video {
+                                "например: трейлер meteor-shower"
+                            } else {
+                                "например: лендинг журнала"
+                            });
+                        });
+                        if !st.form_video {
+                            ui.text("Дизайн-система").text_sm().font_medium();
+                            if st.systems.is_empty() {
+                                ui.text("Дизайн-систем не найдено (studios/design-systems).").text_size(12).text_color(tk.warning);
+                            }
+                            ui.grid(220).w_fill().gap(10).children(|ui| {
+                                for sys in &st.systems {
+                                    let selected = st.form_system == sys.id;
+                                    let (_, resp) = ui
+                                        .column()
+                                        .w_fill()
+                                        .p(12)
+                                        .gap(8)
+                                        .rounded(10)
+                                        .border(if selected { 2 } else { 1 }, if selected { tk.accent } else { t.border })
+                                        .hover(|s| s.bg(tk.hover))
+                                        .children_with_response(|ui| {
+                                            ui.row().gap(4).children(|ui| {
+                                                for c in &sys.swatches {
+                                                    let c = *c;
+                                                    ui.canvas(22, 22).paint(move |p| {
+                                                        p.rounded(cpui::Rect::new(0.0, 0.0, 22.0, 22.0), 6.0, c);
+                                                    });
+                                                }
+                                            });
+                                            ui.text(&sys.name).text_sm().font_semibold();
+                                            if !sys.description.is_empty() {
+                                                ui.text(&sys.description).text_size(12).text_color(tk.faint).line_clamp(2);
+                                            }
+                                        });
+                                    if resp.clicked() {
+                                        st.form_system = sys.id.clone();
+                                    }
+                                }
+                            });
+                        }
+                        ui.field("Бриф").children(|ui| {
+                            ui.textarea(&mut st.form_brief)
+                                .w_fill()
+                                .multiline(3)
+                                .max_rows(8)
+                                .placeholder(if st.form_video {
+                                    "Что за ролик, длительность, настроение, какие медиа использовать…"
+                                } else {
+                                    "Что за страница, для кого, какие секции, тон…"
+                                });
+                        });
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            if !st.status.is_empty() {
+                                ui.text(&st.status).text_size(12).text_color(tk.warning);
+                            }
+                            ui.spacer();
+                            if ui.button("Создать проект").icon(IconName::Sparkle).primary().clicked() {
+                                create = true;
+                            }
+                        });
+                    });
+
+                // ── Projects ──
+                section_label(ui, "Мои проекты");
+                if app.studio_state.projects.is_empty() {
+                    ui.text("Проектов пока нет — создайте первый выше.").text_sm().text_color(tk.faint);
+                }
+                ui.grid(280).w_fill().gap(10).children(|ui| {
+                    for p in &app.studio_state.projects {
+                        let (icon, label) = match p.kind {
+                            ProjectKind::Video => (IconName::Film, "видео"),
+                            ProjectKind::Game => (IconName::Cube, "игра"),
+                            _ => (IconName::Palette, "дизайн"),
+                        };
+                        let (_, resp) = ui
+                            .row()
+                            .w_fill()
+                            .p(12)
+                            .gap(10)
+                            .items_center()
+                            .rounded(10)
+                            .border(1, t.border)
+                            .hover(|s| s.bg(tk.hover).border(1, t.border_strong))
+                            .children_with_response(|ui| {
+                                ui.row().p(7).rounded(8).bg(tk.accent_soft).children(|ui| {
+                                    ui.icon(icon).size(16).text_color(tk.accent);
+                                });
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text(&p.name).text_sm().font_semibold().truncate();
+                                    ui.text(label).text_size(12).text_color(tk.faint);
+                                });
+                                ui.icon(IconName::ChevronRight).size(14).text_color(tk.faint);
+                            });
+                        if resp.clicked() {
+                            open_project = Some(p.root.clone());
+                        }
+                    }
+                });
+            });
+        });
+    });
+    if create {
+        app.create_studio_project();
+    }
+    if let Some(root) = open_project {
+        let id = app
+            .fleet_workspaces
+            .iter()
+            .find(|w| Path::new(&w.path) == root)
+            .map(|w| w.id.clone());
+        match id {
+            Some(id) => {
+                it.clicked_workspace = Some(id);
+                app.studio = None;
+                app.inspector_pref = Some(true);
+            }
+            None => {
+                let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if let Some(id) = app.insert_chat_workspace(&name, &root) {
+                    app.studio = None;
+                    app.inspector_pref = Some(true);
+                    app.switch_workspace_now(&id);
+                }
+            }
+        }
+    }
+}
+
+fn severity_color(ui: &Ui<'_>, s: opaline_core::Severity) -> cpui::Color {
+    let tk = tokens(ui);
+    match s {
+        opaline_core::Severity::Critical => tk.danger,
+        opaline_core::Severity::Major => tk.warning,
+        opaline_core::Severity::Minor => tk.info,
+    }
+}
+
+fn review_page(ui: &mut Ui<'_>, app: &mut OpalineApp) {
+    let tk = tokens(ui);
+    let t = ui.theme();
+    let mut run = false;
+    let mut jump: Option<(String, u32)> = None;
+    let model = app.selection.as_ref().map(|(p, m)| format!("{p} · {}", crate::shell::short_model(m)));
+    let is_git = opaline_fleet::git::is_repo(&app.workspace_path);
+    if app.studio_state.review_busy.is_some() {
+        ui.request_repaint_after(Duration::from_millis(500));
+    }
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        ui.row().w_fill().justify_center().px(28).py(26).children(|ui| {
+            ui.column().w_fill().max_w(900).gap(14).children(|ui| {
+                ui.column().gap(4).children(|ui| {
+                    ui.text("Ревью изменений").text_size(24).font_semibold();
+                    ui.text(format!(
+                        "Пять специалистов параллельно ({}) читают diff workspace; каждая находка проходит evidence-gate — цитата обязана быть в diff.",
+                        opaline_core::SPECIALISTS.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
+                    ))
+                    .text_sm()
+                    .text_color(t.muted_foreground)
+                    .line_height(20);
+                });
+                let st = &mut app.studio_state;
+                ui.row()
+                    .w_fill()
+                    .p(14)
+                    .gap(10)
+                    .items_end()
+                    .rounded(12)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.field("База сравнения").children(|ui| {
+                            ui.text_input(&mut st.review_base).w(220).placeholder("основная ветка");
+                        });
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("Модель").text_sm().font_medium();
+                            ui.text(model.clone().unwrap_or_else(|| "не выбрана".into())).text_sm().text_color(tk.faint).truncate();
+                        });
+                        let busy = st.review_busy.is_some();
+                        if ui
+                            .button(if busy { "Идёт ревью…" } else { "Запустить ревью" })
+                            .icon(IconName::ShieldCheck)
+                            .primary()
+                            .loading(busy)
+                            .disabled(busy || !is_git)
+                            .clicked()
+                        {
+                            run = true;
+                        }
+                    });
+                if !is_git {
+                    ui.text("Этот workspace не git-репозиторий — ревьюить нечего.").text_sm().text_color(tk.warning);
+                }
+                if let Some(started) = st.review_busy {
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.spinner().size(14);
+                        ui.text(format!("специалисты работают · {} с", started.elapsed().as_secs())).text_sm().text_color(tk.faint);
+                    });
+                }
+                match &st.review {
+                    None => {}
+                    Some(Err(e)) => {
+                        ui.row().w_fill().p(12).rounded(10).bg(tk.danger.alpha(0.1)).children(|ui| {
+                            ui.text(e).text_sm().line_height(20);
+                        });
+                    }
+                    Some(Ok(outcome)) => {
+                        let r = &outcome.report;
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            let count = |s: opaline_core::Severity| r.findings.iter().filter(|f| f.severity == s).count();
+                            widgets::chip(ui, &format!("критичных: {}", count(opaline_core::Severity::Critical)), Some(tk.danger));
+                            widgets::chip(ui, &format!("серьёзных: {}", count(opaline_core::Severity::Major)), Some(tk.warning));
+                            widgets::chip(ui, &format!("мелких: {}", count(opaline_core::Severity::Minor)), Some(tk.info));
+                            widgets::chip(ui, &format!("отсеяно gate: {}", r.gate_rejected), None);
+                            widgets::chip(ui, &format!("{} файлов · {} КБ diff", r.files_changed, r.diff_bytes / 1024), None);
+                            widgets::chip(
+                                ui,
+                                &format!(
+                                    "токены {} / {}",
+                                    crate::app::compact_count(outcome.total_usage.input),
+                                    crate::app::compact_count(outcome.total_usage.output)
+                                ),
+                                None,
+                            );
+                        });
+                        if r.findings.is_empty() {
+                            ui.row().w_fill().p(16).gap(10).rounded(12).bg(tk.success.alpha(0.1)).items_center().children(|ui| {
+                                ui.icon(IconName::Check).size(16).text_color(tk.success);
+                                ui.text("Подтверждённых находок нет.").text_sm();
+                            });
+                        }
+                        let mut findings = r.findings.clone();
+                        findings.sort_by(|a, b| b.severity.cmp(&a.severity));
+                        for f in &findings {
+                            let color = severity_color(ui, f.severity);
+                            ui.column()
+                                .w_fill()
+                                .p(14)
+                                .gap(8)
+                                .rounded(12)
+                                .bg(t.surface)
+                                .border(1, color.alpha(0.45))
+                                .children(|ui| {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        let sev = match f.severity {
+                                            opaline_core::Severity::Critical => "критично",
+                                            opaline_core::Severity::Major => "серьёзно",
+                                            opaline_core::Severity::Minor => "мелочь",
+                                        };
+                                        widgets::chip(ui, sev, Some(color));
+                                        ui.text(&f.title).text_sm().font_semibold().truncate();
+                                        ui.spacer();
+                                        widgets::chip(ui, &f.specialist, None);
+                                    });
+                                    if ui
+                                        .button(format!("{}:{}", f.path, f.line))
+                                        .icon(IconName::FileCode)
+                                        .small()
+                                        .ghost()
+                                        .tooltip("Открыть в редакторе")
+                                        .clicked()
+                                    {
+                                        jump = Some((f.path.clone(), f.line));
+                                    }
+                                    crate::markdown::code_block(ui, "", &f.quote);
+                                    ui.text(&f.detail).text_sm().line_height(20).selectable();
+                                });
+                        }
+                        if !r.unstructured.is_empty() {
+                            ui.collapsible(&format!("Неструктурированный вывод ({})", r.unstructured.len())).children(|ui| {
+                                for (name, text) in &r.unstructured {
+                                    ui.text(name).text_sm().font_semibold();
+                                    ui.text(crate::transcript::truncate(text, 2000)).text_size(12).text_color(tk.faint).selectable();
+                                }
+                            });
+                        }
+                        if !r.failed_specialists.is_empty() {
+                            ui.text(format!("Не ответили: {}", r.failed_specialists.join(", "))).text_size(12).text_color(tk.warning);
+                        }
+                    }
+                }
+            });
+        });
+    });
+    if run {
+        app.start_review();
+    }
+    if let Some((path, line)) = jump {
+        app.studio = None;
+        app.view_mode = crate::app::ViewMode::Editor;
+        let root = app.workspace_path.clone();
+        app.editor.ensure_root(&root);
+        app.editor.open(&path);
+        app.editor.status = format!("строка {line}");
+    }
+}
+
+// ───────────────────────────── inspector panel ─────────────────────────────
+
+/// The studio panel atop the inspector of a studio workspace.
+pub fn studio_inspector(ui: &mut Ui<'_>, app: &mut OpalineApp) {
+    let root = app.workspace_path.clone();
+    let Ok(project) = StudioProject::open(&root) else { return };
+    match project.manifest.kind {
+        ProjectKind::DesignPrototype | ProjectKind::DesignSystem => design_panel(ui, app, &project),
+        ProjectKind::Video => video_panel(ui, app, &project),
+        ProjectKind::Game => {}
+    }
+}
+
+fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let t = ui.theme();
+    ui.column().w_fill().p(12).gap(10).rounded(10).bg(t.surface).border(1, t.border).children(f)
+}
+
+fn design_checks(root: &Path, system: Option<&opaline_design::system::DesignSystem>) -> Vec<(String, bool)> {
+    let html = std::fs::read_to_string(root.join("index.html")).unwrap_or_default();
+    let mut checks = vec![("index.html создан".to_string(), !html.is_empty())];
+    if html.is_empty() {
+        return checks;
+    }
+    if let Some(sys) = system {
+        let tokens = opaline_design::tokens::parse_root_tokens(&sys.tokens_css);
+        let present = tokens.iter().filter(|(k, v)| html.contains(&format!("{k}: {v}")) || html.contains(&format!("{k}:{v}"))).count();
+        checks.push((format!("токены системы вставлены ({present}/{})", tokens.len()), !tokens.is_empty() && present * 10 >= tokens.len() * 9));
+    }
+    checks.push(("студийный хук __ostudio".into(), html.contains("__ostudio")));
+    checks.push(("без lorem ipsum".into(), !html.to_lowercase().contains("lorem")));
+    checks
+}
+
+fn design_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
+    let tk = tokens(ui);
+    let root = project.root.clone();
+    let stale = app
+        .studio_state
+        .checks
+        .as_ref()
+        .map(|(r, at, _)| r != &root || at.elapsed() > Duration::from_secs(2))
+        .unwrap_or(true);
+    if stale {
+        let sys = project.manifest.design_system.as_deref().and_then(find_system);
+        app.studio_state.checks = Some((root.clone(), Instant::now(), design_checks(&root, sys.as_ref())));
+    }
+    let checks = app.studio_state.checks.as_ref().map(|c| c.2.clone()).unwrap_or_default();
+    let mut open = false;
+    let mut shoot = false;
+    section_label(ui, "Дизайн-студия");
+    card(ui, |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.icon(IconName::Palette).size(14).text_color(tk.accent);
+            ui.text(&project.manifest.name).text_sm().font_semibold().truncate();
+        });
+        if let Some(sys) = &project.manifest.design_system {
+            widgets::icon_chip(ui, IconName::Layers, sys, None);
+        }
+        let fg = ui.theme().foreground;
+        for (label, ok) in &checks {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if *ok {
+                    ui.icon(IconName::Check).size(13).text_color(tk.success);
+                } else {
+                    ui.icon(IconName::Circle).size(13).text_color(tk.faint);
+                }
+                ui.text(label).text_size(12).text_color(if *ok { fg } else { tk.faint });
+            });
+        }
+        ui.row().w_fill().gap(6).children(|ui| {
+            if ui.button("Открыть превью").icon(IconName::Globe).small().outline().clicked() {
+                open = true;
+            }
+            if ui.button("Снимок").icon(IconName::Camera).small().outline().loading(app.studio_state.shot_busy).clicked() {
+                shoot = true;
+            }
+        });
+        if let Some(err) = &app.studio_state.shot_error {
+            ui.text(err).text_size(12).text_color(tk.warning).line_height(18);
+        }
+        if let Some((r, bmp)) = &app.studio_state.shot {
+            if r == &root {
+                let (w, h) = bmp.size();
+                let width = 290.0f32;
+                let height = width * h as f32 / w.max(1) as f32;
+                ui.image(bmp).size(width, height.min(420.0)).alt("снимок превью");
+            }
+        }
+    });
+    if open {
+        app.ensure_preview();
+        match app.preview_url(&root) {
+            Some(url) => crate::wiring::open_in_browser(&url),
+            None => app.studio_state.pending_open = Some(root.clone()),
+        }
+    }
+    if shoot {
+        app.take_screenshot(root);
+    }
+}
+
+fn video_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
+    let tk = tokens(ui);
+    let t = ui.theme();
+    let root = project.root.clone();
+    let path = root.join(opaline_video::agent::TIMELINE_FILE);
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let reload = app.studio_state.timeline.as_ref().map(|v| v.root != root || v.mtime != mtime).unwrap_or(true);
+    if reload {
+        let (timeline, errors) = match opaline_video::agent::load_project_timeline(&root) {
+            Ok(tl) => {
+                let errs = tl.validate();
+                (Some(tl), errs)
+            }
+            Err(e) => (None, vec![format!("{e:#}")]),
+        };
+        app.studio_state.timeline = Some(TimelineView { root: root.clone(), mtime, timeline, errors });
+    }
+    let ffmpeg = opaline_video::ffmpeg::resolve_ffmpeg().is_some();
+    let mut render = false;
+    section_label(ui, "Видеостудия");
+    card(ui, |ui| {
+        let view = app.studio_state.timeline.as_ref().unwrap();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.icon(IconName::Film).size(14).text_color(tk.accent);
+            ui.text(&project.manifest.name).text_sm().font_semibold().truncate();
+        });
+        if let Some(tl) = &view.timeline {
+            let fps = tl.fps.to_f64().max(1.0);
+            let frames = tl.duration_frames();
+            ui.flow().w_fill().gap(6).children(|ui| {
+                widgets::chip(ui, &format!("{}×{}", tl.width, tl.height), None);
+                widgets::chip(ui, &format!("{:.2} fps", fps), None);
+                widgets::chip(ui, &format!("{:.1} с", frames as f64 / fps), None);
+                widgets::chip(ui, &format!("клипов: {}", tl.clips.len()), None);
+            });
+            timeline_strip(ui, tl);
+        }
+        for e in &view.errors {
+            ui.row().w_fill().gap(6).items_start().children(|ui| {
+                ui.icon(IconName::Warning).size(13).text_color(tk.warning);
+                ui.text(e).text_size(12).line_height(18);
+            });
+        }
+        let can = view.timeline.is_some() && view.errors.is_empty() && ffmpeg && !app.studio_state.render_busy;
+        if ui
+            .button(if app.studio_state.render_busy { "Рендер…" } else { "Рендер в MP4" })
+            .icon(IconName::Play)
+            .primary()
+            .w_fill()
+            .loading(app.studio_state.render_busy)
+            .disabled(!can)
+            .clicked()
+        {
+            render = true;
+        }
+        if !ffmpeg {
+            ui.text("ffmpeg не установлен — выполните `opaline ffmpeg-install`.").text_size(12).text_color(tk.warning);
+        }
+        if let Some((r, result)) = &app.studio_state.render_result {
+            if r == &root {
+                match result {
+                    Ok(msg) => {
+                        ui.text(msg).text_size(12).text_color(tk.success).line_height(18).selectable();
+                        if ui.button("Открыть видео").icon(IconName::ExternalLink).small().outline().clicked() {
+                            crate::wiring::open_in_browser(&root.join("render.mp4").display().to_string());
+                        }
+                    }
+                    Err(e) => {
+                        ui.text(e).text_size(12).text_color(tk.danger).line_height(18).selectable();
+                    }
+                }
+            }
+        }
+        let _ = t;
+    });
+    if render {
+        app.start_render(root);
+    }
+}
+
+/// The timeline as a strip: one row per layer, clips as bars, colored by
+/// source kind, crossfades as a lighter overlap.
+fn timeline_strip(ui: &mut Ui<'_>, tl: &opaline_video::timeline::Timeline) {
+    use opaline_video::timeline::Source;
+    let tk = tokens(ui);
+    let t = ui.theme();
+    let total = tl.duration_frames().max(1) as f32;
+    let mut layers: Vec<i32> = tl.clips.iter().map(|c| c.layer).collect();
+    layers.sort();
+    layers.dedup();
+    let rows = layers.len().max(1) as f32;
+    let w = ui.available_width().clamp(120.0, 600.0);
+    let row_h = 18.0f32;
+    let h = rows * (row_h + 4.0) + 14.0;
+    let clips: Vec<(usize, f32, f32, cpui::Color)> = tl
+        .clips
+        .iter()
+        .map(|c| {
+            let row = layers.iter().position(|l| *l == c.layer).unwrap_or(0);
+            let color = match &c.source {
+                Source::File { .. } => tk.accent,
+                Source::Color { hex } => hex_color(hex).unwrap_or(tk.info),
+                Source::TestSrc => tk.info,
+                Source::Tone { .. } => tk.success,
+            };
+            (row, c.position as f32 / total, c.duration as f32 / total, color)
+        })
+        .collect();
+    let (border, faint) = (t.border, tk.faint);
+    ui.canvas(w, h).paint(move |p| {
+        // Ruler: ten ticks.
+        for i in 0..=10 {
+            let x = w * i as f32 / 10.0;
+            p.line((x, 0.0), (x, if i % 5 == 0 { 8.0 } else { 4.0 }), 1.0, faint);
+        }
+        for (row, start, len, color) in &clips {
+            let y = 12.0 + *row as f32 * (row_h + 4.0);
+            let r = cpui::Rect::new(start * w, y, (len * w).max(2.0), row_h);
+            p.rounded(r, 4.0, color.alpha(0.75));
+        }
+        p.line((0.0, h - 1.0), (w, h - 1.0), 1.0, border);
+    });
+}

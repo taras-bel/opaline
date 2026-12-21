@@ -4,6 +4,7 @@
 //! The architecture in one line: the timeline is a COMPILER, ffmpeg is
 //! the backend — the same external-binary discipline as git/obscura/cqs.
 
+pub mod agent;
 pub mod compile;
 pub mod ffmpeg;
 pub mod keyframe;

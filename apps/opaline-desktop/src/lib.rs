@@ -3,10 +3,13 @@
 
 pub mod app;
 pub mod bridge;
+pub mod editor;
+pub mod highlight;
 pub mod markdown;
 pub mod preview;
 pub mod settings;
 pub mod shell;
+pub mod studio_view;
 pub mod theme;
 pub mod transcript;
 pub mod transcript_view;

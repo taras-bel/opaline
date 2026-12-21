@@ -149,7 +149,7 @@ pub fn render_dialog(
                         ui.text("сканирую порты…").text_size(12).text_color(tk.faint);
                     });
                 } else if state.probe_done && state.local_candidates.is_empty() {
-                    ui.text("Ничего не найдено. Docker Model Runner, Ollama, llama-server и LM Studio появляются здесь, когда запущены — ни портов, ни id моделей знать не нужно.")
+                    ui.text("Ничего не найдено. Docker Model Runner, Ollama, llama-server, LM Studio и TensorHive появляются здесь, когда запущены — ни портов, ни id моделей знать не нужно.")
                         .text_size(12)
                         .text_color(tk.faint)
                         .line_height(18);

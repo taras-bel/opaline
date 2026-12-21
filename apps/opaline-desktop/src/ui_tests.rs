@@ -634,3 +634,172 @@ fn perf_frame_budget() {
         println!("PERF {label} scroll: {per:.2} ms/frame ({:.0} fps)", 1000.0 / per);
     }
 }
+
+/// Editor mode: tree, a highlighted file, the chat docked right.
+#[test]
+fn editor_mode_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A fixed folder name — the tree header shows it, snapshots must be stable.
+    let dir_path = tmp.path().join("fib");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    struct D(std::path::PathBuf);
+    impl D { fn path(&self) -> &std::path::Path { &self.0 } }
+    let dir = D(dir_path);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/main.rs"),
+        "// Entry point\nuse std::io;\n\n/// Fibonacci, iteratively.\npub fn fib(n: u64) -> u64 {\n    let (mut a, mut b) = (0, 1);\n    for _ in 0..n {\n        (a, b) = (b, a + b);\n    }\n    a\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"fib\"\nversion = \"0.1.0\"\n").unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    app.view_mode = crate::app::ViewMode::Editor;
+    app.editor.ensure_root(dir.path());
+    app.editor.expanded.insert("src".into());
+    app.editor.open("src/main.rs");
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Править").is_some(), "edit action offered");
+    harness.assert_snapshot("editor_mode");
+    // Edit → save through the real buttons.
+    harness.click(Role::Button, "Править");
+    harness.frame();
+    assert!(harness.app.editor.tabs[0].editing);
+}
+
+#[test]
+fn studio_hub_snapshot() {
+    let mut app = fixture_app();
+    app.studio = Some(crate::studio_view::StudioPage::Hub);
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    assert!(
+        harness.app.studio_state.systems.iter().any(|s| s.id == "alchemy"),
+        "the bundled design system is found from the test binary: {:?}",
+        harness.app.studio_state.systems.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+    );
+    assert!(harness.find(Role::Button, "Создать проект").is_some());
+    harness.assert_snapshot("studio_hub");
+}
+
+#[test]
+fn review_page_snapshot() {
+    let mut app = fixture_app();
+    app.studio = Some(crate::studio_view::StudioPage::Review);
+    let f = |sev, title: &str, path: &str, line, quote: &str, spec: &str| opaline_core::Finding {
+        severity: sev,
+        specialist: spec.into(),
+        path: path.into(),
+        line,
+        quote: quote.into(),
+        title: title.into(),
+        detail: "Ввод пользователя попадает в SQL без параметризации: `name=' OR 1=1 --` отдаёт всю таблицу.".into(),
+    };
+    app.studio_state.review = Some(Ok(opaline_core::review::ReviewOutcome {
+        report: opaline_core::ReviewReport {
+            findings: vec![
+                f(opaline_core::Severity::Critical, "SQL injection в поиске", "src/db.rs", 42, "format!(\"SELECT * FROM users WHERE name='{}'\", name)", "security"),
+                f(opaline_core::Severity::Minor, "Лишний clone", "src/api.rs", 7, "let s = s.clone();", "simplification"),
+            ],
+            gate_rejected: 1,
+            unstructured: vec![],
+            failed_specialists: vec![],
+            diff_bytes: 18_000,
+            diff_truncated: false,
+            files_changed: 4,
+            outside_voice: false,
+            retried: vec![],
+        },
+        markdown: String::new(),
+        total_usage: opaline_providers::Usage { input: 13_000, output: 1_900, cache_read: 0, cache_write: 0 },
+    }));
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::Button, "src/db.rs:42").is_some(), "findings jump to their line");
+    harness.assert_snapshot("review_page");
+    // The jump opens the editor at that file.
+    harness.click(Role::Button, "src/db.rs:42");
+    harness.frame();
+    assert_eq!(harness.app.view_mode, crate::app::ViewMode::Editor);
+    assert!(harness.app.studio.is_none());
+}
+
+/// A video project's inspector: timeline parsed from disk, strip drawn,
+/// validation surfaced.
+#[test]
+fn video_inspector_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("trailer");
+    opaline_studio::project::StudioProject::create(
+        &root,
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "Трейлер"),
+    )
+    .unwrap();
+    let mut t = opaline_video::timeline::Timeline::new(1280, 720, opaline_video::time::Rational::integer(30));
+    let clip = |id: &str, hex: &str, pos, dur, layer| opaline_video::timeline::Clip {
+        id: id.into(),
+        source: opaline_video::timeline::Source::Color { hex: hex.into() },
+        position: pos,
+        duration: dur,
+        layer,
+        trim_start: 0.0,
+        scale_x: opaline_video::keyframe::Keyframe::one(),
+        scale_y: opaline_video::keyframe::Keyframe::one(),
+        location_x: opaline_video::keyframe::Keyframe::half(),
+        location_y: opaline_video::keyframe::Keyframe::half(),
+        rotation: opaline_video::keyframe::Keyframe::zero(),
+        alpha: opaline_video::keyframe::Keyframe::one(),
+        volume: opaline_video::keyframe::Keyframe::one(),
+        transition_in: None,
+    };
+    t.clips = vec![clip("a", "#e05252", 0, 60, 0), clip("b", "#5271e0", 60, 90, 0), clip("title", "#f0c040", 20, 60, 1)];
+    std::fs::write(root.join("timeline.json"), t.to_json()).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = root.clone();
+    app.inspector_pref = Some(true);
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    let view = harness.app.studio_state.timeline.as_ref().expect("timeline loaded");
+    assert!(view.errors.is_empty(), "{:?}", view.errors);
+    harness.assert_snapshot("video_inspector");
+}
+
+#[test]
+fn design_inspector_checks_the_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("landing");
+    let mut m = opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "Лендинг");
+    m.design_system = Some("alchemy".into());
+    opaline_studio::project::StudioProject::create(&root, m).unwrap();
+    std::fs::write(root.join("index.html"), "<html><body><script>window.__ostudio={}</script>Hello</body></html>").unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = root.clone();
+    app.inspector_pref = Some(true);
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    let checks = harness.app.studio_state.checks.as_ref().expect("checks computed").2.clone();
+    assert!(checks.iter().any(|(l, ok)| l.contains("index.html") && *ok));
+    assert!(checks.iter().any(|(l, ok)| l.contains("__ostudio") && *ok));
+    assert!(checks.iter().any(|(l, ok)| l.contains("токены") && !*ok), "tokens not pasted must fail: {checks:?}");
+    harness.assert_snapshot("design_inspector");
+}
+
+/// The studio prompt is what makes a studio workspace's agent a studio
+/// agent — the design charter for design, the timeline model for video.
+#[test]
+fn studio_prompts_follow_the_project_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("d");
+    let mut m = opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "d");
+    m.design_system = Some("alchemy".into());
+    opaline_studio::project::StudioProject::create(&d, m).unwrap();
+    let p = crate::studio_view::studio_prompt_for(&d).expect("design prompt");
+    assert!(p.contains("token contract"), "the design system is injected");
+    let v = dir.path().join("v");
+    opaline_studio::project::StudioProject::create(&v, opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "v")).unwrap();
+    assert!(crate::studio_view::studio_prompt_for(&v).unwrap().contains("timeline.json"));
+    assert!(crate::studio_view::studio_prompt_for(dir.path()).is_none(), "plain dirs get no studio prompt");
+}
