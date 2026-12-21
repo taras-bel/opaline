@@ -55,3 +55,15 @@ confidence: high
 3. RSCode level 2: editor extension (fleet panel via opaline API)
 4. Browser next layer: CDP serve, opaline browser install, vision integration
 5. M3 minors: drag-reorder lanes, quick panel, interactive terminals vt.rs, /add-dir
+
+## Freehand + NOCA adoptions (2026-12-21)
+
+Три коммита, всё верифицировано без моделей (GPU занята — дисциплина держится):
+
+- `31f7dc4` — Freehand: метр строка каждой итерации (ctx pressure % — модель не управляет тем, чего не видит), срединное усечение cap_output 60/40 (концы несут выводы), transcript self-editing как opt-in — `.opaline/transcript-<session>.json`, sha256-детекция, структурная валидация парности tool call/result, tail-preservation, revert на last_good при 400. `--profile freehand` = shell-only + минимальный промпт для честного A/B когда GPU освободится. КЛЮЧЕВАЯ ЛОВУШКА: запись проекции — pre-call после адопта, НИКОГДА в конце итерации (затирает правку в полёте).
+- `3c4d26b` — NOCA uncertain_call_id: мутирующий вызов, прерванный mid-flight, несёт «MAY OR MAY NOT have taken effect — verify»; осиротевшие вызовы батча получают честные "never executed" результаты (парность = отсутствие 400 на следующем completion). auto-compaction выключен в freehand-профиле — два садовника на одном участке.
+- `4533dd0` — ModelRetry в панели ревью: parse_findings_with_reason, одна коррекция с точным именем дефекта, ретраи в отчёте как калибровочный сигнал.
+
+НЕ перенято (причины в AGENTS.md): planner/assessor архитектура, resource-conflict scheduling, replacement-plan validation.
+
+ПАРКОВКА до освобождения GPU: A/B замер freehand vs standard профиля; дизайн-конвейер третья подтверждающая итерация (две починки — turn-discipline и vision-судья — не подтверждены вживую!).
