@@ -81,6 +81,11 @@ pub struct StudioState {
     pub timeline: Option<TimelineView>,
     pub render_busy: bool,
     pub render_result: Option<(PathBuf, Result<String, String>)>,
+    /// ffmpeg presence override — machine state, injectable for tests:
+    /// the inspector renders ffmpeg-dependent rows (button enablement, the
+    /// install warning), so a snapshot pinned on a machine WITH ffmpeg is a
+    /// different picture on one without. Tests pin the present-state.
+    pub ffmpeg_present: Option<bool>,
     pub review_base: String,
     pub review_busy: Option<Instant>,
     pub review: Option<Result<opaline_core::review::ReviewOutcome, String>>,
@@ -110,6 +115,7 @@ impl Default for StudioState {
             timeline: None,
             render_busy: false,
             render_result: None,
+            ffmpeg_present: None,
             review_base: String::new(),
             review_busy: None,
             review: None,
@@ -931,7 +937,7 @@ fn video_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
         };
         app.studio_state.timeline = Some(TimelineView { root: root.clone(), mtime, timeline, errors });
     }
-    let ffmpeg = opaline_video::ffmpeg::resolve_ffmpeg().is_some();
+    let ffmpeg = app.studio_state.ffmpeg_present.unwrap_or_else(|| opaline_video::ffmpeg::resolve_ffmpeg().is_some());
     let mut render = false;
     section_label(ui, "Видеостудия");
     card(ui, |ui| {

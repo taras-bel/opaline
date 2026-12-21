@@ -792,6 +792,9 @@ fn video_inspector_snapshot() {
     let mut app = fixture_app();
     app.workspace_path = root.clone();
     app.inspector_pref = Some(true);
+    // ffmpeg presence is machine state and the inspector renders it —
+    // pin the present-state regardless of what the machine has installed.
+    app.studio_state.ffmpeg_present = Some(true);
     let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
     harness.frame();
     let view = harness.app.studio_state.timeline.as_ref().expect("timeline loaded");

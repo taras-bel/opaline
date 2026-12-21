@@ -18,15 +18,17 @@ fn ctx(tmp: &tempfile::TempDir) -> ToolContext {
 }
 
 fn docker_available() -> bool {
+    // Not just any engine: the fixtures are linux images, and a windows-
+    // containers engine (what windows CI runners carry) answers docker
+    // version happily and then cannot pull alpine — no matching manifest
+    // for windows/amd64. Probe what the engine actually runs.
     let ok = Command::new("docker")
-        .args(["version", "--format", "{{.Server.Version}}"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+        .args(["info", "--format", "{{.OSType}}"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "linux")
         .unwrap_or(false);
     if !ok {
-        eprintln!("docker engine unreachable — skipping container tests");
+        eprintln!("linux-container engine unavailable — skipping container tests");
     }
     ok
 }
