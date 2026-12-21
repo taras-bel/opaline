@@ -24,6 +24,11 @@ jobs:
       # A cold workspace build is ~9 minutes of pure dependency compilation;
       # cached, iteration on cross-platform failures drops to minutes.
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Default is never to cache a failing job — but dependency compilation
+          # is exactly the part that succeeds even when tests fail, and without
+          # the cache every burn-down iteration pays the cold-build ten minutes.
+          cache-on-failure: true
       - name: Linux windowing/GL headers
         if: runner.os == 'Linux'
         run: |
