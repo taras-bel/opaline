@@ -65,6 +65,7 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Provenance must be machinery-injected, not model-recalled**: an agent cannot observe its own session id or today's date from inside the transcript — asking for them in a prompt without providing them is asking for hallucination. `opaline reflect` appends the facts to the prompt.
 - **Rendered notes open with a blank line after the frontmatter fence** — `lines().next()` on a note body is empty, not the headline. Skip leading blank lines when extracting one-liners.
 - Reflection design: resume the work session rather than starting fresh — the reflector IS the transcript's continuation, no re-narration cost.
+- **An mtime short-circuit must stamp REAL file mtimes, never now()** — the vault's indexer stamped wall-clock-now, so unchanged files never compared equal (every rescan reindexed everything, silently defeating the documented design) AND fast external rewrites could land in the same millisecond as the stamp and compare FALSELY equal (the change went invisible — an intermittent CI failure on fast linux machines). Same-millisecond write+rewrite is genuinely undetectable by mtime; tests must sleep BETWEEN the original write and the rewrite, not after it.
 
 ## Vision channel operational facts
 

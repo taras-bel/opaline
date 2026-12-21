@@ -426,8 +426,19 @@ impl Vault {
     }
 
     fn index_note(&self, rel: &str, note: &Note) -> anyhow::Result<()> {
-        let mtime = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        // The index must stamp the file's REAL mtime, not now(): the rescan
+        // short-circuit compares indexed mtime against filesystem mtime, and
+        // a now-stamp is neither equal for unchanged files (rescan reindexes
+        // everything, always) nor reliably different for fast rewrites (an
+        // external edit landing in the same millisecond as the index stamp
+        // compares EQUAL and the change goes invisible — the CI flake).
+        let mtime = self
+            .root
+            .join(rel)
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         self.index_note_with_mtime(rel, note, mtime)

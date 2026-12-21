@@ -97,14 +97,18 @@ fn external_edits_reindex_on_rescan() {
     // The Obsidian scenario: the file changes OUTSIDE opaline — a human
     // edit, a git pull, a sync. The vault is just files, so the index
     // catches up on next open.
+    // mtime granularity is milliseconds — the rewrite must land in a
+    // DIFFERENT millisecond than the original write or the rescan
+    // short-circuit structurally cannot tell them apart. The sleep
+    // therefore separates the original write from the rewrite; on fast
+    // CI machines the whole drop+rewrite sequence otherwise completes
+    // inside one millisecond and the test flakes.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(
         tmp.path().join("notes/first.md"),
         "---\ntype: lesson\n---\n\nrewritten externally with an zebras inside",
     )
     .unwrap();
-    // mtime granularity on some filesystems is coarse — the rewrite must
-    // not be invisible to the rescan short-circuit.
-    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(
         tmp.path().join("notes/second.md"),
         "---\ntype: note\n---\n\nbrand new file dropped by sync",
