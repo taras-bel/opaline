@@ -472,10 +472,21 @@ impl OpalineApp {
                     // the user transparently), and the vault-armed prompt.
                     // Studio workspaces speak their studio first: the design
                     // charter and system, or the video timeline model.
+                    // The mentor — second brain of the session. When the
+                    // user configured one, the consult tool joins the
+                    // toolset and the prompt teaches when to use it; the
+                    // meter's error-streak nudge does the reminding.
+                    let mentor = opaline_core::mentor::build_mentor(&self.config.mentor, &self.config);
+                    if let Some(m) = &mentor {
+                        prompt_extra.push_str(&opaline_core::mentor::mentor_prompt_section(&m.label));
+                    }
                     let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
                         .map(|p| format!("{p}\n\n---\n\n"))
                         .unwrap_or_default();
                     let full_prompt = format!("{studio}{}{}", system_prompt(self.mode), prompt_extra);
+                    if let Some(m) = mentor {
+                        tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
+                    }
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
                     let child_tools = tools.clone();

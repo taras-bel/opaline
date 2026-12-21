@@ -145,11 +145,18 @@ pub struct OpalineApp {
     /// mid-session in any reality the UI needs to track, and probing PATH
     /// is filesystem IO that has no business running per frame.
     pub(crate) editors: Option<Vec<opaline_fleet::editor::Editor>>,
+    /// Mentor CLIs detected on PATH (claude/codex/opencode/gemini),
+    /// probed once — same discipline as editors.
+    pub(crate) cli_mentors: Option<Vec<opaline_core::mentor::CliMentor>>,
+    /// What the running driver was built with — the composer select
+    /// compares against this to detect a change needing a driver rebuild.
+    pub(crate) mentor_in_driver: opaline_core::config::MentorSelection,
 }
 
 impl OpalineApp {
     pub fn new(workspace: PathBuf, config: OpalineConfig) -> Self {
         let (settings_tx, settings_rx) = std::sync::mpsc::channel();
+        let mentor_in_driver = config.mentor.clone();
         OpalineApp {
             wiring: None,
             hosts: std::collections::HashMap::new(),
@@ -198,6 +205,8 @@ impl OpalineApp {
             vault_open: false,
             vault_query_applied: String::new(),
             editors: None,
+            cli_mentors: None,
+            mentor_in_driver,
             scroll_needed: true,
         }
     }
@@ -1301,6 +1310,20 @@ impl App for OpalineApp {
         }
         if let Some((provider, model)) = it.selection.take() {
             self.apply_selection(provider, model);
+        }
+        // Mentor change: persisted in the user config, then the driver
+        // rebuilds — the consult tool and its prompt section are baked in
+        // at assembly, exactly like provider/model/effort.
+        if let Some(sel) = it.mentor.take() {
+            if sel != self.mentor_in_driver {
+                self.config.mentor = sel.clone();
+                let _ = self.config.save();
+                self.mentor_in_driver = sel;
+                if !self.session_id.is_empty() {
+                    let session = self.session_id.clone();
+                    self.switch_session(session);
+                }
+            }
         }
         // Effort follows the same rule as provider/model: the session row
         // remembers, the driver rebuilds — a resume must not silently

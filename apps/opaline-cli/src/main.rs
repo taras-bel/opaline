@@ -790,11 +790,26 @@ async fn run(
     let (_mcp_connections, mcp_tools) = opaline_tools::mcp_client::spawn_all(mcp_specs).await;
     tools.extend(mcp_tools);
 
+    // The mentor rides the user-level config — headless runs get the same
+    // second brain the GUI configured. Freehand stays pure: one shell tool
+    // is the measurement, and a mentor in it would be exactly the
+    // scaffolding the profile exists to subtract.
+    if !freehand {
+        let config = opaline_core::config::OpalineConfig::load();
+        if let Some(m) = opaline_core::mentor::build_mentor(&config.mentor, &config) {
+            prompt_extra.push_str(&opaline_core::mentor::mentor_prompt_section(&m.label));
+            tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
+        }
+    }
+
     // Subagent wiring: the child's toolset is the parent's own MINUS the
     // task tool — depth-1 is structural, not a counter. Everything else
     // (engine, handler, hooks, vault-armed prompt) is shared verbatim:
     // delegation must not weaken the control plane nor disarm the memory.
     let system_prompt = if freehand { freehand_prompt() } else { format!("{}{}", system_prompt(), prompt_extra) };
+    if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
+        eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
+    }
     let engine = PermissionEngine::new(*mode);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let hooks = opaline_core::HookSet::load(&workspace);

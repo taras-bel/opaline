@@ -36,6 +36,7 @@ pub struct Intents {
     pub new_session: bool,
     pub open_settings: bool,
     pub selection: Option<(String, String)>,
+    pub mentor: Option<opaline_core::config::MentorSelection>,
     pub send: bool,
     pub submitted: bool,
     pub stop: bool,
@@ -906,6 +907,35 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     ("high".to_string(), "Усилие: высокое"),
                 ];
                 ui.select(&mut app.effort, &efforts).small().w(140);
+                // The mentor — second brain of the session. Values are
+                // indices into `keys` because model ids carry colons of
+                // their own; index 0 is always "off".
+                {
+                    use opaline_core::config::MentorSelection;
+                    let clis = app.cli_mentors.get_or_insert_with(opaline_core::detect_cli_mentors).clone();
+                    let mut keys: Vec<MentorSelection> = vec![MentorSelection::Off];
+                    let mut options: Vec<(String, String)> = vec![("0".into(), "Ментор: выкл".into())];
+                    for p in app.config.providers.iter().filter(|p| p.enabled) {
+                        for m in &p.models {
+                            keys.push(MentorSelection::Provider { provider: p.id.clone(), model: m.clone() });
+                            let idx = (keys.len() - 1).to_string();
+                            options.push((idx, format!("M: {}/{}", p.id, short_model(m))));
+                        }
+                    }
+                    for c in &clis {
+                        keys.push(MentorSelection::Cli { cli: c.id.clone() });
+                        let idx = (keys.len() - 1).to_string();
+                        options.push((idx, format!("M: {} ·cli", c.id)));
+                    }
+                    let cur = keys.iter().position(|k| *k == app.mentor_in_driver).unwrap_or(0).to_string();
+                    let mut picked = cur.clone();
+                    ui.select(&mut picked, &options).small().w(150);
+                    if picked != cur {
+                        if let Some(sel) = picked.parse::<usize>().ok().and_then(|i| keys.get(i)).cloned() {
+                            it.mentor = Some(sel);
+                        }
+                    }
+                }
               });
               ui.row().gap(6).items_center().children(|ui| {
                 if turn_active {

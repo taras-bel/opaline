@@ -22,6 +22,10 @@ pub struct OpalineConfig {
     /// survives restarts without a second settings file.
     #[serde(default)]
     pub appearance: String,
+    /// The second brain of the session: mentor selection. `Off` by
+    /// default — a mentor nobody configured must not cost anything.
+    #[serde(default)]
+    pub mentor: MentorSelection,
     /// Where this config persists. Remembered at load, overridable in
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
@@ -30,8 +34,22 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), config_path: None }
     }
+}
+
+/// Which mentor the executor consults. `Provider` is any configured
+/// provider+model pair — big cloud brain, small local executor is the
+/// intended split but nothing forces it. `Cli` is a locally installed
+/// agent CLI (claude/codex/opencode/gemini) riding its own subscription
+/// sign-in — no API key in opaline at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum MentorSelection {
+    #[default]
+    Off,
+    Provider { provider: String, model: String },
+    Cli { cli: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

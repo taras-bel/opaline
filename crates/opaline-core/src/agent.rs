@@ -578,6 +578,11 @@ impl AgentRuntime {
         let mut iterations = 0usize;
         let turn_start = std::time::Instant::now();
         let mut last_input_tokens = 0u64;
+        // Consecutive errored tool results — the measurable signal of
+        // being stuck. When a mentor rides the toolset, the meter nudges
+        // the executor toward it exactly when ignorance is visible.
+        let mut error_streak = 0usize;
+        let has_mentor = self.tools.iter().any(|t| t.name() == crate::mentor::CONSULT_TOOL_NAME);
 
         loop {
             iterations += 1;
@@ -794,6 +799,11 @@ impl AgentRuntime {
 [opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
                     );
                 }
+                if output.is_error {
+                    error_streak += 1;
+                } else {
+                    error_streak = 0;
+                }
                 let result_msg = Message::tool_result(id.clone(), rendered, output.is_error);
                 sessions.append_message(session_id, seq, &result_msg)?;
                 history.push(result_msg);
@@ -830,7 +840,7 @@ impl AgentRuntime {
                 } else {
                     0.0
                 };
-                let meter = format!(
+                let mut meter = format!(
                     "[opaline meter] iter {iterations} · ctx ~{:.1}k/~{:.0}k tok ({:.0}%) · turn in {:.1}k out {:.1}k · {:.1} min",
                     last_input_tokens as f64 / 1000.0,
                     window_tokens as f64 / 1000.0,
@@ -839,6 +849,11 @@ impl AgentRuntime {
                     total_usage.output as f64 / 1000.0,
                     elapsed,
                 );
+                if has_mentor && error_streak >= 3 {
+                    meter.push_str(&format!(
+                        " · {error_streak} consecutive tool errors — you are stuck; consider `consult_mentor` with a self-contained brief instead of retrying the same shape"
+                    ));
+                }
                 let msg = Message::user(meter);
                 sessions.append_message(session_id, seq, &msg)?;
                 history.push(msg);
