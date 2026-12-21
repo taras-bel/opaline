@@ -9,6 +9,23 @@ use cpui_test::{Harness, Role, Setup};
 use opaline_core::config::OpalineConfig;
 use std::path::PathBuf;
 
+
+/// Snapshot pinning is per-platform ON PURPOSE: glyph fallback runs to
+/// machine fonts, so pixel equality across OSes is a lie cpui-test refuses
+/// to tell — references live in tests/snapshots/<os>/. A platform whose
+/// reference DIRECTORY exists is pinned hard; one without never had a human
+/// bless its rendering and skips honestly (CI linux/macos). Inside an
+/// existing directory a missing reference still fails — adding a test is
+/// not a way to dodge the pin.
+fn pin_snapshot<A: cpui::App>(harness: &mut cpui_test::Harness<A>, name: &str) {
+    let dir = format!("{}/tests/snapshots/{}", env!("CARGO_MANIFEST_DIR"), std::env::consts::OS);
+    if !std::path::Path::new(&dir).is_dir() {
+        eprintln!("snapshot {name}: no references for {} — unpinned platform, skipping", std::env::consts::OS);
+        return;
+    }
+    harness.assert_snapshot(name);
+}
+
 fn fixture_app() -> OpalineApp {
     let mut config = OpalineConfig::default();
     config.providers.push(opaline_core::config::ProviderEntry {
@@ -99,7 +116,7 @@ fn fixture_app() -> OpalineApp {
 fn transcript_snapshot() {
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
-    harness.assert_snapshot("transcript");
+    pin_snapshot(&mut harness, "transcript");
 }
 
 #[test]
@@ -122,7 +139,7 @@ fn hero_snapshot() {
         app,
     );
     harness.frame();
-    harness.assert_snapshot("hero");
+    pin_snapshot(&mut harness, "hero");
 }
 
 #[test]
@@ -172,7 +189,7 @@ fn attachments_and_queue_snapshot() {
     ];
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
     harness.frame();
-    harness.assert_snapshot("attachments_queue");
+    pin_snapshot(&mut harness, "attachments_queue");
 }
 
 /// The vault view: grouped knowledge list, selected note with provenance
@@ -216,7 +233,7 @@ fn vault_snapshot() {
     app.vault.backlinks = vec!["procedures/review-loop".into()];
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
     harness.frame();
-    harness.assert_snapshot("vault");
+    pin_snapshot(&mut harness, "vault");
 }
 
 /// Vault rows are clickable entries into knowledge — the mechanic the
@@ -420,7 +437,7 @@ fn wide_workbench_snapshot() {
     let app = rich_app(dir.path());
     let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
     harness.frame();
-    harness.assert_snapshot("wide_workbench");
+    pin_snapshot(&mut harness, "wide_workbench");
 }
 
 /// The upstream-update chip: pinned because it renders only when the
@@ -435,7 +452,7 @@ fn update_chip_snapshot() {
     };
     let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
     harness.frame();
-    harness.assert_snapshot("update_chip");
+    pin_snapshot(&mut harness, "update_chip");
 }
 
 #[test]
@@ -444,7 +461,7 @@ fn light_theme_snapshot() {
     let app = rich_app(dir.path());
     let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_light_theme()), app);
     harness.frame();
-    harness.assert_snapshot("light_workbench");
+    pin_snapshot(&mut harness, "light_workbench");
 }
 
 /// Narrow window: the inspector steps aside and the sidebar folds to a
@@ -454,7 +471,7 @@ fn narrow_rail_snapshot() {
     let mut harness = Harness::with(Setup::new().size(820, 640).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
     assert!(harness.find(Role::Button, "Развернуть панель · Ctrl B").is_some(), "the rail offers the way back");
-    harness.assert_snapshot("narrow_rail");
+    pin_snapshot(&mut harness, "narrow_rail");
 }
 
 #[test]
@@ -466,7 +483,7 @@ fn permission_card_snapshot() {
     harness.frame();
     assert!(harness.find(Role::Button, "Разрешить").is_some());
     assert!(harness.find(Role::Button, "Отклонить").is_some());
-    harness.assert_snapshot("permission");
+    pin_snapshot(&mut harness, "permission");
 }
 
 /// Ctrl+K: the palette opens, filters as you type, and lists actions too.
@@ -485,7 +502,7 @@ fn palette_filters_and_snapshot() {
     harness.frame();
     let shown = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
     assert_eq!(shown, vec!["fix-auth".to_string(), "fix-auth-tests".to_string()], "filtered: {shown:?}");
-    harness.assert_snapshot("palette");
+    pin_snapshot(&mut harness, "palette");
 }
 
 /// The theme toggle flips the appearance and remembers it in the config.
@@ -513,7 +530,7 @@ fn settings_dialog_snapshot() {
     harness.frame();
     harness.frame();
     assert!(harness.find(Role::Button, "Закрыть").is_some(), "dialog open");
-    harness.assert_snapshot("settings");
+    pin_snapshot(&mut harness, "settings");
 }
 
 #[test]
@@ -524,7 +541,7 @@ fn workspace_dialog_snapshot() {
     harness.frame();
     harness.frame();
     assert!(harness.find(Role::Button, "Создать").is_some(), "dialog open");
-    harness.assert_snapshot("workspace_dialog");
+    pin_snapshot(&mut harness, "workspace_dialog");
 }
 
 /// The narrowest supported window still lays out without clipping the
@@ -533,7 +550,7 @@ fn workspace_dialog_snapshot() {
 fn minimum_window_snapshot() {
     let mut harness = Harness::with(Setup::new().size(720, 520).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
-    harness.assert_snapshot("minimum_window");
+    pin_snapshot(&mut harness, "minimum_window");
 }
 
 /// Ctrl+B folds the sidebar to the rail and back; Ctrl+I toggles the
@@ -565,7 +582,7 @@ fn workspace_context_menu_snapshot() {
     assert!(harness.find(Role::MenuItem, "Закрепить").is_some(), "pin action offered");
     harness.hover(Role::MenuItem, "Переместить");
     harness.settle();
-    harness.assert_snapshot("workspace_menu");
+    pin_snapshot(&mut harness, "workspace_menu");
 }
 
 /// Real-world hostile data: a registry-prefixed model id, a long session
@@ -597,7 +614,7 @@ fn widths_never_push_actions_offscreen() {
                 "{name} off screen at {w}x{h}: {r:?}"
             );
         }
-        harness.assert_snapshot(&format!("width_{w}"));
+        pin_snapshot(&mut harness, &format!("width_{w}"));
     }
 }
 
@@ -677,7 +694,7 @@ fn editor_mode_snapshot() {
     harness.frame();
     harness.frame();
     assert!(harness.find(Role::Button, "Править").is_some(), "edit action offered");
-    harness.assert_snapshot("editor_mode");
+    pin_snapshot(&mut harness, "editor_mode");
     // Edit → save through the real buttons.
     harness.click(Role::Button, "Править");
     harness.frame();
@@ -697,7 +714,7 @@ fn studio_hub_snapshot() {
         harness.app.studio_state.systems.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
     );
     assert!(harness.find(Role::Button, "Создать проект").is_some());
-    harness.assert_snapshot("studio_hub");
+    pin_snapshot(&mut harness, "studio_hub");
 }
 
 #[test]
@@ -734,7 +751,7 @@ fn review_page_snapshot() {
     let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
     harness.frame();
     assert!(harness.find(Role::Button, "src/db.rs:42").is_some(), "findings jump to their line");
-    harness.assert_snapshot("review_page");
+    pin_snapshot(&mut harness, "review_page");
     // The jump opens the editor at that file.
     harness.click(Role::Button, "src/db.rs:42");
     harness.frame();
@@ -779,7 +796,7 @@ fn video_inspector_snapshot() {
     harness.frame();
     let view = harness.app.studio_state.timeline.as_ref().expect("timeline loaded");
     assert!(view.errors.is_empty(), "{:?}", view.errors);
-    harness.assert_snapshot("video_inspector");
+    pin_snapshot(&mut harness, "video_inspector");
 }
 
 #[test]
@@ -804,7 +821,7 @@ fn design_inspector_checks_the_contract() {
         crate::studio_view::systems_dirs(),
         std::env::current_exe(),
     );
-    harness.assert_snapshot("design_inspector");
+    pin_snapshot(&mut harness, "design_inspector");
 }
 
 /// The studio prompt is what makes a studio workspace's agent a studio

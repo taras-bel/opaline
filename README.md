@@ -1,5 +1,7 @@
 # Opaline
 
+[![ci](https://github.com/taras-bel/opaline/actions/workflows/ci.yml/badge.svg)](https://github.com/taras-bel/opaline/actions/workflows/ci.yml)
+
 **A native Rust agentic development environment — its own runtime, its own
 interface, no server processes, no Electron.**
 

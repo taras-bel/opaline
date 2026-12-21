@@ -101,9 +101,26 @@ pub fn bundled_studios_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("OPALINE_STUDIOS").map(PathBuf::from) {
         return Some(dir);
     }
+    // The compile-time crate path is exact for any repo checkout: this crate
+    // lives at crates/opaline-studio, two levels below the root holding
+    // studios/. Exe-relative walking is NOT a reliable substitute — cargo's
+    // test-binary placement varies by platform and version (deps/ here,
+    // build/<pkg>/<hash>/out/ on linux CI), and every level of variance is a
+    // silent content loss. This bug class was caught by the first public CI
+    // run: design systems invisible on exactly the platforms the walk missed.
+    let baked = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = baked.parent().and_then(|p| p.parent()) {
+        let candidate = root.join("studios");
+        if candidate.join("design-systems").is_dir() {
+            return Some(candidate);
+        }
+    }
+    // Installed layout: studios/ beside the binary or above it — the walk
+    // stays as the packaging fallback, generous in depth because cargo's
+    // nesting is not a contract.
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?.to_path_buf();
-    for _ in 0..6 {
+    for _ in 0..10 {
         let candidate = dir.join("studios");
         if candidate.join("design-systems").is_dir() {
             return Some(candidate);
