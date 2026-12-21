@@ -13,6 +13,7 @@ pub mod studio_view;
 pub mod theme;
 pub mod transcript;
 pub mod transcript_view;
+pub mod update;
 pub mod vault_view;
 pub mod wiring;
 pub mod widgets;

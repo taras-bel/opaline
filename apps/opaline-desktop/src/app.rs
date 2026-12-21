@@ -112,6 +112,10 @@ pub struct OpalineApp {
     pub(crate) settings: SettingsState,
     pub(crate) settings_rx: std::sync::mpsc::Receiver<settings::SettingsEvent>,
     pub(crate) settings_tx: std::sync::mpsc::Sender<settings::SettingsEvent>,
+    pub(crate) update: crate::update::UpdateState,
+    pub(crate) update_rx: std::sync::mpsc::Receiver<crate::update::UpdateState>,
+    pub(crate) update_tx: std::sync::mpsc::Sender<crate::update::UpdateState>,
+    pub(crate) update_spawned: bool,
     pub(crate) status_line: String,
     pub(crate) startup_failed: bool,
     pub(crate) scroll_needed: bool,
@@ -156,6 +160,7 @@ pub struct OpalineApp {
 impl OpalineApp {
     pub fn new(workspace: PathBuf, config: OpalineConfig) -> Self {
         let (settings_tx, settings_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mentor_in_driver = config.mentor.clone();
         OpalineApp {
             wiring: None,
@@ -192,6 +197,10 @@ impl OpalineApp {
             settings: SettingsState::new(),
             settings_rx,
             settings_tx,
+            update: crate::update::UpdateState::Unknown,
+            update_rx,
+            update_tx,
+            update_spawned: false,
             status_line: "готов".into(),
             startup_failed: false,
             force_ready: false,
@@ -386,6 +395,10 @@ impl OpalineApp {
         while let Ok(ev) = self.settings_rx.try_recv() {
             settings_events.push(ev);
         }
+        while let Ok(state) = self.update_rx.try_recv() {
+            self.update = state;
+        }
+        self.maybe_spawn_update_check();
         for event in pending {
             match event {
                 GuiEvent::Runtime { workspace, session, event } => {
@@ -830,6 +843,31 @@ impl OpalineApp {
             self.items.push(DisplayItem::User { text, attachments: refs });
             self.input.clear();
         }
+    }
+
+    /// One upstream-update check per app run, on its own thread — a
+    /// blocking ureq GET must not sit on the wiring runtime's workers.
+    /// Opt-out through config; builds without a git stamp never check.
+    /// Failures resolve to nothing: the absence of a chip IS the answer.
+    fn maybe_spawn_update_check(&mut self) {
+        if self.update_spawned {
+            return;
+        }
+        self.update_spawned = true;
+        if !self.config.update_check.unwrap_or(true) {
+            return;
+        }
+        let Some(sha) = crate::update::build_sha() else { return };
+        if !matches!(self.update, crate::update::UpdateState::Unknown) {
+            return;
+        }
+        let tx = self.update_tx.clone();
+        let sha = sha.to_string();
+        std::thread::spawn(move || {
+            if let Some(state) = crate::update::check_upstream(&sha) {
+                let _ = tx.send(state);
+            }
+        });
     }
 
     /// Spawn the async ping/fetch work on the tokio runtime — never on the

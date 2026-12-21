@@ -434,6 +434,23 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
             if let Some(fps) = app.fps_text.as_deref().filter(|s| !s.is_empty()) {
                 widgets::chip(ui, fps, Some(tk.success));
             }
+            // Upstream commits this build lacks — information where the
+            // eye already is, a click away from the compare page. The
+            // tooltip carries the update path because opaline ships as
+            // source: pull, rebuild.
+            if let crate::update::UpdateState::Behind { count, url } = &app.update {
+                let label = format!("обновление · {count}");
+                if ui
+                    .button(&label)
+                    .icon(IconName::ArrowUp)
+                    .small()
+                    .outline()
+                    .tooltip(format!("На GitHub {count} нов. коммитов — git pull && cargo build --release"))
+                    .clicked()
+                {
+                    crate::markdown::open_url(url);
+                }
+            }
             if app.turn_active {
                 widgets::icon_chip(ui, IconName::Loader, "работает", Some(tk.accent));
             }

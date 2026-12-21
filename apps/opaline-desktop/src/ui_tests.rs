@@ -423,6 +423,21 @@ fn wide_workbench_snapshot() {
     harness.assert_snapshot("wide_workbench");
 }
 
+/// The upstream-update chip: pinned because it renders only when the
+/// check found upstream commits — the common-case snapshots never carry it.
+#[test]
+fn update_chip_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = rich_app(dir.path());
+    app.update = crate::update::UpdateState::Behind {
+        count: 7,
+        url: "https://github.com/taras-bel/opaline/compare/abc...main".into(),
+    };
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.assert_snapshot("update_chip");
+}
+
 #[test]
 fn light_theme_snapshot() {
     let dir = tempfile::tempdir().unwrap();

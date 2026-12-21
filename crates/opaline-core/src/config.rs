@@ -26,6 +26,12 @@ pub struct OpalineConfig {
     /// default — a mentor nobody configured must not cost anything.
     #[serde(default)]
     pub mentor: MentorSelection,
+    /// Startup check for upstream commits on the public repo — one
+    /// unauthenticated GitHub compare call per app start. `None` means
+    /// on; the update chip is information, never a nag, but a network
+    /// call at startup must be a choice the user can revoke.
+    #[serde(default)]
+    pub update_check: Option<bool>,
     /// Where this config persists. Remembered at load, overridable in
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
@@ -34,7 +40,7 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, config_path: None }
     }
 }
 

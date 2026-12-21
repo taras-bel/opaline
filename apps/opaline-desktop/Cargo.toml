@@ -29,6 +29,7 @@ opaline-video = { path = "../../crates/opaline-video" }
 image = "0.25.10"
 pdf-extract = "0.12.1"
 base64 = "0.23.1"
+ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
 cpui-test = "0.4.0"
