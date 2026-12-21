@@ -141,29 +141,42 @@ pub fn cap_output(
         .ok()
         .map(|r| EvidenceRefMeta { id: r.id, byte_len: r.byte_len, hash: r.hash });
 
-    let mut end = cap;
-    while !text.is_char_boundary(end) && end > 0 {
-        end -= 1;
+    // Middle truncation — the Freehand refinement: beginnings carry
+    // structure (command echoes, headers, first errors), endings carry
+    // conclusions (test summaries, final error lines), and the middle
+    // is where bulk repetition lives. Head-only display used to throw
+    // the conclusion away precisely when output was large enough to
+    // matter. 60/40 split, both cuts on char boundaries.
+    let head_cap = cap * 3 / 5;
+    let tail_cap = cap - head_cap;
+    let mut head_end = head_cap.min(text.len());
+    while !text.is_char_boundary(head_end) && head_end > 0 {
+        head_end -= 1;
     }
-    let head = &text[..end];
+    let mut tail_start = text.len().saturating_sub(tail_cap);
+    while !text.is_char_boundary(tail_start) && tail_start < text.len() {
+        tail_start += 1;
+    }
+    let head = &text[..head_end];
+    let tail = if tail_start > head_end { &text[tail_start..] } else { "" };
+    let omitted = text.len().saturating_sub(head_end + (text.len() - tail_start));
     let note = match &evidence {
         Some(meta) => format!(
-            "\n\n[output truncated: showing bytes 0..{shown} of {total} total. Full output is evidence #{id}. \
-             Offsets are BYTES, not lines. To read the end: evidence_fetch(id={id}, offset={tail_offset}). \
-             To continue reading: evidence_fetch(id={id}, offset={shown}). \
-             To find specific content: evidence_search(query=\"...\")]",
-            shown = end,
+            "\n\n[…{omitted} bytes omitted here of {total} total. Full output is evidence #{id}. \
+             Offsets are BYTES, not lines. To read what was omitted: evidence_fetch(id={id}, offset={mid_offset}). \
+             To find specific content: evidence_search(query=\"...\")]\n\n",
+            omitted = omitted,
             total = text.len(),
             id = meta.id,
-            tail_offset = text.len().saturating_sub(4000),
+            mid_offset = head_end,
         ),
         None => format!(
-            "\n\n[output truncated: {shown} of {total} bytes shown; evidence store unavailable]",
-            shown = end,
+            "\n\n[…{omitted} bytes omitted of {total} total; evidence store unavailable]\n\n",
+            omitted = omitted,
             total = text.len(),
         ),
     };
-    ToolOutput { content: format!("{head}{note}"), evidence, is_error, images: Vec::new() }
+    ToolOutput { content: format!("{head}{note}{tail}"), evidence, is_error, images: Vec::new() }
 }
 
 pub fn error_output(message: impl Into<String>) -> ToolOutput {

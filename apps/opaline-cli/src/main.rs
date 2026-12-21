@@ -49,6 +49,12 @@ enum Commands {
         /// Session id (resumed if it already exists).
         #[arg(long)]
         session: Option<String>,
+        /// Runtime profile: "standard" (the full opaline harness) or
+        /// "freehand" — the Microsoft Research shape: minimal prompt,
+        /// shell-only toolset, transcript self-editing. Exists for honest
+        /// A/B measurement of the freedom thesis, not for production.
+        #[arg(long, default_value = "standard")]
+        profile: String,
     },
     /// Smoke-check the provider connection: one streaming completion, no tools.
     Ping {
@@ -320,8 +326,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Eval { path, base_url, model, api_key } => {
             eval::run_eval_path(&path, &base_url, &model, api_key).await
         }
-        Commands::Run { message, workspace, model, base_url, api_key, mode, session } => {
-            run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session).await
+        Commands::Run { message, workspace, model, base_url, api_key, mode, session, profile } => {
+            run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session, &profile).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
@@ -726,6 +732,7 @@ async fn run(
     api_key: Option<String>,
     mode: &PermissionMode,
     session: Option<String>,
+    profile: &str,
 ) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -747,17 +754,30 @@ async fn run(
         Arc::new(OpenAiCompatible::new(base_url, api_key));
     // Plain-run memory: the workspace IS the project here — same vault
     // resolution, no fleet involved.
+    let freehand = profile == "freehand";
     let vault = opaline_tools::memory::vault_for_workspace(&workspace, None);
-    let mut tools = opaline_tools::default_tools();
+    // The freehand shape: ONE shell tool, nothing else — no memory, no
+    // skills, no todos, no MCP. The measurement is only honest if the
+    // profile is pure: every convenience the standard harness carries is
+    // exactly what the freedom thesis claims the model can rebuild for
+    // itself. The control plane (permissions, sandbox, evidence caps)
+    // stays — that is safety machinery, not scaffolding.
+    let mut tools: Vec<Arc<dyn opaline_tools::Tool>> = if freehand {
+        vec![Arc::new(opaline_tools::shell::Shell::default())]
+    } else {
+        opaline_tools::default_tools()
+    };
     let mut prompt_extra = String::new();
-    if let Some(v) = &vault {
-        tools.extend(opaline_tools::memory::memory_tools(v.clone()));
-        prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
+    if !freehand {
+        if let Some(v) = &vault {
+            tools.extend(opaline_tools::memory::memory_tools(v.clone()));
+            prompt_extra = opaline_tools::memory::vault_prompt_section(v, 2500);
+        }
+        let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&workspace, None);
+        tools.extend(skill_tools);
+        prompt_extra.push_str(&skill_catalog);
+        tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(store.clone())));
     }
-    let (skill_tools, skill_catalog) = opaline_tools::skill::skill_wiring(&workspace, None);
-    tools.extend(skill_tools);
-    prompt_extra.push_str(&skill_catalog);
-    tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(store.clone())));
 
     // MCP servers: external tool ecosystems (obscura's browser automation
     // first, game engines and design tools behind it) join the toolset as
@@ -766,7 +786,7 @@ async fn run(
     // and a child that cannot reach the browser is a lesser agent for no
     // reason. The connections MUST outlive the run: dropped connections
     // kill their servers mid-conversation.
-    let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace);
+    let mcp_specs = if freehand { Vec::new() } else { opaline_tools::mcp_client::load_mcp_specs(&workspace) };
     let (_mcp_connections, mcp_tools) = opaline_tools::mcp_client::spawn_all(mcp_specs).await;
     tools.extend(mcp_tools);
 
@@ -774,22 +794,24 @@ async fn run(
     // task tool — depth-1 is structural, not a counter. Everything else
     // (engine, handler, hooks, vault-armed prompt) is shared verbatim:
     // delegation must not weaken the control plane nor disarm the memory.
-    let system_prompt = format!("{}{}", system_prompt(), prompt_extra);
+    let system_prompt = if freehand { freehand_prompt() } else { format!("{}{}", system_prompt(), prompt_extra) };
     let engine = PermissionEngine::new(*mode);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let hooks = opaline_core::HookSet::load(&workspace);
-    let child_tools = tools.clone();
-    tools.push(Arc::new(opaline_core::SubagentTool::new(
-        provider.clone(),
-        child_tools,
-        store.clone(),
-        engine.clone(),
-        handler.clone(),
-        model.into(),
-        workspace.clone(),
-        system_prompt.clone(),
-        hooks.clone(),
-    )));
+    if !freehand {
+        let child_tools = tools.clone();
+        tools.push(Arc::new(opaline_core::SubagentTool::new(
+            provider.clone(),
+            child_tools,
+            store.clone(),
+            engine.clone(),
+            handler.clone(),
+            model.into(),
+            workspace.clone(),
+            system_prompt.clone(),
+            hooks.clone(),
+        )));
+    }
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         tools,
@@ -799,7 +821,8 @@ async fn run(
         model,
         workspace.clone(),
     )
-    .with_hooks(hooks));
+    .with_hooks(hooks)
+    .with_transcript_editing(freehand));
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime
         .run(session_id.clone(), system_prompt, events_tx)
@@ -1081,6 +1104,22 @@ Working discipline:
 - edit_file requires exact strings: include enough surrounding context for uniqueness.
 - Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
 - Be concise in your final answers: report what changed and what you verified."
+        .into()
+}
+
+
+/// The freehand-profile prompt — deliberately minimal, purely descriptive
+/// of the mechanism, no strategy. Their paper's shape: the environment
+/// explains itself and nothing more; workflow is the model's to invent.
+/// The transcript-editing passage is injected by the runtime itself when
+/// the mechanism is enabled (machinery-injected, session-specific path) —
+/// it does not belong here.
+pub(crate) fn freehand_prompt() -> String {
+    "You are an agent completing a task in a workspace directory.
+
+You have one tool: a shell. Use it for everything — reading, writing, building, testing, searching, and creating your own scripts and tools as you need them. Commands time out; run long jobs detached and check their output later — the tool description says how on this platform. Command output is truncated in the middle when large; the full output is stored and the truncation note says how to read it.
+
+Work until the task is completely done. A reply without a tool call ends the task, so end your turn only when the work is finished or you are truly blocked."
         .into()
 }
 

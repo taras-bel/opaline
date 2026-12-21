@@ -34,7 +34,11 @@ impl Tool for Shell {
             name: self.name().into(),
             description: "Run a shell command in the workspace directory. Use for builds, tests, \
                  git, package managers and data processing. Output is capped at 8KB with the full \
-                 output stored as evidence. Set sandbox=true to run inside an isolated Linux \
+                 output stored as evidence; the middle is omitted and both ends shown. Set \
+                 timeout_ms generously for long builds rather than killing and retrying. For a job \
+                 that should keep running, start it detached and poll its log: on Windows \
+                 `start /b CMD > LOG 2>&1`, in the sandbox `nohup CMD > LOG 2>&1 &` — then read LOG \
+                 in later calls. Set sandbox=true to run inside an isolated Linux \
                  container instead (kern): the workspace is mounted at /ws and the command is \
                  Linux sh inside the container — NOT the Windows toolchain, cargo/git/npm of the \
                  host are not in there. Use the sandbox for untrusted or portable payloads \

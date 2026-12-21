@@ -11,6 +11,7 @@ pub mod permission;
 pub mod review;
 pub mod session;
 pub mod subagent;
+pub mod transcript_edit;
 
 pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, InputMode, PermissionHandler, RuntimeEvent, UserInput};
 pub use hooks::{HookEvent, HookSet};

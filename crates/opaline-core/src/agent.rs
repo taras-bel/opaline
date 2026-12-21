@@ -97,6 +97,11 @@ pub struct AgentRuntime {
     /// the parameter off the wire entirely, which is not the same thing as
     /// sending a default.
     effort: Option<String>,
+    /// Transcript self-editing (the Freehand machinery): the transcript is
+    /// projected to a file the model may rewrite, edits validated and
+    /// adopted. OFF by default — frontier-model territory per their own
+    /// measurements; small models do better with structure.
+    transcript_editing: bool,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -178,6 +183,7 @@ impl AgentRuntime {
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
             max_tool_iterations: 100,
             effort: None,
+            transcript_editing: false,
             hooks: HookSet::default(),
         }
     }
@@ -199,6 +205,11 @@ impl AgentRuntime {
 
     pub fn with_context_window(mut self, bytes: usize) -> Self {
         self.context_window = bytes;
+        self
+    }
+
+    pub fn with_transcript_editing(mut self, enabled: bool) -> Self {
+        self.transcript_editing = enabled;
         self
     }
 
@@ -284,6 +295,43 @@ impl AgentRuntime {
         // sweep the corpses before the transcript rebuild reads them.
         let _ = sessions.interrupt_stale_turns(&session_id);
         let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
+        // Transcript self-editing: the projection lives for the driver's
+        // whole lifetime — created once, shared across every turn. Per-turn
+        // creation would re-baseline the file and clobber edits in flight.
+        // The teaching passage — the model cannot use a mechanism it does
+        // not know exists, and the path is session-specific, so this is
+        // machinery-injected rather than prompt-author-recalled (the
+        // provenance lesson). Deliberately descriptive, not prescriptive:
+        // Freehand's own finding is that the model is the better judge of
+        // HOW to curate its context — the harness explains the mechanism
+        // and stays out of the way.
+        let system_prompt = if self.transcript_editing {
+            let path = crate::transcript_edit::TranscriptProjection::path_for(&self.workspace, &session_id);
+            format!(
+                "{system_prompt}
+
+                 Your conversation transcript is continuously written to {path} in JSON.                  You may rewrite that file at any time with your ordinary tools —                  summarize portions, remove what no longer matters, keep what does.                  Your edit is validated and adopted before the next model call;                  anything appended after your edit (recent tool results) is kept.                  If an edit is invalid it is rejected with an explanation and the                  previous transcript continues unchanged. Context space is finite:                  curating it is part of the work.
+                 Lines beginning [opaline meter] report your context pressure,                  token usage, and elapsed time — use them to decide when curation                  is due.",
+                path = path.display()
+            )
+        } else {
+            system_prompt.clone()
+        };
+        // Restart coherence: the store is the append-only audit, the
+        // projection file is the working context. A valid edited file
+        // outlives a driver restart — otherwise every restart would
+        // silently undo the model's own context curation.
+        if self.transcript_editing {
+            let path = crate::transcript_edit::TranscriptProjection::path_for(&self.workspace, &session_id);
+            if let Some(edited) = crate::transcript_edit::load_edited(&path) {
+                history = edited;
+            }
+        }
+        let mut projection = if self.transcript_editing {
+            Some(crate::transcript_edit::TranscriptProjection::open(&self.workspace, &session_id, &history))
+        } else {
+            None
+        };
         // Queue-mode inputs held during a turn. They prepend the next turn
         // in arrival order — first queued, first run.
         let mut held: Vec<UserInput> = Vec::new();
@@ -344,7 +392,7 @@ impl AgentRuntime {
             // unwinding mid-turn leaves the in-memory Vec in no state
             // worth trusting, and the store is the truth anyway.
             let outcome = AssertUnwindSafe(self.run_turn(
-                &session_id, seq, &system_prompt, &mut history, inbox, &interrupt, &events, &mut held,
+                &session_id, seq, &system_prompt, &mut history, inbox, &interrupt, &events, &mut held, projection.as_mut(),
             ))
             .catch_unwind()
             .await;
@@ -471,7 +519,7 @@ impl AgentRuntime {
         let mut held = Vec::new();
 
         let result = self
-            .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held)
+            .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
             .await;
 
         match result {
@@ -511,11 +559,14 @@ impl AgentRuntime {
         interrupt: &Arc<AtomicBool>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         held: &mut Vec<UserInput>,
+        mut projection: Option<&mut crate::transcript_edit::TranscriptProjection>,
     ) -> anyhow::Result<(Usage, String)> {
         let sessions = SessionStore::new(self.store.clone());
         let _ = events.send(RuntimeEvent::TurnStarted { seq });
         let mut total_usage = Usage::default();
         let mut iterations = 0usize;
+        let turn_start = std::time::Instant::now();
+        let mut last_input_tokens = 0u64;
 
         loop {
             iterations += 1;
@@ -532,6 +583,40 @@ impl AgentRuntime {
 
             self.maybe_compact(session_id, seq, history, events).await?;
 
+            // Transcript self-editing: adopt a valid edit before the call.
+            // The edit replaces in-memory history; the harness note tells
+            // the model what happened to its edit, honestly, in both directions.
+            if let Some(proj) = projection.as_deref_mut() {
+                match proj.adopt_if_edited(history) {
+                    crate::transcript_edit::AdoptOutcome::Unchanged => {}
+                    crate::transcript_edit::AdoptOutcome::Adopted { messages, note } => {
+                        *history = messages;
+                        let msg = Message::user(note);
+                        sessions.append_message(session_id, seq, &msg)?;
+                        history.push(msg);
+                        // re-baseline so the note itself is part of the file
+                        let _ = proj.write(history);
+                    }
+                    crate::transcript_edit::AdoptOutcome::Invalid { note } => {
+                        let msg = Message::user(note);
+                        sessions.append_message(session_id, seq, &msg)?;
+                        history.push(msg);
+                        let _ = proj.write(history);
+                    }
+                }
+            }
+
+            // The write position matters: pre-call, AFTER adoption — never
+            // at iteration end, where it would overwrite the edit the model
+            // just made during this iteration's tool execution before the
+            // adoption check could ever see it. (Freehand's loop has the
+            // same shape; the clobbering variant is the natural first
+            // mistake.) The file the model edits shows the transcript as
+            // it was at the last call — tail preservation covers the rest.
+            if let Some(proj) = projection.as_deref_mut() {
+                let _ = proj.write(history);
+            }
+
             let req = CompletionRequest {
                 model: self.model.clone(),
                 system: Some(system_prompt.to_string()),
@@ -541,7 +626,35 @@ impl AgentRuntime {
                 max_tokens: None,
                 temperature: None,
             };
-            let mut stream = self.provider.stream_completion(req).await?;
+            let mut stream = match self.provider.stream_completion(req).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // The API as backstop validator: a rejected EDIT is not
+                    // a dead turn — revert to the last accepted transcript,
+                    // show the model the rejection, continue. Any other error
+                    // with no edit in flight is the ordinary failure path.
+                    let mut handled = false;
+                    if let Some(proj) = projection.as_deref_mut() {
+                        if proj.edited_pending {
+                            let restored = proj.revert_to_last_good();
+                            *history = restored;
+                            let note = format!(
+                                "[opaline] the API rejected your edited transcript; the last accepted transcript was restored. Error: {}",
+                                e.to_string().chars().take(600).collect::<String>()
+                            );
+                            let msg = Message::user(note);
+                            sessions.append_message(session_id, seq, &msg)?;
+                            history.push(msg);
+                            let _ = proj.write(history);
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
 
             // Collect one completion: text, reasoning, tool calls indexed.
             let mut text = String::new();
@@ -578,6 +691,12 @@ impl AgentRuntime {
                         total_usage.output += u.output;
                         total_usage.cache_read += u.cache_read;
                         total_usage.cache_write += u.cache_write;
+                        // The last call's input count IS the exact context
+                        // size at that moment — the one measurement no
+                        // estimator beats. (input already includes the
+                        // cached portion — pricing.rs subtracts it back
+                        // out for billing, so it must not be re-added.)
+                        last_input_tokens = u.input;
                     }
                     ProviderEvent::Done { stop_reason: r } => stop_reason = r,
                     ProviderEvent::Error { message, .. } => stream_error = Some(message),
@@ -612,6 +731,12 @@ impl AgentRuntime {
             sessions.append_message(session_id, seq, &assistant)?;
             history.push(assistant);
 
+            // A completed call means the API accepted the transcript as
+            // sent — a provisional edit graduates to the revert target.
+            if let Some(proj) = projection.as_deref_mut() {
+                proj.confirm_accepted(history);
+            }
+
             if parsed_calls.is_empty() {
                 return Ok((total_usage, stop_reason));
             }
@@ -644,6 +769,37 @@ impl AgentRuntime {
                 }
             }
 
+            // The meter — one compact status line per iteration, the
+            // Freehand lesson: the model cannot manage what it cannot
+            // see. Context pressure is THE binding constraint for the
+            // small local models this runtime is built around, and the
+            // last call's input count is the exact measurement, not an
+            // estimate. Cost is omitted deliberately: local inference
+            // is free and an invented number is worse than none (their
+            // own discipline — unknown cost shows nothing). Bracketed
+            // user-role note, the compaction/vision precedent.
+            {
+                let elapsed = turn_start.elapsed().as_secs_f64() / 60.0;
+                let window_tokens = self.context_window / 4; // bytes-as-tokens overestimate guard, same scale as compaction
+                let pressure = if window_tokens > 0 {
+                    last_input_tokens as f64 / window_tokens as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let meter = format!(
+                    "[opaline meter] iter {iterations} · ctx ~{:.1}k/~{:.0}k tok ({:.0}%) · turn in {:.1}k out {:.1}k · {:.1} min",
+                    last_input_tokens as f64 / 1000.0,
+                    window_tokens as f64 / 1000.0,
+                    pressure,
+                    total_usage.input as f64 / 1000.0,
+                    total_usage.output as f64 / 1000.0,
+                    elapsed,
+                );
+                let msg = Message::user(meter);
+                sessions.append_message(session_id, seq, &msg)?;
+                history.push(msg);
+            }
+
             // Mid-turn input splits by intent: steering joins this turn at
             // the tool boundary, queue-mode input is held untouched for the
             // next one — redirecting work in flight is a choice the human
@@ -670,6 +826,7 @@ impl AgentRuntime {
                 sessions.append_message(session_id, seq, &msg)?;
                 history.push(msg);
             }
+
         }
     }
 
