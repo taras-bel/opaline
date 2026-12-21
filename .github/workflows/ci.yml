@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+# A new push supersedes the runs of the previous one — the old code's
+# verdict is uninteresting by definition.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   desktop:
     name: build-and-test (${{ matrix.os }})
@@ -15,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # A cold workspace build is ~9 minutes of pure dependency compilation;
+      # cached, iteration on cross-platform failures drops to minutes.
+      - uses: Swatinem/rust-cache@v2
       - name: Linux windowing/GL headers
         if: runner.os == 'Linux'
         run: |
