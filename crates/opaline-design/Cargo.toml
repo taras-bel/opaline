@@ -1,0 +1,21 @@
+[package]
+name = "opaline-design"
+description = "Design domain core: token schema, design system packages, craft, prompt composition, brand extraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+opaline-studio = { path = "../opaline-studio" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+opaline-core = { path = "../opaline-core" }
+opaline-tools = { path = "../opaline-tools" }
+opaline-providers = { path = "../opaline-providers" }
+opaline-storage = { path = "../opaline-storage" }
+futures.workspace = true

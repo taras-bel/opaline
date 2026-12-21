@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Alchemy — component fixture</title>
+<style>
+:root {
+  --bg: #f7f2e9;
+  --fg: #1c1917;
+  --accent: #c2410c;
+  --accent-on: #f7f2e9;
+  --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --font-body: "Public Sans", "Segoe UI", system-ui, sans-serif;
+  --text-sm: 0.8125rem;
+  --text-base: 1.0625rem;
+  --text-lg: 1.5rem;
+  --text-xl: 2.75rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-4: 16px;
+  --space-8: 32px;
+  --radius-md: 3px;
+  --container-max: 680px;
+  --surface: #efe8db;
+  --fg-2: #44403c;
+  --muted: #78716c;
+  --border: #d6cdbb;
+  --success: #3f6212;
+  --danger: #7f1d1d;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.65;
+}
+.fixture { max-width: var(--container-max); margin: 0 auto; padding: var(--space-8) var(--space-4); }
+.fixture h1 { font-family: var(--font-display); font-size: var(--text-xl); line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 var(--space-4); }
+.fixture h2 { font-family: var(--font-display); font-size: var(--text-lg); margin: var(--space-8) 0 var(--space-2); }
+.fixture p { margin: 0 0 var(--space-4); }
+.fixture small, .caption { font-size: var(--text-sm); color: var(--muted); }
+
+/* — the action vocabulary — */
+.btn {
+  display: inline-block;
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  background: var(--accent);
+  color: var(--accent-on);
+  border: none;
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-4);
+  cursor: pointer;
+  transition: opacity 120ms;
+}
+.btn:hover { opacity: 0.88; }
+.btn:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.btn-secondary {
+  background: none;
+  color: var(--fg);
+  border: none;
+  border-bottom: 1px solid var(--fg);
+  border-radius: 0;
+  padding: 0 0 1px;
+  cursor: pointer;
+  font-size: var(--text-base);
+}
+.btn-secondary:hover { border-bottom-color: var(--accent); color: var(--accent); }
+
+/* — links are vermilion and underlined, always — */
+a, .link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  transition: text-decoration-thickness 120ms;
+}
+a:hover, .link:hover { text-decoration-thickness: 2px; }
+
+/* — forms are ruled lines, not boxes — */
+.field { margin-bottom: var(--space-4); }
+.field label {
+  display: block;
+  font-size: var(--text-sm);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fg-2);
+  margin-bottom: var(--space-1);
+}
+.input {
+  width: 100%;
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  color: var(--fg);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  padding: var(--space-1) 0;
+  border-radius: 0;
+}
+.input:focus { outline: none; border-bottom-color: var(--accent); }
+.input::placeholder { color: var(--muted); }
+.field .error { color: var(--danger); font-size: var(--text-sm); }
+.field.valid input { border-bottom-color: var(--success); }
+
+/* — grouping by hairline and whitespace, not boxes — */
+.rule-group { border-top: 1px solid var(--border); padding-top: var(--space-4); margin-top: var(--space-4); }
+.panel {
+  background: var(--surface);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+}
+
+/* — the editorial margin note, the system's signature — */
+.margin-note {
+  font-size: var(--text-sm);
+  color: var(--muted);
+  border-left: 1px solid var(--border);
+  padding-left: var(--space-4);
+  font-style: italic;
+}
+
+/* — feedback — */
+.notice-success { color: var(--success); }
+.notice-danger { color: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="fixture">
+  <h1>The ink finds the page</h1>
+  <p class="caption">Alchemy component fixture — every pattern the system sanctions</p>
+  <p>Body copy in the reading measure. Links inside prose look like <a href="#x">this reference to the evidence</a> — vermilion, underlined, unmistakable.</p>
+
+  <h2>Actions</h2>
+  <p>
+    <button class="btn">Read the essay</button>
+    &nbsp;&nbsp;
+    <button class="btn-secondary">Or skim the notes</button>
+  </p>
+
+  <h2>Forms</h2>
+  <div class="field">
+    <label for="f1">Subscriber address</label>
+    <input class="input" id="f1" type="email" placeholder="ink@example.com">
+  </div>
+  <div class="field valid">
+    <label for="f2">Confirmed</label>
+    <input class="input" id="f2" type="text" value="valid@example.com">
+  </div>
+  <div class="field">
+    <label for="f3">With error</label>
+    <input class="input" id="f3" type="text" value="broken">
+    <div class="error">This field is required in full.</div>
+  </div>
+
+  <h2>Grouping</h2>
+  <div class="panel">A panel — the same paper, darkened. Used sparingly.</div>
+  <div class="rule-group">
+    <p>Content grouped by a hairline rule, the Alchemy way.</p>
+    <p class="margin-note">A margin note — the system's signature element for asides and evidence.</p>
+  </div>
+
+  <h2>Feedback</h2>
+  <p class="notice-success">The transcription completed without loss.</p>
+  <p class="notice-danger">The press stopped at the third signature.</p>
+</div>
+</body>
+</html>

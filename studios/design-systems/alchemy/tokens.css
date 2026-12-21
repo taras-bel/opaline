@@ -1,0 +1,33 @@
+/* Alchemy — ink on paper. The :root contract: pasted verbatim into
+   every artifact's first <style>. Three decisions: paper, ink, vermilion. */
+:root {
+  /* identity — paper, ink, vermilion */
+  --bg: #f7f2e9;
+  --fg: #1c1917;
+  --accent: #c2410c;
+  --accent-on: #f7f2e9;
+  --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --font-body: "Public Sans", "Segoe UI", system-ui, sans-serif;
+
+  /* structure — musical scale, 8px rhythm */
+  --text-sm: 0.8125rem;
+  --text-base: 1.0625rem;
+  --text-lg: 1.5rem;
+  --text-xl: 2.75rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-4: 16px;
+  --space-8: 32px;
+  --radius-md: 3px;
+  --container-max: 680px;
+
+  /* slots — the same materials, diluted */
+  --surface: #efe8db;
+  --fg-2: #44403c;
+  --muted: #78716c;
+  --border: #d6cdbb;
+
+  /* semantic — restrained inks, never confusable with the vermilion */
+  --success: #3f6212;
+  --danger: #7f1d1d;
+}

@@ -165,6 +165,17 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Panic records ride as user-role bracketed notes** (`[opaline runtime — not the user]`) — `Role::System` mid-transcript is DROPPED by the Anthropic and Gemini wire adapters, so a system-role record is invisible on those providers: the same silence bug one layer up. After a panic the in-memory history is never trusted — rebuild from the store.
 - `panic = "abort"` would void the entire supervision design — never set it in workspace profiles.
 
+## Studios (design/game) operational facts
+
+- **axum serves chunked transfer-encoding** — naive `split("
+
+")` response parsing in tests fails because chunk frames interleave with the body. The preview tests carry an honest HTTP/1.1 parser handling both content-length and chunked framings; never reintroduce naive splitting.
+- **obscura's `browser_click` is selector/ref-addressed — canvas games need coordinate truth.** `McpBrowserDriver::click` dispatches the honest event sequence (pointerdown/mousedown/pointerup/mouseup/click) at the coordinates through `elementFromPoint` — a canvas only ever sees coordinates, so faithful synthesis IS the real input.
+- **The playtest harness caught a real game bug on first contact**: meteor-shower's start state machine required phase 'loading' but input arrives at phase 'ready' — the game could never start, and `input-response` failed exactly as designed. A probe suite that never catches anything is decorative; treat first failures as the harness working, not misbehaving.
+- **Palette-only skins are legal** — a skin without an assets dir is a palette/param override, not a broken one. Validators that demand asset directories per skin make the cheapest reskin class impossible.
+- **logic.js simulation runs on boa_engine (pure-Rust JS, rustc >=1.91)** — deterministic `init`/`step` headlessly, no browser. Input injection is a single honest rewrite pass — clever multi-pass rewriting was simplified away after it rewrote its own output.
+- Small-model live pipelines are stochastic: an agent can finish in 68s having written NOTHING. Live pipeline tests must dump the transcript on failure — debugging blind is token waste.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.

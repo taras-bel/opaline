@@ -36,6 +36,18 @@ confidence: high
 
 `opaline review` CLI: runtime-orchestrated multi-specialist panel — 5 specialists in parallel + optional outside voice (--outside-base-url/--outside-model), evidence gate in deterministic code, lossless quote-keyed dedup, true-line derivation from diff positions. Report in `.opaline/reviews/`. Measurement on 5-seeded-bug fixture (preregistered): panel 5/5 exact lines vs single-pass control 4/5 all lines drifted — machinery lessons in AGENTS.md "Review panel operational facts".
 
+## MCP + vision + browser-install landed (2026-12-20 вечер)
+
+- MCP stdio client (`opaline-tools::mcp_client`): любой MCP-сервер монтируется как namespaced тулсы `mcp_<server>_<tool>`, конфиг `.opaline/mcp.json` (workspace перекрывает user-level). Live-verified: obscura 38 тулс, stateful navigate→markdown. Агент реально браузерил и извлекал контент
+- Vision-канал: `ToolOutput.images` → синтетическое user-сообщение с image-parts после tool result. **DMR gemma4 vision-capable — бесплатное локальное зрение верифицировано** (цвета с canvas, невидимые в DOM). `browser_screenshot(return_image=true)` opt-in; MCP image parts ездят всегда
+- `opaline browser-install` — установка/апгрейд obscura с --version-пробой
+- drive() сам обеспечивает session row (INSERT OR IGNORE) — FK silent-death закрыт структурно
+- Находка: модель предпочитает native тулсы MCP-эквивалентам; ценность MCP — stateful-сессии (click/type), не дублирование
+
+## НОВОЕ ГЛАВНОЕ НАПРАВЛЕНИЕ: opendesign и opengame — СТРОИТЬ как продукты
+
+Решения пользователя (2026-12-20): **внутри opaline монолитом** (новые крейты в workspace), **свой нативный GUI** для каждого (заморозка касается только старого GUI opaline!), **широко сразу** (галереи, системы, публикация — не минимальные циклы). Оригиналы в research/: open-design (Electron+TS, design systems/templates/skills/studio) и nexu-io__opengame (TS, 25 шаблонов игр, ремикс-пайплайн, плейтест, публикация на 9 платформ). Легаси-семя: apps/opaline-gui/src/design.rs (egui, harvestable доменная модель — rect/text canvas, token parsing, export html/json). cpui — хаус-фреймворк для нативных GUI.
+
 ## Queue after this slice
 
 1. Review panel GUI surface — reports list + detail view in desktop; fleet ship-path integration (review before PR)

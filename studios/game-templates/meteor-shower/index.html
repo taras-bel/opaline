@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meteor Shower</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0d1117; height: 100%; overflow: hidden; }
+  #game { display: block; margin: 0 auto; background: #0d1117; }
+  #hud {
+    position: fixed; top: 10px; left: 12px; color: #e6edf3;
+    font: 600 15px/1.2 system-ui, sans-serif; pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0,0,0,.6);
+  }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; color: #e6edf3; font: 700 34px/1.3 system-ui, sans-serif;
+    background: rgba(13,17,23,.72); cursor: pointer; text-shadow: 0 2px 6px rgba(0,0,0,.8);
+  }
+  #overlay small { font: 400 15px/1.5 system-ui, sans-serif; opacity: .8; margin-top: 10px; }
+  #overlay.hidden { display: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="640" height="480"></canvas>
+<div id="hud">score 0</div>
+<div id="overlay"><span id="overlay-title">METEOR SHOWER</span><small>arrows or A/D to move — click or press any key to start</small></div>
+
+<!-- the studio hook contract — machinery, not gameplay. Templates carry
+     it verbatim; the harness depends on every piece of it. -->
+<script>
+(function(){
+  window.__ogamePhase = 'loading';
+  window.__ogame = {
+    _actions: [],
+    getState: function(){
+      var g = window.__game;
+      return {
+        ready: document.readyState,
+        phase: window.__ogamePhase,
+        title: document.title,
+        score: g && g.state ? g.state.score : 0,
+        over: g && g.state ? g.state.over : false,
+        playerX: g && g.state ? Math.round(g.state.player.x) : 0,
+        meteors: g && g.state ? g.state.meteors.length : 0
+      };
+    },
+    sendAction: function(a){
+      window.__ogame._actions.push(a);
+      var ev = new CustomEvent('ogame-action', { detail: a });
+      window.dispatchEvent(ev);
+    },
+    runSelfTests: function(){
+      var out = {};
+      out['hook-present'] = true;
+      out['no-horizontal-overflow'] = document.documentElement.scrollWidth <= window.innerWidth + 1;
+      out['canvas-or-content'] = !!document.querySelector('canvas');
+      out['logic-loaded'] = typeof window.__logicApply === 'function';
+      return out;
+    }
+  };
+})();
+</script>
+
+<script type="module">
+// The renderer — reads logic state, never writes rules. ALL game rules
+// live in logic.js; this file is input, pixels, and sound-shaped silence.
+import * as logic from './logic.js';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const overlay = document.getElementById('overlay');
+const overlayTitle = document.getElementById('overlay-title');
+
+// remix surface: params ride the query string. The adapter is the whole
+// no-code remix contract — skins swap palettes, params tune the rules.
+const q = new URLSearchParams(location.search);
+const params = {
+  speed: clamp(parseFloat(q.get('speed') || '1'), 0.5, 3),
+  spawnRate: clamp(parseFloat(q.get('spawn') || '1'), 0.5, 2)
+};
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, isNaN(v) ? 1 : v)); }
+
+const palettes = {
+  default: { sky: '#0d1117', meteor: '#8b949e', meteorHot: '#f0883e', ship: '#58a6ff', star: '#ffffff' },
+  inferno: { sky: '#170d0d', meteor: '#ff7b54', meteorHot: '#ffd166', ship: '#ff9e64', star: '#ffe0e0' }
+};
+const skin = palettes[q.get('skin') || 'default'] || palettes.default;
+document.body.style.background = skin.sky;
+canvas.style.background = skin.sky;
+
+// seeded random shared by browser and simulator — the SAME LCG, so a
+// ?seed= reproduces a run exactly, and the harness can replay what it saw.
+function makeLcg(seed) {
+  var s = (seed >>> 0) + 1;
+  return function() {
+    s = (s * 1664525 + 1013904223) % 4294967296;
+    return s / 4294967296;
+  };
+}
+
+// expose the logic for the self-test contract
+window.__logicApply = logic.applyAction;
+
+let game = null;
+let keys = {};
+window.__game = null;
+
+function newGame() {
+  const seed = parseInt(q.get('seed') || '42', 10);
+  const random = makeLcg(seed);
+  const state = logic.setup(random);
+  state.params.speed = params.speed;
+  state.params.spawnRate = params.spawnRate;
+  game = { state, random, acc: 0 };
+  window.__game = game;
+  window.__ogamePhase = 'playing';
+}
+
+// input — keyboard continuous, ogame-action discrete. Both reduce to the
+// same action vocabulary the logic module validates.
+window.addEventListener('keydown', function(e) {
+  keys[e.key.toLowerCase()] = true;
+  if (window.__ogamePhase !== 'playing') startIfNeeded();
+});
+window.addEventListener('keyup', function(e) { keys[e.key.toLowerCase()] = false; });
+window.addEventListener('ogame-action', function(e) {
+  if (window.__ogamePhase !== 'playing') { startIfNeeded(); return; }
+  if (!game) return;
+  game.state = logic.applyAction(game.state, e.detail);
+});
+overlay.addEventListener('click', startIfNeeded);
+
+function startIfNeeded() {
+  // 'ready' means loaded and waiting for the first input; 'over' means
+  // the previous run ended. Everything else is a game in flight — input
+  // during play must never restart.
+  if (window.__ogamePhase === 'ready' || window.__ogamePhase === 'over') {
+    overlay.classList.add('hidden');
+    newGame();
+  }
+}
+
+window.__ogamePhase = 'ready';
+
+// fixed-step loop: 60 ticks a second, render interpolation unnecessary
+// at this scale — correctness first, smoothness is the logic's job.
+let last = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!game || game.state.over) {
+    if (game && game.state.over) {
+      window.__ogamePhase = 'over';
+      overlayTitle.textContent = 'GAME OVER — score ' + game.state.score;
+      overlay.querySelector('small').textContent = 'click to fly again';
+      overlay.classList.remove('hidden');
+    }
+    render();
+    return;
+  }
+  if (!last) last = ts;
+  if (ts - last < 1000 / 60) { render(); return; }
+  last = ts;
+
+  var action = { type: 'none' };
+  if (keys['arrowleft'] || keys['a']) action = { type: 'left' };
+  if (keys['arrowright'] || keys['d']) action = { type: 'right' };
+  if (logic.validateAction(game.state, action)) {
+    game.state = logic.applyAction(game.state, action);
+  }
+  hud.textContent = 'score ' + game.state.score;
+  render();
+}
+
+function render() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  // starfield — deterministic per frame index, pure decoration
+  ctx.fillStyle = skin.star;
+  for (var i = 0; i < 40; i++) {
+    var sx = (i * 137.5) % canvas.width;
+    var sy = (i * 89.3 + (game ? game.state.t * 0.4 : 0)) % canvas.height;
+    ctx.globalAlpha = 0.25 + (i % 3) * 0.2;
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+  if (!game) return;
+  // meteors
+  for (var j = 0; j < game.state.meteors.length; j++) {
+    var m = game.state.meteors[j];
+    ctx.fillStyle = skin.meteor;
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, 12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = skin.meteorHot;
+    ctx.beginPath();
+    ctx.arc(m.x - 3, m.y - 3, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // ship — a small triangle with a glow
+  var px = game.state.player.x, gy = game.state.groundY;
+  ctx.fillStyle = skin.ship;
+  ctx.beginPath();
+  ctx.moveTo(px, gy - 14);
+  ctx.lineTo(px - 16, gy + 8);
+  ctx.lineTo(px + 16, gy + 8);
+  ctx.closePath();
+  ctx.fill();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

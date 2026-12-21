@@ -1,0 +1,17 @@
+[package]
+name = "opaline-studio"
+description = "Shared studio machinery: projects on disk, gallery registries, preview server, verification harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum = "0.8"
+async-stream = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

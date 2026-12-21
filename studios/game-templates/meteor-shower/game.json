@@ -1,0 +1,20 @@
+{
+  "format": "opaline-game/v1",
+  "id": "meteor-shower",
+  "title": "Meteor Shower",
+  "description": "Dodge the falling field. One ship, one sky, one score that only goes up until it stops.",
+  "genre": "arcade",
+  "orientation": "landscape",
+  "entry": "index.html",
+  "has_logic_module": true,
+  "remix": {
+    "skins": [
+      { "id": "default", "label": "Deep Field" },
+      { "id": "inferno", "label": "Inferno" }
+    ],
+    "params": [
+      { "key": "speed", "label": "Meteor speed", "min": 0.5, "max": 3.0, "default": 1.0, "step": 0.1 },
+      { "key": "spawn", "label": "Spawn rate", "min": 0.5, "max": 2.0, "default": 1.0, "step": 0.1 }
+    ]
+  }
+}

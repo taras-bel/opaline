@@ -235,7 +235,10 @@ impl Tool for BrowserScreenshot {
         ];
         if let Some(wait) = args.get("wait").and_then(Value::as_f64) {
             cmd.push("--wait".to_string());
-            cmd.push(format!("{wait}"));
+            // obscura's --wait parses as an integer — a float like 1.5 is
+            // a hard CLI error, so the tool rounds up: asking for part of
+            // a second means you wanted at least that much settling.
+            cmd.push(format!("{}", wait.ceil() as u64));
         }
         match run_browser_async(cmd, Duration::from_secs(90)).await {
             Ok(out) if out.status.success() && shot.exists() => {
