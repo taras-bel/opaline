@@ -119,7 +119,7 @@ impl Default for StudioState {
     }
 }
 
-fn systems_dirs() -> Vec<PathBuf> {
+pub fn systems_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(b) = opaline_studio::registry::bundled_studios_root() {
         dirs.push(b.join("design-systems"));

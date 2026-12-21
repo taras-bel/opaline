@@ -798,7 +798,12 @@ fn design_inspector_checks_the_contract() {
     let checks = harness.app.studio_state.checks.as_ref().expect("checks computed").2.clone();
     assert!(checks.iter().any(|(l, ok)| l.contains("index.html") && *ok));
     assert!(checks.iter().any(|(l, ok)| l.contains("__ostudio") && *ok));
-    assert!(checks.iter().any(|(l, ok)| l.contains("токены") && !*ok), "tokens not pasted must fail: {checks:?}");
+    assert!(
+        checks.iter().any(|(l, ok)| l.contains("токены") && !*ok),
+        "tokens not pasted must fail: {checks:?} — resolution: {:?} exe={:?}",
+        crate::studio_view::systems_dirs(),
+        std::env::current_exe(),
+    );
     harness.assert_snapshot("design_inspector");
 }
 
