@@ -35,4 +35,4 @@ jobs:
       # Tests requiring live inference or local services skip gracefully
       # without their environment — CI verifies compilation and offline logic.
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
