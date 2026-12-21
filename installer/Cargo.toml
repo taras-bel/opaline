@@ -1,0 +1,28 @@
+[package]
+name = "opaline-installer"
+version = "0.1.0"
+edition = "2021"
+description = "Opaline one-click installer (cpui wizard) — embeds the CLI and desktop, downloads the managed tooling"
+license = "MIT"
+
+# Standalone crate on purpose: it embeds the workspace's release binaries
+# via include_bytes!, so it must build AFTER them and can never be a
+# workspace member (cargo would build it in parallel with its payloads).
+# The empty workspace table makes this directory its own root.
+[workspace]
+
+[[bin]]
+name = "opaline-setup"
+path = "src/main.rs"
+
+[dependencies]
+cpui = "0.4.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }

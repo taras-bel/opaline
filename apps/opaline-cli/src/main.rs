@@ -443,11 +443,7 @@ fn editor_install(extensions_dir: Option<PathBuf>) -> anyhow::Result<()> {
     // The serve binary at the well-known location — same discipline as
     // obscura/cqs. Copying over a RUNNING binary fails on Windows; the
     // error says exactly what to do.
-    let bin_dir = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home.clone())
-        .join("opaline")
-        .join("bin");
+    let bin_dir = managed_bin_dir();
     std::fs::create_dir_all(&bin_dir)?;
     let exe = std::env::current_exe()?;
     let bin_dest = bin_dir.join("opaline.exe");
@@ -486,7 +482,7 @@ async fn ffmpeg_install() -> anyhow::Result<()> {
         anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    let bin_dir = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| dirs_home()).join("opaline").join("bin");
+    let bin_dir = managed_bin_dir();
     std::fs::create_dir_all(&bin_dir)?;
     let mut placed = 0usize;
     for entry in walk_files(&staging)? {
@@ -569,11 +565,7 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
     // The managed bin dir: everything the archive carried (binaries plus
     // the vcruntime DLLs they silently need) lands side by side — the
     // DLL adjacency lesson from the first manual install.
-    let bin_dir = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home())
-        .join("opaline")
-        .join("bin");
+    let bin_dir = managed_bin_dir();
     std::fs::create_dir_all(&bin_dir)?;
     let mut placed = 0usize;
     for entry in walk_files(&staging)? {
@@ -678,11 +670,7 @@ async fn tensorhive_install(tag: Option<String>) -> anyhow::Result<()> {
         anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    let bin_dir = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home())
-        .join("opaline")
-        .join("bin");
+    let bin_dir = managed_bin_dir();
     std::fs::create_dir_all(&bin_dir)?;
     let mut placed = 0usize;
     for entry in walk_files(&staging)? {
@@ -712,6 +700,28 @@ async fn tensorhive_install(tag: Option<String>) -> anyhow::Result<()> {
     }
     println!("next: tensorhive serve --model <gguf> — opaline's provider scan finds the port on its own");
     Ok(())
+}
+
+/// The managed bin dir — must mirror the resolution contract in
+/// opaline-tools EXACTLY or installs land where nothing ever looks:
+/// %APPDATA%/opaline/bin on windows, ~/.local/share/opaline/bin on unix
+/// (the XDG shape; ~/.opaline/bin exists in resolvers as the legacy
+/// fallback only). The pre-centralization version of this used
+/// $HOME/opaline/bin on unix — a path no resolver reads.
+fn managed_bin_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("opaline").join("bin");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".local/share/opaline/bin");
+        }
+    }
+    dirs_home().join("opaline").join("bin")
 }
 
 fn walk_files(dir: &PathBuf) -> anyhow::Result<Vec<PathBuf>> {

@@ -107,9 +107,38 @@ processes, never in the UI process.
 | `crates/opaline-skills` | Executable skills with machine-enforced contracts |
 | `crates/opaline-storage` | Session journals, sqlite state |
 | `crates/opaline-studio` + `design` / `game` / `video` | Studio verticals |
+| `installer/` | Standalone cpui setup wizard — embeds the binaries, never a workspace member |
 | `integrations/rscode-extension` | Editor control-tower extension |
 | `evals/` | Preregistered evaluation files — criteria fixed before the run |
 | `docs/` | Design documents (Russian; `AGENTIC-APP.md` is the north star) |
+
+## Installing
+
+**Windows — the one-click wizard**: download `opaline-setup.exe` from the
+[latest release](https://github.com/taras-bel/opaline/releases) and run it.
+The CLI and desktop are embedded in the installer itself; the wizard places
+them with the studios content, writes shortcuts, extends the user PATH, and
+then downloads the managed tooling (obscura browser, ffmpeg, tensorhive)
+through the freshly installed CLI — a clean machine ends up with the full
+battery in one pass. Headless mode for scripted setups:
+`opaline-setup --install-to <dir> [--no-shortcuts] [--no-path] [--tools]`.
+
+**Linux / macOS — the bootstrap script**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/taras-bel/opaline/main/install.sh | bash
+```
+
+Same shape: newest release into `~/.local/share/opaline/bin`, tooling chain
+behind it. `--no-tools` skips the downloads, `--tag vX` pins a release.
+
+**Managed tooling** can be re-fetched or upgraded at any time:
+
+```powershell
+opaline browser-install      # the agent's web tools
+opaline ffmpeg-install       # video-studio render backend (windows)
+opaline tensorhive-install   # local inference engine
+```
 
 ## Building
 
@@ -124,6 +153,10 @@ cargo test --workspace       # the full suite
 The GUI renders on the CPU in debug builds — dependencies compile optimized
 even in dev (configured in the workspace profile), so `cargo run -p
 opaline-desktop` is usable without `--release`.
+
+The setup wizard is a standalone crate in `installer/` (never a workspace
+member — it embeds the release binaries and must build after them):
+`cargo build --release --manifest-path installer/Cargo.toml`.
 
 ## The CLI
 
