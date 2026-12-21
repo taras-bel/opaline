@@ -24,7 +24,6 @@ use opaline_core::{
 use opaline_providers::{CompletionRequest, EventStream, ProviderEvent};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 const DIFF: &str = "\
 diff --git a/src/main.rs b/src/main.rs
@@ -42,17 +41,25 @@ index 1111111..2222222 100644
 /// Responses keyed on the system prompt: each specialist gets its own
 /// scripted payload — correctness returns one REAL finding plus one
 /// HALLUCINATED one, security returns a duplicate of the real finding,
-/// others return empty or unstructured output. A 100ms artificial delay
-/// per completion makes serialization detectable in wall time.
+/// others return empty or unstructured output. Concurrency is proven by
+/// the inflight high-water mark, NOT wall time: a loaded CI runner owes
+/// no 400ms to anyone, but strict serialization can never lift the gauge
+/// past 1 no matter how fast the machine is.
 struct PanelScriptedProvider {
     calls: AtomicUsize,
+    inflight: AtomicUsize,
+    max_inflight: AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl opaline_providers::Provider for PanelScriptedProvider {
     async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let now = self.inflight.load(Ordering::SeqCst);
+        self.max_inflight.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
         let system = req.system.as_deref().unwrap_or("");
         // The retry is detectable by the correction marker in the user
         // messages — the scripted responses below key on it to test BOTH
@@ -108,21 +115,19 @@ fn panel_runtime(provider: Arc<PanelScriptedProvider>, dir: &std::path::Path) ->
 #[tokio::test(flavor = "multi_thread")]
 async fn panel_fans_out_gates_dedups_and_preserves_unstructured() {
     let dir = tempfile::tempdir().unwrap();
-    let provider = Arc::new(PanelScriptedProvider { calls: AtomicUsize::new(0) });
+    let provider = Arc::new(PanelScriptedProvider { calls: AtomicUsize::new(0), inflight: AtomicUsize::new(0), max_inflight: AtomicUsize::new(0) });
     let runtime = panel_runtime(provider.clone(), dir.path());
 
-    let start = Instant::now();
     let outcome = run_panel(runtime, None, DIFF, false).await;
-    let elapsed = start.elapsed();
 
-    // Parallelism: 5 specialists x 100ms serialized would exceed 500ms;
-    // parallel completion is bounded by the slowest single specialist
-    // plus scheduling. Generous bound for loaded CI — the ORDER of
-    // magnitude is the proof, not the exact number.
+    // Parallelism: strict serialization can never lift the inflight
+    // high-water mark past 1 — machine speed is irrelevant to the proof.
+    // (The 400ms wall-clock bound this replaces flaked on a loaded windows
+    // CI runner: correct concurrency, slow machine.)
+    let max_inflight = provider.max_inflight.load(Ordering::SeqCst);
     assert!(
-        elapsed < std::time::Duration::from_millis(400),
-        "panel took {:?} — specialists are not running concurrently",
-        elapsed
+        max_inflight >= 2,
+        "specialists never overlapped (max inflight {max_inflight}) — the panel is serialized"
     );
 
     // The evidence gate: the hallucinated.rs finding must be gone.
