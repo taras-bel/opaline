@@ -206,8 +206,9 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 
 ## Update checking operational facts
 
-- **The public upstream is  on GitHub** — the desktop stamps each build with its git sha (build.rs) and compares against  once per app start through the unauthenticated compare API. The rule that survives every status string:  counts what upstream added — diverged dev builds still learn the news.
-- **Config escape hatch**:  in  — a startup network call is a choice, not a default silently imposed.
+- **The public upstream is `taras-bel/opaline` on GitHub** — the desktop stamps each build with its git sha (build.rs) and compares against `main` once per app start through the unauthenticated compare API. The rule that survives every status string: `ahead_by` counts what upstream added — diverged dev builds still learn the news.
+- **Config escape hatch**: `update_check: false` in `~/.opaline/config.json` — a startup network call is a choice, not a default silently imposed.
+- **bash eats backticks inside double-quoted python -c strings** — command substitution fires before python sees the text; markdown with backticks goes through the edit tool or single-quoted heredocs only. This section's first version was written corrupted exactly that way.
 - **CI runs on GitHub Actions** (windows/macos/ubuntu) — live-inference tests skip there by design; CI proves compilation and offline logic only.
 
 ## Conventions
