@@ -1,25 +1,33 @@
 # Build matrix
 
-Checked on this machine (Windows 11, Rust 1.95, no Android SDK/NDK, no Xcode):
+Checked on the reference machine (Windows 11, Rust 1.95+, stable toolchain):
 
 | Platform | Command | Result | Notes |
 |---|---|---|---|
-| **Windows x64** | `cargo build --release` | **OK** (full build + link) | The reference desktop platform; `verify` via `cargo test`. |
-| **macOS (Apple Silicon)** | `cargo check -p opaline-gui --target aarch64-apple-darwin` | **OK** (type-check, no link) | Linking needs the macOS SDK on a Mac; no linker exists on Windows. The client crate checks for `x86_64-apple-darwin` too. |
-| **Android** | `cargo check -p opaline-gui --target aarch64-linux-android` | **Blocked** | `android-activity`'s build script needs the Android NDK (`ANDROID_NDK_HOME`); no NDK is installed here. The GUI also needs an Android entrypoint (`eframe` + `android-game-activity`). `opaline-client` alone checks OK for `aarch64-linux-android`. |
-| **iOS** | `cargo check -p opaline-gui --target aarch64-apple-ios` | **Blocked** | The OpenGL (`glow`/`glutin`) backend has no iOS API backend; iOS would need the `wgpu` (Metal) backend, an iOS entrypoint, and Xcode/macOS to build. `opaline-client` alone checks OK for `aarch64-apple-ios`. |
+| **Windows x64** | `cargo build --workspace --release` | **OK** | The reference platform; verified via `cargo test --workspace`. |
+| **macOS** | `cargo build --workspace` | type-checks | cpui targets macOS; not continuously verified. |
+| **Linux** | `cargo build --workspace` | type-checks | Needs the usual windowing dev headers (`libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev` on Debian/Ubuntu). |
 
-## What is real today
+## What builds what
 
-- The **client crate** (`opaline-client`) is platform-neutral pure Rust and
-  type-checks for Windows, macOS, iOS and Android.
-- The **GUI crate** builds and runs on Windows and type-checks for macOS.
-- Mobile support of the GUI is not implemented yet: it needs per-platform
-  entrypoints (Android `android_main`, iOS `UIApplicationMain`) and a mobile
-  renderer choice (wgpu/Metal on iOS, GLES/wgpu + NDK on Android).
+- `cargo build --release` produces `opaline-desktop` (the native GUI) and
+  `opaline` (the headless CLI runtime driver) — the two artifacts that matter.
+- `apps/opaline-gui` is the legacy egui shell, kept in the workspace but
+  superseded by opaline-desktop.
+- All UI dependencies (`cpui`) come from crates.io — the workspace builds
+  standalone, no private registries, no git dependencies.
+
+## Debug-build performance
+
+The GUI renders on the CPU: an unoptimized cpui runs at single-digit fps.
+The workspace profile compiles **dependencies** optimized even in dev
+(`[profile.dev.package."*"] opt-level = 3`), so `cargo run -p
+opaline-desktop` is usable without `--release` while workspace crates keep
+fast incremental builds.
 
 ## CI
 
-`.github/workflows/ci.yml` runs the desktop matrix (Windows/macOS/Linux) once
-the repository is pushed; mobile jobs are not included until the entrypoints
-exist.
+`.github/workflows/ci.yml` builds and tests the workspace on Windows, macOS
+and Linux. Tests that need live inference or local services skip gracefully
+without their environment — a fast green run of those means *skipped*, which
+is intentional in CI and meaningless as verification locally.

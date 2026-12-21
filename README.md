@@ -1,77 +1,153 @@
 # Opaline
 
-A native graphical client for OpenCode servers, written in Rust without the
-upstream Rune UI framework.
+**A native Rust agentic development environment — its own runtime, its own
+interface, no server processes, no Electron.**
 
-Opaline is a port of the OpenCode desktop shell (`packages/desktop` of
-[sst/opencode](https://github.com/sst/opencode)) onto a self-contained Rust UI
-stack built on [egui](https://github.com/emilk/egui)/eframe. The OpenCode server
-keeps doing the agent work (sessions, models, tools, permissions); Opaline is
-the window onto it: session sidebar, transcript, composer, streaming updates.
+Opaline is a control tower for agentic development: a desktop application and
+a headless CLI built around an in-process agent runtime written in Rust. The
+model reads and edits files, runs commands, drives a browser, reviews diffs
+and ships branches — under a permission engine you control, with memory that
+accumulates across sessions and a fleet of parallel workspaces when one agent
+is not enough.
 
-## Layout
+The GUI renders on [cpui](https://crates.io/crates/cpui), a immediate-mode
+Rust UI engine — the whole application is a single native binary.
 
 ```
-apps/opaline-gui      the egui window (binary `opaline`)
-crates/opaline-client HTTP/SSE client for the OpenCode V2 server API
-opencode-upstream/    reference checkout of the original (not built, git-ignored)
-docs/PORTING.md       scope, source mapping and milestones
-```
-
-## Build and run
-
-```powershell
 cargo build --release
-.\target\release\opaline.exe --server http://127.0.0.1:4096
+target/release/opaline-desktop.exe      # the control tower
+target/release/opaline.exe --help       # the headless runtime
 ```
 
-Options (also read from the environment):
+## What it does
 
-| Flag | Env | Meaning |
-|---|---|---|
-| `--server URL` | `OPENCODE_SERVER` | OpenCode server base URL (default `http://127.0.0.1:4096`) |
-| `--directory PATH` | `OPENCODE_DIRECTORY` | Location sent as `x-opencode-directory` |
-| `--password PW` | `OPENCODE_PASSWORD` | Basic-auth password (user `opencode`) |
-| `--probe` | | Headless smoke test: list sessions and exit |
+**Agent runtime, in-process.** Streaming tool-calling loop with compaction,
+steering, interruption and supervision — no external server, no plumbing.
+Verified against live inference, never mocks.
 
-## Tests
+**Any provider, including free local ones.** OpenAI, Anthropic, Google, xAI
+and any OpenAI-compatible endpoint. One-click discovery of local inference:
+Docker Model Runner, Ollama, LM Studio, llama.cpp servers and TensorHive are
+auto-detected on their ports — free verification and free private inference
+out of the box.
+
+**Mentor + executor mode.** The session model can consult a second,
+independent model through the `consult_mentor` tool — a provider-backed model
+or any of **17 auto-detected agent CLIs** (Claude Code, Codex, Cursor, Copilot,
+Gemini, Grok, Kimi, Aider, Goose, …) running on their own subscriptions, no
+API key needed. The mentor never sees the transcript: the executor writes a
+self-contained brief, the answer comes back as advice. When the executor
+fails three tool calls in a row, the runtime nudges it toward the mentor.
+
+**Fleet: parallel agents in isolated workspaces.** One task = one git
+worktree = one branch, orchestrated from a single window. Agents cannot
+physically touch each other's files. Ship actions (commit, push, PR, merge)
+with ahead/behind state, CI checks, stacked PRs, lifecycle scripts and
+per-workspace port allocation. `opaline serve` exposes the fleet as HTTP+JSON;
+`opaline mcp` exposes it to external agents.
+
+**Memory that accumulates.** An Obsidian-compatible markdown vault per
+project plus a personal one. FTS5 full-text search fused with embedding-based
+semantic search (fastembed, local). `opaline reflect` distills finished
+sessions into episodes and lessons; `opaline promote` turns proven procedures
+into executable skills (`.opaline/skills/*/SKILL.md`) that future sessions
+activate.
+
+**MCP client.** Every MCP server in the ecosystem mounts as namespaced tools
+(`mcp_<server>_<tool>`) with zero per-server code — workspace-level config in
+`.opaline/mcp.json`, claude-desktop-compatible.
+
+**Eyes: browser automation + vision.** The obscura headless browser driven as
+an external binary — navigate, extract markdown, evaluate JS, screenshot.
+Screenshots enter the context as user-role images through a wire shape that
+works across providers.
+
+**A review panel, not a review prompt.** Specialist subagents review diffs in
+parallel with an evidence gate enforced in deterministic code — findings
+without file:line evidence die in validation, not in the report.
+
+**Sandboxed execution.** The shell tool can run commands inside kern, a
+minimal WSL2 isolation layer with an egress allowlist enforced through a
+filtering proxy — the agent works, the network perimeter holds.
+
+**Subagents, hooks, tasks.** Delegate subtasks behind a context firewall;
+automate on runtime events with blocking pre-tool hooks that explain
+themselves; the agent's working task list is externalized state you can see.
+
+**Studios.** Design, game and video verticals inside the same binary —
+design-system galleries, game templates, a keyframe timeline compiler with an
+ffmpeg render backend.
+
+**Editor integration.** A fleet control-tower extension for RSCode/VS Code
+(`opaline editor-install`), plus a native editor mode inside the Opaline
+window itself.
+
+## Safety model
+
+Full system access, in layers: a risk-classed permission engine (read /
+write / destructive) → approval modes per session → OS-level sandboxing.
+Permission cards survive navigation and queue honestly; unanswered requests
+never drop into the void. Untrusted file previews parse in isolated worker
+processes, never in the UI process.
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `apps/opaline-desktop` | The native GUI — control tower, transcript, composer, studios |
+| `apps/opaline-cli` | Headless runtime driver: `run`, `verify`, `eval`, `serve`, `review`, … |
+| `apps/opaline-gui` | Legacy egui shell (superseded by opaline-desktop) |
+| `crates/opaline-core` | Agent runtime: driver loop, tools surface, permissions, mentor mode |
+| `crates/opaline-providers` | Provider abstraction + streaming wire codecs |
+| `crates/opaline-tools` | Tool implementations: shell, files, browser, MCP client, containers |
+| `crates/opaline-fleet` | Workspace orchestration: worktrees, lanes, ship actions |
+| `crates/opaline-vault` | Knowledge: markdown vault, FTS5 + semantic search |
+| `crates/opaline-skills` | Executable skills with machine-enforced contracts |
+| `crates/opaline-storage` | Session journals, sqlite state |
+| `crates/opaline-studio` + `design` / `game` / `video` | Studio verticals |
+| `integrations/rscode-extension` | Editor control-tower extension |
+| `evals/` | Preregistered evaluation files — criteria fixed before the run |
+| `docs/` | Design documents (Russian; `AGENTIC-APP.md` is the north star) |
+
+## Building
+
+Requires a stable Rust toolchain. Windows is the reference platform;
+macOS and Linux build through the same workspace.
 
 ```powershell
-cargo test --workspace
+cargo build --release        # everything
+cargo test --workspace       # the full suite
 ```
 
-- unit tests of the client (wire types, SSE parser, URL encoding) and of the
-  GUI logic (session tree, form seeding, running state, canvas math...);
-- **frontend snapshot tests** (`apps/opaline-gui/tests/ui_snapshots.rs`):
-  real widgets are rendered headlessly with `egui_kittest`/wgpu and compared
-  against committed PNGs in `tests/snapshots/`. Regenerate after an
-  intentional visual change with `UPDATE_SNAPSHOTS=1`; skip on machines
-  without a GPU adapter with `OPALINE_SKIP_UI_SNAPSHOTS=1`;
-- live tests against a running OpenCode V2 server when `OPENCODE_SERVER`
-  (and optionally `OPENCODE_PASSWORD`/`OPENCODE_DIRECTORY`) are set; they are
-  skipped otherwise. `apps/opaline-gui/tests/live_ui.rs` drives the whole
-  window headlessly against that server: it clicks every tab, opens a session,
-  types into the composer and runs the command palette from the keyboard,
-  saving rendered frames to `%TEMP%\opaline-ui\`.
+The GUI renders on the CPU in debug builds — dependencies compile optimized
+even in dev (configured in the workspace profile), so `cargo run -p
+opaline-desktop` is usable without `--release`.
 
-## Status
+## The CLI
 
-The client covers the V2 API surface the GUI needs (sessions, messages,
-prompting with attachments, interrupt, permissions, forms, inbox, models and
-agents, files with live reloads, VCS read-only views, worktrees, PTY terminal,
-MCP servers, event stream) and the window is a working development
-environment: session tree with search, streaming transcript rendered as
-markdown with syntax highlighting, composer with per-session drafts, approval
-and form dialogs, an attention center with toasts, a file browser/editor,
-quick open, diff review with per-hunk decisions and comments to the agent,
-a VT terminal with colors, notes, a two-session compare view, a spatial
-canvas, a design workspace, an MCP/skills/providers panel, a session board, a
-command palette, a context inspector and a knowledge graph of the workspace.
-Sessions can be forked, handed off to a new session with a distilled prompt,
-rewound with a staged revert, or restored from an exported transcript.
+```
+opaline run --workspace <dir> --mode auto --message "<task>"   # headless agentic task
+opaline ping                                                   # provider smoke test
+opaline verify        # scripted end-to-end scenarios against live inference
+opaline eval          # preregistered evals, results published as-is
+opaline review        # multi-perspective diff review over a workspace
+opaline reflect       # distill a finished session into the vault
+opaline promote       # promote a vault procedure into a project skill
+opaline serve         # fleet state as HTTP+JSON on loopback
+opaline mcp           # the fleet exposed to external agents over MCP stdio
+opaline browser-install / ffmpeg-install / editor-install      # managed tooling
+opaline workspace / repo                                       # fleet management
+```
 
-`docs/REVIEW-2026-12.md` is the honest review of this codebase against the
-upstream server API: what is verified, what is missing and in which order to
-close the gaps. `docs/DEV-ENVIRONMENT.md` maps every feature to its API and
-status, `docs/PORTING.md` describes the port itself and
-`docs/RESEARCH-INTEGRATION.md` what came from the surveyed projects.
+## Verification discipline
+
+This project does not mock its way to green. Unit tests cover pure logic;
+behavior is verified against real inference on real endpoints. GUI rendering
+is pinned by snapshot tests — real widgets rendered headlessly and compared
+pixel-wise against committed references. Eval criteria are written down
+before the run and never edited after. `AGENTS.md` is the operational memory
+of hard-won lessons and is part of the engineering surface.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

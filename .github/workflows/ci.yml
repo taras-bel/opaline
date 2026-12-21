@@ -23,5 +23,7 @@ jobs:
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
       - name: Build workspace
         run: cargo build --workspace
-      - name: Tests (server-dependent ones skip without OPENCODE_SERVER)
+      # Tests requiring live inference or local services skip gracefully
+      # without their environment — CI verifies compilation and offline logic.
+      - name: Tests
         run: cargo test --workspace
