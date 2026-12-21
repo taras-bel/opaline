@@ -204,8 +204,13 @@ async fn cli_consult_trailing_arg_and_placeholder() {
         stdin_prompt: false,
     };
     let mentor = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli), label: "t".into() };
-    let out = mentor.consult("qqq", "").await.unwrap();
-    assert!(out.contains("ARGS:run qqq"), "trailing append: {out}");
+    // a MULTILINE question on purpose: cmd.exe treats raw newlines as
+    // command separators even inside quotes — the argument shape must
+    // flatten them or the brief truncates and the tail executes as shell
+    let out = mentor.consult("qqq\nsecond line", "").await.unwrap();
+    assert!(out.contains("ARGS:run"), "trailing append keeps the leading args: {out}");
+    assert!(out.contains("qqq second line"), "multiline briefs flatten into the argument: {out}");
+    assert!(out.contains("MENTOR"), "the advisory preamble rides the brief — print-mode CLIs have no system prompt: {out}");
 
     // placeholder shape: the brief lands exactly where the template says
     let echo_ph = write_fake_cli(dir.path(), "echoph", "@echo off\r\necho GOT:%2\r\n");
@@ -219,7 +224,7 @@ async fn cli_consult_trailing_arg_and_placeholder() {
     };
     let mentor2 = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli2), label: "t2".into() };
     let out2 = mentor2.consult("placeholder-question", "").await.unwrap();
-    assert!(out2.contains("GOT:placeholder-question"), "placeholder substitution: {out2}");
+    assert!(out2.contains("placeholder-question"), "placeholder substitution: {out2}");
 }
 
 #[cfg(windows)]

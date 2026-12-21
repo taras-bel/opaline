@@ -152,16 +152,52 @@ pub struct CliMentor {
     pub stdin_prompt: bool,
 }
 
-/// PATH-scan candidates: (binary, id, leading args, stdin_prompt).
-/// Verified on this machine: qwen takes the prompt as a positional
-/// argument, opencode as `run <message>`, claude print-mode reads stdin.
-const CLI_PATH_CANDIDATES: &[(&str, &str, &[&str], bool)] = &[
-    ("claude", "claude", &["-p"], true),
-    ("codex", "codex", &["exec"], false),
-    ("opencode", "opencode", &["run"], false),
-    ("qwen", "qwen", &[], false),
-    ("gemini", "gemini", &["-p"], false),
+/// PATH-scan candidates: (binary names, id, args template, stdin_prompt).
+/// Every template is the documented headless mode of its tool (researched
+/// against vendor docs, 2026-12 — CLI surfaces drift, `--help` is the
+/// authority). Multiple binaries per id: first hit wins (kiro-cli ships
+/// a `q` shim after the Amazon Q rebrand). `{prompt}` inside args marks
+/// where the brief lands; otherwise it is a trailing argument or stdin.
+/// Advisory-safety notes: cursor's print mode denies writes without
+/// --force, droid exec is read-only by default, codex exec sandboxes
+/// read-only — those three are structurally safe mentors; the rest rely
+/// on the advisory preamble below.
+const CLI_PATH_CANDIDATES: &[(&[&str], &str, &[&str], bool)] = &[
+    (&["claude"], "claude", &["-p"], true),
+    (&["codex"], "codex", &["exec"], false),
+    (&["opencode"], "opencode", &["run"], false),
+    (&["qwen"], "qwen", &[], false),
+    (&["gemini"], "gemini", &["-p", "{prompt}"], false),
+    // cursor-agent — `agent` is documented as an alias but far too
+    // collision-prone a binary name to claim on PATH.
+    (&["cursor-agent"], "cursor", &["-p"], false),
+    (&["copilot"], "copilot", &["-s", "-p", "{prompt}"], false),
+    (&["auggie"], "auggie", &["--print"], false),
+    (&["droid"], "droid", &["exec"], false),
+    (&["kiro-cli", "q"], "kiro", &["chat", "--no-interactive"], false),
+    (&["grok"], "grok", &["-p", "{prompt}"], false),
+    // --quiet = print + text + final-message-only: the mentor's answer
+    // without the tool-noise. Print mode auto-approves everything in
+    // kimi — the advisory preamble is load-bearing here.
+    (&["kimi"], "kimi", &["--quiet", "-p", "{prompt}"], false),
+    (&["kilo"], "kilo", &["run", "--auto"], false),
+    (&["goose"], "goose", &["run", "--no-session", "-t", "{prompt}"], false),
+    (&["aider"], "aider", &["--message", "{prompt}", "--yes-always", "--no-auto-commits", "--no-stream", "--no-pretty"], false),
+    (&["crush"], "crush", &["run"], false),
+    // print mode fails in untrusted directories without the trust bypass;
+    // a mentor consult never touches the workspace anyway.
+    (&["devin"], "devin", &["-p", "{prompt}", "--respect-workspace-trust", "false"], false),
 ];
+
+/// CLI mentors cannot receive a system prompt — the invocation surface is
+/// one prompt string. The advisory contract therefore rides the brief
+/// itself: answer, don't act. For CLIs whose print mode auto-approves
+/// tools (kimi explicitly, others silently) this is the ONLY barrier —
+/// thin, honestly documented, and better than a mutating mentor.
+const CLI_ADVISORY_PREAMBLE: &str = "You are being consulted as a MENTOR by a junior AI agent working in a different program. \
+Answer the question directly and concisely — concrete instructions, exact commands, exact code. \
+Do NOT modify any files, do NOT run mutating commands, do NOT explore the workspace: everything needed is in this brief. \
+Your entire output is read as advice, verbatim.\n\n";
 
 /// Scan PATH for agent CLIs, plus the fixed-location installs that never
 /// land on PATH (ZCode). Each hit becomes a mentor option with no
@@ -180,26 +216,23 @@ pub fn detect_cli_mentors_in(path_var: &str) -> Vec<CliMentor> {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let exts: Vec<&str> = if cfg!(windows) { vec![".exe", ".cmd", ".bat", ""] } else { vec![""] };
     let mut found = Vec::new();
-    for (bin, id, args, stdin_prompt) in CLI_PATH_CANDIDATES {
-        for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
-            let mut hit = None;
-            for ext in &exts {
-                let candidate = PathBuf::from(dir).join(format!("{bin}{ext}"));
-                if candidate.is_file() {
-                    hit = Some(candidate);
-                    break;
+    for (bins, id, args, stdin_prompt) in CLI_PATH_CANDIDATES {
+        'next_cli: for bin in *bins {
+            for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
+                for ext in &exts {
+                    let candidate = PathBuf::from(dir).join(format!("{bin}{ext}"));
+                    if candidate.is_file() {
+                        found.push(CliMentor {
+                            id: id.to_string(),
+                            label: format!("{id} (cli)"),
+                            program: candidate,
+                            args: args.iter().map(|a| a.to_string()).collect(),
+                            env: Vec::new(),
+                            stdin_prompt: *stdin_prompt,
+                        });
+                        break 'next_cli;
+                    }
                 }
-            }
-            if let Some(program) = hit {
-                found.push(CliMentor {
-                    id: id.to_string(),
-                    label: format!("{id} (cli)"),
-                    program,
-                    args: args.iter().map(|a| a.to_string()).collect(),
-                    env: Vec::new(),
-                    stdin_prompt: *stdin_prompt,
-                });
-                break;
             }
         }
     }
@@ -276,6 +309,18 @@ fn zcode_builtin_config() -> Option<PathBuf> {
 
 async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
+    // The brief carries the advisory contract because a print-mode CLI
+    // has no system-prompt surface — see CLI_ADVISORY_PREAMBLE.
+    let full = format!("{CLI_ADVISORY_PREAMBLE}{brief}");
+    // Argument-passed briefs are flattened to one line: cmd.exe (which
+    // every npm .cmd shim routes through) treats a raw newline as a
+    // command separator EVEN inside quotes — a multiline brief silently
+    // truncates at the first line break, and the remainder executes as
+    // shell. Stdin carries bytes verbatim and needs no such care.
+    // (cmd's 8191-char command-line ceiling is a real but acceptable
+    // bound: briefs are taught to be terse, and a too-long brief fails
+    // as one honest spawn error, not corruption.)
+    let flat: String = full.split_whitespace().collect::<Vec<_>>().join(" ");
     // .cmd/.bat shims (npm installs on Windows) cannot be spawned directly —
     // they need the command interpreter.
     let is_script = cli
@@ -294,7 +339,7 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     let uses_placeholder = cli.args.iter().any(|a| a.contains("{prompt}"));
     for arg in &cli.args {
         if arg.contains("{prompt}") {
-            cmd.arg(arg.replace("{prompt}", brief));
+            cmd.arg(arg.replace("{prompt}", &flat));
         } else {
             cmd.arg(arg);
         }
@@ -304,7 +349,7 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     }
     let stdin_prompt = cli.stdin_prompt && !uses_placeholder;
     if !stdin_prompt && !uses_placeholder {
-        cmd.arg(brief);
+        cmd.arg(&flat);
     }
     cmd.stdin(if stdin_prompt { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
@@ -315,7 +360,7 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|e| format!("{}: spawn failed: {e}", cli.program.display()))?;
     if stdin_prompt {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(brief.as_bytes()).await;
+            let _ = stdin.write_all(full.as_bytes()).await;
             drop(stdin); // EOF — print-mode CLIs start on stdin close
         }
     }
