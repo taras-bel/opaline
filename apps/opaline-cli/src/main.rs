@@ -612,20 +612,30 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
 /// the GUI flat at its root; both land in the managed bin dir, and
 /// opaline's provider scan then finds the serving port on its own.
 async fn tensorhive_install(tag: Option<String>) -> anyhow::Result<()> {
-    let api = match &tag {
-        Some(t) => format!("https://api.github.com/repos/taras-bel/tensorhive/releases/tags/{t}"),
-        None => "https://api.github.com/repos/taras-bel/tensorhive/releases/latest".to_string(),
-    };
     let client = reqwest::Client::builder().user_agent("opaline-tensorhive-install").build()?;
-    let response = client.get(&api).send().await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        anyhow::bail!(
-            "no tensorhive release published yet — the engine is pre-release software. \
-             When a release lands it installs from here automatically; until then build \
-             from source: https://github.com/taras-bel/tensorhive"
-        );
-    }
-    let release: serde_json::Value = response.error_for_status()?.json().await?;
+    // releases/latest NEVER returns prereleases — it is a full-releases-only
+    // endpoint — and tensorhive publishes as prerelease by design. The list
+    // endpoint carries both kinds ordered newest-first; the newest non-draft
+    // is the answer in both eras (prerelease-only today, full releases later).
+    let release: serde_json::Value = match &tag {
+        Some(t) => {
+            let api = format!("https://api.github.com/repos/taras-bel/tensorhive/releases/tags/{t}");
+            client.get(&api).send().await?.error_for_status()?.json().await?
+        }
+        None => {
+            let list: serde_json::Value = client
+                .get("https://api.github.com/repos/taras-bel/tensorhive/releases?per_page=10")
+                .send().await?.error_for_status()?.json().await?;
+            list.as_array()
+                .and_then(|rs| rs.iter().find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false)))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!(
+                    "no tensorhive release published yet — the engine is pre-release software. \
+                     When a release lands it installs from here automatically; until then build \
+                     from source: https://github.com/taras-bel/tensorhive"
+                ))?
+        }
+    };
     let tag_name = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
 
     let wanted = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {

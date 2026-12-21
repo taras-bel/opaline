@@ -91,6 +91,7 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - The `*-install` command family (browser/ffmpeg/tensorhive/editor) shares one shape: fetch a release asset → extract with the SYSTEM bsdtar (no archive crates for a twice-a-year operation) → place into `%APPDATA%/opaline/bin` → verify by probing the binary's `--version`, never by hope.
 - **The tensorhive asset matrix is a CROSS-REPO CONTRACT**: opaline's `tensorhive-install` looks for exactly `tensorhive-x86_64-windows.zip` / `tensorhive-x86_64-linux.tar.gz` / `tensorhive-aarch64-macos.tar.gz` with binaries flat at the archive root, and the release workflow in the tensorhive repo must produce exactly those names. Change one side, change both. tensorhive dlopen's CUDA at runtime (libloading), so one binary per platform serves CPU-only and CUDA machines alike — no per-accelerator variants.
 - tensorhive is pre-release: while `releases/latest` 404s the installer must say so honestly and point at the repo — never pretend a partial success.
+- **GitHub's `releases/latest` endpoint NEVER returns prereleases** — it is full-releases-only by API design, and a project publishing prereleases (tensorhive by design) 404s there forever. The list endpoint carries both kinds newest-first; pick the newest non-draft. This bug was invisible until the first real release existed — the 404 degradation path and the download path can never be live-verified in the same era, which is exactly what end-to-end means.
 
 ## Browser (obscura) operational facts
 
