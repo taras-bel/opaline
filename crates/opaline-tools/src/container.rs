@@ -252,9 +252,15 @@ impl Tool for Container {
                                     // count /foo — but in the container
                                     // world /foo IS absolute, so judge it
                                     // ourselves rather than by platform.
+                                    // Both directions: C:\x is "relative" on
+                                    // linux, yet never legitimate workspace
+                                    // content there — drive-letter paths are
+                                    // absolute in every dialect that matters.
                                     Path::new(h).is_absolute()
                                         || h.starts_with('/')
                                         || h.contains("..")
+                                        || (h.len() >= 2 && h.as_bytes()[0].is_ascii_alphabetic() && h.as_bytes()[1] == b':')
+                                        || h.starts_with("\\\\")
                                 })
                                 .unwrap_or(false)
                         })

@@ -118,7 +118,7 @@ impl StudioProject {
     /// home directory is not a feature.
     pub fn path(&self, rel: &str) -> anyhow::Result<PathBuf> {
         let rel_path = Path::new(rel);
-        if rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        if absolute_on_any_platform(rel) || rel_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             anyhow::bail!("path '{rel}' escapes the project — only forward relative paths are legal");
         }
         Ok(self.root.join(rel_path))
@@ -132,6 +132,20 @@ impl StudioProject {
         copy_tree(template_dir, template_dir, &self.root, skip, &mut written)?;
         Ok(written)
     }
+}
+
+/// Absolute in ANY path dialect, not the host's: `/foo`, `C:\foo`, `C:/foo`,
+/// `\\unc`. `Path::is_absolute` judges by the host platform, so `C:/abs` is
+/// "relative" on linux — but an agent that writes it means an absolute path,
+/// and silently joining it into the project as a directory literally named
+/// `C:` is garbage, not containment. Refusal is honest on every OS. (First
+/// CI burn-down finding: the traversal test pins windows syntax deliberately.)
+fn absolute_on_any_platform(p: &str) -> bool {
+    if p.starts_with('/') || p.starts_with("\\\\") {
+        return true;
+    }
+    let b = p.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 fn copy_tree(base: &Path, dir: &Path, dest: &Path, skip: &[&str], written: &mut Vec<String>) -> anyhow::Result<()> {

@@ -210,6 +210,11 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Config escape hatch**: `update_check: false` in `~/.opaline/config.json` — a startup network call is a choice, not a default silently imposed.
 - **bash eats backticks inside double-quoted python -c strings** — command substitution fires before python sees the text; markdown with backticks goes through the edit tool or single-quoted heredocs only. This section's first version was written corrupted exactly that way.
 - **CI runs on GitHub Actions** (windows/macos/ubuntu) — live-inference tests skip there by design; CI proves compilation and offline logic only.
+- **Exe-relative content resolution is not a contract** — cargo places test binaries in `deps/` on Windows but `build/<pkg>/<hash>/out/` on linux CI, two levels deeper; the six-level walk that "worked" on the dev machine exhausted itself one directory short. Compile-time `env!("CARGO_MANIFEST_DIR")` is exact for repo checkouts; exe-walking is the packaging fallback only. First CI run ever caught design systems being invisible on linux.
+- **rust-cache writes NOTHING when the job fails** (`CACHE_ON_FAILURE: false` by default) — and dependency compilation is exactly the part that succeeds even when tests fail. `cache-on-failure: true` or every burn-down iteration pays a cold ten-minute build.
+- **`cargo test --workspace` aborts remaining targets at the first failing one** — use `--no-fail-fast` in CI or every iteration reveals exactly one failure.
+- **Machine-assumption tests must skip where the premise is false** — "an editor exists on this machine" is true on the dev box, false on bare CI. Same discipline as live-inference tests: the skip is honest when the environment genuinely lacks the premise.
+- **Snapshot pinning is per-platform and opt-in by directory** — cpui-test namespaces references under tests/snapshots/<os>/ because glyph fallback runs to machine fonts (Inter covers Cyrillic, GeistMono does NOT — mono Cyrillic is machine-dependent). A platform without a blessed directory skips honestly; inside an existing directory a missing reference still fails.
 
 ## Conventions
 

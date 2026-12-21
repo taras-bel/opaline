@@ -700,9 +700,12 @@ mod tests {
 
     #[test]
     fn skills_memory_and_attention_become_nodes() {
-        let sessions = vec![sess("a", None, Some(r"D:\p"))];
-        let skills = vec![skill("s1", r"C:\cfg\skills\s1\SKILL.md")];
-        let refs = vec![reference("files", r"C:\data\files", "local")];
+        // Forward slashes: Rust's Path reads them as separators on Windows
+        // too, so the test means the same directories on every platform —
+        // backslashes parse as separators nowhere but Windows.
+        let sessions = vec![sess("a", None, Some("D:/p"))];
+        let skills = vec![skill("s1", "C:/cfg/skills/s1/SKILL.md")];
+        let refs = vec![reference("files", "C:/data/files", "local")];
         let attention = vec![("a".to_string(), "permission".to_string())];
         let g = build(&sessions, &skills, &refs, &attention);
         assert!(g.nodes.contains_key("skill:s1"));
