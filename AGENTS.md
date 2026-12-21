@@ -204,6 +204,12 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Overlay inputs need PTS shift** (`setpts=PTS+start/TB`) or a video overlay has already played through its opening when its window opens. Color-plate tests can't catch this — same pixels every frame; pin the graph shape.
 - Synthetic fixtures are the perfect answer keys: generated colors make frame content exact assertions, testsrc2 is the motion fixture, sine the audio fixture. Render tests run in ~0.3s total at 64x64/8fps — tiny canvases lose no verdict power.
 
+## Update checking operational facts
+
+- **The public upstream is  on GitHub** — the desktop stamps each build with its git sha (build.rs) and compares against  once per app start through the unauthenticated compare API. The rule that survives every status string:  counts what upstream added — diverged dev builds still learn the news.
+- **Config escape hatch**:  in  — a startup network call is a choice, not a default silently imposed.
+- **CI runs on GitHub Actions** (windows/macos/ubuntu) — live-inference tests skip there by design; CI proves compilation and offline logic only.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
