@@ -215,6 +215,9 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **`cargo test --workspace` aborts remaining targets at the first failing one** — use `--no-fail-fast` in CI or every iteration reveals exactly one failure.
 - **Machine-assumption tests must skip where the premise is false** — "an editor exists on this machine" is true on the dev box, false on bare CI. Same discipline as live-inference tests: the skip is honest when the environment genuinely lacks the premise.
 - **Snapshot pinning is per-platform and opt-in by directory** — cpui-test namespaces references under tests/snapshots/<os>/ because glyph fallback runs to machine fonts (Inter covers Cyrillic, GeistMono does NOT — mono Cyrillic is machine-dependent). A platform without a blessed directory skips honestly; inside an existing directory a missing reference still fails.
+- **Path-absoluteness is a dialect question, not a host question** — a guard judging `C:/abs` by the unix definition (or `/etc` by the windows one) passes on the host OS and fails the cross matrix. Project traversal guards and container mount-risk classification judge BOTH dialects on every platform; ubuntu+mac CI caught three instances the windows-only dev loop never could.
+- **CI runners carry MORE than bare metal, not less** — windows runners ship docker in windows-containers mode (alpine cannot pull: no windows/amd64 manifest) and ffmpeg in PATH. `docker version` answering does not mean linux containers run — probe `docker info` OSType. And any UI state live-resolved during render (ffmpeg presence) makes snapshots machine-dependent: inject it into state so tests pin hermetically.
+- **`gh run rerun <id> --failed`** re-runs only failed/cancelled jobs on the SAME commit — a runner-queue cancellation is not a code failure; don't pay a full matrix cycle for it.
 
 ## Conventions
 
