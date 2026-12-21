@@ -102,6 +102,11 @@ pub struct AgentRuntime {
     /// adopted. OFF by default — frontier-model territory per their own
     /// measurements; small models do better with structure.
     transcript_editing: bool,
+    /// Threshold compaction — on everywhere EXCEPT the freehand profile:
+    /// editable history INSTEAD of forced compaction is their entire
+    /// thesis, and a harness that rewrites the transcript under a model
+    /// curating it itself is two gardeners fighting over one plot.
+    auto_compact: bool,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -184,6 +189,7 @@ impl AgentRuntime {
             max_tool_iterations: 100,
             effort: None,
             transcript_editing: false,
+            auto_compact: true,
             hooks: HookSet::default(),
         }
     }
@@ -210,6 +216,11 @@ impl AgentRuntime {
 
     pub fn with_transcript_editing(mut self, enabled: bool) -> Self {
         self.transcript_editing = enabled;
+        self
+    }
+
+    pub fn with_auto_compact(mut self, enabled: bool) -> Self {
+        self.auto_compact = enabled;
         self
     }
 
@@ -581,7 +592,9 @@ impl AgentRuntime {
                 return Ok((total_usage, "interrupted".into()));
             }
 
-            self.maybe_compact(session_id, seq, history, events).await?;
+            if self.auto_compact {
+                self.maybe_compact(session_id, seq, history, events).await?;
+            }
 
             // Transcript self-editing: adopt a valid edit before the call.
             // The edit replaces in-memory history; the harness note tells
@@ -744,13 +757,44 @@ impl AgentRuntime {
             // Execute the batch in order. Each tool races the interrupt
             // flag: a sleep-60 must die when the human says stop, not run
             // its full timeout — interruption is meaningless otherwise.
+            let mut interrupted_mid_batch = false;
             for (id, name, args) in &parsed_calls {
-                if interrupt.load(Ordering::SeqCst) {
-                    return Ok((total_usage, "interrupted".into()));
+                if interrupted_mid_batch || interrupt.load(Ordering::SeqCst) {
+                    // Orphaned calls get honest results — never silence.
+                    // An assistant tool-call without its result is a
+                    // wire-level 400 on the NEXT completion (strict
+                    // providers reject unpaired calls outright), and a
+                    // model reading its transcript cannot tell a call that
+                    // never ran from one that did. The note says exactly
+                    // what happened; the pairing stays intact.
+                    interrupted_mid_batch = true;
+                    let note = "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.";
+                    let result_msg = Message::tool_result(id.clone(), note, true);
+                    sessions.append_message(session_id, seq, &result_msg)?;
+                    history.push(result_msg);
+                    continue;
                 }
+                // The uncertainty window, measured honestly: the flag is
+                // clear BEFORE the call — if it is set AFTER, the interrupt
+                // landed while the tool ran, and a mutating tool may have
+                // partially completed. False positives cost a verification
+                // read; false negatives cost the model assuming undone
+                // what is done — the asymmetry is the whole point (NOCA's
+                // uncertain_call_id, their best safety idea).
+                let risk = self.tools.iter().find(|t| t.name() == name).map(|t| t.risk(args));
                 let output = self.execute_one(session_id, seq, name, args, events, interrupt).await;
+                let uncertain = interrupt.load(Ordering::SeqCst)
+                    && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
                 let has_images = !output.images.is_empty();
-                let result_msg = Message::tool_result(id.clone(), render(&output), output.is_error);
+                let mut rendered = render(&output);
+                if uncertain {
+                    rendered = format!(
+                        "{rendered}
+
+[opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
+                    );
+                }
+                let result_msg = Message::tool_result(id.clone(), rendered, output.is_error);
                 sessions.append_message(session_id, seq, &result_msg)?;
                 history.push(result_msg);
                 // Vision channel: a tool that produced images (screenshots

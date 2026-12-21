@@ -822,7 +822,10 @@ async fn run(
         workspace.clone(),
     )
     .with_hooks(hooks)
-    .with_transcript_editing(freehand));
+    .with_transcript_editing(freehand)
+    // Editable history INSTEAD of forced compaction is the thesis —
+    // enabling one while keeping the other is two gardeners, one plot.
+    .with_auto_compact(!freehand));
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (control, handle) = runtime
         .run(session_id.clone(), system_prompt, events_tx)
