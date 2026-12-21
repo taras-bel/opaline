@@ -99,6 +99,9 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Install ffmpeg+ffprobe into the managed bin dir — the video
+    /// studio's render backend, same external-binary discipline.
+    FfmpegInstall,
     /// Serve the fleet state as HTTP+JSON on loopback — the integration
     /// surface for editor extensions and any non-Rust consumer.
     Serve {
@@ -322,6 +325,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
+        Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::Serve { port } => serve::serve(port).await,
         Commands::Review { workspace, base, diff_cap, model, base_url, api_key, outside_base_url, outside_model, outside_api_key } => {
             review(&workspace, base, diff_cap, &model, &base_url, api_key, outside_base_url, outside_model, outside_api_key).await
@@ -443,6 +447,54 @@ fn editor_install(extensions_dir: Option<PathBuf>) -> anyhow::Result<()> {
 /// Extraction goes through the system bsdtar — present on Windows since
 /// 2018 and on every unix — so no archive crates enter the dependency
 /// tree for a twice-a-year operation.
+/// ffmpeg essentials build from gyan.dev — the Windows standard. The
+/// archive carries ffmpeg/ffprobe/ffplay; we take the first two, the
+/// video studio's whole backend surface.
+async fn ffmpeg_install() -> anyhow::Result<()> {
+    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        anyhow::bail!("ffmpeg-install knows the gyan.dev Windows build only — install ffmpeg manually and point OPALINE_FFMPEG at it");
+    }
+    let url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    println!("[ffmpeg-install] downloading release-essentials (~110MB)");
+    let client = reqwest::Client::builder().user_agent("opaline-ffmpeg-install").build()?;
+    let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
+
+    let staging = std::env::temp_dir().join(format!("opaline-ffmpeg-install-{}", std::process::id()));
+    std::fs::create_dir_all(&staging)?;
+    let archive = staging.join("ffmpeg.zip");
+    std::fs::write(&archive, &bytes)?;
+    let out = std::process::Command::new("tar").arg("-xf").arg(&archive).current_dir(&staging).output()?;
+    if !out.status.success() {
+        anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let bin_dir = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| dirs_home()).join("opaline").join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let mut placed = 0usize;
+    for entry in walk_files(&staging)? {
+        let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if name != "ffmpeg.exe" && name != "ffprobe.exe" {
+            continue;
+        }
+        std::fs::copy(&entry, bin_dir.join(&name))?;
+        placed += 1;
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let exe = bin_dir.join("ffmpeg.exe");
+    if !exe.exists() {
+        anyhow::bail!("ffmpeg.exe missing after install — archive layout changed");
+    }
+    match std::process::Command::new(&exe).arg("-version").output() {
+        Ok(o) if o.status.success() => {
+            let line = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string();
+            println!("[ffmpeg-install] {placed} binaries into {} — verified: {line}", bin_dir.display());
+        }
+        _ => println!("[ffmpeg-install] {placed} binaries into {} — WARNING: -version probe failed", bin_dir.display()),
+    }
+    Ok(())
+}
+
 async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
     let api = match &tag {
         Some(t) => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{t}"),

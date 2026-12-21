@@ -176,6 +176,18 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **logic.js simulation runs on boa_engine (pure-Rust JS, rustc >=1.91)** — deterministic `init`/`step` headlessly, no browser. Input injection is a single honest rewrite pass — clever multi-pass rewriting was simplified away after it rewrote its own output.
 - Small-model live pipelines are stochastic: an agent can finish in 68s having written NOTHING. Live pipeline tests must dump the transcript on failure — debugging blind is token waste.
 
+## Video studio (ffmpeg) operational facts
+
+- **ffmpeg/ffprobe are external binaries** — same discipline as obscura/cqs. Resolution: `OPALINE_FFMPEG`/`OPALINE_FFPROBE` env → `%APPDATA%/opaline/bin` → PATH probe. `opaline ffmpeg-install` pulls the gyan.dev release-essentials zip (~110MB, Windows-only path; other platforms install manually + env var).
+- **The timeline is a COMPILER, ffmpeg the backend** — filter_complex graphs, multi-pass with mezzanine when needed. Never link libav*.
+- **ffmpeg filtergraph escaping is multi-level and verified, not guessed**: single quotes around an expression protect its commas from graph splitting; backslash-escaped commas inside quotes ALSO work (both forms proven against the real binary). But NEVER trust `-ss` seeking in measurement probes: input-seeking resets t=0 — automation curves re-evaluate identically in every window. Measure automation on RENDERED output files.
+- **Keyframe semantics (adopted from libopenshot, original implementation)**: X=frame number CLIP-LOCAL (frame 0 = first frame the clip plays — moving a clip never distorts its motion), interpolation mode lives on the RIGHT point, bezier handles normalized in span fractions measured from the left endpoint (defaults yield ease-in-out), x(t) inversion by binary subdivision. Our deviation: 64-iteration cap then linear fallback — their `while(true)` can hang on pathological handles.
+- **Time model is integer frames + rational fps** — the libopenshot float-seconds design smell fixed by construction. Seconds exist only at authoring/backend boundaries.
+- **Layer-0 exact geometry**: hard cuts abut or gap (gaps auto-fill with background plates — the spine must be contiguous for concat/xfade compilation); crossfade overlap must EQUAL the transition duration (the overlap IS the transition). Validated with enumerable errors, compiler refuses invalid input regardless.
+- **Volume automation baking**: adaptive knots — linear spans collapse to endpoints, bezier subdivide 8x, 64-knot safety valve resamples uniformly. volume='expr':eval=frame, clip-local t. Verified: rendered envelope matches authored curve within windows.
+- **Overlay inputs need PTS shift** (`setpts=PTS+start/TB`) or a video overlay has already played through its opening when its window opens. Color-plate tests can't catch this — same pixels every frame; pin the graph shape.
+- Synthetic fixtures are the perfect answer keys: generated colors make frame content exact assertions, testsrc2 is the motion fixture, sine the audio fixture. Render tests run in ~0.3s total at 64x64/8fps — tiny canvases lose no verdict power.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.

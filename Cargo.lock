@@ -4614,6 +4614,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opaline-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "opaline-studio",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "open"
 version = "5.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
