@@ -348,15 +348,19 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
-#[cfg(windows)]
 fn which_exists(program: &str) -> bool {
-    // Cheap probe: try to spawn with --version; existence is all we need.
-    std::process::Command::new(program)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    // A real PATH probe, not a spawn — executing a binary to learn whether
+    // it exists is a side effect, not a check. Callers carry the platform
+    // extension themselves ("sh.exe", "kern"), so a plain file-exists test
+    // in each PATH directory is exact. (First bug the public CI ever caught:
+    // this was cfg(windows)-only while resolve_kern compiles everywhere —
+    // Linux couldn't build the workspace at all.)
+    let name = std::path::Path::new(program);
+    if name.components().count() > 1 {
+        return name.exists();
+    }
+    let Some(paths) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&paths).any(|dir| dir.join(program).exists())
 }
 
 /// Split a command line into pipeline segments on `|`, `&&`, `||`, `;`
