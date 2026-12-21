@@ -54,6 +54,12 @@ impl opaline_providers::Provider for PanelScriptedProvider {
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let system = req.system.as_deref().unwrap_or("");
+        // The retry is detectable by the correction marker in the user
+        // messages — the scripted responses below key on it to test BOTH
+        // branches: recovery on correction, and perpetual garbage.
+        let is_retry = req.messages.iter().any(|m| {
+            m.parts.iter().any(|p| matches!(p, opaline_providers::Part::Text { text } if text.contains("VALIDATION FAILURE")))
+        });
         let payload = if system.contains("correctness specialist") {
             r#"[{"severity":"critical","path":"src/main.rs","line":3,"quote":"let x = v[0];","title":"out-of-bounds on empty vec","detail":"v is empty, index 0 panics at startup"},
 {"severity":"critical","path":"src/hallucinated.rs","line":99,"quote":"unsafe_eval(user_input)","title":"invented file","detail":"this file does not exist in the diff"}]"#
@@ -62,7 +68,16 @@ impl opaline_providers::Provider for PanelScriptedProvider {
             // apart in the specialist's own counting — must merge.
             r#"[{"severity":"major","path":"src/main.rs","line":2,"quote":"let x = v[0];","title":"panic reachable from input","detail":"empty input reaches the index"}]"#
         } else if system.contains("simplification specialist") {
-            "I looked at the diff and honestly the code seems fine to me, no JSON here."
+            if is_retry {
+                // The correction taught it: valid contract, honest empty.
+                "[]"
+            } else {
+                "I looked at the diff and honestly the code seems fine to me, no JSON here."
+            }
+        } else if system.contains("edge-case") {
+            // Perpetual garbage — even corrected, this one cannot comply.
+            // The appendix path stays tested through it.
+            "no json, never json, not ever"
         } else {
             "[]"
         };
@@ -126,15 +141,30 @@ async fn panel_fans_out_gates_dedups_and_preserves_unstructured() {
     assert!(merged.specialist.contains("correctness"));
     assert!(merged.specialist.contains("security"));
 
-    // Unstructured output preserved, never dropped.
+    // The retry discipline, both branches: simplification's first output
+    // was prose — the correction run recovered it to a valid (empty)
+    // contract response, so it never reaches the appendix. Edge-cases is
+    // perpetual garbage — corrected once, still noncompliant, and the
+    // appendix preserves its output verbatim.
     assert_eq!(outcome.report.unstructured.len(), 1);
-    assert_eq!(outcome.report.unstructured[0].0, "simplification");
-    assert!(outcome.report.unstructured[0].1.contains("seems fine"));
+    assert_eq!(outcome.report.unstructured[0].0, "edge-cases");
+    assert!(outcome.report.unstructured[0].1.contains("never json"));
+    assert!(
+        outcome.report.retried.iter().any(|n| n == "simplification"),
+        "the recovery is reported as a retry: {:?}",
+        outcome.report.retried
+    );
+    assert!(
+        outcome.report.retried.iter().any(|n| n.contains("edge-cases")),
+        "the exhausted retry is reported too: {:?}",
+        outcome.report.retried
+    );
 
     // The markdown report surfaces all of it.
     assert!(outcome.markdown.contains("out-of-bounds"));
     assert!(outcome.markdown.contains("unstructured"));
     assert!(outcome.markdown.contains("1 rejected"));
+    assert!(outcome.markdown.contains("validation retries"), "retries ride the report");
 }
 
 #[test]

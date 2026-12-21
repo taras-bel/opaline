@@ -97,6 +97,10 @@ pub struct ReviewReport {
     pub diff_truncated: bool,
     pub files_changed: usize,
     pub outside_voice: bool,
+    /// Specialists whose first output failed validation and needed the
+    /// correction retry — names surfaced because retries are cost and
+    /// cost is a calibration signal about the model.
+    pub retried: Vec<String>,
 }
 
 impl ReviewReport {
@@ -114,6 +118,12 @@ impl ReviewReport {
         ));
         if self.diff_truncated {
             out.push_str("**WARNING: the diff exceeded the review cap — findings cover a prefix only.**\n\n");
+        }
+        if !self.retried.is_empty() {
+            out.push_str(&format!(
+                "- validation retries: {} (first output failed the findings contract)\n\n",
+                self.retried.join(", ")
+            ));
         }
         let mut sorted = self.findings.clone();
         sorted.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
@@ -171,11 +181,25 @@ fn specialist_prompt(name: &str, checklist: &str) -> String {
 /// Parse specialist output leniently: first `[` to last `]`. Models wrap
 /// JSON in fences and prose; the contract is the array, not the wrapping.
 pub fn parse_findings(specialist: &str, text: &str) -> Option<Vec<Finding>> {
-    let start = text.find('[')?;
-    let end = text.rfind(']')?;
-    if end <= start {
-        return None;
-    }
+    parse_findings_with_reason(specialist, text).ok()
+}
+
+/// The reasoned variant — the correction string IS the retry mechanism
+/// (NOCA's ModelRetry lesson: validation feedback must say WHAT was wrong,
+/// a bare "try again" teaches nothing). Reasons are written to be shown
+/// to the model verbatim.
+pub fn parse_findings_with_reason(specialist: &str, text: &str) -> Result<Vec<Finding>, String> {
+    let start = text.find('[');
+    let end = text.rfind(']');
+    let (start, end) = match (start, end) {
+        (Some(s), Some(e)) if e > s => (s, e),
+        _ => {
+            return Err(format!(
+                "no JSON array found in your output — respond with ONLY the array, no prose before or after (your output began: {})",
+                text.chars().take(160).collect::<String>()
+            ));
+        }
+    };
     #[derive(Deserialize)]
     struct RawFinding {
         severity: Severity,
@@ -185,20 +209,24 @@ pub fn parse_findings(specialist: &str, text: &str) -> Option<Vec<Finding>> {
         title: String,
         detail: String,
     }
-    let raw: Vec<RawFinding> = serde_json::from_str(&text[start..=end]).ok()?;
-    Some(
-        raw.into_iter()
-            .map(|r| Finding {
-                severity: r.severity,
-                specialist: specialist.to_string(),
-                path: r.path,
-                line: r.line,
-                quote: r.quote,
-                title: r.title,
-                detail: r.detail,
-            })
-            .collect(),
-    )
+    let raw: Vec<RawFinding> = serde_json::from_str(&text[start..=end]).map_err(|e| {
+        // serde's error names the exact deficiency — missing field, wrong
+        // type, unknown severity word — which is precisely what the model
+        // needs to correct course.
+        format!("the JSON array did not match the findings contract ({e}) — every element needs severity/path/line/quote/title/detail, severity one of critical/major/minor")
+    })?;
+    Ok(raw
+        .into_iter()
+        .map(|r| Finding {
+            severity: r.severity,
+            specialist: specialist.to_string(),
+            path: r.path,
+            line: r.line,
+            quote: r.quote,
+            title: r.title,
+            detail: r.detail,
+        })
+        .collect())
 }
 
 /// The evidence gate, in deterministic code: the quote must appear in the
@@ -409,6 +437,63 @@ pub struct ReviewOutcome {
 /// task. They share the runtime's provider connection pool; inference
 /// servers batch, so the panel costs wall-time of ONE specialist plus
 /// queueing, not the sum.
+/// The outcome of one validated specialist run — the retry discipline
+/// made explicit in the type.
+enum SpecialistRun {
+    Parsed { findings: Vec<Finding>, usage: opaline_providers::Usage, retried: bool },
+    /// Both attempts failed validation — the LAST output rides the
+    /// appendix verbatim; silent emptiness is the panel's worst outcome.
+    Unstructured { text: String, usage: opaline_providers::Usage, retried: bool },
+    Failed(String),
+}
+
+/// One specialist run under NOCA's ModelRetry discipline: output that
+/// fails the findings contract earns exactly ONE retry carrying the
+/// correction string — the failure named precisely enough to fix. The
+/// correction rides as a fresh delegated run because specialists are
+/// stateless by design; the diff is repeated so the retry stands alone.
+/// Retries are cost, and cost is reported: the panel report names who
+/// needed one.
+async fn run_validated(
+    rt: Arc<AgentRuntime>,
+    name: &str,
+    prompt: &str,
+    body: &str,
+) -> SpecialistRun {
+    let first = match rt.run_delegated(&format!("review-{name}-{}", now_id()), prompt, body).await {
+        Ok(r) => r,
+        Err(e) => return SpecialistRun::Failed(format!("{e}")),
+    };
+    let (report, mut usage) = first;
+    match parse_findings_with_reason(name, &report) {
+        // Note: an empty array parses fine — an honest "nothing found"
+        // is not a validation failure and earns no retry.
+        Ok(findings) => SpecialistRun::Parsed { findings, usage, retried: false },
+        Err(reason) => {
+            let retry_body = format!(
+                "{body}
+
+---
+VALIDATION FAILURE: {reason}.                  Respond again, and respond with ONLY the JSON array."
+            );
+            let second = match rt
+                .run_delegated(&format!("review-{name}-retry-{}", now_id()), prompt, &retry_body)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return SpecialistRun::Failed(format!("retry: {e}")),
+            };
+            let (report2, usage2) = second;
+            usage.input += usage2.input;
+            usage.output += usage2.output;
+            match parse_findings_with_reason(name, &report2) {
+                Ok(findings) => SpecialistRun::Parsed { findings, usage, retried: true },
+                Err(_) => SpecialistRun::Unstructured { text: report2, usage, retried: true },
+            }
+        }
+    }
+}
+
 pub async fn run_panel(
     runtime: Arc<AgentRuntime>,
     outside: Option<Arc<AgentRuntime>>,
@@ -426,13 +511,12 @@ pub async fn run_panel(
             "Review this diff as the {} specialist.\n\n```diff\n{}\n```",
             name, diff
         );
-        let session_id = format!("review-{}-{}", name, now_id());
         handles.push(tokio::spawn(async move {
-            let result = rt.run_delegated(&session_id, &prompt, &body).await;
+            let result = run_validated(rt, name, &prompt, &body).await;
             (name, result)
         }));
     }
-    let mut outside_usage = None;
+    let outside_configured = outside.is_some();
     let outside_handle = outside.map(|rt| {
         let prompt = "You are the outside voice on a code review panel — a second model \
             whose entire value is that your blind spots differ from the builders'. \
@@ -442,8 +526,7 @@ pub async fn run_panel(
             detail carrying the concrete trigger trace. Empty array if nothing."
             .to_string();
         let body = format!("Review this diff.\n\n```diff\n{}\n```", diff);
-        let session_id = format!("review-outside-{}", now_id());
-        tokio::spawn(async move { rt.run_delegated(&session_id, &prompt, &body).await })
+        tokio::spawn(async move { run_validated(rt, "outside-voice", &prompt, &body).await })
     });
 
     let mut raw_findings = Vec::new();
@@ -451,33 +534,49 @@ pub async fn run_panel(
     let mut failed = Vec::new();
     let mut total_usage = opaline_providers::Usage::default();
 
+    let mut retried: Vec<String> = Vec::new();
     for handle in handles {
         match handle.await {
-            Ok((name, Ok((report, usage)))) => {
+            Ok((name, SpecialistRun::Parsed { findings, usage, retried: did })) => {
                 total_usage.input += usage.input;
                 total_usage.output += usage.output;
-                match parse_findings(name, &report) {
-                    Some(fs) => raw_findings.extend(fs),
-                    None => unstructured.push((name.to_string(), report)),
+                if did {
+                    retried.push(name.to_string());
                 }
+                raw_findings.extend(findings);
             }
-            Ok((name, Err(e))) => failed.push(format!("{name} ({e})")),
+            Ok((name, SpecialistRun::Unstructured { text, usage, retried: did })) => {
+                total_usage.input += usage.input;
+                total_usage.output += usage.output;
+                if did {
+                    retried.push(format!("{name} (still unparseable)"));
+                }
+                unstructured.push((name.to_string(), text));
+            }
+            Ok((name, SpecialistRun::Failed(e))) => failed.push(format!("{name} ({e})")),
             Err(e) => failed.push(format!("join error ({e})")),
         }
     }
 
     if let Some(handle) = outside_handle {
         match handle.await {
-            Ok(Ok((report, usage))) => {
-                let _ = outside_usage.insert(usage.clone());
+            Ok(SpecialistRun::Parsed { findings, usage, retried: did }) => {
                 total_usage.input += usage.input;
                 total_usage.output += usage.output;
-                match parse_findings("outside-voice", &report) {
-                    Some(fs) => raw_findings.extend(fs),
-                    None => unstructured.push(("outside-voice".to_string(), report)),
+                if did {
+                    retried.push("outside-voice".to_string());
                 }
+                raw_findings.extend(findings);
             }
-            Ok(Err(e)) => failed.push(format!("outside-voice ({e})")),
+            Ok(SpecialistRun::Unstructured { text, usage, retried: did }) => {
+                total_usage.input += usage.input;
+                total_usage.output += usage.output;
+                if did {
+                    retried.push("outside-voice (still unparseable)".to_string());
+                }
+                unstructured.push(("outside-voice".to_string(), text));
+            }
+            Ok(SpecialistRun::Failed(e)) => failed.push(format!("outside-voice ({e})")),
             Err(e) => failed.push(format!("outside-voice join ({e})")),
         }
     }
@@ -508,7 +607,8 @@ pub async fn run_panel(
         diff_bytes,
         diff_truncated,
         files_changed,
-        outside_voice: outside_usage.is_some(),
+        outside_voice: outside_configured,
+        retried,
     };
     let markdown = report.to_markdown();
     ReviewOutcome { report, markdown, total_usage }
