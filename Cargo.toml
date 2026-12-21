@@ -37,3 +37,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rusqlite = { version = "0.32", features = ["bundled"] }
 async-stream = "0.3"
 regex = "1"
+
+# The GUI renders on the CPU: an unoptimized cpui runs at single-digit fps
+# on a real session, which makes debug builds of the desktop unusable to
+# judge. Dependencies build optimized even in dev — once, then cached —
+# while workspace crates keep fast incremental debug builds.
+[profile.dev.package."*"]
+opt-level = 3

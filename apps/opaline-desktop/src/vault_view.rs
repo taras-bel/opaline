@@ -183,31 +183,51 @@ pub struct VaultIntents {
 
 pub fn vault_ui(view: &mut VaultView, ui: &mut Ui<'_>) -> VaultIntents {
     let mut intents = VaultIntents::default();
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
 
     ui.row().w_fill().h_fill().children(|ui| {
         // ── Note list column ──
-        ui.column().w(300).h_fill().p(10).gap(6).children(|ui| {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.heading(format_args!("vault · {}", view.total));
-                ui.spacer();
-                if ui.button("↻").ghost().small().clicked() {
-                    intents.refresh = true;
-                }
-                if ui.button("✕").ghost().small().clicked() {
-                    intents.close = true;
-                }
+        ui.column().w(320).h_fill().bg(tk.sidebar).children(|ui| {
+            ui.column().w_fill().px(12).pt(14).pb(8).gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("Заметки").text_sm().font_semibold();
+                    ui.text(format!("{}", view.total)).text_size(12).text_color(tk.faint).tabular_nums(true);
+                    ui.spacer();
+                    if crate::widgets::icon_button(ui, cpui::IconName::Refresh, "Обновить") {
+                        intents.refresh = true;
+                    }
+                    if crate::widgets::icon_button(ui, cpui::IconName::Close, "Закрыть знания") {
+                        intents.close = true;
+                    }
+                });
+                ui.row()
+                    .w_fill()
+                    .h(32)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .rounded(8)
+                    .bg(t.background)
+                    .border(1, t.border)
+                    .focus_within(|s| s.border(1, tk.accent.alpha(0.7)))
+                    .children(|ui| {
+                        ui.icon(cpui::IconName::Search).size(14).text_color(tk.faint);
+                        ui.text_input(&mut view.query).unframed().w_fill().placeholder("Поиск по знаниям…");
+                    });
             });
-            ui.text_input(&mut view.query).w_fill().placeholder("поиск по знаниям…");
-            ui.separator();
             if let Some(err) = &view.error {
-                ui.text(err.clone()).muted().text_sm();
+                ui.row().px(14).children(|ui| {
+                    ui.text(err.clone()).text_size(12).text_color(tk.danger);
+                });
             }
             if view.rows.is_empty() && view.error.is_none() {
-                ui.column().p(16).gap(6).children(|ui| {
-                    ui.text("пока пусто").muted();
+                ui.column().w_fill().p(16).gap(6).children(|ui| {
+                    ui.text("Пока пусто").text_sm().font_medium();
                     ui.text("Знания появятся здесь, когда агенты начнут писать уроки, эпизоды и процедуры через memory-инструменты.")
-                        .muted()
-                        .text_sm();
+                        .text_size(12)
+                        .text_color(tk.faint)
+                        .line_height(18);
                 });
             }
             // Group ordering is a deliberate ranking (TYPE_ORDER), not the
@@ -223,60 +243,75 @@ pub fn vault_ui(view: &mut VaultView, ui: &mut Ui<'_>) -> VaultIntents {
             }
             let selected = view.selected.clone();
             ui.scroll().w_fill().h_fill().children(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
+                ui.column().w_fill().px(8).pb(10).gap(1).children(|ui| {
                     let mut last_group = String::new();
                     let grouped = view.query.trim().is_empty();
                     for row in &rows {
                         if grouped && row.note_type != last_group {
                             last_group = row.note_type.clone();
-                            ui.text(type_label(&row.note_type)).text_sm().muted();
+                            crate::widgets::section_label(ui, type_label(&row.note_type));
                         }
                         let title = if row.title.is_empty() { row.path.clone() } else { row.title.clone() };
-                        let current = selected.as_deref() == Some(row.path.as_str());
-                        let b = ui.button(title).w_fill();
-                        let b = if current { b } else { b.ghost() };
-                        if b.clicked() {
+                        let mut current = selected.clone().unwrap_or_default();
+                        if ui
+                            .sidebar_item(&mut current, row.path.clone(), title)
+                            .icon(type_icon(&row.note_type))
+                            .clicked()
+                        {
                             intents.select = Some(row.path.clone());
                         }
                         if !row.snippet.is_empty() {
-                            ui.text(truncate(&row.snippet, 90)).muted().text_sm();
+                            ui.row().w_fill().pl(36).pr(8).pb(4).children(|ui| {
+                                ui.text(truncate(&row.snippet, 90)).text_size(12).text_color(tk.faint).line_clamp(2);
+                            });
                         }
                     }
                 });
             });
         });
 
-        ui.vertical_separator();
+        ui.column().w(1).h_fill().bg(t.border).children(|_| {});
 
         // ── Content pane ──
-        ui.column().w_fill().h_fill().p(14).gap(8).children(|ui| {
+        ui.column().w_fill().h_fill().children(|ui| {
             if view.selected.is_none() {
-                ui.column().p(24).gap(6).children(|ui| {
-                    ui.text("выбери заметку слева").muted();
-                    ui.text("Уроки — обобщения с цепочкой замещения; эпизоды — карточки исправлений с диагнозом; процедуры — кандидаты на продвижение в навыки.")
-                        .muted()
-                        .text_sm();
+                ui.column().w_fill().h_fill().p(32).gap(10).justify_center().items_center().children(|ui| {
+                    ui.icon(cpui::IconName::Lightbulb).size(28).text_color(tk.faint);
+                    ui.text("Выберите заметку").font_semibold();
+                    ui.text("Уроки — обобщения с цепочкой замещения; эпизоды — карточки исправлений с диагнозом; процедуры — кандидаты в навыки.")
+                        .text_sm()
+                        .text_color(tk.faint)
+                        .line_height(20)
+                        .text_align(cpui::Align::Center)
+                        .w(420);
                 });
                 return;
             }
-            if !view.meta_line.is_empty() {
-                ui.text(view.meta_line.clone()).muted().text_sm();
-            }
-            ui.separator();
             let content = view.content.clone();
             let backlinks = view.backlinks.clone();
+            let meta: Vec<String> = view.meta_line.split(" · ").map(str::to_string).collect();
             ui.scroll().w_fill().h_fill().children(|ui| {
-                ui.column().w_fill().max_w(760).gap(4).children(|ui| {
-                    render_markdown(ui, &content);
-                    if !backlinks.is_empty() {
-                        ui.separator();
-                        ui.text("обратные ссылки").text_sm().muted();
-                        for link in &backlinks {
-                            if ui.button(link.clone()).ghost().small().clicked() {
-                                intents.select = Some(link.clone());
+                ui.row().w_fill().justify_center().px(28).py(24).children(|ui| {
+                    ui.column().w_fill().max_w(crate::theme::CONTENT_MAX_W).gap(14).children(|ui| {
+                        if !view.meta_line.is_empty() {
+                            ui.flow().w_fill().gap(6).children(|ui| {
+                                for (i, m) in meta.iter().enumerate() {
+                                    let color = if i == 0 { Some(tk.accent) } else if m.contains('⚠') { Some(tk.warning) } else { None };
+                                    crate::widgets::chip(ui, m, color);
+                                }
+                            });
+                        }
+                        render_markdown(ui, &content);
+                        if !backlinks.is_empty() {
+                            ui.column().w_fill().h(1).bg(t.border).children(|_| {});
+                            ui.text("Обратные ссылки").text_size(12).font_semibold().text_color(tk.faint);
+                            for link in &backlinks {
+                                if ui.button(link.clone()).icon(cpui::IconName::Link).ghost().small().clicked() {
+                                    intents.select = Some(link.clone());
+                                }
                             }
                         }
-                    }
+                    });
                 });
             });
         });
@@ -285,31 +320,25 @@ pub fn vault_ui(view: &mut VaultView, ui: &mut Ui<'_>) -> VaultIntents {
     intents
 }
 
-/// The same minimal markdown the transcript renders — one parser, one
-/// visual language for prose everywhere in the app.
+fn type_icon(note_type: &str) -> cpui::IconName {
+    match note_type {
+        "lesson" => cpui::IconName::Lightbulb,
+        "procedure" => cpui::IconName::ListOrdered,
+        "episode" => cpui::IconName::Bug,
+        "preference" => cpui::IconName::Heart,
+        "project-note" => cpui::IconName::Folder,
+        "skill" => cpui::IconName::Sparkle,
+        "entity" => cpui::IconName::Cube,
+        "daily" => cpui::IconName::Calendar,
+        _ => cpui::IconName::FileText,
+    }
+}
+
+/// The same markdown the transcript renders — one parser, one visual
+/// language for prose everywhere in the app.
 fn render_markdown(ui: &mut Ui<'_>, text: &str) {
-    use crate::markdown::{parse, Block, Run};
-    for block in &parse(text) {
-        match block {
-            Block::Paragraph(runs) => {
-                ui.rich_text::<()>(|t| {
-                    for run in runs {
-                        match run {
-                            Run::Text(s) => t.text(s),
-                            Run::Bold(s) => t.bold(s),
-                            Run::Italic(s) => t.italic(s),
-                            Run::Code(s) => t.code(s),
-                            Run::Link { text, .. } => t.text(text),
-                        };
-                    }
-                });
-            }
-            Block::Code { text, .. } => {
-                ui.column().w_fill().p(8).bg_muted().rounded_md().children(|ui| {
-                    ui.text(text).mono();
-                });
-            }
-        }
+    if let Some(url) = crate::markdown::render(ui, text) {
+        crate::markdown::open_url(&url);
     }
 }
 

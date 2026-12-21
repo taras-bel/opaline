@@ -8,7 +8,7 @@
 use crate::bridge::GuiEvent;
 use crate::settings::{self, SettingsState};
 use crate::preview::{Preview, PreviewJob};
-use crate::transcript::{render_item, DisplayItem, ToolStatus};
+use crate::transcript::{DisplayItem, ToolStatus};
 use cpui::{App, Ui};
 use opaline_core::config::OpalineConfig;
 use opaline_core::{PermissionMode, RuntimeEvent};
@@ -66,8 +66,19 @@ pub struct OpalineApp {
     pub(crate) workspace_path: PathBuf,
     /// State of the workspace-creation dialog.
     pub(crate) ws_dialog: crate::ws_dialog::WsDialogState,
-    /// Quick-switch palette (ctrl+k): filter text. None = closed.
-    pub quick_switch: Option<String>,
+    /// Command palette (ctrl+k): filter and selection. None = closed.
+    pub palette: Option<crate::shell::PaletteState>,
+    /// The user's explicit inspector / sidebar choice; None follows the
+    /// window width (the shell steps panels aside as space runs out).
+    pub inspector_pref: Option<bool>,
+    pub sidebar_pref: Option<bool>,
+    /// The appearance last pushed to cpui — set only on change.
+    pub(crate) appearance_applied: Option<cpui::Appearance>,
+    /// When run scripts were last swept — the sweep is throttled.
+    pub(crate) run_swept_at: Option<std::time::Instant>,
+    /// OPALINE_FPS=1: frame timing shown in the top bar — the honest way
+    /// to judge the renderer on this machine, in this build.
+    pub(crate) fps_text: Option<String>,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -135,7 +146,12 @@ impl OpalineApp {
             fleet_dir: None,
             workspace_path: workspace.clone(),
             ws_dialog: crate::ws_dialog::WsDialogState::new(),
-            quick_switch: None,
+            palette: None,
+            inspector_pref: None,
+            sidebar_pref: None,
+            appearance_applied: None,
+            run_swept_at: None,
+            fps_text: None,
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
@@ -900,13 +916,18 @@ impl App for OpalineApp {
         // Run-script sweep: refresh the plain-data snapshots rendering
         // reads, and keep frames coming while anything is alive — process
         // output has no events of its own in the GUI world.
-        let mut any_script_alive = false;
-        for host in self.hosts.values_mut() {
-            host.run_snapshot = host.run_table.snapshot();
-            if host.run_snapshot.iter().any(|(_, alive, _)| *alive) {
-                any_script_alive = true;
+        // Throttled: the sweep probes every process and copies its output;
+        // at hundreds of frames per second (pointer motion alone drives
+        // frames) that was the app's own work dwarfing the drawing. Ten
+        // sweeps a second is faster than anyone reads a log.
+        let sweep_due = self.run_swept_at.map(|t| t.elapsed() >= std::time::Duration::from_millis(100)).unwrap_or(true);
+        if sweep_due {
+            self.run_swept_at = Some(std::time::Instant::now());
+            for host in self.hosts.values_mut() {
+                host.run_snapshot = host.run_table.snapshot();
             }
         }
+        let any_script_alive = self.hosts.values().any(|h| h.run_snapshot.iter().any(|(_, alive, _)| *alive));
         if any_script_alive {
             ui.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -921,480 +942,78 @@ impl App for OpalineApp {
             self.attach_paths(paths);
         }
 
-        // Interactions inside the closures set intent flags; state changes
-        // happen after the declarations, when no borrows are live.
-        let mut clicked_session: Option<String> = None;
-        let mut clicked_workspace: Option<String> = None;
-        let mut new_ws_clicked = false;
-        let mut ship_clicked: Option<opaline_fleet::ship::ShipAction> = None;
-        let mut run_start_clicked: Option<String> = None;
-        let mut run_stop_clicked: Option<String> = None;
-        let mut terminal_focus_clicked: Option<String> = None;
-        let mut terminal_close_clicked = false;
-        let mut lane_advance_clicked: Option<String> = None;
-        let mut pin_clicked: Option<(String, bool)> = None;
-        let mut new_session_clicked = false;
-        let mut open_settings = false;
-        let mut selection_clicked: Option<(String, String)> = None;
-        let mut send_clicked = false;
-        let mut submitted = false;
-        let mut stop_clicked = false;
-        let mut steer_clicked = false;
-        let mut attach_clicked = false;
-        let mut remove_attachment: Option<usize> = None;
-        let mut answered: Option<bool> = None;
-        let mut open_editor_clicked = false;
-        let mut vault_toggle_clicked = false;
-        let mut vault_intents = crate::vault_view::VaultIntents::default();
+        if std::env::var_os("OPALINE_FPS").is_some() {
+            if self.fps_text.is_none() {
+                ui.profile_frames(true);
+                self.fps_text = Some(String::new());
+            }
+            let times = ui.frame_times();
+            if !times.is_empty() {
+                let avg = times.iter().map(|t| t.total.as_secs_f64()).sum::<f64>() / times.len() as f64 * 1000.0;
+                let worst = times.iter().map(|t| t.total.as_secs_f64()).fold(0.0, f64::max) * 1000.0;
+                self.fps_text = Some(format!("кадр {avg:.2} мс · худший {worst:.1} мс · ≈{:.0} fps", 1000.0 / avg.max(0.001)));
+            }
+        }
 
-        // Everything the input card needs, pulled out before closures so the
-        // borrow checker sees disjoint locals instead of overlapping selfs.
-        let providers: Vec<(String, String)> = self
-            .config
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| (p.id.clone(), p.id.clone()))
-            .collect();
-        let selected_provider = self
-            .selection
-            .as_ref()
-            .map(|(p, _)| p.clone())
-            .or_else(|| providers.first().map(|(id, _)| id.clone()))
-            .unwrap_or_default();
-        let models: Vec<(String, String)> = self
-            .config
-            .provider(&selected_provider)
-            .map(|p| p.models.iter().map(|m| (m.clone(), m.clone())).collect())
-            .unwrap_or_default();
-        let selected_model = self
-            .selection
-            .as_ref()
-            .map(|(_, m)| m.clone())
-            .filter(|m| models.iter().any(|(v, _)| v == m))
-            .or_else(|| models.first().map(|(v, _)| v.clone()))
-            .unwrap_or_default();
-        let cost = opaline_providers::pricing::pricing_for(&selected_model)
-            .map(|p| p.cost(&self.usage));
-        let cost_text = match cost {
-            Some(c) => format!(" · ${:.3}", c),
-            None => String::new(),
-        };
-        let usage_text = format!(
-            "{}/{} ток{}",
-            compact_count(self.usage.input),
-            compact_count(self.usage.output),
-            cost_text
-        );
-        let attachments = self.attachments.clone();
-        let queued_snapshot = self.queued.clone();
-        let no_driver = self.active_control().is_none() && !self.force_ready;
+        // Runaway-height guard: on Windows the window has been observed to
+        // come back from a programmatic resize 65535 px tall (the system's
+        // clamp), which pushes the composer off the bottom of the screen —
+        // "everything slides away" outside fullscreen. Whatever the platform
+        // path, a window taller than its monitor's work area is never what
+        // anyone wants: fit it back.
+        if let Some(monitor) = ui.window_monitor() {
+            let (w, h) = ui.window_size();
+            let area = monitor.work_area;
+            if h > area.h + 64.0 || w > area.w + 64.0 {
+                ui.set_window_size(w.min(area.w * 0.9), h.min(area.h * 0.9));
+                ui.set_window_position(area.x + area.w * 0.05, area.y + area.h * 0.05);
+            }
+        }
+
+        // Interactions inside the views set intents; state changes happen
+        // after the declarations, when no borrows are live.
+        let mut it = crate::shell::Intents::default();
+        if self.editors.is_none() {
+            self.editors = Some(opaline_fleet::editor::detect_editors());
+        }
+
+        // Responsive shell: the inspector steps aside first, then the
+        // sidebar folds to a rail; explicit choices win over the width.
+        let (win_w, _) = ui.window_size();
+        let inspector_open =
+            self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN) && !self.vault_open;
+        let rail = !self.sidebar_pref.unwrap_or(win_w > crate::theme::AUTO_RAIL_MAX);
         let empty_chat = self
             .items
             .iter()
             .all(|i| matches!(i, DisplayItem::System { .. }))
             && !self.turn_active;
-        let turn_active = self.turn_active;
 
-        ui.row().w_fill().h_fill().children(|ui| {
-            // Sidebar
-            ui.column().w(232).h_fill().p(10).gap(6).children(|ui| {
-                ui.row().w_fill().items_center().children(|ui| {
-                    ui.heading("opaline");
-                    ui.spacer();
-                    if ui.button("\u{2699}").ghost().clicked() {
-                        open_settings = true;
-                    }
-                });
-                // Vault: what the fleet has learned, visible to the human.
-                // The mode switch lives in the sidebar because knowledge is
-                // a first-class place to BE, not a panel inside chat.
-                {
-                    let open = self.vault_open;
-                    let b = ui.button(if open { "vault ✓" } else { "vault" }).w_fill();
-                    let b = if open { b } else { b.ghost() };
-                    if b.clicked() {
-                        vault_toggle_clicked = true;
-                    }
-                }
-                // ── Fleet: workspaces with control-tower states ──
-                ui.row().w_fill().items_center().children(|ui| {
-                    ui.text("workspaces").text_sm().muted();
-                    ui.spacer();
-                    if ui.button("+ новый").small().ghost().clicked() {
-                        new_ws_clicked = true;
-                    }
-                });
-                // Control tower lanes: workspaces grouped by where the work
-                // stands in the human's head (§2.7), pinned first inside
-                // each lane. Archived rows leave the tower entirely.
-                let active_ws = self.active_workspace.clone();
-                let lanes = [
-                    opaline_fleet::Lane::InProgress,
-                    opaline_fleet::Lane::Review,
-                    opaline_fleet::Lane::Backlog,
-                    opaline_fleet::Lane::Done,
-                    opaline_fleet::Lane::Canceled,
-                ];
-                for lane in lanes {
-                    let mut rows: Vec<&opaline_fleet::Workspace> = self
-                        .fleet_workspaces
-                        .iter()
-                        .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived && w.lane == lane)
-                        .collect();
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    rows.sort_by_key(|w| (std::cmp::Reverse(w.pinned), std::cmp::Reverse(w.created_at)));
-                    ui.text(lane.name()).text_sm().muted();
-                    for w in rows {
-                        let wid = w.id.clone();
-                        let current_one = wid == active_ws;
-                        let host = self.hosts.get(&wid);
-                        let mut label = w.name.clone();
-                        // Stacked layers wear their nesting (§2.5): the
-                        // depth in the chain is the indent, one pair of
-                        // spaces per layer down from the stack root.
-                        if !w.parent_id.is_empty() {
-                            let depth = stack_depth(&self.fleet_workspaces, w);
-                            label = format!("{}↳ {}", "  ".repeat(depth.saturating_sub(1)), label);
-                        }
-                        if w.pinned {
-                            label.push_str(" @");
-                        }
-                        if host.map(|h| h.run_snapshot.iter().any(|(_, alive, _)| *alive)).unwrap_or(false) {
-                            label.push_str(" »");
-                        }
-                        if host.map(|h| h.turn_active).unwrap_or(false) {
-                            label.push_str(" *");
-                        }
-                        if host.map(|h| h.needs_input).unwrap_or(false) {
-                            label.push_str(" ?");
-                        }
-                        if host.map(|h| h.unread).unwrap_or(w.unread) {
-                            label.push_str(" !");
-                        }
-                        ui.row().w_fill().items_center().children(|ui| {
-                            let b = ui.button(label).w_fill().small();
-                            let b = if current_one { b } else { b.ghost() };
-                            if b.clicked() {
-                                clicked_workspace = Some(wid.clone());
-                            }
-                            // Lane advance — the kanban move, one step at a
-                            // time. Cycles in tower order; tiny and honest.
-                            if ui.button("→").small().ghost().clicked() {
-                                lane_advance_clicked = Some(wid.clone());
-                            }
-                            // Pin toggle.
-                            let pin_label = if w.pinned { "unpin" } else { "pin" };
-                            if ui.button(pin_label).small().ghost().clicked() {
-                                pin_clicked = Some((wid.clone(), !w.pinned));
-                            }
-                        });
-                    }
-                }
-                ui.separator();
-
-                if ui.button("+ Новая сессия").w_fill().clicked() {
-                    new_session_clicked = true;
-                }
-                ui.separator();
-                let sessions = &self.sessions;
-                let current = self.session_id.clone();
-                ui.scroll().w_fill().h_fill().children(|ui| {
-                    for session in sessions {
-                        let label = session
-                            .first_user_preview
-                            .clone()
-                            .unwrap_or_else(|| session.id.clone());
-                        let current_one = session.id == current;
-                        let b = ui.button(label).w_fill();
-                        let b = if current_one { b } else { b.ghost() };
-                        if b.clicked() {
-                            clicked_session = Some(session.id.clone());
-                        }
-                    }
-                });
-                ui.separator();
-                // ── Ship: the inspector's one next sensible action ──
-                ui.column().w_fill().gap(3).children(|ui| {
-                    ui.text("ship").text_sm().muted();
-                    let ws_id = self.active_workspace.clone();
-                    let ship = self.hosts.get(&ws_id).and_then(|h| h.ship.clone());
-                    match ship {
-                        None => {
-                            ui.text("читаю состояние…").text_sm().muted();
-                        }
-                        Some(state) if !state.shippable => {
-                            ui.text("не git-workspace").text_sm().muted();
-                        }
-                        Some(state) => {
-                            let mut bits = Vec::new();
-                            if state.dirty { bits.push("есть изменения".to_string()); }
-                            if state.ahead > 0 { bits.push(format!("+{}", state.ahead)); }
-                            if state.behind > 0 { bits.push(format!("−{}", state.behind)); }
-                            if let Some(pr) = &state.pr {
-                                bits.push(format!("PR #{} {}", pr.number, pr.checks));
-                            }
-                            if !bits.is_empty() {
-                                ui.text(bits.join(" ")).text_sm().muted();
-                            }
-                            match opaline_fleet::ship::next_action(&state) {
-                                Some(action) => {
-                                    if ui.button(action.label()).small().w_fill().clicked() {
-                                        ship_clicked = Some(action);
-                                    }
-                                    // Open PR sits next to the primary action when one exists.
-                                    if state.pr.is_some() {
-                                        if ui.button("Open PR").small().ghost().w_fill().clicked() {
-                                            ship_clicked = Some(opaline_fleet::ship::ShipAction::OpenPr);
-                                        }
-                                    }
-                                }
-                                None => {
-                                    ui.text("всё чисто").text_sm().muted();
-                                }
-                            }
-                        }
-                    }
-                });
-                ui.separator();
-                // ── Editor: the workspace handed over to a real editor — where
-                // the human reviews what the agent actually wrote. Hidden
-                // entirely when no known editor exists: an absent capability
-                // is not a disabled button.
-                {
-                    if self.editors.is_none() {
-                        self.editors = Some(opaline_fleet::editor::detect_editors());
-                    }
-                    if let Some(editor) = self.editors.as_ref().and_then(|v| v.first()) {
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            ui.text("редактор").text_sm().muted();
-                            if ui.button(format!("открыть в {}", editor.name)).small().w_fill().clicked() {
-                                open_editor_clicked = true;
-                            }
-                        });
-                        ui.separator();
-                    }
-                }
-                // ── Run: opaline.json scripts, streamed in the terminal panel ──
-                ui.column().w_fill().gap(3).children(|ui| {
-                    ui.text("run").text_sm().muted();
-                    let ws_id = self.active_workspace.clone();
-                    let actions: Vec<String> = self
-                        .hosts
-                        .get(&ws_id)
-                        .map(|h| h.project_config.scripts.run.iter().map(|a| a.name.clone()).collect())
-                        .unwrap_or_default();
-                    let snapshot: Vec<(String, bool, String)> = self
-                        .hosts
-                        .get(&ws_id)
-                        .map(|h| h.run_snapshot.clone())
-                        .unwrap_or_default();
-                    if actions.is_empty() {
-                        ui.text("нет opaline.json").text_sm().muted();
-                    }
-                    for name in actions {
-                        let alive = snapshot.iter().any(|(n, a, _)| n == &name && *a);
-                        ui.row().w_fill().gap(4).items_center().children(|ui| {
-                            let label = if alive { format!("{} ●", name) } else { name.clone() };
-                            if ui.button(label).small().ghost().clicked() {
-                                terminal_focus_clicked = Some(name.clone());
-                            }
-                            ui.spacer();
-                            if alive {
-                                if ui.button("Stop").small().clicked() {
-                                    run_stop_clicked = Some(name.clone());
-                                }
-                            } else if ui.button("Run").small().outline().clicked() {
-                                run_start_clicked = Some(name.clone());
-                            }
-                        });
-                    }
-                });
-                ui.separator();
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text("инспектор контекста").text_sm().muted();
-                    let (spills, bytes) = self.spill_stats;
-                    if spills == 0 {
-                        ui.text("весь вывод инструментов в капах")
-                            .muted()
-                            .text_sm();
-                    } else {
-                        ui.text(format_args!(
-                            "{} удержано вне контекста · {} усеч.",
-                            human_bytes(bytes),
-                            spills
-                        ))
-                        .text_sm();
-                    }
-                });
-            });
-            ui.vertical_separator();
-
-            // Main column
+        let bg = ui.theme().background;
+        ui.row().w_fill().h_fill().bg(bg).children(|ui| {
+            if rail {
+                crate::shell::rail(ui, self, &mut it);
+            } else {
+                crate::shell::sidebar(ui, self, &mut it);
+            }
+            let border = ui.theme().border;
+            ui.column().w(1).h_fill().bg(border).children(|_| {});
             ui.column().w_fill().h_fill().children(|ui| {
-                if self.vault_open {
-                    vault_intents = crate::vault_view::vault_ui(&mut self.vault, ui);
-                } else if empty_chat {
-                    // Hero: the empty state is the product's front page —
-                    // centered title, one line of orientation, input card
-                    // right under it, like the references the design follows.
-                    ui.column()
-                        .w_fill()
-                        .h_fill()
-                        .p(24)
-                        .gap(14)
-                        .justify_center()
-                        .items_center()
-                        .children(|ui| {
-                            ui.text("opaline").text_size(38).font_light();
-                            ui.text("агентная разработка: провайдеры и модели — ваши, сессии и память — локальные")
-                                .muted();
-                            ui.column().w_fill().max_w(780).pt(12).children(|ui| {
-                                input_card(
-                                    ui,
-                                    &self.config,
-                                    &mut self.input,
-                                    &mut self.mode,
-                                    &mut self.effort,
-                                    &providers,
-                                    &selected_provider,
-                                    &models,
-                                    &selected_model,
-                                    no_driver,
-                                    turn_active,
-                                    &attachments,
-                                    &queued_snapshot,
-                                    &mut selection_clicked,
-                                    &mut send_clicked,
-                                    &mut steer_clicked,
-                                    &mut submitted,
-                                    &mut stop_clicked,
-                                    &mut open_settings,
-                                    &mut attach_clicked,
-                                    &mut remove_attachment,
-                                );
-                            });
-                        });
-                } else {
-                    // Active chat: slim status line, centered transcript,
-                    // permission card and input docked at the bottom.
-                    ui.row().w_fill().px(16).pt(8).pb(4).items_center().children(|ui| {
-                        ui.text(&usage_text).muted().text_sm();
-                        ui.spacer();
-                        if turn_active {
-                            ui.text("ход выполняется").muted().text_sm();
+                crate::shell::topbar(ui, self, &mut it, inspector_open);
+                ui.row().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().h_fill().children(|ui| {
+                        if self.vault_open {
+                            it.vault = crate::vault_view::vault_ui(&mut self.vault, ui);
+                        } else if empty_chat {
+                            crate::shell::hero(ui, self, &mut it);
+                        } else {
+                            crate::shell::conversation(ui, self, &mut it);
                         }
                     });
-
-                    let items = &self.items;
-                    let mut anchor = None;
-                    ui.scroll().w_fill().h_fill().p(12).items_center().children(|ui| {
-                        ui.column().w_fill().max_w(760).gap(4).children(|ui| {
-                            for item in items {
-                                render_item(ui, item);
-                            }
-                            if turn_active {
-                                ui.spinner();
-                            }
-                            anchor = Some(ui.text(" ").text_sm().response());
-                        });
-                    });
-                    if self.scroll_needed {
-                        if let Some(anchor) = anchor {
-                            ui.scroll_into_view(&anchor);
-                        }
-                        self.scroll_needed = false;
+                    if inspector_open {
+                        crate::shell::inspector(ui, self, &mut it);
                     }
-
-                    // Terminal panel: run-script output, monospace, streaming.
-                    let terminal = self.hosts.get(&self.active_workspace).and_then(|h| {
-                        if !h.terminal_open {
-                            return None;
-                        }
-                        let focus = h.terminal_focus.clone()?;
-                        h.run_snapshot
-                            .iter()
-                            .find(|(n, _, _)| n == &focus)
-                            .map(|(n, alive, out)| (n.clone(), *alive, out.clone()))
-                    });
-                    if let Some((script_name, alive, output)) = terminal {
-                        ui.row().w_fill().justify_center().children(|ui| {
-                            ui.column().w_fill().max_w(780).m(8).p(10).gap(4).bg(cpui::Color::hex(0x0a0a10)).rounded_lg().children(|ui| {
-                                ui.row().w_fill().items_center().children(|ui| {
-                                    ui.text(format!("{} {}", script_name, if alive { "· работает" } else { "· завершён" })).text_sm().mono();
-                                    ui.spacer();
-                                    if ui.button("×").small().ghost().clicked() {
-                                        terminal_close_clicked = true;
-                                    }
-                                });
-                                let tail: String = output
-                                    .lines()
-                                    .rev()
-                                    .take(24)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                ui.column().w_fill().h(180).children(|ui| {
-                                    ui.text(tail).text_sm().mono();
-                                });
-                            });
-                        });
-                    }
-
-                    // Permission approval as an inline card above the input.
-                    if let Some(req) = &self.pending_permission {
-                        ui.row().w_fill().justify_center().children(|ui| {
-                            ui.column().w_fill().max_w(780).m(8).p(12).gap(6).bg_muted().rounded_lg().children(|ui| {
-                                ui.rich_text::<()>(|t| {
-                                    t.bold("Разрешить ");
-                                    t.bold(req.tool.as_str());
-                                    t.text("?");
-                                });
-                                ui.text(&req.explanation).text_sm();
-                                ui.row().gap(8).children(|ui| {
-                                    if ui.button("Allow").primary().clicked() {
-                                        answered = Some(true);
-                                    }
-                                    if ui.button("Deny").outline().clicked() {
-                                        answered = Some(false);
-                                    }
-                                });
-                            });
-                        });
-                    }
-
-                    ui.row().w_fill().justify_center().pb(12).children(|ui| {
-                        ui.column().w_fill().max_w(780).px(8).children(|ui| {
-                            input_card(
-                                ui,
-                                &self.config,
-                                &mut self.input,
-                                &mut self.mode,
-                                &mut self.effort,
-                                &providers,
-                                &selected_provider,
-                                &models,
-                                &selected_model,
-                                no_driver,
-                                turn_active,
-                                &attachments,
-                                &queued_snapshot,
-                                &mut selection_clicked,
-                                &mut send_clicked,
-                                &mut steer_clicked,
-                                &mut submitted,
-                                &mut stop_clicked,
-                                &mut open_settings,
-                                &mut attach_clicked,
-                                &mut remove_attachment,
-                            );
-                        });
-                    });
-                }
+                });
             });
         });
 
@@ -1419,7 +1038,7 @@ impl App for OpalineApp {
                     let rid = format!("repo-{}", now_id());
                     match wiring.fleet.add_repo(&rid, &name, &path) {
                         Ok(_) => {
-                            self.ws_dialog.status = format!("репозиторий добавлен");
+                            self.ws_dialog.status = "репозиторий добавлен".to_string();
                             self.ws_dialog.repo_id = rid;
                             self.ws_dialog.new_repo_path.clear();
                             self.refresh_fleet();
@@ -1447,69 +1066,38 @@ impl App for OpalineApp {
             self.create_workspace(&repo_id, &name, kind, &parent_id);
         }
 
-        // ── Quick-switch palette (ctrl+k) — the tower's fast travel ──
-        if self.quick_switch.is_none() && ui.shortcut_pressed(cpui::Shortcut::command('k')) {
-            self.quick_switch = Some(String::new());
-            ui.open_dialog("quick-switch");
+        if let Some(choice) = intents.appearance {
+            it.appearance = Some(choice);
         }
-        let mut qs_jump: Option<String> = None;
-        let mut qs_close = false;
-        if self.quick_switch.is_some() {
-            if ui.key_pressed(cpui::Key::Escape) {
-                qs_close = true;
-            }
-            let needle = self.quick_switch.clone().unwrap_or_default().to_lowercase();
-            let mut matches: Vec<(String, String, String)> = self
-                .fleet_workspaces
-                .iter()
-                .filter(|w| w.status != opaline_fleet::WorkspaceStatus::Archived)
-                .filter(|w| needle.is_empty() || w.name.to_lowercase().contains(&needle))
-                .map(|w| {
-                    let host = self.hosts.get(&w.id);
-                    let mut glyphs = String::new();
-                    if host.map(|h| h.turn_active).unwrap_or(false) {
-                        glyphs.push_str(" *");
-                    }
-                    if host.map(|h| h.unread).unwrap_or(w.unread) {
-                        glyphs.push_str(" !");
-                    }
-                    (w.id.clone(), w.name.clone(), format!("{}{}", w.lane.name(), glyphs))
-                })
-                .collect();
-            matches.sort_by_key(|(_, name, _)| name.clone());
-            matches.truncate(8);
-            let mut enter = false;
-            if let Some(filter) = self.quick_switch.as_mut() {
-                ui.dialog("quick-switch").title("перейти к workspace").children(|ui| {
-                    ui.column().w(440).p(4).gap(6).children(|ui| {
-                        // Keyboard-first is the palette's whole point —
-                        // focus lands in the filter the frame it appears.
-                        // Enter is the input's own submission — asking the
-                        // frame for the key instead would lose to the input
-                        // consuming it first.
-                        if ui.text_input(filter).w_fill().autofocus().submitted() {
-                            enter = true;
-                        }
-                        if matches.is_empty() {
-                            ui.text("ничего не найдено").text_sm().muted();
-                        }
-                        for (i, (wid, wname, meta)) in matches.iter().enumerate() {
-                            let row = ui.button(format!("{}  ·  {}", wname, meta)).w_fill().small().ghost();
-                            if row.clicked() || (enter && i == 0) {
-                                qs_jump = Some(wid.clone());
-                            }
-                        }
-                    });
-                });
-            }
+
+        // Command palette (ctrl+k) — fast travel and common actions.
+        crate::shell::palette(ui, self, &mut it);
+
+        // Appearance: applied live, remembered with the rest of the config.
+        if let Some(choice) = it.appearance {
+            self.config.appearance = choice.to_string();
+            let _ = self.config.save();
         }
-        if let Some(wid) = qs_jump {
-            self.quick_switch = None;
-            ui.close_dialog("quick-switch");
-            clicked_workspace = Some(wid);
-        } else if qs_close {
-            self.quick_switch = None;
-            ui.close_dialog("quick-switch");
+        let wanted = match self.config.appearance.as_str() {
+            "light" => cpui::Appearance::Light,
+            "dark" => cpui::Appearance::Dark,
+            _ => cpui::Appearance::System,
+        };
+        if self.appearance_applied != Some(wanted) {
+            ui.set_appearance(wanted);
+            self.appearance_applied = Some(wanted);
+        }
+        if it.toggle_inspector {
+            self.inspector_pref = Some(!inspector_open);
+        }
+        if it.toggle_sidebar {
+            self.sidebar_pref = Some(rail);
+        }
+        if let Some((wid, lane)) = it.lane_set.take() {
+            if let Some(wiring) = &self.wiring {
+                let _ = wiring.fleet.set_lane(&wid, lane);
+                self.refresh_fleet();
+            }
         }
 
         // Apply intents after every declaration.
@@ -1521,33 +1109,33 @@ impl App for OpalineApp {
                 wiring.engine.set_mode(self.mode);
             }
         }
-        if attach_clicked {
+        if it.attach {
             ui.show_file_dialog(
                 "attach",
                 cpui::FileDialog::open_files().title("Вложение"),
             );
         }
-        if let Some(i) = remove_attachment {
+        if let Some(i) = it.remove_attachment {
             if i < self.attachments.len() {
                 self.attachments.remove(i);
             }
         }
-        if let Some(granted) = answered {
+        if let Some(granted) = it.answered {
             self.answer_pending_permission(granted);
         }
-        if stop_clicked {
+        if it.stop {
             if let Some(control) = self.active_control().cloned() {
                 control.interrupt();
             }
         }
-        if steer_clicked {
+        if it.steer {
             self.send_input(true);
-        } else if submitted || send_clicked {
+        } else if it.submitted || it.send {
             // Enter and the primary button share semantics: queue while a
             // turn runs, plain send when idle.
             self.send_input(false);
         }
-        if open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
+        if it.open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);
             // The probe runs on opening rather than on a timer: the scan
             // is cheap, but the user should never wait for it unprompted.
@@ -1555,16 +1143,16 @@ impl App for OpalineApp {
                 self.spawn_local_probe();
             }
         }
-        if new_session_clicked {
+        if it.new_session {
             self.new_session();
         }
-        if let Some(id) = clicked_workspace {
+        if let Some(id) = it.clicked_workspace.take() {
             if id != self.active_workspace {
                 self.switch_workspace(&id);
             }
             self.vault_open = false;
         }
-        if let Some(id) = clicked_session {
+        if let Some(id) = it.clicked_session.take() {
             if id != self.session_id {
                 self.switch_session(id);
             }
@@ -1573,7 +1161,7 @@ impl App for OpalineApp {
         // Open-in-editor: the active workspace's path in the preferred
         // editor. Failure is loud in the status line — a silent no-op is
         // how integrations rot.
-        if open_editor_clicked {
+        if it.open_editor {
             if let Some(editor) = self.editors.as_ref().and_then(|v| v.first()) {
                 match editor.open(&self.workspace_path.clone()) {
                     Ok(()) => self.status_line = format!("открыто в {}", editor.name),
@@ -1585,10 +1173,10 @@ impl App for OpalineApp {
         // REPO of the active workspace — every lane of the fleet shares one
         // memory — with the launch dir as the honest fallback for a fleet
         // of loose local folders.
-        if vault_toggle_clicked {
+        if it.vault_toggle {
             self.vault_open = !self.vault_open;
         }
-        if vault_intents.close {
+        if it.vault.close {
             self.vault_open = false;
         }
         if self.vault_open {
@@ -1600,64 +1188,49 @@ impl App for OpalineApp {
                 .map(|r| PathBuf::from(&r.path))
                 .unwrap_or_else(|| self.launch_dir.clone());
             let query_changed = self.vault.query != self.vault_query_applied;
-            if !self.vault.scanned || vault_intents.refresh || query_changed {
+            if !self.vault.scanned || it.vault.refresh || query_changed {
                 self.vault.scan(&root);
                 self.vault_query_applied = self.vault.query.clone();
             }
-            if let Some(path) = vault_intents.select {
+            if let Some(path) = it.vault.select.take() {
                 self.vault.select(&root, &path);
             }
         }
-        if new_ws_clicked && !ui.is_dialog_open(crate::ws_dialog::DIALOG_KEY) {
+        if it.new_ws && !ui.is_dialog_open(crate::ws_dialog::DIALOG_KEY) {
             ui.open_dialog(crate::ws_dialog::DIALOG_KEY);
         }
-        if let Some(action) = ship_clicked {
+        if let Some(action) = it.ship {
             let ws = self.active_workspace.clone();
             self.ship_dispatch(&ws, action);
         }
-        if let Some(name) = run_start_clicked {
+        if let Some(name) = it.run_start.take() {
             let ws = self.active_workspace.clone();
             self.run_action_start(&ws, &name);
         }
-        if let Some(name) = run_stop_clicked {
+        if let Some(name) = it.run_stop.take() {
             let ws = self.active_workspace.clone();
             self.run_action_stop(&ws, &name);
         }
-        if let Some(name) = terminal_focus_clicked {
+        if let Some(name) = it.terminal_focus.take() {
             let ws = self.active_workspace.clone();
             if let Some(host) = self.hosts.get_mut(&ws) {
                 host.terminal_focus = Some(name);
                 host.terminal_open = true;
             }
         }
-        if let Some(wid) = lane_advance_clicked {
-            if let Some(wiring) = &self.wiring {
-                if let Some(w) = self.fleet_workspaces.iter().find(|w| w.id == wid) {
-                    let next = match w.lane {
-                        opaline_fleet::Lane::InProgress => opaline_fleet::Lane::Review,
-                        opaline_fleet::Lane::Review => opaline_fleet::Lane::Done,
-                        opaline_fleet::Lane::Done => opaline_fleet::Lane::Backlog,
-                        opaline_fleet::Lane::Backlog => opaline_fleet::Lane::InProgress,
-                        opaline_fleet::Lane::Canceled => opaline_fleet::Lane::InProgress,
-                    };
-                    let _ = wiring.fleet.set_lane(&wid, next);
-                    self.refresh_fleet();
-                }
-            }
-        }
-        if let Some((wid, pinned)) = pin_clicked {
+        if let Some((wid, pinned)) = it.pin.take() {
             if let Some(wiring) = &self.wiring {
                 let _ = wiring.fleet.set_pinned(&wid, pinned);
                 self.refresh_fleet();
             }
         }
-        if terminal_close_clicked {
+        if it.terminal_close {
             let ws = self.active_workspace.clone();
             if let Some(host) = self.hosts.get_mut(&ws) {
                 host.terminal_open = false;
             }
         }
-        if let Some((provider, model)) = selection_clicked {
+        if let Some((provider, model)) = it.selection.take() {
             self.apply_selection(provider, model);
         }
         // Effort follows the same rule as provider/model: the session row
@@ -1735,146 +1308,6 @@ impl App for OpalineApp {
             }
         }
     }
-}
-
-/// The rounded input card — the visual center of the app in both states
-/// (hero and docked). Textarea on top, controls underneath: provider, model,
-/// permission mode, send/stop. Pure declaration: interactions are reported
-/// through the out-parameters because `Response` is only valid mid-frame.
-#[allow(clippy::too_many_arguments)]
-fn input_card(
-    ui: &mut Ui<'_>,
-    config: &opaline_core::config::OpalineConfig,
-    input: &mut String,
-    mode: &mut PermissionMode,
-    effort: &mut String,
-    providers: &[(String, String)],
-    selected_provider: &str,
-    models: &[(String, String)],
-    selected_model: &str,
-    no_driver: bool,
-    turn_active: bool,
-    attachments: &[PendingAttachment],
-    queued: &[String],
-    selection_clicked: &mut Option<(String, String)>,
-    send_clicked: &mut bool,
-    steer_clicked: &mut bool,
-    submitted: &mut bool,
-    stop_clicked: &mut bool,
-    open_settings: &mut bool,
-    attach_clicked: &mut bool,
-    remove_attachment: &mut Option<usize>,
-) {
-    if no_driver {
-        ui.column().w_fill().p(14).gap(8).bg_surface().rounded_lg().bordered().children(|ui| {
-            ui.text("Настройте провайдера, чтобы начать — нужны base url, ключ и список моделей. Для большинства вендоров подходит тип openai-compatible.")
-                .text_sm();
-            if ui.button("Открыть настройки провайдеров").primary().clicked() {
-                *open_settings = true;
-            }
-        });
-        return;
-    }
-    ui.column().w_fill().p(8).gap(6).bg_surface().rounded_lg().bordered().children(|ui| {
-        if !attachments.is_empty() {
-            let chip_bg = ui.theme().muted;
-            ui.row().w_fill().gap(6).children(|ui| {
-                for (i, att) in attachments.iter().enumerate() {
-                    ui.row().gap(6).items_center().p(4).px(8).bg(chip_bg).rounded_md().children(|ui| {
-                        if let Some(thumb) = &att.thumb {
-                            ui.image(thumb).size(40, 28).alt(att.file_name.as_str());
-                        }
-                        let (label, note) = match &att.status {
-                            AttachmentStatus::Processing => (att.file_name.clone(), "обрабатываю…".to_string()),
-                            AttachmentStatus::Ready(p) => (att.file_name.clone(), p.note.clone()),
-                            AttachmentStatus::Failed(_) => (att.file_name.clone(), "не читается".to_string()),
-                        };
-                        ui.column().children(|ui| {
-                            ui.text(label).text_sm();
-                            ui.text(note).muted().text_sm();
-                        });
-                        if ui.button("×").small().ghost().clicked() {
-                            *remove_attachment = Some(i);
-                        }
-                    });
-                }
-            });
-        }
-        if !queued.is_empty() {
-            ui.column().w_fill().gap(2).children(|ui| {
-                for (i, q) in queued.iter().enumerate() {
-                    ui.text(format!("{}︎ в очереди: {}", i + 1, q)).muted().text_sm();
-                }
-            });
-        }
-        *submitted = ui
-            .textarea(input)
-            .placeholder("Сообщение opaline…")
-            .multiline(1)
-            .max_rows(8)
-            .unframed()
-            .w_fill()
-            .submitted();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.button("+").small().ghost().clicked() {
-                *attach_clicked = true;
-            }
-            if !providers.is_empty() {
-                let mut current_provider = selected_provider.to_string();
-                let before = current_provider.clone();
-                ui.select(&mut current_provider, providers);
-                if current_provider != before {
-                    if let Some(model) = config
-                        .provider(&current_provider)
-                        .and_then(|p| p.models.first())
-                    {
-                        *selection_clicked = Some((current_provider.clone(), model.clone()));
-                    }
-                }
-                if !models.is_empty() {
-                    let mut current_model = selected_model.to_string();
-                    let before_model = current_model.clone();
-                    ui.select(&mut current_model, models);
-                    if current_model != before_model {
-                        *selection_clicked = Some((current_provider.clone(), current_model.clone()));
-                    }
-                }
-            }
-            let modes = [
-                (PermissionMode::Ask, "ask"),
-                (PermissionMode::Auto, "auto"),
-                (PermissionMode::ReadOnly, "readonly"),
-                (PermissionMode::FullAuto, "full-auto"),
-            ];
-            ui.select(mode, &modes);
-            // Compact labels: the control row carries five widgets during a
-            // turn and every pixel is width the card does not have at small
-            // window sizes. The default entry names the control itself so
-            // the purpose is visible exactly when nothing is chosen yet.
-            let efforts = [
-                (String::new(), "effort"),
-                ("low".to_string(), "low"),
-                ("medium".to_string(), "medium"),
-                ("high".to_string(), "high"),
-            ];
-            ui.select(effort, &efforts);
-            ui.spacer();
-            if turn_active {
-                // Small variants — the row carries five controls during a
-                // turn and a full-size trio would overflow the card.
-                if ui.button("Stop").small().danger().clicked() {
-                    *stop_clicked = true;
-                }
-                // Mid-turn input is a choice: redirect the work in flight
-                // (steer) or wait its end (queue — the safe default, the
-                // primary button and what Enter means).
-                *steer_clicked = ui.button("Steer").small().clicked();
-                *send_clicked = ui.button("Queue").small().primary().clicked();
-            } else {
-                *send_clicked = ui.button("Send").primary().clicked();
-            }
-        });
-    });
 }
 
 impl OpalineApp {

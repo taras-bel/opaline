@@ -45,86 +45,87 @@ pub struct WsIntents {
 
 pub fn render_dialog(ui: &mut Ui<'_>, state: &mut WsDialogState, repos: &[Repo], workspaces: &[Workspace]) -> WsIntents {
     let mut intents = WsIntents { create: false, add_repo: false, close: false };
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
     ui.dialog(DIALOG_KEY).title("Новый workspace").children(|ui| {
-        ui.column().w(480).h(360).p(4).gap(10).children(|ui| {
-            ui.text("Worktree — изолированная копия репозитория со своей веткой: агенты параллельно не мешают друг другу. Chat — каталог без git для вопросов и исследований.")
-                .text_sm()
-                .muted();
-
-            ui.text("имя").text_sm().muted();
-            ui.text_input(&mut state.name).w_fill();
-
-            let kinds = [
-                (WorkspaceKind::Worktree, "worktree"),
-                (WorkspaceKind::Chat, "chat"),
-            ];
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.text("тип").text_sm().muted();
-                ui.select(&mut state.kind, &kinds);
+        ui.column().w_fill().gap(12).children(|ui| {
+            ui.field("Название").children(|ui| {
+                ui.text_input(&mut state.name).w_fill().placeholder("например: fix-auth").autofocus();
             });
+
+            ui.segmented(&mut state.kind).w_fill().aria_label("Тип").children(|g| {
+                g.item(WorkspaceKind::Worktree, "Worktree").icon(cpui::IconName::Worktree);
+                g.item(WorkspaceKind::Chat, "Chat").icon(cpui::IconName::MessageSquare);
+            });
+            let hint = if state.kind == WorkspaceKind::Worktree {
+                "Изолированная копия репозитория со своей веткой — агенты работают параллельно и не мешают друг другу."
+            } else {
+                "Каталог без git — для вопросов, исследований и черновиков."
+            };
+            ui.text(hint).text_size(12).text_color(tk.faint).line_height(18);
 
             if state.kind == WorkspaceKind::Worktree {
                 if repos.is_empty() {
-                    ui.text("Нет зарегистрированных репозиториев — добавьте ниже путь к git-клону.")
-                        .text_sm()
-                        .muted();
+                    ui.row().w_fill().p(10).gap(8).rounded(8).bg(tk.warning.alpha(0.1)).items_center().children(|ui| {
+                        ui.icon(cpui::IconName::Info).size(14).text_color(tk.warning);
+                        ui.text("Нет зарегистрированных репозиториев — добавьте путь к git-клону ниже.")
+                            .text_size(12)
+                            .line_height(18);
+                    });
                 } else {
                     let options: Vec<(String, String)> =
                         repos.iter().map(|r| (r.id.clone(), r.name.clone())).collect();
                     if state.repo_id.is_empty() {
                         state.repo_id = repos[0].id.clone();
                     }
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.text("репозиторий").text_sm().muted();
-                        ui.select(&mut state.repo_id, &options);
+                    ui.field("Репозиторий").children(|ui| {
+                        ui.select(&mut state.repo_id, &options).w_fill();
                     });
 
                     // Stacked creation (§2.5): fork off another layer's
                     // branch instead of the repo default. Only live
                     // worktree workspaces of THIS repo can parent — a
                     // stack is one object database deep by construction.
-                    let mut parents: Vec<(String, String)> = vec![(String::new(), "— нет, от default-ветки".into())];
+                    let mut parents: Vec<(String, String)> = vec![(String::new(), "нет — от основной ветки".into())];
                     for w in workspaces.iter().filter(|w| {
                         w.repo_id == state.repo_id
                             && w.kind == WorkspaceKind::Worktree
                             && w.status != WorkspaceStatus::Archived
                     }) {
-                        parents.push((w.id.clone(), format!("слой: {}", w.name)));
+                        parents.push((w.id.clone(), format!("слой поверх {}", w.name)));
                     }
                     if parents.len() > 1 {
                         if !parents.iter().any(|(id, _)| id == &state.parent_id) {
                             state.parent_id = String::new();
                         }
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.text("стек").text_sm().muted();
-                            ui.select(&mut state.parent_id, &parents);
+                        ui.field("Стек").children(|ui| {
+                            ui.select(&mut state.parent_id, &parents).w_fill();
                         });
                     }
                 }
-                ui.separator();
-                ui.text("добавить репозиторий (путь к git-клону)").text_sm().muted();
-                ui.row().gap(8).children(|ui| {
-                    ui.text_input(&mut state.new_repo_path).w_fill();
-                    if ui.button("Добавить").clicked() {
-                        intents.add_repo = true;
-                    }
+                ui.column().w_fill().h(1).bg(t.border).children(|_| {});
+                ui.field("Добавить репозиторий — путь к git-клону").children(|ui| {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text_input(&mut state.new_repo_path).w_fill().placeholder("D:\\projects\\my-repo");
+                        if ui.button("Добавить").icon(cpui::IconName::FolderPlus).outline().clicked() {
+                            intents.add_repo = true;
+                        }
+                    });
                 });
             }
 
             if !state.status.is_empty() {
-                ui.text(&state.status).text_sm();
+                ui.text(&state.status).text_size(12).text_color(t.muted_foreground);
             }
 
-            ui.spacer();
-            ui.row().gap(8).children(|ui| {
-                let can_create = state.kind == WorkspaceKind::Chat || !repos.is_empty();
-                let btn = ui.button("Создать").primary();
-                let btn = btn.disabled(!can_create);
-                if btn.clicked() {
-                    intents.create = true;
-                }
+            ui.row().w_fill().gap(8).pt(4).children(|ui| {
+                ui.spacer();
                 if ui.button("Отмена").ghost().clicked() {
                     intents.close = true;
+                }
+                let can_create = state.kind == WorkspaceKind::Chat || !repos.is_empty();
+                if ui.button("Создать").primary().disabled(!can_create).clicked() {
+                    intents.create = true;
                 }
             });
         });

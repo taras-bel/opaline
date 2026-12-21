@@ -75,6 +75,8 @@ pub struct Intents {
     pub add_local: Option<usize>,
     pub reprobe: bool,
     pub close: bool,
+    /// "system" | "light" | "dark" — the appearance picker's choice.
+    pub appearance: Option<&'static str>,
 }
 
 impl Intents {
@@ -88,6 +90,7 @@ impl Intents {
             add_local: None,
             reprobe: false,
             close: false,
+            appearance: None,
         }
     }
 }
@@ -98,79 +101,127 @@ pub fn render_dialog(
     state: &mut SettingsState,
 ) -> Intents {
     let mut intents = Intents::new();
-    ui.dialog(DIALOG_KEY).title("Провайдеры и модели").children(|ui| {
-        ui.scroll().w(560).h(420).children(|ui| {
-            if config.providers.is_empty() {
-                ui.text("Провайдеров пока нет. Добавьте первого ниже: для большинства вендоров \
-                         подходит тип openai-compatible — Moonshot, OpenRouter, DeepSeek, Mistral, \
-                         xAI, Ollama, LM Studio, llama-server.")
-                    .text_sm()
-                    .muted();
-            }
-            for provider in &config.providers {
-                render_provider_row(ui, provider, state, &mut intents);
-                ui.separator();
-            }
-
-            // Local free inference: servers discovered on this machine.
-            // Inference on these costs nothing — the whole point of the
-            // section is that the user should never need to know ports.
-            ui.row().gap(8).children(|ui| {
-                ui.text("Локальные провайдеры — инференс бесплатный").text_sm();
-                if ui.button("сканировать").clicked() {
-                    intents.reprobe = true;
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
+    ui.dialog(DIALOG_KEY).title("Настройки").children(|ui| {
+        ui.scroll().w_fill().h(460).children(|ui| {
+            ui.column().w_fill().gap(10).pr(6).children(|ui| {
+                // ── Appearance ──
+                crate::widgets::section_label(ui, "Оформление");
+                let mut appearance = match config.appearance.as_str() {
+                    "light" => "light",
+                    "dark" => "dark",
+                    _ => "system",
+                };
+                let changed = ui.segmented(&mut appearance).w_fill().aria_label("Тема").children(|g| {
+                    g.item("system", "Как в системе").icon(cpui::IconName::Monitor);
+                    g.item("light", "Светлая").icon(cpui::IconName::Sun);
+                    g.item("dark", "Тёмная").icon(cpui::IconName::Moon);
+                });
+                if changed {
+                    intents.appearance = Some(appearance);
                 }
-            });
-            if state.probing {
-                ui.text("сканирую порты…").text_sm().muted();
-            } else if state.probe_done && state.local_candidates.is_empty() {
-                ui.text("ничего не найдено. Docker Model Runner, Ollama, llama-server и LM Studio \
-                         появляются здесь, когда запущены — ни портов, ни id моделей знать не нужно.")
-                    .text_sm()
-                    .muted();
-            }
-            for (idx, cand) in state.local_candidates.iter().enumerate() {
-                let already = config.providers.iter().any(|p| p.base_url == cand.base_url);
-                ui.row().gap(8).children(|ui| {
-                    ui.column().w_fill().children(|ui| {
-                        ui.text(&cand.title).text_sm();
-                        ui.text(format!("{} — моделей: {}", cand.base_url, cand.models.len())).text_sm().muted();
-                    });
-                    if already {
-                        ui.text("уже добавлен").text_sm().muted();
-                    } else if ui.button("добавить").primary().clicked() {
-                        intents.add_local = Some(idx);
+
+                // ── Providers ──
+                crate::widgets::section_label(ui, "Провайдеры");
+                if config.providers.is_empty() {
+                    ui.text("Провайдеров пока нет. Найдите локальные ниже или добавьте свой: тип openai-compatible подходит Moonshot, OpenRouter, DeepSeek, Mistral, xAI, Ollama, LM Studio, llama-server.")
+                        .text_size(12)
+                        .text_color(tk.faint)
+                        .line_height(18);
+                }
+                for provider in &config.providers {
+                    render_provider_row(ui, provider, state, &mut intents);
+                }
+
+                // ── Local free inference ──
+                // Servers discovered on this machine. Inference on these
+                // costs nothing — the user should never need to know ports.
+                ui.row().w_fill().items_center().children(|ui| {
+                    crate::widgets::section_label(ui, "Локальные — бесплатно");
+                    if ui.button("Сканировать").icon(cpui::IconName::Refresh).small().ghost().clicked() {
+                        intents.reprobe = true;
                     }
                 });
-            }
-            ui.separator();
-
-            ui.text("Добавить провайдера").text_sm();
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.field("id — например moonshot").children(|ui| {
-                    ui.text_input(&mut state.form_id).w_fill();
-                });
-                let kinds = [
-                    (ProviderKind::OpenAiCompatible, "openai-compatible"),
-                    (ProviderKind::Anthropic, "anthropic"),
-                    (ProviderKind::Gemini, "gemini"),
-                ];
-                ui.field("тип").children(|ui| {
-                    ui.select(&mut state.form_kind, &kinds);
-                });
-                ui.field("base url — https://api.moonshot.ai/v1").children(|ui| {
-                    ui.text_input(&mut state.form_url).w_fill();
-                });
-                ui.field("api ключ").children(|ui| {
-                    ui.text_input(&mut state.form_key).w_fill().password();
-                });
-                if ui.button("Добавить").primary().clicked() {
-                    intents.add = true;
+                if state.probing {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.spinner().size(13);
+                        ui.text("сканирую порты…").text_size(12).text_color(tk.faint);
+                    });
+                } else if state.probe_done && state.local_candidates.is_empty() {
+                    ui.text("Ничего не найдено. Docker Model Runner, Ollama, llama-server и LM Studio появляются здесь, когда запущены — ни портов, ни id моделей знать не нужно.")
+                        .text_size(12)
+                        .text_color(tk.faint)
+                        .line_height(18);
                 }
+                for (idx, cand) in state.local_candidates.iter().enumerate() {
+                    let already = config.providers.iter().any(|p| p.base_url == cand.base_url);
+                    ui.row()
+                        .w_fill()
+                        .p(10)
+                        .gap(10)
+                        .items_center()
+                        .rounded(10)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            ui.icon(cpui::IconName::Cpu).size(16).text_color(tk.success);
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(&cand.title).text_sm().font_medium();
+                                ui.text(format!("{} · моделей: {}", cand.base_url, cand.models.len()))
+                                    .text_size(12)
+                                    .text_color(tk.faint)
+                                    .truncate();
+                            });
+                            if already {
+                                crate::widgets::icon_chip(ui, cpui::IconName::Check, "добавлен", Some(tk.success));
+                            } else if ui.button("добавить").small().primary().clicked() {
+                                intents.add_local = Some(idx);
+                            }
+                        });
+                }
+
+                // ── Add form ──
+                crate::widgets::section_label(ui, "Добавить провайдера");
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .rounded(10)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.field("id — например moonshot").children(|ui| {
+                            ui.text_input(&mut state.form_id).w_fill();
+                        });
+                        let kinds = [
+                            (ProviderKind::OpenAiCompatible, "openai-compatible"),
+                            (ProviderKind::Anthropic, "anthropic"),
+                            (ProviderKind::Gemini, "gemini"),
+                        ];
+                        ui.field("тип").children(|ui| {
+                            ui.select(&mut state.form_kind, &kinds).w_fill();
+                        });
+                        ui.field("base url — https://api.moonshot.ai/v1").children(|ui| {
+                            ui.text_input(&mut state.form_url).w_fill();
+                        });
+                        ui.field("api ключ").children(|ui| {
+                            ui.text_input(&mut state.form_key).w_fill().password();
+                        });
+                        if let Some(status) = state.status.get("form") {
+                            ui.text(status).text_size(12).text_color(tk.warning);
+                        }
+                        ui.row().w_fill().children(|ui| {
+                            ui.spacer();
+                            if ui.button("Добавить").icon(cpui::IconName::Plus).primary().clicked() {
+                                intents.add = true;
+                            }
+                        });
+                    });
             });
         });
-        ui.row().gap(8).children(|ui| {
-            if ui.button("Закрыть").clicked() {
+        ui.row().w_fill().pt(10).children(|ui| {
+            ui.spacer();
+            if ui.button("Закрыть").outline().clicked() {
                 intents.close = true;
             }
         });
@@ -184,43 +235,53 @@ fn render_provider_row(
     state: &mut SettingsState,
     intents: &mut Intents,
 ) {
-    ui.column().w_fill().gap(4).p(6).children(|ui| {
-        ui.row().gap(8).children(|ui| {
-            ui.rich_text::<()>(|t| {
-                t.bold(provider.id.as_str());
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(8)
+        .rounded(10)
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.icon(cpui::IconName::Plug).size(15).text_color(tk.accent);
+                ui.text(provider.id.as_str()).text_sm().font_semibold();
+                crate::widgets::chip(ui, kind_name(provider.kind), None);
+                ui.spacer();
+                if provider.api_key.is_some() {
+                    crate::widgets::icon_chip(ui, cpui::IconName::Key, "ключ задан", Some(tk.success));
+                } else {
+                    crate::widgets::icon_chip(ui, cpui::IconName::Key, "без ключа", None);
+                }
             });
-            ui.text(kind_name(provider.kind)).muted().text_sm();
-            if provider.api_key.is_some() {
-                ui.text("ключ задан").muted().text_sm();
-            } else {
-                ui.text("ключа нет").text_sm();
+            ui.text(&provider.base_url).mono().text_size(12).text_color(tk.faint).truncate();
+            ui.text(format!("моделей: {}", provider.models.len())).text_size(12).text_color(tk.faint);
+            if let Some(status) = state.status.get(&provider.id) {
+                ui.text(status).text_size(12).text_color(t.muted_foreground);
             }
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                if ui.button("проверить").icon(cpui::IconName::Zap).small().outline().clicked() {
+                    intents.ping = Some(provider.id.clone());
+                }
+                if ui.button("загрузить модели").icon(cpui::IconName::Download).small().outline().clicked() {
+                    intents.fetch_models = Some(provider.id.clone());
+                }
+                ui.spacer();
+                if ui.button("удалить").icon(cpui::IconName::Trash).small().ghost().clicked() {
+                    intents.delete = Some(provider.id.clone());
+                }
+            });
+            // Key replacement — the common operation after expiry.
+            let key_entry = state.edit_keys.entry(provider.id.clone()).or_default();
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text_input(key_entry).w_fill().placeholder("заменить ключ…").password();
+                if ui.button("сохранить ключ").small().clicked() {
+                    intents.save_key = Some(provider.id.clone());
+                }
+            });
         });
-        ui.text(&provider.base_url).muted().text_sm();
-        ui.text(format_args!("моделей: {}", provider.models.len())).muted().text_sm();
-        if let Some(status) = state.status.get(&provider.id) {
-            ui.text(status).text_sm();
-        }
-        ui.row().gap(8).children(|ui| {
-            if ui.button("проверить").clicked() {
-                intents.ping = Some(provider.id.clone());
-            }
-            if ui.button("загрузить модели").clicked() {
-                intents.fetch_models = Some(provider.id.clone());
-            }
-            if ui.button("удалить").danger().clicked() {
-                intents.delete = Some(provider.id.clone());
-            }
-        });
-        // Key replacement — the common operation after expiry.
-        let key_entry = state.edit_keys.entry(provider.id.clone()).or_default();
-        ui.row().gap(8).children(|ui| {
-            ui.text_input(key_entry).placeholder("заменить ключ…").password();
-            if ui.button("сохранить ключ").clicked() {
-                intents.save_key = Some(provider.id.clone());
-            }
-        });
-    });
 }
 
 pub fn kind_name(kind: ProviderKind) -> &'static str {

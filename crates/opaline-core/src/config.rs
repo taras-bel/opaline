@@ -17,6 +17,11 @@ pub struct OpalineConfig {
     pub default_provider: Option<String>,
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Desktop appearance: "system" (empty), "light" or "dark". A display
+    /// preference, but it lives with the rest of the user's choices so it
+    /// survives restarts without a second settings file.
+    #[serde(default)]
+    pub appearance: String,
     /// Where this config persists. Remembered at load, overridable in
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
@@ -25,7 +30,7 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), config_path: None }
     }
 }
 

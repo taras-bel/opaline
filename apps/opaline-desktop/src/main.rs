@@ -31,11 +31,10 @@ fn main() -> Result<(), cpui::Error> {
     cpui::run(
         Options::new("opaline")
             .size(1180, 800)
-            // The control row of the input card is dense by design; below
-            // this width the honest answer is a wider window, not a clipped
-            // button row.
-            .min_size(960, 620)
-            .theme(opaline_desktop::opaline_theme()),
+            // The shell adapts: the inspector steps aside, then the sidebar
+            // folds to a rail — narrow windows stay usable.
+            .min_size(720, 520)
+            .themes(opaline_desktop::opaline_light_theme(), opaline_desktop::opaline_theme()),
         app,
     )
 }

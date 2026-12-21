@@ -114,7 +114,7 @@ fn live_write_flow_with_permission_approval() {
     assert_eq!(harness.app.pending_permission_tool().as_deref(), Some("write_file"));
 
     // Approve through the real button.
-    harness.click(Role::Button, "Allow");
+    harness.click(Role::Button, "Разрешить");
 
     // The agent finishes: tool done, turn inactive, file on disk for real.
     let finished = pump_until(&mut harness, Duration::from_secs(120), |app| {
@@ -216,7 +216,7 @@ fn live_sessions_switch_and_resume_history() {
     assert!(pump_turn(&mut harness, Duration::from_secs(90)), "turn A never finished");
 
     // New session: the transcript swaps to the empty-session state.
-    harness.click(Role::Button, "+ Новая сессия");
+    harness.click(Role::Link, "Новая сессия");
     harness.frame();
     assert!(
         harness.app.debug_items().iter().any(|i| i.contains("пусто, начните диалог")),
@@ -230,9 +230,9 @@ fn live_sessions_switch_and_resume_history() {
 
     // Switch back: clicking session A in the sidebar rebuilds its transcript
     // from SQLite. The button label is the first user message preview.
-    let found = harness.find(Role::Button, "ALPHA-MARKER-111. Reply with just the word alpha.");
+    let found = harness.find(Role::Link, "ALPHA-MARKER-111. Reply with just the word alpha.");
     assert!(found.is_some(), "session A not in sidebar");
-    harness.click(Role::Button, "ALPHA-MARKER-111. Reply with just the word alpha.");
+    harness.click(Role::Link, "ALPHA-MARKER-111. Reply with just the word alpha.");
     harness.frame();
     let items = harness.app.debug_items();
     assert!(
@@ -448,7 +448,7 @@ fn live_parallel_workspaces_both_complete() {
     assert!(started, "first turn never started");
 
     // ── Create a worktree workspace through the real dialog. ──
-    harness.click(Role::Button, "+ новый");
+    harness.click(Role::Button, "Новый workspace");
     harness.frame();
     // The name input is the first text input in the dialog.
     let inputs = harness.all(Role::TextInput);
@@ -739,16 +739,13 @@ fn quick_switch_palette_jumps_between_workspaces() {
     harness.type_text(&target[..3]);
     harness.frame();
     harness.frame();
-    let buttons = harness.all(Role::Button);
-    let target_row = buttons.iter().find(|b| b.name().map(|n| n.contains(&format!("{target}  ·"))).unwrap_or(false));
-    assert!(
-        target_row.is_some(),
-        "{target} not in filtered palette: {:?} — palette state: {:?}",
-        buttons.iter().filter_map(|b| b.name()).collect::<Vec<_>>(),
-        harness.app.quick_switch
+    let shown = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
+    assert_eq!(
+        shown.first().map(String::as_str),
+        Some(target),
+        "{target} must lead the filtered palette: {shown:?}"
     );
-    let other_row = buttons.iter().find(|b| b.name().map(|n| n.contains(&format!("{other}  ·"))).unwrap_or(false));
-    assert!(other_row.is_none(), "{other} should be filtered out");
+    assert!(!shown.iter().any(|s| s == other), "{other} should be filtered out: {shown:?}");
 
     // Enter jumps to the first (only) match.
     harness.key(cpui::Key::Enter);
@@ -798,8 +795,11 @@ fn run_scripts_stream_into_the_terminal_panel() {
     config.default_model = Some("kimi-k3".into());
     config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
 
-    let app = OpalineApp::new(workspace.path().to_path_buf(), config)
+    let mut app = OpalineApp::new(workspace.path().to_path_buf(), config)
         .with_fleet_dir(fleet_dir_for("terminal"));
+    // Run actions live in the inspector, which a 1100px window keeps
+    // closed by default — open it the way the user does.
+    app.inspector_pref = Some(true);
     let mut harness = Harness::with(Setup::new().size(1100, 700), app);
     harness.frame();
 
@@ -807,7 +807,7 @@ fn run_scripts_stream_into_the_terminal_panel() {
     let ready = pump_until(&mut harness, Duration::from_secs(10), |_app| true);
     assert!(ready);
     harness.frame();
-    assert!(harness.find(Role::Button, "hello").is_some(), "run action visible in sidebar");
+    assert!(harness.find(Role::Button, "hello").is_some(), "run action visible in the inspector");
 
     // Run the short script through the real button.
     let hello_row = harness.find(Role::Button, "hello").expect("hello row");

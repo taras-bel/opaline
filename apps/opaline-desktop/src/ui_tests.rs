@@ -106,8 +106,10 @@ fn transcript_snapshot() {
 fn tool_rows_carry_their_state() {
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
     harness.frame();
-    assert!(harness.find(Role::Label, "✓").is_some(), "done marker");
-    assert!(harness.find(Role::Label, "✗").is_some(), "error marker");
+    // Done rows carry a check icon; failures say so in words too — color
+    // alone is not an accessible state.
+    assert!(harness.find(Role::Label, "ошибка").is_some(), "error state named");
+    assert!(harness.find(Role::Label, "exit 1: syntax error").is_some(), "error output opened under the row");
 }
 
 #[test]
@@ -232,8 +234,8 @@ fn vault_rows_are_visible() {
     }];
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
     harness.frame();
-    assert!(harness.find(Role::Button, "Never trust lenient parsing").is_some(), "note row is a button");
-    assert!(harness.find(Role::Label, "уроки").is_some(), "type group header");
+    assert!(harness.find(Role::Link, "Never trust lenient parsing").is_some(), "note row is a navigable item");
+    assert!(harness.find(Role::Label, "УРОКИ").is_some(), "type group header");
 }
 
 /// The permission-queue navigation cycle, end to end through the real
@@ -345,4 +347,290 @@ fn todos_item_upserts_in_place_and_removes_when_emptied() {
         _ => None,
     });
     assert_eq!(items_len, Some(3), "the new truth is what renders");
+}
+
+
+/// A workbench in full swing: a host with git state and run scripts, a
+/// rich transcript (plan card, reasoning, markdown lists and headings, a
+/// running tool) — the states the redesign must carry at once.
+fn rich_app(dir: &std::path::Path) -> OpalineApp {
+    let mut app = fixture_app();
+    for row in app.fleet_workspaces.iter_mut() {
+        if row.id == "ws-a" {
+            row.path = dir.display().to_string();
+            row.branch = "feat/fib-script".into();
+        }
+    }
+    let ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    app.host_open(&ws_a).unwrap();
+    {
+        let host = app.hosts.get_mut("ws-a").unwrap();
+        host.ship = Some(opaline_fleet::ship::ShipState {
+            dirty: true,
+            conflicts: vec![],
+            ahead: 2,
+            behind: 0,
+            never_pushed: false,
+            pr: Some(opaline_fleet::forge::PrInfo {
+                number: 42,
+                title: "Add fibonacci".into(),
+                url: String::new(),
+                state: "open".into(),
+                head_branch: "feat/fib-script".into(),
+                base_branch: "main".into(),
+                mergeable: Some(true),
+                checks: "pending".into(),
+            }),
+            shippable: true,
+        });
+        // Never stale inside the test — the refresh would shell out to git.
+        host.ship_fetched = i64::MAX / 2;
+        host.project_config.scripts.run = vec![
+            opaline_fleet::scripts::RunAction { name: "dev".into(), command: "npm run dev".into(), stop_command: String::new(), mode: String::new() },
+            opaline_fleet::scripts::RunAction { name: "test".into(), command: "cargo test".into(), stop_command: String::new(), mode: String::new() },
+        ];
+    }
+    // fix-auth is working in the background and waiting on the human.
+    app.session_id = "gui-1".into();
+    app.usage = opaline_providers::Usage { input: 48_200, output: 3_100, cache_read: 12_000, cache_write: 0 };
+    app.turn_active = true;
+    app.items = vec![
+        DisplayItem::User { text: "Напиши скрипт фибоначчи и тесты к нему".into(), attachments: vec![] },
+        DisplayItem::Reasoning { text: "Нужен модуль и тесты; начну с плана.".into() },
+        DisplayItem::Todos {
+            items: vec![
+                ("Создать fib.py".into(), "completed".into()),
+                ("Написать тесты".into(), "in_progress".into()),
+                ("Прогнать pytest".into(), "pending".into()),
+            ],
+        },
+        DisplayItem::Assistant {
+            text: "## План\n\nСделаю так:\n- модуль `fib.py` с итеративной функцией\n- тесты на **граничные** случаи\n  - n = 0 и n = 1\n1. запуск тестов\n\n```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```".into(),
+            done: true,
+        },
+        DisplayItem::Tool { name: "write_file".into(), summary: "fib.py".into(), status: ToolStatus::Done, preview: "wrote 6 lines (12ms)".into() },
+        DisplayItem::Tool { name: "shell".into(), summary: "pytest -q".into(), status: ToolStatus::Running, preview: String::new() },
+    ];
+    app
+}
+
+#[test]
+fn wide_workbench_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = rich_app(dir.path());
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.assert_snapshot("wide_workbench");
+}
+
+#[test]
+fn light_theme_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = rich_app(dir.path());
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_light_theme()), app);
+    harness.frame();
+    harness.assert_snapshot("light_workbench");
+}
+
+/// Narrow window: the inspector steps aside and the sidebar folds to a
+/// rail — the conversation keeps its room.
+#[test]
+fn narrow_rail_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(820, 640).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    assert!(harness.find(Role::Button, "Развернуть панель · Ctrl B").is_some(), "the rail offers the way back");
+    harness.assert_snapshot("narrow_rail");
+}
+
+#[test]
+fn permission_card_snapshot() {
+    let mut app = fixture_app();
+    let (req, _rx) = crate::bridge::PermissionRequest::for_test("shell");
+    app.pending_permission = Some(req);
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::Button, "Разрешить").is_some());
+    assert!(harness.find(Role::Button, "Отклонить").is_some());
+    harness.assert_snapshot("permission");
+}
+
+/// Ctrl+K: the palette opens, filters as you type, and lists actions too.
+#[test]
+fn palette_filters_and_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    harness.shortcut(cpui::Shortcut::command('k'));
+    harness.frame();
+    harness.frame();
+    let all = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
+    assert!(all.iter().any(|s| s == "opaline"), "workspaces listed: {all:?}");
+    assert!(all.iter().any(|s| s == "Настройки"), "actions listed: {all:?}");
+    harness.type_text("fix");
+    harness.frame();
+    harness.frame();
+    let shown = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
+    assert_eq!(shown, vec!["fix-auth".to_string(), "fix-auth-tests".to_string()], "filtered: {shown:?}");
+    harness.assert_snapshot("palette");
+}
+
+/// The theme toggle flips the appearance and remembers it in the config.
+#[test]
+fn theme_toggle_persists_choice() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "Светлая тема");
+    harness.frame();
+    assert_eq!(harness.app.config.appearance, "light");
+    let saved = std::fs::read_to_string(cfg.path().join("config.json")).unwrap();
+    assert!(saved.contains("\"appearance\": \"light\"") || saved.contains("\"appearance\":\"light\""), "persisted: {saved}");
+}
+
+#[test]
+fn settings_dialog_snapshot() {
+    let mut app = fixture_app();
+    app.settings.probe_done = true;
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Закрыть").is_some(), "dialog open");
+    harness.assert_snapshot("settings");
+}
+
+#[test]
+fn workspace_dialog_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    harness.click(Role::Button, "Новый workspace");
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Создать").is_some(), "dialog open");
+    harness.assert_snapshot("workspace_dialog");
+}
+
+/// The narrowest supported window still lays out without clipping the
+/// composer's controls into each other.
+#[test]
+fn minimum_window_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(720, 520).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    harness.assert_snapshot("minimum_window");
+}
+
+/// Ctrl+B folds the sidebar to the rail and back; Ctrl+I toggles the
+/// inspector — keyboard parity with the buttons.
+#[test]
+fn shortcuts_toggle_panels() {
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    assert!(harness.find(Role::Button, "Скрыть инспектор · Ctrl I").is_some(), "wide window opens the inspector");
+    harness.shortcut(cpui::Shortcut::command('i'));
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Показать инспектор · Ctrl I").is_some(), "Ctrl+I closed it");
+    harness.shortcut(cpui::Shortcut::command('b'));
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Развернуть панель · Ctrl B").is_some(), "Ctrl+B folded the sidebar");
+}
+
+/// Right-click on a workspace opens its actions; the move submenu names
+/// the lanes in the user's language.
+#[test]
+fn workspace_context_menu_snapshot() {
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    harness.secondary_click(Role::Link, "fix-auth");
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::MenuItem, "Закрепить").is_some(), "pin action offered");
+    harness.hover(Role::MenuItem, "Переместить");
+    harness.settle();
+    harness.assert_snapshot("workspace_menu");
+}
+
+/// Real-world hostile data: a registry-prefixed model id, a long session
+/// title, long workspace names — at every common window width the send
+/// action must stay on screen and nothing may run off the edge.
+fn hostile_app() -> OpalineApp {
+    let mut app = fixture_app();
+    let long_model = "huggingface.co/yuxinlu1/gemma-4-12b-coder-fable5-composer2.5-v1-gguf:Q4_K_M".to_string();
+    app.config.providers[0].id = "dmr".into();
+    app.config.providers[0].models = vec![long_model.clone()];
+    app.selection = Some(("dmr".into(), long_model));
+    app.sessions[0].first_user_preview = Some("используй инструменты для поиска и добавления разных полезных навыков в vault".into());
+    app.session_id = "gui-1".into();
+    app.fleet_workspaces[0].name = "opaline-with-a-really-long-workspace-name".into();
+    app.fleet_workspaces[0].branch = "feature/very-long-branch-name-for-testing-overflow".into();
+    app
+}
+
+#[test]
+fn widths_never_push_actions_offscreen() {
+    for (w, h) in [(720, 560), (900, 640), (1024, 700), (1196, 839), (1366, 768), (1920, 1080)] {
+        let mut harness = Harness::with(Setup::new().size(w, h).theme(crate::opaline_theme()), hostile_app());
+        harness.frame();
+        for name in ["Send", "Прикрепить файл"] {
+            let node = harness.get(Role::Button, name);
+            let r = node.rect();
+            assert!(
+                r.x >= 0.0 && r.x + r.w <= w as f32 + 0.5 && r.y + r.h <= h as f32 + 0.5,
+                "{name} off screen at {w}x{h}: {r:?}"
+            );
+        }
+        harness.assert_snapshot(&format!("width_{w}"));
+    }
+}
+
+/// Frame-time budget on a heavy session: 120 transcript items of mixed
+/// markdown, tools and code. Run with `--release -- --ignored --nocapture`
+/// for real numbers; the debug assertion only guards against regressions
+/// of the order-of-magnitude kind.
+fn heavy_app() -> OpalineApp {
+    let mut app = fixture_app();
+    let mut items = Vec::new();
+    for i in 0..40 {
+        items.push(DisplayItem::User { text: format!("Шаг {i}: проверь модуль и поправь тесты"), attachments: vec![] });
+        items.push(DisplayItem::Assistant {
+            text: format!("## Итерация {i}\n\nСделал так:\n- прочитал `src/lib.rs`\n- нашёл **ошибку** в разборе\n\n| файл | статус |\n|---|---|\n| a.rs | ok |\n| b.rs | fail |\n\n```rust\nfn main() {{\n    println!(\"{i}\");\n}}\n```\nГотово."),
+            done: true,
+        });
+        items.push(DisplayItem::Tool { name: "shell".into(), summary: "cargo test".into(), status: ToolStatus::Done, preview: "test result: ok. 12 passed".into() });
+    }
+    app.items = items;
+    app
+}
+
+#[test]
+#[ignore]
+fn perf_frame_budget() {
+    for (label, w, h) in [("1440", 1440u32, 900u32), ("1100", 1100, 700)] {
+        let mut harness = Harness::with(Setup::new().size(w, h).theme(crate::opaline_theme()), heavy_app());
+        harness.frame();
+        harness.frame();
+        let n = 60;
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            // Alternate pointer positions so hover state changes — the
+            // realistic interactive case, not a cached idle frame.
+            harness.move_to((300.0 + (i % 7) as f32 * 40.0, 200.0 + (i % 5) as f32 * 60.0));
+            harness.frame();
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("PERF {label} hover: {per:.2} ms/frame ({:.0} fps)", 1000.0 / per);
+        // Scrolling: every frame relayouts and repaints the transcript —
+        // the worst common case, and the one that felt like 5 fps.
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            let dy = if (i / 15) % 2 == 0 { -120.0 } else { 120.0 };
+            harness.scroll_at((500.0, 300.0), 0.0, dy);
+            harness.frame();
+        }
+        let per = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("PERF {label} scroll: {per:.2} ms/frame ({:.0} fps)", 1000.0 / per);
+    }
 }

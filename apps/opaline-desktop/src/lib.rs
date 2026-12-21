@@ -6,20 +6,24 @@ pub mod bridge;
 pub mod markdown;
 pub mod preview;
 pub mod settings;
+pub mod shell;
+pub mod theme;
 pub mod transcript;
+pub mod transcript_view;
 pub mod vault_view;
 pub mod wiring;
+pub mod widgets;
 pub mod ws_dialog;
 
 #[cfg(test)]
 mod ui_tests;
 
-/// One look, dark only for now: near-black zinc, opalescent violet accent,
-/// generous radius. Light theme is a deliberate later task — the references
-/// the design follows (kimi/chatgpt/devin) are all dark-first.
+/// The dark theme — kept as the single-theme entry point for callers that
+/// predate the light/dark pair (tests pin snapshots through it).
 pub fn opaline_theme() -> cpui::Theme {
-    cpui::Theme::dark()
-        .with_accent(cpui::Color::hex(0x8b7cf6))
-        .with_font_size(15.0)
-        .with_radius(10.0)
+    theme::dark()
+}
+
+pub fn opaline_light_theme() -> cpui::Theme {
+    theme::light()
 }
