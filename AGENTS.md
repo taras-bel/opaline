@@ -86,6 +86,12 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **kill_on_drop + Arc-in-proxy**: servers live exactly as long as the toolset — no orphaned chromium, no premature death mid-conversation.
 - The desktop wiring mirrors the CLI (wiring.rs, spawned on the wiring runtime inside the sync closure).
 
+## Managed tooling install discipline
+
+- The `*-install` command family (browser/ffmpeg/tensorhive/editor) shares one shape: fetch a release asset → extract with the SYSTEM bsdtar (no archive crates for a twice-a-year operation) → place into `%APPDATA%/opaline/bin` → verify by probing the binary's `--version`, never by hope.
+- **The tensorhive asset matrix is a CROSS-REPO CONTRACT**: opaline's `tensorhive-install` looks for exactly `tensorhive-x86_64-windows.zip` / `tensorhive-x86_64-linux.tar.gz` / `tensorhive-aarch64-macos.tar.gz` with binaries flat at the archive root, and the release workflow in the tensorhive repo must produce exactly those names. Change one side, change both. tensorhive dlopen's CUDA at runtime (libloading), so one binary per platform serves CPU-only and CUDA machines alike — no per-accelerator variants.
+- tensorhive is pre-release: while `releases/latest` 404s the installer must say so honestly and point at the repo — never pretend a partial success.
+
 ## Browser (obscura) operational facts
 
 - The browser is **obscura** (h4ckf0r0day/obscura, Rust, Apache-2.0) driven as an external binary — same discipline as git/gh, no linked engine. Resolution: `OPALINE_BROWSER` env → PATH → `%APPDATA%/opaline/bin/obscura.exe`. Install = download the release zip, **keep the bundled vcruntime DLLs beside both exes** (obscura + obscura-worker) or it silently won't start.

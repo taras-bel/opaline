@@ -137,7 +137,7 @@ opaline reflect       # distill a finished session into the vault
 opaline promote       # promote a vault procedure into a project skill
 opaline serve         # fleet state as HTTP+JSON on loopback
 opaline mcp           # the fleet exposed to external agents over MCP stdio
-opaline browser-install / ffmpeg-install / editor-install      # managed tooling
+opaline browser-install / ffmpeg-install / tensorhive-install / editor-install  # managed tooling
 opaline workspace / repo                                       # fleet management
 ```
 
