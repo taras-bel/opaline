@@ -24,4 +24,4 @@ pub use session::SessionSummary;
 pub use session::SessionStore;
 pub use review::{compute_diff, dedup, parse_findings, passes_evidence_gate, run_panel, Finding, ReviewReport, Severity, SPECIALISTS};
 pub use subagent::{SubagentTool, TASK_TOOL_NAME};
-pub use mentor::{detect_cli_mentors, detect_cli_mentors_in, mentor_prompt_section, CliMentor, ConsultMentorTool, Mentor, MentorBackend, CONSULT_TOOL_NAME};
+pub use mentor::{detect_cli_mentors, detect_cli_mentors_in, mentor_prompt_section, CliMentor, ConsultMentorTool, Mentor, MentorBackend, ModelMech, CONSULT_TOOL_NAME};

@@ -131,6 +131,25 @@ async fn consult_provider(
     Ok(text)
 }
 
+/// How a harness's model is chosen, when it can be chosen at all.
+/// Researched per harness against `--help` and vendor docs (2026-12) —
+/// the provenance lives on the table entries below. A harness whose
+/// mechanism is wrong is a broken consult, so an unknown mechanism is
+/// honestly `Fixed`, never a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMech {
+    /// `--model`-family flag — injection prepends `<flag> <id>` before the
+    /// template args. The exact spelling is part of the data (`--model`
+    /// everywhere verified so far, but the enum does not assume it).
+    Flag(&'static str),
+    /// Environment variable the harness reads for its model — injection
+    /// merges into `CliMentor::env`, argv untouched.
+    EnvVar(&'static str),
+    /// Not scriptable (zcode — documented, do not repair) or no known
+    /// mechanism. Selection is whatever the harness itself defaults to.
+    Fixed,
+}
+
 /// A detected locally-installed agent CLI usable as mentor. Invocation
 /// templates are the verified headless modes of each tool; where stdin is
 /// supported it is preferred because mentor briefs outgrow command-line
@@ -150,43 +169,189 @@ pub struct CliMentor {
     pub env: Vec<(String, String)>,
     /// Prompt on stdin when no `{prompt}` placeholder exists in args.
     pub stdin_prompt: bool,
+    /// How a model selection reaches this harness, when it is scriptable.
+    pub model_mech: ModelMech,
+    /// Curated catalog of meaningful choices for the picker — advisory
+    /// data, never exhaustive and never a hard requirement: vendor lineups
+    /// drift and a stale entry degrades to one honest consult error, not
+    /// corruption. Empty = free-form (user-config-dependent) or none known.
+    pub models: Vec<&'static str>,
 }
 
-/// PATH-scan candidates: (binary names, id, args template, stdin_prompt).
-/// Every template is the documented headless mode of its tool (researched
-/// against vendor docs, 2026-12 — CLI surfaces drift, `--help` is the
-/// authority). Multiple binaries per id: first hit wins (kiro-cli ships
-/// a `q` shim after the Amazon Q rebrand). `{prompt}` inside args marks
-/// where the brief lands; otherwise it is a trailing argument or stdin.
+/// One row of the detection table: the binary names to probe, the
+/// headless invocation template, and the model-selection surface.
+/// `models` is a curated catalog — see `CliMentor::models`.
+struct HarnessSpec {
+    /// Binary names probed in order; first hit wins (kiro-cli ships a `q`
+    /// shim after the Amazon Q rebrand).
+    bins: &'static [&'static str],
+    /// Stable slug: "claude", "codex", "opencode", "qwen".
+    id: &'static str,
+    /// Leading args; one element may be the `{prompt}` placeholder.
+    args: &'static [&'static str],
+    stdin_prompt: bool,
+    model_mech: ModelMech,
+    models: &'static [&'static str],
+}
+
+/// PATH-scan candidates. Every template is the documented headless mode
+/// of its tool (researched against vendor docs, 2026-12 — CLI surfaces
+/// drift, `--help` is the authority). `{prompt}` inside args marks where
+/// the brief lands; otherwise it is a trailing argument or stdin.
 /// Advisory-safety notes: cursor's print mode denies writes without
 /// --force, droid exec is read-only by default, codex exec sandboxes
 /// read-only — those three are structurally safe mentors; the rest rely
 /// on the advisory preamble below.
-const CLI_PATH_CANDIDATES: &[(&[&str], &str, &[&str], bool)] = &[
-    (&["claude"], "claude", &["-p"], true),
-    (&["codex"], "codex", &["exec"], false),
-    (&["opencode"], "opencode", &["run"], false),
-    (&["qwen"], "qwen", &[], false),
-    (&["gemini"], "gemini", &["-p", "{prompt}"], false),
+///
+/// Model-selection provenance per entry (researched 2026-12-23):
+/// "verified live" means the flag was run against the installed binary's
+/// own `--help` on this machine; "unverified" means vendor docs only —
+/// the harness is not installed here. Empty catalogs are honest absence:
+/// valid values are user-config- or plan-dependent (opencode, kilo, crush,
+/// aider, kimi, goose) or drift too fast for a static list to help.
+const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
+    // claude: aliases sonnet/opus/haiku are the documented stable surface
+    // (vendor cli-reference); full ids drift per release.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["claude"], id: "claude", args: &["-p"], stdin_prompt: true,
+        model_mech: ModelMech::Flag("--model"), models: &["sonnet", "opus", "haiku"],
+    },
+    // codex: `-m/--model` is a base-command flag documented as propagating
+    // to subcommands (vendor command reference) — the global-arg shape that
+    // survives placement before `exec`. Catalog is the documented gpt-5.x
+    // codex line — concrete ids drift within weeks, entries are advisory
+    // anchors.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["codex"], id: "codex", args: &["exec"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"),
+        models: &["gpt-5.2-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini"],
+    },
+    // opencode: VERIFIED LIVE — `opencode run --help` prints
+    // `-m, --model  model to use in the format of provider/model`.
+    // Valid values depend on which providers the user signed into;
+    // no static catalog is honest.
+    HarnessSpec {
+        bins: &["opencode"], id: "opencode", args: &["run"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // qwen: VERIFIED LIVE — `qwen --help` prints `-m, --model  Model`.
+    // Catalog ids are present in the installed package's own strings
+    // (qwen3-coder-plus is the mainline default).
+    HarnessSpec {
+        bins: &["qwen"], id: "qwen", args: &[], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"),
+        models: &["qwen3-coder-plus", "qwen3-coder-flash", "qwen3-coder-next"],
+    },
+    // gemini: `-m/--model` accepts the documented aliases auto/pro/flash/
+    // flash-lite (vendor model-selection docs) — the stable surface;
+    // concrete ids (gemini-3.x-…) drift per preview.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["gemini"], id: "gemini", args: &["-p", "{prompt}"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &["pro", "flash", "flash-lite"],
+    },
     // cursor-agent — `agent` is documented as an alias but far too
-    // collision-prone a binary name to claim on PATH.
-    (&["cursor-agent"], "cursor", &["-p"], false),
-    (&["copilot"], "copilot", &["-s", "-p", "{prompt}"], false),
-    (&["auggie"], "auggie", &["--print"], false),
-    (&["droid"], "droid", &["exec"], false),
-    (&["kiro-cli", "q"], "kiro", &["chat", "--no-interactive"], false),
-    (&["grok"], "grok", &["-p", "{prompt}"], false),
+    // collision-prone a binary name to claim on PATH. `--model` documented;
+    // valid ids are account-dependent (`agent models` lists them).
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["cursor-agent"], id: "cursor", args: &["-p"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // copilot: `--model=MODEL` documented in the vendor command reference
+    // (COPILOT_MODEL env also exists); valid values are plan-dependent.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["copilot"], id: "copilot", args: &["-s", "-p", "{prompt}"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // auggie: `--model` documented (accepts long or short names, optional
+    // `:<effort>` suffix); valid names are org-dependent (`auggie model list`).
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["auggie"], id: "auggie", args: &["--print"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // droid: `-m, --model <id>` documented for `droid exec`; ids drift and
+    // tier aliases are vendor-curated — no static catalog is honest.
+    // Positional caution: the flag is documented ON the `exec` subcommand —
+    // whether it survives placement before it is unverified.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["droid"], id: "droid", args: &["exec"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // kiro: `--model <MODEL>` documented on `kiro-cli chat`; valid ids are
+    // the bedrock-backed managed list (`--list-models`), account-dependent.
+    // Positional caution: the flag belongs to the `chat` subcommand —
+    // whether it survives placement before it is unverified.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["kiro-cli", "q"], id: "kiro", args: &["chat", "--no-interactive"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // grok: `-m, --model <MODEL>` documented in the vendor cli reference;
+    // the lineup drifts — no stable aliases documented.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["grok"], id: "grok", args: &["-p", "{prompt}"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
     // --quiet = print + text + final-message-only: the mentor's answer
     // without the tool-noise. Print mode auto-approves everything in
     // kimi — the advisory preamble is load-bearing here.
-    (&["kimi"], "kimi", &["--quiet", "-p", "{prompt}"], false),
-    (&["kilo"], "kilo", &["run", "--auto"], false),
-    (&["goose"], "goose", &["run", "--no-session", "-t", "{prompt}"], false),
-    (&["aider"], "aider", &["--message", "{prompt}", "--yes-always", "--no-auto-commits", "--no-stream", "--no-pretty"], false),
-    (&["crush"], "crush", &["run"], false),
+    // kimi `-m/--model` documented, but the value must be an alias defined
+    // in the user's own config `models` table — nothing static is honest.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["kimi"], id: "kimi", args: &["--quiet", "-p", "{prompt}"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // kilo: `-m, --model` in `provider/model` format documented both at
+    // root and on `kilo run` (an opencode fork — same flag surface), so
+    // placement before the subcommand is safe; valid values depend on
+    // the user's connected providers.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["kilo"], id: "kilo", args: &["run", "--auto"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // goose: GOOSE_MODEL is the documented mechanism (env overrides config;
+    // `goose run --model` also exists but the env rides CliMentor::env
+    // with no argv-order risk). Values are provider-dependent free-form.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["goose"], id: "goose", args: &["run", "--no-session", "-t", "{prompt}"], stdin_prompt: false,
+        model_mech: ModelMech::EnvVar("GOOSE_MODEL"), models: &[],
+    },
+    // aider: `--model` is the central documented flag, but aider is BYOK
+    // free-form — any litellm-routable id or user alias is valid.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["aider"], id: "aider", args: &["--message", "{prompt}", "--yes-always", "--no-auto-commits", "--no-stream", "--no-pretty"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
+    // crush: `crush run --model` documented since v0.34.0 (accepts `model`
+    // or `provider/model`); valid values depend on configured providers.
+    // Positional caution: the flag is local to the `run` subcommand —
+    // whether it survives placement before it is unverified.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["crush"], id: "crush", args: &["run"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &[],
+    },
     // print mode fails in untrusted directories without the trust bypass;
     // a mentor consult never touches the workspace anyway.
-    (&["devin"], "devin", &["-p", "{prompt}", "--respect-workspace-trust", "false"], false),
+    // devin: `--model` documented (DEVIN_MODEL env also exists); the family
+    // aliases are documented to "always resolve to the latest version in
+    // that model family" — the stable surface.
+    // unverified live (not installed here) — vendor docs
+    HarnessSpec {
+        bins: &["devin"], id: "devin", args: &["-p", "{prompt}", "--respect-workspace-trust", "false"], stdin_prompt: false,
+        model_mech: ModelMech::Flag("--model"), models: &["opus", "sonnet", "swe", "codex", "gemini"],
+    },
 ];
 
 /// CLI mentors cannot receive a system prompt — the invocation surface is
@@ -216,19 +381,21 @@ pub fn detect_cli_mentors_in(path_var: &str) -> Vec<CliMentor> {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let exts: Vec<&str> = if cfg!(windows) { vec![".exe", ".cmd", ".bat", ""] } else { vec![""] };
     let mut found = Vec::new();
-    for (bins, id, args, stdin_prompt) in CLI_PATH_CANDIDATES {
-        'next_cli: for bin in *bins {
+    for spec in CLI_PATH_CANDIDATES {
+        'next_cli: for bin in spec.bins {
             for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
                 for ext in &exts {
                     let candidate = PathBuf::from(dir).join(format!("{bin}{ext}"));
                     if candidate.is_file() {
                         found.push(CliMentor {
-                            id: id.to_string(),
-                            label: format!("{id} (cli)"),
+                            id: spec.id.to_string(),
+                            label: format!("{} (cli)", spec.id),
                             program: candidate,
-                            args: args.iter().map(|a| a.to_string()).collect(),
+                            args: spec.args.iter().map(|a| a.to_string()).collect(),
                             env: Vec::new(),
-                            stdin_prompt: *stdin_prompt,
+                            stdin_prompt: spec.stdin_prompt,
+                            model_mech: spec.model_mech,
+                            models: spec.models.to_vec(),
                         });
                         break 'next_cli;
                     }
@@ -238,6 +405,15 @@ pub fn detect_cli_mentors_in(path_var: &str) -> Vec<CliMentor> {
     }
     found
 }
+
+/// zcode's model-selection surface as pinned data: Fixed, empty catalog.
+/// Not scriptable and not repairable — headless zcode ignores config
+/// model keys, `/model` is eaten as prompt text, and no flag exists
+/// (AGENTS.md). Kept as constants both the constructor and the table-
+/// integrity test read, so the two can never drift apart. For GLM model
+/// *choice* the honest answer is the z.ai API provider, not this harness.
+const ZCODE_MODEL_MECH: ModelMech = ModelMech::Fixed;
+const ZCODE_MODELS: &[&str] = &[];
 
 /// ZCode (z.ai's agent, a Zed fork) — never on PATH, and its CLI is the
 /// Electron binary itself re-running as node (`ELECTRON_RUN_AS_NODE=1`)
@@ -274,6 +450,8 @@ fn detect_zcode() -> Option<CliMentor> {
         ],
         env,
         stdin_prompt: false,
+        model_mech: ZCODE_MODEL_MECH,
+        models: ZCODE_MODELS.to_vec(),
     })
 }
 
@@ -488,5 +666,74 @@ impl Tool for ConsultMentorTool {
             }
             Err(e) => Ok(opaline_tools::error_output(format!("mentor consult failed: {e}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The detection table is the single source of truth for per-harness
+    /// model selection — detection, the picker, and argv injection all
+    /// trust it blindly, so its entries must be internally coherent.
+    /// Vendor drift must never be able to panic table construction or
+    /// iteration: this test is the pin that keeps the data honest.
+    #[test]
+    fn harness_table_model_mechanisms_are_coherent() {
+        // zcode is the documented Fixed case: never scriptable, no catalog
+        // (AGENTS.md — selection lives in its own TUI session state).
+        assert_eq!(ZCODE_MODEL_MECH, ModelMech::Fixed);
+        assert!(ZCODE_MODELS.is_empty());
+
+        let mut ids = Vec::new();
+        for spec in CLI_PATH_CANDIDATES {
+            ids.push(spec.id);
+            assert!(!spec.bins.is_empty(), "{}: no binary names", spec.id);
+            match spec.model_mech {
+                // a flag mechanism names an actual flag token — injection
+                // prepends it verbatim before the template args
+                ModelMech::Flag(flag) => assert!(
+                    flag.starts_with('-') && !flag.contains(char::is_whitespace),
+                    "{}: flag mechanism '{flag}' is not a single flag token",
+                    spec.id
+                ),
+                ModelMech::EnvVar(var) => assert!(
+                    !var.is_empty()
+                        && var.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
+                    "{}: env mechanism '{var}' is not an env-var name",
+                    spec.id
+                ),
+                // a harness with no scriptable mechanism has no business
+                // carrying a catalog — the entries would be lies in the picker
+                ModelMech::Fixed => assert!(
+                    spec.models.is_empty(),
+                    "{}: Fixed mechanism with a non-empty catalog",
+                    spec.id
+                ),
+            }
+            // catalog entries are single tokens: they land in argv verbatim,
+            // where cmd.exe-flattening must never split them
+            let mut seen = Vec::new();
+            for model in spec.models {
+                assert!(
+                    !model.is_empty() && !model.contains(char::is_whitespace),
+                    "{}: catalog entry '{model}' is not a single token",
+                    spec.id
+                );
+                assert!(!seen.contains(&model), "{}: duplicate catalog entry '{model}'", spec.id);
+                seen.push(model);
+            }
+        }
+        // no duplicate ids — detection is first-hit-wins, a dupe is dead data
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(ids.len(), unique.len(), "duplicate harness ids: {ids:?}");
+
+        // claude's catalog is the pinned surface of the whole feature:
+        // the documented aliases, not full ids — those drift per release
+        let claude = CLI_PATH_CANDIDATES.iter().find(|s| s.id == "claude").expect("claude in the table");
+        assert!(claude.models.contains(&"sonnet"), "claude catalog carries sonnet");
+        assert!(claude.models.contains(&"opus"), "claude catalog carries opus");
     }
 }
