@@ -598,7 +598,8 @@ impl AgentRuntime {
             }
 
             if self.auto_compact {
-                self.maybe_compact(session_id, seq, history, events).await?;
+                self.maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens)
+                    .await?;
             }
 
             // Transcript self-editing: adopt a valid edit before the call.
@@ -644,7 +645,7 @@ impl AgentRuntime {
                 max_tokens: None,
                 temperature: None,
             };
-            let mut stream = match self.provider.stream_completion(req).await {
+            let mut stream = match self.provider.stream_completion(req.clone()).await {
                 Ok(s) => s,
                 Err(e) => {
                     // The API as backstop validator: a rejected EDIT is not
@@ -667,10 +668,30 @@ impl AgentRuntime {
                             handled = true;
                         }
                     }
-                    if !handled {
+                    if handled {
+                        continue;
+                    }
+                    // The provider says the transcript no longer fits — the
+                    // 100% case the estimate-based trigger can miss (a real
+                    // window smaller than the bytes-as-tokens guess). Compact
+                    // as hard as possible and retry once: the provider's own
+                    // rejection is the authoritative 100% signal, and a dead
+                    // turn helps no one.
+                    if self.auto_compact && is_context_overflow(&e.to_string()) {
+                        self.compact(session_id, seq, history, events, true).await?;
+                        match self.provider.stream_completion(req).await {
+                            Ok(s) => s,
+                            Err(e2) if is_context_overflow(&e2.to_string()) => {
+                                return Err(anyhow::anyhow!(
+                                    "context exhausted even after emergency compaction ({} messages remain): {e2:#}",
+                                    history.len()
+                                ));
+                            }
+                            Err(e2) => return Err(e2),
+                        }
+                    } else {
                         return Err(e);
                     }
-                    continue;
                 }
             };
 
@@ -722,6 +743,13 @@ impl AgentRuntime {
             }
 
             if let Some(err) = stream_error {
+                // Mid-stream overflow: the partial response is discarded and
+                // the history unchanged, so compaction plus the next loop
+                // iteration is an honest retry.
+                if self.auto_compact && is_context_overflow(&err) {
+                    self.compact(session_id, seq, history, events, true).await?;
+                    continue;
+                }
                 anyhow::bail!("provider error: {err}");
             }
 
@@ -1007,22 +1035,68 @@ impl AgentRuntime {
     }
 
     /// Structural compaction: when the serialized history approaches the
-    /// context budget, drop old tool excerpts. Nothing is lost — full bytes
-    /// live in the evidence index and retrieval is one tool call away.
+    /// context budget, shrink it. Two triggers, three escalating stages.
+    /// Triggers: the byte estimate (history plus the system prompt plus the
+    /// tool specs — the fixed overhead every request carries whether or not
+    /// the history is heavy), and the provider's own exact input count from
+    /// the last call — the one measurement no estimate beats, and the
+    /// honest signal when the real window is far smaller than the default
+    /// guess (CJK-heavy sessions, small free-tier models). Stages:
+    /// tombstones on old tool outputs and assistant text (lossless — full
+    /// bytes live in the evidence index); tombstones on old tool-call
+    /// ARGUMENTS and old reasoning (the exact parts the first stage missed
+    /// and the reason chats used to stay over budget after a "successful"
+    /// compaction: write payloads and reasoning mountains rode every later
+    /// request forever); and — emergency only — physically dropping the
+    /// oldest middle span, pressed into one summary note. A dead turn helps
+    /// no one; a dropped middle with a summary of it does.
     async fn maybe_compact(
         &self,
         session_id: &str,
         seq: i64,
         history: &mut Vec<Message>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
+        system_bytes: usize,
+        last_input_tokens: u64,
     ) -> anyhow::Result<()> {
+        let overhead = system_bytes + self.tools_bytes();
         let size: usize = history
             .iter()
             .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
             .sum();
-        if size < self.context_window * 3 / 4 {
+        let budget = self.context_window * 3 / 4;
+        let window_tokens = self.context_window / 4;
+        let emergency = size + overhead >= self.context_window
+            || (window_tokens > 0 && last_input_tokens >= (window_tokens * 7 / 8) as u64);
+        if size + overhead < budget && !emergency {
             return Ok(());
         }
+        self.compact(session_id, seq, history, events, emergency).await
+    }
+
+    /// Serialized size of the tool specs — the fixed part of every request
+    /// the history-side estimate must not ignore (an MCP toolset alone is
+    /// tens of thousands of tokens).
+    fn tools_bytes(&self) -> usize {
+        self.tools
+            .iter()
+            .map(|t| serde_json::to_string(&t.spec()).map(|s| s.len()).unwrap_or(0))
+            .sum()
+    }
+
+    /// The compaction itself. `emergency` = the wall is here or measured
+    /// imminent: after the tombstones, if the request would still not fit,
+    /// the middle span is dropped entirely. Emergency also fires from the
+    /// provider-rejection rescue path, where the provider itself is the
+    /// authority that 100% was reached.
+    async fn compact(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        emergency: bool,
+    ) -> anyhow::Result<()> {
         let before = history.len();
         // Keep: the first user message (the task) and the newest third of
         // history. Everything in between gets its bulky parts replaced with
@@ -1045,28 +1119,77 @@ impl AgentRuntime {
                         text.truncate(boundary);
                         text.push_str("\n[compacted]");
                     }
+                    Part::ToolCall { arguments, .. } if serde_json::to_string(arguments).map(|s| s.len() > 512).unwrap_or(false) => {
+                        // Old write payloads are the quiet giant: a file
+                        // body posted once rides every later request
+                        // forever. A short preview keeps the shape of what
+                        // was written; the evidence index holds the rest.
+                        let preview: String = serde_json::to_string(arguments)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(400)
+                            .collect();
+                        *arguments = serde_json::json!({ "_compacted": preview });
+                    }
                     _ => {}
                 }
             }
+            // Old reasoning is re-derivable from its own conclusions (kept
+            // in the assistant text); carrying every turn's full thinking
+            // is how a reasoning model triple-fills the window. Recent
+            // reasoning stays — the tail is what the model builds on.
+            if !matches!(msg.role, opaline_providers::Role::User) {
+                msg.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+            }
         }
-        // Semantic layer: summarize what the compacted span accomplished, so
-        // the model keeps the plot even though the bulk is gone. Best-effort:
-        // a failed summary must never break the turn.
-        if let Some(summary) = self.summarize_span(history, split).await {
-            let note = format!(
-                "[summary of earlier work this session — details live in the evidence index]\n{summary}"
-            );
+        // Emergency: still over the wall after the tombstones — physically
+        // remove the middle span. The summary is built BEFORE the drop (it
+        // reads what is being dropped) and best-effort by contract: a
+        // failed summary must never break the turn.
+        let size_after: usize = history
+            .iter()
+            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        if emergency && split > 1 && size_after + self.tools_bytes() >= self.context_window * 3 / 4 {
+            let summary = self.summarize_span(history, split).await.unwrap_or_default();
+            let dropped = split - 1;
+            history.drain(1..split);
+            let note = if summary.is_empty() {
+                format!("[{dropped} earlier messages were dropped because the context window filled; their outputs live in the evidence index — use evidence_search/evidence_fetch]")
+            } else {
+                format!("[summary of the {dropped} earlier messages dropped when the context window filled — details live in the evidence index]\n{summary}")
+            };
             if let Some(first) = history.first_mut() {
                 first.parts.push(Part::Text { text: note });
             }
         }
         let after = history.len();
-        if before != after || size > 0 {
-            let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
-        }
+        let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
         let _ = (session_id, seq); // persistence of compaction boundary arrives with M1's compaction milestone
         Ok(())
     }
+}
+
+/// Does a provider error mean "the transcript no longer fits the window"?
+/// Every provider words it differently — these are the documented
+/// signatures, matched case-insensitively. Quota and billing phrasing is
+/// deliberately NOT matched: those are a different wall, and no amount of
+/// compaction helps there.
+fn is_context_overflow(error: &str) -> bool {
+    let e = error.to_lowercase();
+    [
+        "context length",
+        "context_length",
+        "maximum context",
+        "context window",
+        "prompt is too long",
+        "input token count",
+        "too many input tokens",
+        "payload too large",
+        "request too large",
+    ]
+    .iter()
+    .any(|signature| e.contains(signature))
 }
 
 impl AgentRuntime {
@@ -1189,9 +1312,10 @@ mod compaction_tests {
             "test-model",
             dir.path().to_path_buf(),
         )
-        // Tiny window: compaction fires on a small history — the test
-        // exercises the logic, not the default constant.
-        .with_context_window(4096);
+        // Window sized so the fixture sits between the 75% budget and the
+        // 100% wall: the tombstone path runs, the emergency drop — which
+        // would REMOVE the tombstoned messages — does not.
+        .with_context_window(16384);
 
         // "x" + 1024 Cyrillic 'а' (2 bytes each) = 2049 bytes where byte
         // 2048 is the SECOND byte of the final character — the exact input
@@ -1210,7 +1334,7 @@ mod compaction_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         // The regression assertion is that this RETURNS rather than
         // panicking — before the fix the driver died exactly here.
-        rt.maybe_compact("s", 1, &mut history, &events_tx).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0).await.unwrap();
 
         let compacted_any = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.ends_with("[compacted]")))
@@ -1228,6 +1352,234 @@ mod compaction_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_tombstones_old_arguments_and_reasoning() {
+        // The quiet giants: a write_file payload and a reasoning mountain
+        // both live in history forever after the first-stage compaction —
+        // the exact reason chats stayed over budget and the turn died with
+        // the provider's context error anyway. 9 messages with keep_tail 4
+        // puts the giants in the old span while the tail stays whole; the
+        // size lands between the 75% budget and the 100% wall, so ONLY the
+        // tombstone stages run — the emergency drop is a separate test.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(32768);
+
+        let big_payload = "x".repeat(4000);
+        let big_reasoning = "ы".repeat(3000);
+        let mut history = vec![Message::user("задача")];
+        history.push(Message {
+            role: opaline_providers::Role::Assistant,
+            parts: vec![
+                Part::Reasoning { text: big_reasoning.clone() },
+                Part::ToolCall { id: "c1".into(), name: "write_file".into(), arguments: serde_json::json!({ "path": "f.txt", "content": big_payload }) },
+            ],
+        });
+        history.push(Message {
+            role: opaline_providers::Role::Tool,
+            parts: vec![Part::ToolResult { call_id: "c1".into(), content: big_payload.clone(), is_error: false }],
+        });
+        for i in 0..6 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::Reasoning { text: format!("r{i}{}", "ы".repeat(1000)) }],
+            });
+        }
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0).await.unwrap();
+
+        let compacted_args = history.iter().any(|m| {
+            m.parts.iter().any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some()))
+        });
+        assert!(compacted_args, "old tool-call arguments tombstoned");
+        let old_reasoning_gone = history
+            .iter()
+            .take(5)
+            .all(|m| m.parts.iter().all(|p| !matches!(p, Part::Reasoning { .. })));
+        assert!(old_reasoning_gone, "old reasoning dropped, not carried forever");
+        let recent_reasoning_kept = history
+            .iter()
+            .skip(5)
+            .any(|m| m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })));
+        assert!(recent_reasoning_kept, "the tail keeps its recent reasoning");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "Compacted event emitted");
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_drops_the_middle_and_keeps_the_task() {
+        // 100% case: even after tombstones the history would not fit — the
+        // middle span is physically dropped, the task and the tail stay,
+        // and the dropped story is pressed into a note on the first message.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        // Small window so the tombstoned history still cannot fit.
+        .with_context_window(4096);
+
+        let chunk = "x".repeat(150);
+        let mut history = vec![Message::user("важная задача")];
+        for i in 0..30 {
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{chunk}"), // under the tombstone line — the drop itself is the mechanism under test
+                    is_error: false,
+                }],
+            });
+        }
+        let n_before = history.len();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        assert!(history.len() < n_before, "the middle span was physically dropped: {} -> {}", n_before, history.len());
+        assert_eq!(history[0].role, opaline_providers::Role::User, "the task survives");
+        let first_text = history[0]
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                Part::Text { text } if text.contains("dropped") => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the drop note is on the first message");
+        assert!(first_text.contains("evidence index"), "the note points at retrieval");
+        // Post-drop the next request fits the ordinary budget — the tail
+        // (recent results, kept whole by design) plus the task plus the note.
+        let size: usize = history
+            .iter()
+            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        assert!(size < 4096 * 3 / 4, "post-drop history fits the budget: {size}");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "Compacted event emitted");
+    }
+
+    #[test]
+    fn overflow_signatures_match_all_provider_wordings() {
+        for sample in [
+            "Error 400: This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens.",
+            "invalid_request_error: context_length_exceeded",
+            "400 prompt is too long: 250000 tokens > 200000 maximum",
+            "The input token count (130000) exceeds the maximum number of tokens allowed (128000).",
+            "413 Payload Too Large",
+        ] {
+            assert!(is_context_overflow(sample), "must match: {sample}");
+        }
+        for not_overflow in [
+            "429 Too Many Requests: rate limited",
+            "quota exceeded for billing period",
+            "connection refused",
+            "invalid api key",
+        ] {
+            assert!(!is_context_overflow(not_overflow), "must NOT match (quota/net are different walls): {not_overflow}");
+        }
+    }
+
+    /// The rescue path end-to-end through the real drive loop: the provider
+    /// rejects the FIRST request with a context-overflow error — the
+    /// authoritative 100% signal our byte estimate can miss — the runtime
+    /// compacts hard and retries, and the turn completes instead of dying.
+    #[tokio::test]
+    async fn provider_overflow_error_triggers_compact_and_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OverflowOnce {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for OverflowOnce {
+            async fn stream_completion(&self, _req: CompletionRequest) -> anyhow::Result<EventStream> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    return Err(anyhow::anyhow!(
+                        "400 This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens."
+                    ));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("recovered".into()),
+                    ProviderEvent::Done { stop_reason: "end_turn".into() },
+                ])))
+            }
+            fn name(&self) -> &str {
+                "overflow-once"
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(OverflowOnce { calls: AtomicUsize::new(0) });
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            provider.clone(),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        );
+        SessionStore::new(store.clone())
+            .create_session("s9", &dir.path().display().to_string(), "test-model", "full-auto")
+            .unwrap();
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        // run() takes the runtime by Arc — the driver task holds it.
+        let (control, handle) = Arc::new(rt).run("s9".into(), "system".into(), events_tx).await;
+        control.send("задача");
+        // Headless-send discipline: the driver idles for input otherwise.
+        drop(control);
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the turn finishes inside the timeout")
+            .unwrap()
+            .expect("the turn SUCCEEDS — the rescue turned the provider's rejection into a retry");
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "exactly one retry after the overflow");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "the Compacted event explains the seam to the UI");
     }
 }
 
