@@ -1,0 +1,332 @@
+//! The skill itself: frontmatter parsing, scanning, the prompt catalog,
+//! and the writers that put new skills on disk.
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct SkillFrontmatter {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) complexity: String,
+    #[serde(default)]
+    pub(crate) estimated_time: String,
+    #[serde(default)]
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) requires: Vec<String>,
+    #[serde(default)]
+    pub(crate) depends_on: Vec<String>,
+}
+
+/// A skill — the parsed, validated, executable unit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Skill {
+    /// Directory slug (kebab-case). Stable identifier.
+    pub slug: String,
+    /// Human-readable name from frontmatter (or slug if missing).
+    pub name: String,
+    /// Optional tags for categorisation.
+    pub tags: Vec<String>,
+    /// One-line description.
+    pub description: String,
+    /// Full markdown body — the procedure itself.
+    pub body: String,
+    /// Semantic version, default "1.0".
+    pub version: String,
+    /// Complexity: low | medium | high, default "medium".
+    pub complexity: String,
+    /// Estimated time like "5m", "15m", "30m", default "10m".
+    pub estimated_time: String,
+    /// State: draft | experimental | approved | deprecated, default "approved".
+    pub state: String,
+    /// Machine-enforced mandatory outputs: workspace-relative paths or
+    /// glob patterns that must exist at turn end. Empty means the skill
+    /// is advisory — most are, and that is fine.
+    pub requires: Vec<String>,
+    /// Skill dependencies: other skill slugs that must be available.
+    /// Enables composition — a skill can require other skills to be loaded first.
+    pub depends_on: Vec<String>,
+    /// Absolute path to the skill directory.
+    pub path: PathBuf,
+}
+
+impl Skill {
+    /// Parse the SKILL.md text under a slug. No frontmatter is legal — a
+    /// hand-written markdown procedure is a valid skill (nameless,
+    /// tagless, versionless). Frontmatter adds the activation surface.
+    pub fn parse(slug: &str, text: &str, path: PathBuf) -> Result<Self> {
+        let (fm, body) = parse_frontmatter(text)?;
+
+        let skill = Skill {
+            slug: slug.to_string(),
+            name: if fm.name.is_empty() { slug.to_string() } else { fm.name },
+            tags: fm.tags,
+            description: fm.description,
+            body: body.trim().to_string(),
+            version: if fm.version.is_empty() { "1.0".to_string() } else { fm.version },
+            complexity: if fm.complexity.is_empty() { "medium".to_string() } else { fm.complexity },
+            estimated_time: if fm.estimated_time.is_empty() { "10m".to_string() } else { fm.estimated_time },
+            state: if fm.state.is_empty() { "approved".to_string() } else { fm.state },
+            requires: fm.requires,
+            depends_on: fm.depends_on,
+            path,
+        };
+
+        skill.validate()?;
+        Ok(skill)
+    }
+
+    /// Validate the skill against the schema. Returns errors if invalid.
+    pub fn validate(&self) -> Result<()> {
+        let mut errors = Vec::new();
+
+        if self.slug.is_empty() {
+            errors.push("skill slug is empty".to_string());
+        }
+        if self.name.is_empty() {
+            errors.push(format!("skill {}: name is empty", self.slug));
+        }
+        // Description is optional for backward compatibility with frontmatterless skills
+        // but recommended for discoverability
+
+        // version: semver-ish (digits and dots only, at least one digit)
+        if !self.version.is_empty() && !regex::Regex::new(r"^\d+(\.\d+)*$").unwrap().is_match(&self.version) {
+            errors.push(format!("skill {}: version '{}' must be semver-ish (e.g. 1.0, 2.3.1)", self.slug, self.version));
+        }
+
+        // complexity enum
+        if !self.complexity.is_empty() {
+            match self.complexity.as_str() {
+                "low" | "medium" | "high" => {}
+                _ => errors.push(format!("skill {}: complexity '{}' must be low|medium|high", self.slug, self.complexity)),
+            }
+        }
+
+        // estimated_time: \d+m
+        if !self.estimated_time.is_empty() {
+            if !regex::Regex::new(r"^\d+m$").unwrap().is_match(&self.estimated_time) {
+                errors.push(format!("skill {}: estimated_time '{}' must be like '5m', '15m', '30m'", self.slug, self.estimated_time));
+            }
+        }
+
+        // state enum
+        if !self.state.is_empty() {
+            match self.state.as_str() {
+                "draft" | "experimental" | "approved" | "deprecated" => {}
+                _ => errors.push(format!("skill {}: state '{}' must be draft|experimental|approved|deprecated", self.slug, self.state)),
+            }
+        }
+
+        // depends_on: each must be non-empty and not self-referential
+        for dep in &self.depends_on {
+            if dep.is_empty() {
+                errors.push(format!("skill {}: depends_on contains empty slug", self.slug));
+            }
+            if dep == &self.slug {
+                errors.push(format!("skill {}: cannot depend on itself", self.slug));
+            }
+        }
+
+        if !errors.is_empty() {
+            return Err(anyhow!("validation failed:\n{}", errors.join("\n")));
+        }
+        Ok(())
+    }
+
+    /// Check if skill is a draft (excluded from catalog by default).
+    pub fn is_draft(&self) -> bool {
+        self.state == "draft"
+    }
+
+    /// Check if skill is deprecated.
+    pub fn is_deprecated(&self) -> bool {
+        self.state == "deprecated"
+    }
+
+    /// Check if skill is experimental.
+    pub fn is_experimental(&self) -> bool {
+        self.state == "experimental"
+    }
+
+    /// Get estimated duration in minutes.
+    pub fn estimated_minutes(&self) -> u32 {
+        self.estimated_time.trim_end_matches('m').parse().unwrap_or(10)
+    }
+}
+
+/// Parse YAML frontmatter (--- delimited) from markdown text.
+/// Returns (frontmatter, body). Missing frontmatter returns empty frontmatter.
+pub(crate) fn parse_frontmatter(text: &str) -> Result<(SkillFrontmatter, String)> {
+    let text = text.trim_start();
+    if !text.starts_with("---") {
+        return Ok((SkillFrontmatter::default(), text.to_string()));
+    }
+    let after = &text[3..];
+    let end = after.find("---").context("unterminated frontmatter")?;
+    let fm_text = &after[..end].trim();
+    let body = after[end + 3..].to_string();
+    let fm: SkillFrontmatter = serde_yaml::from_str(fm_text).context("invalid YAML frontmatter")?;
+    Ok((fm, body))
+}
+
+/// Scan a skills directory and return all valid skills, sorted by slug.
+pub fn scan(dir: &Path) -> Result<Vec<Skill>> {
+    let mut skills = Vec::new();
+    if !dir.exists() {
+        return Ok(skills);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let slug = entry.file_name().to_string_lossy().to_string();
+        let skill_md = path.join("SKILL.md");
+        if !skill_md.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&skill_md)?;
+        match Skill::parse(&slug, &text, path) {
+            Ok(skill) => skills.push(skill),
+            Err(e) => {
+                eprintln!("warning: failed to parse skill '{}': {}", slug, e);
+            }
+        }
+    }
+    skills.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(skills)
+}
+
+/// Build a catalog string for the agent prompt. Includes all non-draft skills.
+pub fn catalog(skills: &[Skill], budget: usize) -> String {
+    let mut out = String::from("Skills — procedures this project crystallized into executable form. When the task matches a description, you MUST activate it with the skill_use tool before doing the work and follow what it says: these encode what went wrong before, and improvising rediscovers it the expensive way. (Reading the same-named vault note is NOT a substitute — the skill is the executable form.):");
+    let mut count = 0;
+    for skill in skills {
+        if skill.is_draft() {
+            continue;
+        }
+        if count >= budget {
+            out.push_str("\n… (more skills omitted, budget exceeded)");
+            break;
+        }
+        count += 1;
+
+        let desc = if skill.description.len() > 80 {
+            format!("{}…", &skill.description[..77])
+        } else {
+            skill.description.clone()
+        };
+
+        let tags_str = if !skill.tags.is_empty() {
+            format!(" [tags: {}]", skill.tags.join(", "))
+        } else {
+            String::new()
+        };
+
+        let version_str = if skill.version != "1.0" {
+            format!(" [v{}]", skill.version)
+        } else {
+            String::new()
+        };
+
+        let complexity_str = if skill.complexity != "medium" {
+            format!(" [{}]", skill.complexity)
+        } else {
+            String::new()
+        };
+
+        let time_str = if skill.estimated_time != "10m" {
+            format!(" ({})", skill.estimated_time)
+        } else {
+            String::new()
+        };
+
+        let state_str = if skill.state != "approved" {
+            format!(" [{}]", skill.state)
+        } else {
+            String::new()
+        };
+
+        let depends_str = if !skill.depends_on.is_empty() {
+            format!(" → {}", skill.depends_on.join(", "))
+        } else {
+            String::new()
+        };
+
+        let display = if !skill.tags.is_empty() || skill.version != "1.0" || skill.complexity != "medium" || skill.estimated_time != "10m" || skill.state != "approved" || !skill.depends_on.is_empty() {
+            format!("- {} — {}{}{}{}{}{}{}", skill.slug, desc, tags_str, version_str, complexity_str, time_str, state_str, depends_str)
+        } else {
+            format!("- {} — {}", skill.slug, desc)
+        };
+        out.push_str(&format!("\n{display}"));
+    }
+    out
+}
+
+/// Write a skill to disk — the promotion path's mechanical half. The body
+/// is the procedure; frontmatter carries the activation surface.
+pub fn write_skill(dir: &Path, slug: &str, name: &str, description: &str, body: &str) -> Result<PathBuf> {
+    write_skill_full(dir, slug, name, description, body, &[], "1.0", "medium", "10m", "approved", &[], &[])
+}
+
+/// Write a skill with full frontmatter including new fields.
+pub fn write_skill_full(
+    dir: &Path,
+    slug: &str,
+    name: &str,
+    description: &str,
+    body: &str,
+    tags: &[String],
+    version: &str,
+    complexity: &str,
+    estimated_time: &str,
+    state: &str,
+    requires: &[String],
+    depends_on: &[String],
+) -> Result<PathBuf> {
+    let skill_dir = dir.join(slug);
+    fs::create_dir_all(&skill_dir)?;
+
+    let mut fm = String::from("---\n");
+    fm.push_str(&format!("name: {}\n", name));
+    fm.push_str(&format!("description: {}\n", description));
+    if !tags.is_empty() {
+        fm.push_str("tags:\n");
+        for t in tags {
+            fm.push_str(&format!("  - {}\n", t));
+        }
+    }
+    fm.push_str(&format!("version: {}\n", version));
+    fm.push_str(&format!("complexity: {}\n", complexity));
+    fm.push_str(&format!("estimated_time: {}\n", estimated_time));
+    fm.push_str(&format!("state: {}\n", state));
+    if !requires.is_empty() {
+        fm.push_str("requires:\n");
+        for r in requires {
+            fm.push_str(&format!("  - {}\n", r));
+        }
+    }
+    if !depends_on.is_empty() {
+        fm.push_str("depends_on:\n");
+        for d in depends_on {
+            fm.push_str(&format!("  - {}\n", d));
+        }
+    }
+    fm.push_str("---\n\n");
+    fm.push_str(body);
+    fm.push('\n');
+
+    let skill_md = skill_dir.join("SKILL.md");
+    fs::write(&skill_md, fm)?;
+    Ok(skill_md)
+}
