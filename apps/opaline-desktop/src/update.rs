@@ -332,9 +332,11 @@ mod tests {
         )
         .unwrap();
 
-        // Stub build and stub exe: the script runs them verbatim.
+        // Stub build and stub exe: the script runs them verbatim. `start` on
+        // a .cmd rides `cmd /K`, so the stub must exit that shell explicitly —
+        // otherwise it inherits the piped stdout and `output()` waits forever.
         let exe = dir.path().join("launched.cmd");
-        std::fs::write(&exe, "@echo off\r\necho ok > launched.txt\r\n").unwrap();
+        std::fs::write(&exe, "@echo off\r\necho ok > launched.txt\r\nexit\r\n").unwrap();
         let script = updater_script(&work, &exe, "echo built > built.txt");
         let script_path = dir.path().join("update.cmd");
         std::fs::write(&script_path, &script).unwrap();
