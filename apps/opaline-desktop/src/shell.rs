@@ -981,11 +981,20 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         }
                     }
                     for c in &clis {
-                        // Per-model picks are a later picker surface; the
-                        // harness-level entries keep the harness default.
-                        keys.push(MentorSelection::Cli { cli: c.id.clone(), model: None });
-                        let idx = (keys.len() - 1).to_string();
-                        options.push((idx, format!("M: {} ·cli", c.id)));
+                        // A bare catalog-carrying harness row would be ambiguous:
+                        // its default is already one of the catalog choices. Only
+                        // catalog-less harnesses keep the harness-default entry.
+                        if c.models.is_empty() {
+                            keys.push(MentorSelection::Cli { cli: c.id.clone(), model: None });
+                            let idx = (keys.len() - 1).to_string();
+                            options.push((idx, format!("M: {} ·cli", c.id)));
+                            continue;
+                        }
+                        for model in &c.models {
+                            keys.push(MentorSelection::Cli { cli: c.id.clone(), model: Some((*model).to_string()) });
+                            let idx = (keys.len() - 1).to_string();
+                            options.push((idx, format!("M: {}/{} ·cli", c.id, model)));
+                        }
                     }
                     let cur = keys.iter().position(|k| *k == app.mentor_in_driver).unwrap_or(0).to_string();
                     let mut picked = cur.clone();

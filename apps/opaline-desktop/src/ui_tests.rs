@@ -6,7 +6,8 @@
 use crate::app::OpalineApp;
 use crate::transcript::{DisplayItem, ToolStatus};
 use cpui_test::{Harness, Role, Setup};
-use opaline_core::config::OpalineConfig;
+use opaline_core::config::{MentorSelection, OpalineConfig};
+use opaline_core::{CliMentor, ModelMech};
 use std::path::PathBuf;
 
 
@@ -112,6 +113,19 @@ fn fixture_app() -> OpalineApp {
     app
 }
 
+fn cli_fixture(id: &str, model_mech: ModelMech, models: Vec<&'static str>) -> CliMentor {
+    CliMentor {
+        id: id.into(),
+        label: format!("{id} (cli)"),
+        program: PathBuf::from(format!("{id}.exe")),
+        args: vec!["-p".into()],
+        env: Vec::new(),
+        stdin_prompt: true,
+        model_mech,
+        models,
+    }
+}
+
 #[test]
 fn transcript_snapshot() {
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
@@ -189,6 +203,74 @@ fn enter_submits_and_shift_enter_keeps_the_newline() {
     harness.key(cpui::Key::Enter);
     harness.frame();
     assert_eq!(harness.app.input, "hello\n", "plain Enter after a newline submits cleanly: {:?}", harness.app.input);
+}
+
+/// CLI mentors with a catalog offer one row per model, and the row chooses
+/// that exact model — the keys/options parallel vectors are indexing-critical.
+/// A catalog-less harness keeps its single harness-default row, because there
+/// is honestly nothing else to choose.
+#[test]
+fn mentor_picker_lists_catalog_models_and_selects_them() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.cli_mentors = Some(vec![
+        cli_fixture("claude", ModelMech::Flag("--model"), vec!["sonnet", "opus", "haiku"]),
+        cli_fixture("zcode", ModelMech::Fixed, vec![]),
+    ]);
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+
+    let mentor = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|el| el.node.value() == Some("Ментор: выкл"))
+        .expect("mentor select starts at Off");
+    harness.click_at(mentor.center());
+    harness.frame();
+    harness.frame();
+
+    let rows = harness.all(Role::ListBoxOption);
+    let names: Vec<&str> = rows.iter().filter_map(|row| row.name()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Ментор: выкл",
+            "M: moonshot/kimi-k3",
+            "M: moonshot/kimi-k3.1-pro",
+            "M: claude/sonnet ·cli",
+            "M: claude/opus ·cli",
+            "M: claude/haiku ·cli",
+            "M: zcode ·cli",
+        ],
+        "catalog models replace the ambiguous bare claude row; zcode stays bare"
+    );
+    pin_snapshot(&mut harness, "mentor_picker");
+
+    harness.click(Role::ListBoxOption, "M: claude/opus ·cli");
+    harness.frame();
+    assert_eq!(
+        harness.app.mentor_in_driver,
+        MentorSelection::Cli { cli: "claude".into(), model: Some("opus".into()) },
+        "the visible row maps to its own key, not a neighbor in the parallel vectors"
+    );
+
+    // The catalog-less row still means harness default: no synthesized model.
+    let mentor = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|el| el.node.value() == Some("M: claude/opus ·cli"))
+        .expect("the chosen claude model is shown");
+    harness.click_at(mentor.center());
+    harness.frame();
+    harness.frame();
+    harness.click(Role::ListBoxOption, "M: zcode ·cli");
+    harness.frame();
+    assert_eq!(
+        harness.app.mentor_in_driver,
+        MentorSelection::Cli { cli: "zcode".into(), model: None },
+        "the bare catalog-less row keeps model None"
+    );
 }
 
 /// Discovery must cover every documented default port in the local
