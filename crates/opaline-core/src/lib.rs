@@ -13,6 +13,7 @@ pub mod prompt;
 pub mod review;
 pub mod session;
 pub mod subagent;
+pub mod subscriptions;
 pub mod transcript_edit;
 
 pub use agent::{AgentRuntime, ApproveAll, ConversationControl, DenyAll, InputMode, PermissionHandler, RuntimeEvent, UserInput};

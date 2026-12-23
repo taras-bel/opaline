@@ -233,6 +233,11 @@ enum Commands {
         #[command(subcommand)]
         command: WorkspaceCommands,
     },
+    /// Providers: built-in subscription presets become config entries.
+    Providers {
+        #[command(subcommand)]
+        command: ProvidersCommands,
+    },
     /// MCP server over stdio — exposes the fleet read surface to external
     /// agents (the supervisor pattern, §2.9).
     Mcp,
@@ -315,6 +320,24 @@ enum WorkspaceCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum ProvidersCommands {
+    /// Add a provider from a built-in preset: `opaline providers add zai`
+    /// turns a z.ai GLM Coding Plan subscription into a configured
+    /// provider — key in, models fetched, entry written.
+    Add {
+        /// Preset id or alias: zai, zai-openai.
+        preset: String,
+        /// API key — otherwise the preset's env var (ZAI_API_KEY for the
+        /// z.ai presets), otherwise prompted on stdin.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Overwrite an existing provider entry with the same id.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 struct CliPermissionHandler;
 
 #[async_trait::async_trait]
@@ -374,6 +397,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Repo { command } => match command {
             RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
             RepoCommands::List { json } => fleet_cli::repo_list(json),
+        },
+        Commands::Providers { command } => match command {
+            ProvidersCommands::Add { preset, api_key, force } => providers_add(&preset, api_key, force).await,
         },
         Commands::Workspace { command } => match command {
             WorkspaceCommands::New { repo, name, kind, parent, json } => {
@@ -1673,6 +1699,114 @@ fn kind_wire_name(kind: opaline_core::config::ProviderKind) -> &'static str {
     }
 }
 
+/// `opaline providers add`: preset → config entry, then a best-effort
+/// model fetch. The fetch degrades honestly — a network failure is not a
+/// config failure: the entry is written either way, because a key typo or
+/// a downed network is fixable later, while a provider never written is
+/// work lost. Ordering matters: the duplicate refusal and the key
+/// resolution both happen before any network.
+async fn providers_add(preset_id: &str, api_key: Option<String>, force: bool) -> anyhow::Result<()> {
+    use opaline_core::subscriptions as subs;
+    let preset = subs::find_preset(preset_id).ok_or_else(|| {
+        let valid = subs::provider_presets().iter().map(|p| p.id).collect::<Vec<_>>().join(", ");
+        anyhow::anyhow!("unknown preset '{preset_id}' — valid presets: {valid}")
+    })?;
+
+    let mut config = opaline_core::config::OpalineConfig::load();
+    if config.providers.iter().any(|p| p.id == preset.id) && !force {
+        anyhow::bail!("provider '{}' already exists — re-run with --force to overwrite", preset.id);
+    }
+
+    let key = resolve_preset_key(preset, api_key)?;
+    let mut entry = subs::preset_entry(preset, Some(key))
+        .ok_or_else(|| anyhow::anyhow!("preset '{}' carries unknown kind '{}' — preset data bug", preset.id, preset.kind))?;
+
+    // Bounded on purpose: an unanswered SYN is indistinguishable from a
+    // slow vendor for minutes at OS defaults, and a hang would eat the
+    // config write that is the whole point of the command.
+    let fetch = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        opaline_providers::registry::fetch_models(&entry.base_url, entry.api_key.as_deref()),
+    )
+    .await;
+    match fetch {
+        Ok(Ok(models)) if !models.is_empty() => {
+            println!("fetched {} model(s):", models.len());
+            for model in &models {
+                println!("  {model}");
+            }
+            entry.models = models;
+        }
+        Ok(Ok(_)) => {
+            // Zero models is a failure for a preset: subscription providers
+            // always have a catalog, so an empty answer means the key is
+            // wrong or the gateway quietly rejected the listing — z.ai's
+            // anthropic shim wraps even auth failures in HTTP 200 envelopes,
+            // which is exactly the case a bare "fetched 0 model(s)" would hide.
+            eprintln!("[providers] model fetch failed: endpoint answered but listed zero models — key invalid or listing unsupported on this wire");
+            eprintln!("[providers] entry kept with empty models — re-run with --force once the key or network is fixed");
+        }
+        Ok(Err(e)) => {
+            eprintln!("[providers] model fetch failed: {e:#}");
+            eprintln!("[providers] entry kept with empty models — re-run with --force once the key or network is fixed");
+        }
+        Err(_) => {
+            eprintln!("[providers] model fetch failed: timed out after 20s");
+            eprintln!("[providers] entry kept with empty models — re-run with --force once the network is fixed");
+        }
+    }
+
+    config.providers.retain(|p| p.id != preset.id);
+    config.providers.push(entry);
+    config.save()?;
+    let whereabouts = config.config_path.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "config".into());
+    println!("provider '{}' ({}) written to {whereabouts}", preset.id, preset.label);
+    Ok(())
+}
+
+/// Key resolution order: the flag, then the preset's env vars, then the
+/// stdin prompt. Empty strings are absence — a whitespace key is a typo,
+/// not a credential.
+fn resolve_preset_key(preset: &opaline_core::subscriptions::ProviderPreset, flag: Option<String>) -> anyhow::Result<String> {
+    if let Some(key) = flag.filter(|k| !k.trim().is_empty()) {
+        return Ok(key);
+    }
+    if let Some(key) = preset_env_key(preset) {
+        return Ok(key);
+    }
+    prompt_preset_key(preset)
+}
+
+/// Env var candidates for a preset's key, most specific first: the
+/// preset's own upper-snake name, then the vendor prefix — `zai-openai`
+/// inherits ZAI_API_KEY because both wires are the same z.ai key.
+fn preset_env_key(preset: &opaline_core::subscriptions::ProviderPreset) -> Option<String> {
+    let upper_snake = |s: &str| {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect::<String>()
+    };
+    let mut names = vec![format!("{}_API_KEY", upper_snake(preset.id))];
+    if let Some((vendor, _)) = preset.id.split_once('-') {
+        names.push(format!("{}_API_KEY", upper_snake(vendor)));
+    }
+    names.iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+}
+
+/// rpassword is deliberately absent from the dependency tree, so the
+/// prompt echoes — and says so, pointing at the non-echoing channels.
+fn prompt_preset_key(preset: &opaline_core::subscriptions::ProviderPreset) -> anyhow::Result<String> {
+    use std::io::Write;
+    eprintln!("paste the API key for {} — get it at {}", preset.label, preset.api_key_hint);
+    eprintln!("warning: input echoes — use --api-key or the env var to keep the key off the screen");
+    eprint!("api key: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let key = line.trim().to_string();
+    if key.is_empty() {
+        anyhow::bail!("no key provided — pass --api-key, set the env var, or paste a key at the prompt");
+    }
+    Ok(key)
+}
 
 /// `opaline workspace run-action`: direct actions execute inline; agent-
 /// dispatched ones become headless turns carrying the ship prompt
