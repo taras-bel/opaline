@@ -148,16 +148,19 @@ async fn egress_allowlist_is_enforced() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = ctx(&tmp);
-    // wget is busybox-built into alpine. The allowlist names example.com
+    // wget is busybox-built into alpine. The allowlist names neverssl.com
     // only: a fetch there passes the proxy, anything else is refused —
     // the refusal is kern's proxy, so this test proves enforcement rather
-    // than configuration.
+    // than configuration. neverssl.com is the fixture host on purpose:
+    // plain HTTP, always 200, no CDN mood — example.com started 403ing
+    // proxied plain-wget clients and sank this test while the product
+    // code was innocent.
     let out = Shell::default()
         .execute(
             serde_json::json!({
-                "command": "wget -q -T 10 -O /dev/null http://example.com && echo allowed-ok || echo allowed-FAIL; wget -q -T 10 -O /dev/null http://detectportal.firefox.com && echo other-LEAKED || echo other-blocked",
+                "command": "wget -q -T 10 -O /dev/null http://neverssl.com && echo allowed-ok || echo allowed-FAIL; wget -q -T 10 -O /dev/null http://detectportal.firefox.com && echo other-LEAKED || echo other-blocked",
                 "sandbox": true,
-                "egress": "example.com",
+                "egress": "neverssl.com",
                 "timeout_ms": 60000
             }),
             &mut ctx,
