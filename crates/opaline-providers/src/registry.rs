@@ -26,6 +26,46 @@ pub fn build(kind: &str, base_url: &str, api_key: Option<&str>) -> Option<Arc<dy
 /// model ids sorted for stable pickers. Local servers (llama.cpp, Ollama,
 /// LM Studio) answer this too, which is what makes it universal.
 pub async fn fetch_models(base_url: &str, api_key: Option<&str>) -> anyhow::Result<Vec<String>> {
+    fetch_models_with_hint(base_url, api_key).await.map(|(ids, _)| ids)
+}
+
+/// What a local server's own model listing says about it. Many engines
+/// announce `owned_by` per model ("ollama", "lmstudio", "vllm") — when one
+/// of the known signatures appears, discovery can name the engine even
+/// when it runs on a nonstandard or shared port. Substring match on
+/// purpose: engines suffix their owners.
+const ENGINE_HINTS: [(&str, &str); 6] = [
+    ("ollama", "Ollama"),
+    ("lmstudio", "LM Studio"),
+    ("vllm", "vLLM"),
+    ("sglang", "SGLang"),
+    ("jan", "Jan"),
+    ("koboldcpp", "KoboldCpp"),
+];
+
+/// Read the engine hint off a parsed /models body: the first model whose
+/// `owned_by` matches a known signature names the engine. None is normal —
+/// llama.cpp and friends don't announce themselves, and the port-guessed
+/// title stays in charge.
+pub fn engine_hint(body: &serde_json::Value) -> Option<&'static str> {
+    for model in body.get("data")?.as_array()? {
+        let owner = model.get("owned_by")?.as_str()?.to_lowercase();
+        for (signature, title) in ENGINE_HINTS {
+            if owner.contains(signature) {
+                return Some(title);
+            }
+        }
+    }
+    None
+}
+
+/// Model ids plus the engine hint the response itself carries. The hint
+/// is best-effort by design: absence degrades to the port-based title,
+/// never to an error.
+pub async fn fetch_models_with_hint(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::Client::new();
     let mut request = client.get(&url);
@@ -47,7 +87,7 @@ pub async fn fetch_models(base_url: &str, api_key: Option<&str>) -> anyhow::Resu
         })
         .unwrap_or_default();
     ids.sort();
-    Ok(ids)
+    Ok((ids, engine_hint(&body)))
 }
 
 /// A cheap liveness probe: one-token completion would cost money, so the
@@ -75,5 +115,36 @@ mod tests {
     #[test]
     fn factory_rejects_unknown_kinds() {
         assert!(build("aws-bedrock", "x", None).is_none());
+    }
+
+    #[test]
+    fn engine_hint_reads_owned_by() {
+        let ollama = serde_json::json!({
+            "data": [
+                {"id": "gemma4:latest", "owned_by": "ollama"},
+                {"id": "qwen3:8b", "owned_by": "library"}
+            ]
+        });
+        assert_eq!(engine_hint(&ollama), Some("Ollama"));
+
+        let lmstudio = serde_json::json!({
+            "data": [{"id": "qwen2.5-7b-instruct", "owned_by": "lmstudio"}]
+        });
+        assert_eq!(engine_hint(&lmstudio), Some("LM Studio"));
+
+        // No announcement — llama.cpp never claims an owner.
+        let bare = serde_json::json!({"data": [{"id": "model"}]});
+        assert_eq!(engine_hint(&bare), None);
+        assert_eq!(engine_hint(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn engine_hint_survives_hostile_shapes() {
+        // owned_by that is not a string, data that is not a list — the
+        // hint degrades to None, never panics.
+        let hostile = serde_json::json!({"data": [{"id": "x", "owned_by": 42}]});
+        assert_eq!(engine_hint(&hostile), None);
+        let not_list = serde_json::json!({"data": "hello"});
+        assert_eq!(engine_hint(&not_list), None);
     }
 }
