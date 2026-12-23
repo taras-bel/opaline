@@ -62,8 +62,13 @@ impl Tool for SkillUse {
         // Scanned fresh at every activation: a skill promoted mid-session —
         // possibly by another workspace of this same project — must be
         // visible immediately. The scan is a directory walk of a handful
-        // of small files; freshness beats caching here.
-        let skills = opaline_skills::scan(self.dir.as_path());
+        // of small files; freshness beats caching here. A scan failure is
+        // an honest error result, never a panic — a malformed SKILL.md in
+        // the project must not kill the agent's turn.
+        let skills = match opaline_skills::scan(self.dir.as_path()) {
+            Ok(s) => s,
+            Err(e) => return Ok(error_output(format!("skill scan failed: {e:#}"))),
+        };
         let Some(skill) = skills.iter().find(|s| s.slug == name) else {
             let available: Vec<&str> = skills.iter().map(|s| s.slug.as_str()).collect();
             return Ok(error_output(format!(
@@ -100,7 +105,11 @@ impl Tool for SkillUse {
 /// the caller appends unconditionally.
 pub fn skill_wiring(workspace_path: &Path, repo_path: Option<&Path>) -> (Vec<std::sync::Arc<dyn Tool>>, String) {
     let dir = skills_dir_for_workspace(workspace_path, repo_path);
-    let skills = opaline_skills::scan(&dir);
+    // Wiring degrades, never dies: a scan failure here (malformed SKILL.md
+    // in the project) must not take session construction down with it —
+    // the session simply starts skill-less, and the first activation
+    // attempt reports the scan error honestly.
+    let skills = opaline_skills::scan(&dir).unwrap_or_default();
     let catalog = opaline_skills::catalog(&skills, 1500);
     (
         vec![std::sync::Arc::new(SkillUse { dir: Arc::new(dir) }) as std::sync::Arc<dyn Tool>],

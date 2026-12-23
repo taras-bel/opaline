@@ -1615,7 +1615,10 @@ async fn run_headless_impl(
         let activated = opaline_skills::activated_slugs(&path);
         if !activated.is_empty() {
             let skills_dir = opaline_tools::skill::skills_dir_for_workspace(&path, repo_path.as_deref());
-            let catalog = opaline_skills::scan(&skills_dir);
+            // A scan failure skips enforcement rather than killing the
+            // send — the confrontation loop must never be why a finished
+            // task reports failure.
+            let catalog = opaline_skills::scan(&skills_dir).unwrap_or_default();
             let mut missing_report = Vec::new();
             for slug in &activated {
                 if let Some(skill) = catalog.iter().find(|s| &s.slug == slug) {

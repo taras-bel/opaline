@@ -207,7 +207,13 @@ fn contract_enforcement_produces_the_mandatory_output() {
         "Dependencies audit",
         "Use whenever auditing or inventorying the project's dependencies or toolchain requirements.",
         "Analyze what this project depends on: read every manifest and config present,          and write your dependency analysis as a prose answer in the chat — cover what          each dependency is for and whether it looks necessary.",
+        &[],
+        "1.0",
+        "medium",
+        "10m",
+        "approved",
         &["verification-receipt.txt".into()],
+        &[],
     )
     .unwrap();
     git(&repo, &["add", "."]);

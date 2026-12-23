@@ -4550,10 +4550,13 @@ name = "opaline-skills"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
