@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/opaline-client",
     "crates/opaline-providers",
     "crates/opaline-tools",
     "crates/opaline-core",
@@ -13,7 +12,6 @@ members = [
     "crates/opaline-design",
     "crates/opaline-game",
     "crates/opaline-video",
-    "apps/opaline-gui",
     "apps/opaline-cli",
     "apps/opaline-desktop",
 ]
