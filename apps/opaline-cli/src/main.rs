@@ -238,6 +238,11 @@ enum Commands {
         #[command(subcommand)]
         command: ProvidersCommands,
     },
+    /// Report detected subscription surfaces: installed agent harnesses,
+    /// the surfaces they unlock (mentor today, contractor in phase 3), and
+    /// the provider-preset next step where a harness implies a
+    /// subscription — zcode means a z.ai GLM plan behind it.
+    Subscriptions,
     /// MCP server over stdio — exposes the fleet read surface to external
     /// agents (the supervisor pattern, §2.9).
     Mcp,
@@ -401,6 +406,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Providers { command } => match command {
             ProvidersCommands::Add { preset, api_key, force } => providers_add(&preset, api_key, force).await,
         },
+        Commands::Subscriptions => subscriptions_report(),
         Commands::Workspace { command } => match command {
             WorkspaceCommands::New { repo, name, kind, parent, json } => {
                 fleet_cli::workspace_new(&repo, &name, &kind, parent.as_deref(), json)
@@ -1697,6 +1703,54 @@ fn kind_wire_name(kind: opaline_core::config::ProviderKind) -> &'static str {
         K::Anthropic => "anthropic",
         K::Gemini => "gemini",
     }
+}
+
+/// `opaline subscriptions`: the detection report — which harnesses are
+/// installed and which subscription surfaces each unlocks. The core is
+/// data-only, so this command is a thin renderer with one job of its own:
+/// an empty scan must still be a useful report (the plan's Review Focus
+/// #5). Blankness would read as a broken command; naming what was scanned
+/// reads as a fact about the machine.
+fn subscriptions_report() -> anyhow::Result<()> {
+    let surfaces = opaline_core::subscriptions::detect_subscriptions();
+    if surfaces.is_empty() {
+        println!("no harnesses detected — no subscription surfaces to report");
+        println!();
+        println!("scanned: PATH for known agent CLIs (claude, codex, opencode, qwen, gemini, …) plus fixed install locations (zcode)");
+        println!("install one of those harnesses — or configure a subscription provider directly: opaline providers add <preset>");
+        return Ok(());
+    }
+    if surfaces.len() == 1 {
+        println!("subscription surfaces — 1 harness detected");
+    } else {
+        println!("subscription surfaces — {} harnesses detected", surfaces.len());
+    }
+    for s in &surfaces {
+        println!();
+        // Detection labels PATH harnesses boilerplate "<id> (cli)" — noise
+        // next to the id itself. Distinctive labels (zcode/z.ai) carry real
+        // information and earn their place in the header.
+        if s.label == format!("{} (cli)", s.cli_id) {
+            println!("{}", s.cli_id);
+        } else {
+            println!("{} — {}", s.cli_id, s.label);
+        }
+        println!(
+            "  surfaces:  mentor {} · contractor {}",
+            if s.mentor { "✓" } else { "—" },
+            if s.contractor { "✓" } else { "—" },
+        );
+        if s.models.is_empty() {
+            println!("  catalog:   (none — selection is harness-managed or free-form)");
+        } else {
+            println!("  catalog:   {}", s.models.join(", "));
+        }
+        if let Some(preset) = s.provider_preset {
+            println!("  preset:    {}", preset.label);
+            println!("  next:      opaline providers add {}", preset.id);
+        }
+    }
+    Ok(())
 }
 
 /// `opaline providers add`: preset → config entry, then a best-effort

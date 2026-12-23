@@ -1,12 +1,14 @@
-//! Subscription intelligence: built-in provider presets and (in later
-//! phases) detection of installed harnesses riding their own subscription
-//! sign-ins. Data-only pure functions — no runtime machinery lives here.
+//! Subscription intelligence: built-in provider presets and the detection
+//! of installed harnesses riding their own subscription sign-ins. Data-only
+//! pure functions — no runtime machinery lives here.
 
 use crate::config::{ProviderEntry, ProviderKind};
+use crate::mentor::CliMentor;
 
 /// A built-in provider preset: the configuration sugar that turns "the
 /// user pays for z.ai" into a configured provider in one command. Catalog
 /// data is advisory — vendor docs are the authority when they drift.
+#[derive(Debug)]
 pub struct ProviderPreset {
     /// The provider slug written to config: "zai".
     pub id: &'static str,
@@ -97,6 +99,79 @@ pub fn preset_entry(preset: &ProviderPreset, api_key: Option<String>) -> Option<
     })
 }
 
+/// One detected harness and every subscription surface it unlocks. The
+/// detection itself is the mentor scan — presence is the configuration —
+/// and this struct is the report-shaped view over it: the same data the
+/// CLI report, the settings UI, and the installer summary all consume.
+#[derive(Debug)]
+pub struct HarnessSurfaces {
+    /// Stable harness slug: "zcode", "claude", "qwen".
+    pub cli_id: String,
+    /// Human label carried over from detection: "qwen (cli)", "zcode/z.ai".
+    pub label: String,
+    /// Always true for detected harnesses today — they were found BY the
+    /// mentor detection machinery, so the mentor surface is a tautology
+    /// the report still prints: it is the surface that works right now.
+    pub mentor: bool,
+    /// The phase-3 contractor surface — reported false until delegation
+    /// exists. Hardcoding the honest absence beats inventing a probe for
+    /// a capability nothing implements yet.
+    pub contractor: bool,
+    /// The provider preset this harness's subscription implies, where one
+    /// is known. zcode → zai is the only mapping today — see the match.
+    pub provider_preset: Option<&'static ProviderPreset>,
+    /// The harness's model catalog from detection, owned — advisory data,
+    /// empty where selection is fixed or free-form.
+    pub models: Vec<String>,
+}
+
+/// Scan the real machine: PATH harnesses plus the fixed-install-location
+/// probes (zcode) that never land on PATH.
+pub fn detect_subscriptions() -> Vec<HarnessSurfaces> {
+    surfaces_from_mentors(&crate::mentor::detect_cli_mentors())
+}
+
+/// Testable core: PATH string in, surfaces out. Covers the PATH-probed
+/// harnesses exactly; zcode's fixed-location probe is not a function of
+/// PATH, so the zcode mapping is pinned at the seam instead — see the
+/// module tests.
+pub fn detect_subscriptions_in(path_var: &str) -> Vec<HarnessSurfaces> {
+    surfaces_from_mentors(&crate::mentor::detect_cli_mentors_in(path_var))
+}
+
+/// The pure seam both entry points feed: detected mentors in, surfaces
+/// out. Kept slice-shaped so tests construct harness inputs directly —
+/// zcode-shaped input included, which no fixture PATH can produce.
+fn surfaces_from_mentors(mentors: &[CliMentor]) -> Vec<HarnessSurfaces> {
+    mentors
+        .iter()
+        .map(|m| HarnessSurfaces {
+            cli_id: m.id.clone(),
+            label: m.label.clone(),
+            mentor: true,
+            contractor: false,
+            provider_preset: preset_for_harness(&m.id),
+            models: m.models.iter().map(|s| s.to_string()).collect(),
+        })
+        .collect()
+}
+
+/// Harness → implied subscription preset. One explicit arm on purpose:
+/// zcode IS z.ai's harness — an installed zcode strongly implies a GLM
+/// Coding Plan sign-in behind it, and the preset turns that sign-in's
+/// vendor-sanctioned API surface into a configured provider in one
+/// command. No other harness has such a mapping yet: claude/codex-class
+/// subscriptions are locked inside their own harnesses with no sanctioned
+/// third-party API surface, which is exactly what the phase-4 OAuth
+/// integrations exist to widen. Absence here is honest data, not a gap
+/// to paper over with guesses.
+fn preset_for_harness(cli_id: &str) -> Option<&'static ProviderPreset> {
+    match cli_id {
+        "zcode" => find_preset("zai"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +223,83 @@ mod tests {
         let entry = preset_entry(alt, None).unwrap();
         assert_eq!(entry.kind, ProviderKind::OpenAiCompatible);
         assert_eq!(entry.api_key, None);
+    }
+
+    fn mentor_fixture(id: &str, models: &[&'static str]) -> crate::mentor::CliMentor {
+        crate::mentor::CliMentor {
+            id: id.into(),
+            label: format!("{id} (cli)"),
+            program: std::path::PathBuf::from(format!("{id}.cmd")),
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin_prompt: false,
+            model_mech: crate::mentor::ModelMech::Fixed,
+            models: models.to_vec(),
+        }
+    }
+
+    #[test]
+    fn zcode_detection_yields_zai_preset_hint() {
+        // zcode never lands on PATH — its detection is a fixed-install-
+        // location probe — so the mapping is pinned at the seam with a
+        // zcode-shaped input rather than through a fixture PATH.
+        let zcode = mentor_fixture("zcode", &[]);
+        let surfaces = surfaces_from_mentors(&[zcode]);
+        assert_eq!(surfaces.len(), 1);
+        let z = &surfaces[0];
+        assert_eq!(z.cli_id, "zcode");
+        assert_eq!(
+            z.provider_preset.map(|p| p.id),
+            Some("zai"),
+            "zcode IS z.ai's harness — an installed zcode implies a GLM plan"
+        );
+        assert!(z.mentor, "detection IS the mentor scan — everything detected is a mentor");
+        assert!(!z.contractor, "contractor is a phase-3 surface — false until then");
+    }
+
+    #[test]
+    fn empty_scan_is_empty_not_panicky() {
+        assert!(detect_subscriptions_in("").is_empty());
+    }
+
+    #[test]
+    fn path_fixture_detection_carries_owned_catalog_and_no_preset() {
+        // The bare name probes on every platform: the empty extension is
+        // in the probe list both on windows (after .exe/.cmd/.bat) and
+        // elsewhere. The file never executes — detection is presence only.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("qwen"), b"").unwrap();
+        let path_var = tmp.path().to_string_lossy().to_string();
+
+        let surfaces = detect_subscriptions_in(&path_var);
+        assert_eq!(surfaces.len(), 1, "exactly the fixture harness, nothing else: {surfaces:?}");
+        let qwen = &surfaces[0];
+        assert_eq!(qwen.cli_id, "qwen");
+        assert_eq!(qwen.label, "qwen (cli)");
+        assert!(qwen.provider_preset.is_none(), "only zcode carries a preset mapping today");
+        // The catalog crosses the seam as owned Strings — detection hands
+        // out &'static str, the report struct owns its data.
+        assert_eq!(
+            qwen.models,
+            vec![
+                "qwen3-coder-plus".to_string(),
+                "qwen3-coder-flash".to_string(),
+                "qwen3-coder-next".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn garbage_path_entries_detect_nothing() {
+        // Directories that do not exist and entries with no harness binary
+        // must not panic or hallucinate — detection is presence-checked.
+        let tmp = tempfile::tempdir().unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let path_var = format!(
+            "{}{sep}{}{sep}",
+            tmp.path().join("nonexistent").display(),
+            tmp.path().display(),
+        );
+        assert!(detect_subscriptions_in(&path_var).is_empty());
     }
 }
