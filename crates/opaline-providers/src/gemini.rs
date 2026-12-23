@@ -36,6 +36,11 @@ impl Gemini {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn body(req: &CompletionRequest) -> Value {
         let contents: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
         let mut body = json!({ "contents": contents });
@@ -216,6 +221,12 @@ mod tests {
         let wire = serialize_message(&m).unwrap();
         assert_eq!(wire["parts"][0]["functionCall"]["name"], "read_file");
         assert_eq!(wire["parts"][0]["functionCall"]["args"]["path"], "a");
+    }
+
+    #[test]
+    fn with_base_url_overrides_default_and_trims_trailing_slash() {
+        let provider = Gemini::new("k").with_base_url("https://gemini.example/v1beta/");
+        assert_eq!(provider.base_url, "https://gemini.example/v1beta");
     }
 
     #[test]

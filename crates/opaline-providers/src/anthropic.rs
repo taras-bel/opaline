@@ -38,6 +38,11 @@ impl Anthropic {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn body(req: &CompletionRequest) -> Value {
         let messages: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
         let tools: Vec<Value> = req
@@ -272,6 +277,12 @@ mod tests {
     fn system_messages_are_dropped_from_the_message_list() {
         let m = Message { role: Role::System, parts: vec![Part::text("sys")] };
         assert!(serialize_message(&m).is_none());
+    }
+
+    #[test]
+    fn with_base_url_overrides_default_and_trims_trailing_slash() {
+        let provider = Anthropic::new("k").with_base_url("https://api.z.ai/api/anthropic/");
+        assert_eq!(provider.base_url, "https://api.z.ai/api/anthropic");
     }
 
     #[test]

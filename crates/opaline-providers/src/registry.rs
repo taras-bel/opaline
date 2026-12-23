@@ -16,10 +16,26 @@ pub fn build(kind: &str, base_url: &str, api_key: Option<&str>) -> Option<Arc<dy
             base_url.to_string(),
             api_key.map(str::to_string),
         ))),
-        "anthropic" => api_key.map(|key| Arc::new(Anthropic::new(key.to_string())) as Arc<dyn Provider>),
-        "gemini" => api_key.map(|key| Arc::new(Gemini::new(key.to_string())) as Arc<dyn Provider>),
+        "anthropic" => api_key.map(|key| Arc::new(build_anthropic(base_url, key)) as Arc<dyn Provider>),
+        "gemini" => api_key.map(|key| Arc::new(build_gemini(base_url, key)) as Arc<dyn Provider>),
         _ => None,
     }
+}
+
+fn build_anthropic(base_url: &str, api_key: &str) -> Anthropic {
+    let provider = Anthropic::new(api_key.to_string());
+    if base_url.is_empty() {
+        return provider;
+    }
+    provider.with_base_url(base_url)
+}
+
+fn build_gemini(base_url: &str, api_key: &str) -> Gemini {
+    let provider = Gemini::new(api_key.to_string());
+    if base_url.is_empty() {
+        return provider;
+    }
+    provider.with_base_url(base_url)
 }
 
 /// GET {base_url}/models — the OpenAI-compatible model listing. Returns
@@ -110,6 +126,30 @@ mod tests {
         assert!(build("anthropic", "", None).is_none());
         assert!(build("anthropic", "", Some("k")).is_some());
         assert!(build("gemini", "", Some("k")).is_some());
+    }
+
+    #[test]
+    fn anthropic_kind_honors_custom_base_url() {
+        let provider = build_anthropic("https://api.z.ai/api/anthropic", "k");
+        assert_eq!(provider.base_url(), "https://api.z.ai/api/anthropic");
+    }
+
+    #[test]
+    fn anthropic_kind_keeps_default_base_url_without_override() {
+        let provider = build_anthropic("", "k");
+        assert_eq!(provider.base_url(), "https://api.anthropic.com/v1");
+    }
+
+    #[test]
+    fn gemini_kind_honors_custom_base_url() {
+        let provider = build_gemini("https://gemini.example/v1beta", "k");
+        assert_eq!(provider.base_url(), "https://gemini.example/v1beta");
+    }
+
+    #[test]
+    fn gemini_kind_keeps_default_base_url_without_override() {
+        let provider = build_gemini("", "k");
+        assert_eq!(provider.base_url(), "https://generativelanguage.googleapis.com/v1beta");
     }
 
     #[test]
