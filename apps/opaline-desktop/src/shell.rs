@@ -981,7 +981,9 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         }
                     }
                     for c in &clis {
-                        keys.push(MentorSelection::Cli { cli: c.id.clone() });
+                        // Per-model picks are a later picker surface; the
+                        // harness-level entries keep the harness default.
+                        keys.push(MentorSelection::Cli { cli: c.id.clone(), model: None });
                         let idx = (keys.len() - 1).to_string();
                         options.push((idx, format!("M: {} ·cli", c.id)));
                     }

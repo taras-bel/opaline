@@ -138,7 +138,7 @@ async fn consult_provider(
 /// honestly `Fixed`, never a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelMech {
-    /// `--model`-family flag — injection prepends `<flag> <id>` before the
+    /// `--model`-family flag — injection appends `<flag> <id>` after the
     /// template args. The exact spelling is part of the data (`--model`
     /// everywhere verified so far, but the enum does not assume it).
     Flag(&'static str),
@@ -176,6 +176,22 @@ pub struct CliMentor {
     /// drift and a stale entry degrades to one honest consult error, not
     /// corruption. Empty = free-form (user-config-dependent) or none known.
     pub models: Vec<&'static str>,
+}
+
+/// Pure: what to add to argv and env for this mentor+model. A `Fixed`
+/// mechanism or an absent model both mean "use the harness default", so
+/// there is honestly nothing to inject. Ordering is deliberately NOT a
+/// property of this function: it returns only the additions, and the
+/// construction site owns where the argv additions land in the template.
+pub fn model_injection(cli: &CliMentor, model: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
+    let Some(model) = model else {
+        return (Vec::new(), Vec::new());
+    };
+    match cli.model_mech {
+        ModelMech::Flag(flag) => (vec![flag.to_string(), model.to_string()], Vec::new()),
+        ModelMech::EnvVar(var) => (Vec::new(), vec![(var.to_string(), model.to_string())]),
+        ModelMech::Fixed => (Vec::new(), Vec::new()),
+    }
 }
 
 /// One row of the detection table: the binary names to probe, the
@@ -217,11 +233,10 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
         bins: &["claude"], id: "claude", args: &["-p"], stdin_prompt: true,
         model_mech: ModelMech::Flag("--model"), models: &["sonnet", "opus", "haiku"],
     },
-    // codex: `-m/--model` is a base-command flag documented as propagating
-    // to subcommands (vendor command reference) — the global-arg shape that
-    // survives placement before `exec`. Catalog is the documented gpt-5.x
-    // codex line — concrete ids drift within weeks, entries are advisory
-    // anchors.
+    // codex: `-m/--model` is valid on `codex exec` (vendor command
+    // reference) — exactly the append position construction produces.
+    // Catalog is the documented gpt-5.x codex line — concrete ids drift
+    // within weeks, entries are advisory anchors.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
         bins: &["codex"], id: "codex", args: &["exec"], stdin_prompt: false,
@@ -275,9 +290,9 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
         model_mech: ModelMech::Flag("--model"), models: &[],
     },
     // droid: `-m, --model <id>` documented for `droid exec`; ids drift and
-    // tier aliases are vendor-curated — no static catalog is honest.
-    // Positional caution: the flag is documented ON the `exec` subcommand —
-    // whether it survives placement before it is unverified.
+    // tier aliases are vendor-curated — no static catalog is honest. The
+    // flag is documented ON the `exec` subcommand, exactly where append
+    // placement puts it.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
         bins: &["droid"], id: "droid", args: &["exec"], stdin_prompt: false,
@@ -285,8 +300,8 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     },
     // kiro: `--model <MODEL>` documented on `kiro-cli chat`; valid ids are
     // the bedrock-backed managed list (`--list-models`), account-dependent.
-    // Positional caution: the flag belongs to the `chat` subcommand —
-    // whether it survives placement before it is unverified.
+    // The flag belongs to the `chat` subcommand, exactly where append
+    // placement puts it.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
         bins: &["kiro-cli", "q"], id: "kiro", args: &["chat", "--no-interactive"], stdin_prompt: false,
@@ -309,10 +324,10 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
         bins: &["kimi"], id: "kimi", args: &["--quiet", "-p", "{prompt}"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
     },
-    // kilo: `-m, --model` in `provider/model` format documented both at
-    // root and on `kilo run` (an opencode fork — same flag surface), so
-    // placement before the subcommand is safe; valid values depend on
-    // the user's connected providers.
+    // kilo: `-m, --model` in `provider/model` format is documented on
+    // `kilo run` (an opencode fork — same flag surface), exactly where
+    // append placement puts it; valid values depend on the user's
+    // connected providers.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
         bins: &["kilo"], id: "kilo", args: &["run", "--auto"], stdin_prompt: false,
@@ -335,8 +350,8 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     },
     // crush: `crush run --model` documented since v0.34.0 (accepts `model`
     // or `provider/model`); valid values depend on configured providers.
-    // Positional caution: the flag is local to the `run` subcommand —
-    // whether it survives placement before it is unverified.
+    // The flag is local to the `run` subcommand, exactly where append
+    // placement puts it.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
         bins: &["crush"], id: "crush", args: &["run"], stdin_prompt: false,
@@ -573,6 +588,23 @@ pub fn build_mentor(
     selection: &crate::config::MentorSelection,
     config: &crate::config::OpalineConfig,
 ) -> Option<Arc<Mentor>> {
+    // Detection is a PATH scan and belongs only on the cli branch — an
+    // Off/provider mentor must not pay filesystem work it cannot use.
+    if matches!(selection, crate::config::MentorSelection::Cli { .. }) {
+        let detected = detect_cli_mentors();
+        return build_mentor_from_detected(selection, config, &detected);
+    }
+    build_mentor_from_detected(selection, config, &[])
+}
+
+/// Assembly with detection already done. Splitting the filesystem scan
+/// from construction keeps the argv/env ordering rules unit-testable as
+/// pure data; production callers only ever use `build_mentor` above.
+fn build_mentor_from_detected(
+    selection: &crate::config::MentorSelection,
+    config: &crate::config::OpalineConfig,
+    detected_clis: &[CliMentor],
+) -> Option<Arc<Mentor>> {
     use crate::config::{MentorSelection, ProviderKind};
     match selection {
         MentorSelection::Off => None,
@@ -589,8 +621,15 @@ pub fn build_mentor(
                 label: format!("{provider}/{model}"),
             }))
         }
-        MentorSelection::Cli { cli } => {
-            let detected = detect_cli_mentors().into_iter().find(|c| &c.id == cli)?;
+        MentorSelection::Cli { cli, model } => {
+            let mut detected = detected_clis.iter().find(|c| c.id == *cli)?.clone();
+            let (argv_additions, env_additions) = model_injection(&detected, model.as_deref());
+            // Append, never prepend: subcommand-shaped templates (`exec`,
+            // `run`, `chat`) need flags after the subcommand, and the
+            // trailing positional prompt is still later — consult_cli
+            // appends it after all template args at invocation time.
+            detected.args.extend(argv_additions);
+            detected.env.extend(env_additions);
             Some(Arc::new(Mentor {
                 label: detected.label.clone(),
                 backend: MentorBackend::Cli(detected),
@@ -673,6 +712,117 @@ impl Tool for ConsultMentorTool {
 mod tests {
     use super::*;
 
+    fn cli_fixture(id: &str, args: &[&str], model_mech: ModelMech) -> CliMentor {
+        CliMentor {
+            id: id.into(),
+            label: format!("{id} (cli)"),
+            program: PathBuf::from(format!("{id}.cmd")),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
+            stdin_prompt: false,
+            model_mech,
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn injection_flag_content_is_exact() {
+        let claude = cli_fixture("claude", &["-p"], ModelMech::Flag("--model"));
+        let (argv, env) = model_injection(&claude, Some("opus"));
+        assert_eq!(argv, vec!["--model".to_string(), "opus".to_string()]);
+        assert!(env.is_empty(), "flag injection never touches the environment");
+    }
+
+    #[test]
+    fn injection_env_mechanism_goes_to_env_not_argv() {
+        let goose = cli_fixture(
+            "goose",
+            &["run", "--no-session", "-t", "{prompt}"],
+            ModelMech::EnvVar("GOOSE_MODEL"),
+        );
+        let (argv, env) = model_injection(&goose, Some("goose-main"));
+        assert!(argv.is_empty(), "env injection never touches argv");
+        assert_eq!(env, vec![("GOOSE_MODEL".to_string(), "goose-main".to_string())]);
+    }
+
+    #[test]
+    fn injection_fixed_mechanism_is_a_noop() {
+        let zcode = cli_fixture("zcode", &["zcode.cjs", "-p", "{prompt}"], ModelMech::Fixed);
+        let (argv, env) = model_injection(&zcode, Some("glm-5.4"));
+        assert!(argv.is_empty(), "Fixed has no argv surface — selection is not scriptable");
+        assert!(env.is_empty(), "Fixed has no env surface — selection is not scriptable");
+    }
+
+    #[test]
+    fn injection_without_a_model_is_a_noop() {
+        let claude = cli_fixture("claude", &["-p"], ModelMech::Flag("--model"));
+        let (argv, env) = model_injection(&claude, None);
+        assert!(argv.is_empty());
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn build_mentor_appends_flag_injection_after_template_args_before_prompt() {
+        // kiro's shape is the append-semantics proof: `--model` belongs
+        // after the `chat` subcommand AND after its template flags, while
+        // consult_cli appends the trailing positional prompt after all of
+        // these args at invocation time.
+        let detected = vec![cli_fixture("kiro", &["chat", "--no-interactive"], ModelMech::Flag("--model"))];
+        let selection = crate::config::MentorSelection::Cli {
+            cli: "kiro".into(),
+            model: Some("bedrock-model".into()),
+        };
+        let mentor = build_mentor_from_detected(&selection, &crate::config::OpalineConfig::default(), &detected)
+            .expect("detected cli selection builds");
+        let MentorBackend::Cli(cli) = &mentor.backend else {
+            panic!("cli selection must build a cli mentor");
+        };
+        assert_eq!(
+            cli.args,
+            vec![
+                "chat".to_string(),
+                "--no-interactive".to_string(),
+                "--model".to_string(),
+                "bedrock-model".to_string(),
+            ],
+            "injection appends after the complete invocation template"
+        );
+        // This is the trailing-prompt shape: no placeholder inside the
+        // template and no stdin prompt, so consult_cli makes the brief the
+        // next argv element after index 3 — after both injection tokens.
+        assert!(!cli.stdin_prompt, "fixture must stay the trailing-prompt shape");
+        assert!(!cli.args.iter().any(|a| a.contains("{prompt}")), "fixture must stay the trailing-prompt shape");
+    }
+
+    #[test]
+    fn build_mentor_merges_env_injection_without_touching_argv() {
+        let mut goose = cli_fixture(
+            "goose",
+            &["run", "--no-session", "-t", "{prompt}"],
+            ModelMech::EnvVar("GOOSE_MODEL"),
+        );
+        goose.env.push(("OPALINE_EXISTING".to_string(), "existing".to_string()));
+        let detected = vec![goose];
+        let selection = crate::config::MentorSelection::Cli {
+            cli: "goose".into(),
+            model: Some("goose-main".into()),
+        };
+        let mentor = build_mentor_from_detected(&selection, &crate::config::OpalineConfig::default(), &detected)
+            .expect("detected cli selection builds");
+        let MentorBackend::Cli(cli) = &mentor.backend else {
+            panic!("cli selection must build a cli mentor");
+        };
+        assert_eq!(cli.args, vec!["run", "--no-session", "-t", "{prompt}"], "env injection leaves the template byte-for-byte intact");
+        assert_eq!(
+            cli.env,
+            vec![
+                ("OPALINE_EXISTING".to_string(), "existing".to_string()),
+                ("GOOSE_MODEL".to_string(), "goose-main".to_string()),
+            ],
+            "the harness env is preserved and the model env rides after it"
+        );
+    }
+
     /// The detection table is the single source of truth for per-harness
     /// model selection — detection, the picker, and argv injection all
     /// trust it blindly, so its entries must be internally coherent.
@@ -691,7 +841,7 @@ mod tests {
             assert!(!spec.bins.is_empty(), "{}: no binary names", spec.id);
             match spec.model_mech {
                 // a flag mechanism names an actual flag token — injection
-                // prepends it verbatim before the template args
+                // appends it verbatim after the template args
                 ModelMech::Flag(flag) => assert!(
                     flag.starts_with('-') && !flag.contains(char::is_whitespace),
                     "{}: flag mechanism '{flag}' is not a single flag token",

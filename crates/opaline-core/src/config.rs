@@ -55,7 +55,14 @@ pub enum MentorSelection {
     #[default]
     Off,
     Provider { provider: String, model: String },
-    Cli { cli: String },
+    Cli {
+        cli: String,
+        /// Optional per-harness model choice. Configs written before the
+        /// per-model picker carry no key at all, so absence must mean
+        /// "harness default", never a migration failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -216,5 +223,23 @@ mod tests {
     #[test]
     fn empty_config_has_no_selection() {
         assert!(OpalineConfig::default().default_selection().is_none());
+    }
+
+    #[test]
+    fn old_cli_mentor_config_without_model_deserializes() {
+        let selection: MentorSelection = serde_json::from_str(r#"{"kind":"cli","cli":"claude"}"#).unwrap();
+        assert_eq!(
+            selection,
+            MentorSelection::Cli { cli: "claude".into(), model: None },
+            "configs written before per-model cli mentors carry no model key"
+        );
+    }
+
+    #[test]
+    fn cli_mentor_model_roundtrips() {
+        let selection = MentorSelection::Cli { cli: "claude".into(), model: Some("opus".into()) };
+        let text = serde_json::to_string(&selection).unwrap();
+        let loaded: MentorSelection = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded, selection);
     }
 }
