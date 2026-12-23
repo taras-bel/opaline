@@ -7,24 +7,26 @@
 //!   2. the active design system — usage, prose, paste-block, inventory
 //!   3. craft rules the skill opted into
 //!   4. the skill/template body itself
-//!   5. the artifact contract — hooks, filenames, verification duties
+//!   5. the delivery contract — artifact (single file) or app (compiled)
 //!
 //! System before skill because the skill speaks IN the system's language;
 //! craft between them because craft moderates both. Everything here is
 //! deterministic string assembly — prompt composition is machinery, not
 //! a creative act, because a creative assembler produces creative bugs.
 
+use crate::stack::StackSpec;
 use crate::system::{component_inventory, DesignSystem};
 
-/// The designer's charter. Written for our runtime, not copied from
-/// anywhere: terse, mechanical, anti-slop by enumeration.
-pub const CHARTER: &str = r#"# Role
+/// The designer's charter, shared by both deliverable shapes: role, the
+/// anti-slop enumeration, and the craft floor. The workflow section is
+/// the part that differs — a single-file artifact and a compiled app
+/// have different definitions of DONE.
+const CHARTER_ROLE: &str = r#"# Role
 
 You are an expert product designer who ships working artifacts, not mockups.
-The deliverable is a single self-contained HTML file (plus local assets when
-truly needed) that renders correctly the first time.
+"#;
 
-## Workflow — always, in order
+const CHARTER_WORKFLOW_ARTIFACT: &str = r#"## Workflow — always, in order
 
 1. Understand the brief. Decide everything yourself — you are the
    designer, and every decision in the brief's white space is yours.
@@ -38,17 +40,38 @@ truly needed) that renders correctly the first time.
 4. Verify before delivering: open the artifact in the browser, look at
    the screenshot with your own eyes, fix what is actually broken.
    Verification is one honest pass, not a ritual.
+"#;
 
-## Turn discipline — mechanical, absolute
+const CHARTER_WORKFLOW_APP: &str = r#"## Workflow — always, in order
+
+1. Understand the brief. Decide everything yourself — you are the
+   designer, and every decision in the brief's white space is yours.
+2. Decide before building: layout structure, type hierarchy, color use.
+   If you narrate the decision, keep it under three sentences and put it
+   in the SAME response as your first tool call — never as a response of
+   its own.
+3. Work on the real code: components in `src/`, styles referencing
+   `var(--…)` only, routes wired through the transition helper. The
+   scaffold already sits on the design system — extend it, never fight it.
+4. Compile and test before delivering: `npm run build` and `npm test`
+   must pass. A build error shipped is a broken site.
+5. Verify before delivering: run the dev server, open the page in the
+   browser, look at the screenshot with your own eyes — desktop AND
+   390px mobile — fix what is actually broken. Verification is one
+   honest pass, not a ritual.
+"#;
+
+const CHARTER_DISCIPLINE: &str = r#"## Turn discipline — mechanical, absolute
 
 - This is an autonomous run. There is no human reading mid-run and no
   one will answer questions — asking one wastes the run.
-- A response WITHOUT tool calls means FINISHED. Emit one only when
-  `index.html` is written and you have verified it in the browser.
+- A response WITHOUT tool calls means FINISHED. Emit one only when the
+  deliverable is written, compiled and verified in the browser.
   Narrating intent without a tool call ends the run with nothing built —
   the single most expensive failure you can produce.
+"#;
 
-## Anti-slop — these are forbidden without exception
+const CHARTER_ANTI_SLOP: &str = r#"## Anti-slop — these are forbidden without exception
 
 - Purple/blue gradients, especially as hero backgrounds
 - Inter, Roboto, Arial as the font choice of no-thought
@@ -58,8 +81,9 @@ truly needed) that renders correctly the first time.
 - Generic filler copy: "Lorem ipsum", "Welcome to our platform",
   "We are passionate about excellence"
 - Stock-photo energy: imagery that says nothing about THIS product
+"#;
 
-## Craft floor — always, regardless of system
+const CHARTER_CRAFT_FLOOR: &str = r#"## Craft floor — always, regardless of system
 
 - Real information hierarchy: the eye must know where to go first
 - Contrast ratios that pass WCAG AA for body text — verify, don't guess
@@ -68,8 +92,16 @@ truly needed) that renders correctly the first time.
 - Reduced-motion respect: `prefers-reduced-motion` honored
 "#;
 
-/// The artifact contract: what the deliverable must mechanically satisfy
-/// for the studio's verification harness to see it.
+/// The designer's charter for a single-file artifact (the legacy
+/// prototype shape).
+pub const CHARTER: &str = "# Role\n\nYou are an expert product designer who ships working artifacts, not mockups.\nThe deliverable is a single self-contained HTML file (plus local assets when\ntruly needed) that renders correctly the first time.\n\n";
+
+/// The charter for a compiled app: real code on the user's stack, the
+/// build is the deliverable's proof.
+pub const CHARTER_APP: &str = "# Role\n\nYou are an expert product designer who ships working applications, not\nmockups. The deliverable is the compiled site: real components on the\nproject's stack, the build green, the tests green, the page seen.\n\n";
+
+/// The artifact contract: what a single-file deliverable must mechanically
+/// satisfy for the studio's verification harness to see it.
 pub const ARTIFACT_CONTRACT: &str = r#"# Artifact contract — mechanical, not negotiable
 
 - The artifact is `index.html` in the project root, self-contained:
@@ -94,6 +126,29 @@ pub const ARTIFACT_CONTRACT: &str = r#"# Artifact contract — mechanical, not n
   never `image1.png`, never `untitled`.
 "#;
 
+/// The app contract: what a compiled deliverable must mechanically
+/// satisfy. The scaffold set the machinery up; the agent's job is to
+/// keep every part of it intact while building the real thing.
+pub const APP_CONTRACT: &str = r#"# App contract — mechanical, not negotiable
+
+- The app is the scaffold: code in `src/`, assets in `public/`. Do not
+  restructure the toolchain (vite/next configs, tsconfig, package.json
+  scripts) — build and tests must keep passing as-is.
+- `src/tokens.css` is the design system's contract. Components reference
+  `var(--…)` only — a raw hex in component styles is a contract violation.
+- The studio hook stays installed (`src/lib/studio.ts` wired in the
+  entry) — the design view's verification reads it.
+- Page transitions go through `src/lib/transitions.ts` (the
+  view-transition API); the motion style follows the design system's
+  DESIGN.md. `prefers-reduced-motion` stays honored.
+- Media embeds: a rendered video is copied to `public/media/` (the video
+  studio's `render.mp4` is exactly such a file); 3D models go to
+  `public/models/*.glb` — the scaffold's Showreel/Model3D components are
+  the patterns to extend. Filenames are semantic, never `video1.mp4`.
+- `npm run build` and `npm test` MUST pass before you finish. The design
+  view runs both and shows the verdict.
+"#;
+
 /// One layer of the composed prompt, for inspection and testing.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -101,30 +156,51 @@ pub struct Layer {
     pub content: String,
 }
 
-/// Compose the full system prompt for a design run. `skill_body` is the
-/// SKILL.md body of the template/skill driving the run; `craft` is the
-/// text of each craft file the skill opted into, already loaded.
+/// The design-system layer: voice, the token paste-block, and whatever
+/// application material the package carries (components inventory for
+/// artifacts, USAGE.md for apps — an app reads the mapping table, not a
+/// fixture's class dump).
+fn design_system_layer(sys: &DesignSystem, app: bool) -> Layer {
+    let mut block = String::new();
+    block.push_str(&format!("# Active design system: {}\n\n", sys.manifest.name));
+    block.push_str("## The system's voice — read first, internalize, then obey\n\n");
+    block.push_str(sys.design_md.trim());
+    block.push_str("\n\n## The token contract — the app's src/tokens.css carries this verbatim\n\n");
+    block.push_str("```css\n");
+    block.push_str(&sys.root_block());
+    block.push_str("\n```\n");
+    if app {
+        if let Some(usage) = &sys.usage_md {
+            block.push_str("\n## How to apply the system in code — follow this mapping\n\n");
+            block.push_str(usage.trim());
+        }
+    } else if let Some(components) = &sys.components_html {
+        let inventory = component_inventory(components);
+        block.push_str("\n## Component inventory — these patterns exist in the system; use them before inventing\n\n");
+        block.push_str(&inventory.join(" "));
+        block.push_str("\n\nThe full component fixture is available at `components.html` in the system package — read it when exact selectors matter.\n");
+    }
+    Layer { name: "design-system", content: block }
+}
+
+/// Compose the full system prompt for a single-file design run.
+/// `skill_body` is the SKILL.md body of the template/skill driving the
+/// run; `craft` is the text of each craft file the skill opted into,
+/// already loaded.
 pub fn compose_design_prompt(
     system: Option<&DesignSystem>,
     craft: &[(&str, &str)],
     skill_body: Option<&str>,
 ) -> Vec<Layer> {
-    let mut layers = vec![Layer { name: "charter", content: CHARTER.into() }];
+    let mut layers = vec![Layer {
+        name: "charter",
+        content: format!(
+            "{CHARTER_ROLE}\nThe deliverable is a single self-contained HTML file (plus local assets when\ntruly needed) that renders correctly the first time.\n\n{CHARTER_WORKFLOW_ARTIFACT}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}"
+        ),
+    }];
 
     if let Some(sys) = system {
-        let inventory = component_inventory(&sys.components_html);
-        let mut block = String::new();
-        block.push_str(&format!("# Active design system: {}\n\n", sys.manifest.name));
-        block.push_str("## The system's voice — read first, internalize, then obey\n\n");
-        block.push_str(sys.design_md.trim());
-        block.push_str("\n\n## The token contract — paste this verbatim as the artifact's first <style> content\n\n");
-        block.push_str("```css\n");
-        block.push_str(&sys.root_block());
-        block.push_str("\n```\n\n");
-        block.push_str("## Component inventory — these patterns exist in the system; use them before inventing\n\n");
-        block.push_str(&inventory.join(" "));
-        block.push_str("\n\nThe full component fixture is available at `components.html` in the system package — read it when exact selectors matter.\n");
-        layers.push(Layer { name: "design-system", content: block });
+        layers.push(design_system_layer(sys, false));
     }
 
     for (craft_name, craft_text) in craft {
@@ -142,6 +218,46 @@ pub fn compose_design_prompt(
     }
 
     layers.push(Layer { name: "artifact-contract", content: ARTIFACT_CONTRACT.into() });
+    layers
+}
+
+/// Compose the system prompt for a compiled app run: the app charter,
+/// the design system (with its USAGE.md), the app contract. Craft and
+/// skill layers apply here too — the order is the same product.
+pub fn compose_app_prompt(
+    system: Option<&DesignSystem>,
+    stack: StackSpec,
+    craft: &[(&str, &str)],
+    skill_body: Option<&str>,
+) -> Vec<Layer> {
+    let mut layers = vec![Layer {
+        name: "charter",
+        content: format!(
+            "{CHARTER_ROLE}\nThe deliverable is a compiled site on {} with {} — real components, a green\nbuild, green tests, a page you have seen in the browser.\n\n{CHARTER_WORKFLOW_APP}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}",
+            stack.frontend.label(),
+            stack.backend.label()
+        ),
+    }];
+
+    if let Some(sys) = system {
+        layers.push(design_system_layer(sys, true));
+    }
+
+    for (craft_name, craft_text) in craft {
+        layers.push(Layer {
+            name: "craft",
+            content: format!("# Craft rule: {craft_name}\n\n{}", craft_text.trim()),
+        });
+    }
+
+    if let Some(body) = skill_body {
+        layers.push(Layer {
+            name: "skill",
+            content: format!("# Active skill\n\n{}", body.trim()),
+        });
+    }
+
+    layers.push(Layer { name: "app-contract", content: APP_CONTRACT.into() });
     layers
 }
 

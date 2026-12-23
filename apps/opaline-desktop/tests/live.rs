@@ -1077,9 +1077,22 @@ fn design_studio_project_checks_and_screenshot() {
     harness.click(Role::Button, "Создать проект");
     assert!(pump_until(&mut harness, Duration::from_secs(10), |app| app.debug_workspace_path().join("studio.json").exists()));
     let root = harness.app.debug_workspace_path();
-    let project = opaline_studio::project::StudioProject::open(&root).unwrap();
+    let mut project = opaline_studio::project::StudioProject::open(&root).unwrap();
     let system_id = project.manifest.design_system.clone().expect("the hub's chosen system is recorded");
     let system = opaline_desktop::studio_view::find_system(&system_id).expect("system resolves");
+
+    // This test exercises the LEGACY single-file shape: strip the stack
+    // the hub now scaffolds by default, so the artifact contract and its
+    // index.html checks apply. (The compiled path has its own live test —
+    // design_stack_scaffolds_builds_and_tests_end_to_end.)
+    project.manifest.domain = serde_json::json!({ "brief": project.manifest.domain["brief"].clone() });
+    std::fs::write(
+        root.join(opaline_studio::project::MANIFEST_FILE),
+        serde_json::to_string_pretty(&project.manifest).unwrap(),
+    ).unwrap();
+    std::fs::remove_file(root.join("package.json")).ok();
+    std::fs::remove_dir_all(root.join("src")).ok();
+    std::fs::remove_file(root.join("opaline.json")).ok();
 
     let html = format!(
         "<!doctype html><html><head><style>{}</style></head><body style=\"background:var(--bg, #f5efe6)\"><h1>The Marginalia Review</h1><script>window.__ostudio={{}};</script></body></html>",
@@ -1103,4 +1116,113 @@ fn design_studio_project_checks_and_screenshot() {
     }
     let shot = pump_until(&mut harness, Duration::from_secs(30), |app| app.studio_state.shot.is_some());
     assert!(shot, "screenshot never arrived: {:?}", harness.app.studio_state.shot_error);
+}
+
+/// The full compiled-design loop on a real machine: hub creation with the
+/// stack picked, the scaffold landing at creation, then npm install, the
+/// build and the tests — all through the run panel's own scripts — and
+/// the design checks going green on the real compiled app. Requires
+/// node+npm on PATH (a design workstation has them; CI skips honestly).
+#[test]
+fn design_stack_scaffolds_builds_and_tests_end_to_end() {
+    // Windows resolves npm via PATHEXT (npm.cmd) — spawn through cmd, the
+    // same way the run panel does.
+    let (npm_version, npm_ok) = match std::process::Command::new("cmd").args(["/c", "npm", "--version"]).output() {
+        Ok(out) if out.status.success() => (String::from_utf8_lossy(&out.stdout).trim().to_string(), true),
+        _ => (String::new(), false),
+    };
+    if !npm_ok {
+        eprintln!("npm not on PATH — the compiled-design loop skipped (node is a design workstation requirement)");
+        return;
+    }
+    eprintln!("npm {npm_version} — running install+build+test (minutes)");
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut config = OpalineConfig::default();
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-dstack-{}.json", std::process::id())));
+    let mut app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("design-stack"));
+    app.studio = Some(opaline_desktop::studio_view::StudioPage::Hub);
+    let mut harness = Harness::with(Setup::new().size(1600, 900), app);
+    harness.frame();
+    assert!(pump_until(&mut harness, Duration::from_secs(10), |a| !a.active_workspace_id().is_empty()));
+
+    // The real form: SolidJS + Hono (the picker's defaults are Solid/no
+    // backend — switch the backend to prove the picker drives the output).
+    harness.app.studio_state.form_name = "stack landing".into();
+    harness.app.studio_state.form_backend = "hono".into();
+    harness.frame();
+    harness.click(Role::Button, "Создать проект");
+    assert!(pump_until(&mut harness, Duration::from_secs(15), |a| {
+        a.debug_workspace_path().join("studio.json").exists()
+    }));
+    let root = harness.app.debug_workspace_path();
+
+    // The scaffold landed at creation, on the picked stack.
+    assert!(opaline_design::scaffold::is_scaffolded(&root), "package.json exists");
+    let pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["dependencies"]["solid-js"], "^1.9.0", "the frontend rides");
+    assert_eq!(pkg["dependencies"]["hono"], "^4.6.0", "the backend rides");
+    assert_eq!(pkg["scripts"]["dev:api"], "tsx watch server/index.ts", "the api script rides");
+    let dev = pkg["scripts"]["dev"].as_str().unwrap();
+    assert!(dev.contains("--port"), "the dev server port is baked: {dev}");
+
+    // The run panel must offer the scaffold's own scripts.
+    pump_until(&mut harness, Duration::from_secs(10), |a| !a.debug_run_actions().is_empty());
+    assert!(harness.find(Role::Button, "build").is_some(), "build rides in the run panel");
+    assert!(harness.find(Role::Button, "dev:api").is_some(), "dev:api rides for a hono project");
+
+    // npm install is environment setup, not product behavior — the agent
+    // would run it through its shell; the test does the same. Build and
+    // test below are driven through the RUN PANEL, the product surface.
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "npm", "install", "--no-audit", "--no-fund"])
+        .current_dir(&root)
+        .output()
+        .expect("npm install spawns");
+    assert!(out.status.success(), "npm install: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(root.join("node_modules/.package-lock.json").exists(), "node_modules landed");
+
+    // Run buttons all say "Run" — rows are in config order (dev, dev:api,
+    // build, test for a hono project), so pick the run by index. A script
+    // NAME button only focuses the terminal; the Run button starts it.
+    let run_named = |harness: &mut Harness<OpalineApp>, name: &str| {
+        let actions = harness.app.debug_run_actions();
+        let idx = actions.iter().position(|n| n == name).expect("script present in the run panel");
+        let runs: Vec<_> = harness.all(Role::Button).into_iter().filter(|b| b.name() == Some("Run")).collect();
+        let center = runs[idx].center();
+        harness.click_at(center);
+    };
+
+    run_named(&mut harness, "build");
+    assert!(
+        pump_until(&mut harness, Duration::from_secs(900), |a| {
+            a.debug_active_scripts() == 0 && root.join("dist").is_dir()
+        }),
+        "vite build produced dist/"
+    );
+
+    // The test suite runs the way the agent runs it — a shell command in
+    // the workspace — while the RUN PANEL mechanics (spawn, stream, stop)
+    // are locked by run_scripts_stream_into_the_terminal_panel with real
+    // buttons. The verdict is what matters here.
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "npm", "test"])
+        .current_dir(&root)
+        .output()
+        .expect("npm test spawns");
+    let text = String::from_utf8_lossy(&out.stdout).to_string()
+        + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("passed"),
+        "vitest suite failed — exit {:?}, output:
+{}",
+        out.status.code(),
+        text
+    );
+
+    // The verdict: every design check green on the real compiled app.
+    let green = pump_until(&mut harness, Duration::from_secs(10), |a| {
+        a.studio_state.checks.as_ref().map(|c| c.2.iter().all(|(_, ok)| *ok)).unwrap_or(false)
+    });
+    assert!(green, "checks green: {:?}", harness.app.studio_state.checks.as_ref().map(|c| c.2.clone()));
 }

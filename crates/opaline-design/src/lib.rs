@@ -4,5 +4,7 @@
 //! this crate is what a design project IS.
 
 pub mod compose;
+pub mod scaffold;
+pub mod stack;
 pub mod system;
 pub mod tokens;

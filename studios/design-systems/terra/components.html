@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Terra — component fixture</title>
+<style>
+:root {
+  --bg: #f4efe7;
+  --fg: #2b2118;
+  --accent: #9a4a1f;
+  --accent-on: #f4efe7;
+  --font-display: "Libre Caslon Text", Georgia, "Times New Roman", serif;
+  --font-body: "Karla", "Segoe UI", system-ui, sans-serif;
+  --text-sm: 0.85rem;
+  --text-base: 1.05rem;
+  --text-lg: 1.4rem;
+  --text-xl: 2.6rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-4: 16px;
+  --space-8: 32px;
+  --radius-md: 10px;
+  --container-max: 720px;
+  --surface: #eae2d4;
+  --fg-2: #52443a;
+  --muted: #8a7a6c;
+  --border: #d9cdb9;
+  --success: #2f6d3f;
+  --danger: #a03030;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.6;
+}
+.fixture { max-width: var(--container-max); margin: 0 auto; padding: var(--space-8) var(--space-4); display: grid; gap: var(--space-8); }
+.kicker { font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.12em; color: var(--accent); font-weight: 700; }
+h1 { font-family: var(--font-display); font-size: var(--text-xl); margin: var(--space-2) 0 0; line-height: 1.15; }
+h2 { font-family: var(--font-display); font-size: var(--text-lg); margin: 0 0 var(--space-2); }
+.btn { display: inline-block; background: var(--accent); color: var(--accent-on); border: none; padding: var(--space-2) var(--space-8); border-radius: var(--radius-md); font-family: var(--font-body); font-size: var(--text-base); cursor: pointer; }
+.btn-soft { display: inline-block; background: var(--surface); color: var(--fg-2); border: 1px solid var(--border); padding: var(--space-2) var(--space-8); border-radius: var(--radius-md); font-family: var(--font-body); cursor: pointer; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-8); }
+.input { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--fg); padding: var(--space-2) var(--space-4); font-family: var(--font-body); font-size: var(--text-base); }
+.input:focus { outline: none; border-color: var(--accent); }
+.notice-success, .notice-danger { border-radius: var(--radius-md); padding: var(--space-4); }
+.notice-success { background: color-mix(in srgb, var(--success) 12%, var(--surface)); color: var(--success); }
+.notice-danger { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); color: var(--danger); }
+.caption { font-size: var(--text-sm); color: var(--muted); }
+.row { display: flex; gap: var(--space-4); align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="fixture">
+  <div>
+    <span class="kicker">the workshop</span>
+    <h1>Grown by hand, kept with care</h1>
+  </div>
+  <div class="row">
+    <button class="btn">Take a look</button>
+    <button class="btn-soft">Read the journal</button>
+  </div>
+  <div class="card">
+    <h2>This week at the bench</h2>
+    <p class="caption">Twelve seedlings potted. The kiln report is in.</p>
+  </div>
+  <div class="row">
+    <input class="input" placeholder="Search the journal">
+  </div>
+  <div class="notice-success">Your order is packed and drying by the door.</div>
+  <div class="notice-danger">The glaze batch cracked — we are remaking it.</div>
+</div>
+</body>
+</html>

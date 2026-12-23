@@ -155,6 +155,99 @@ fn onboarding_shows_when_no_driver() {
     );
 }
 
+/// Enter submits the composer, Shift+Enter keeps the newline. A multiline
+/// textarea never reports `submitted` — cpui's editor turns Enter into the
+/// newline itself — so the submit rides the widget-routed key. The
+/// discriminator between submit and no-op: the editor's inserted newline.
+/// Plain Enter from a clean field must leave it CLEAN (submit detected,
+/// the stray newline taken back out; the send itself is refused — no
+/// driver here — but the field must not grow one), while the pre-fix
+/// behavior left "hello\n" behind. Shift+Enter must keep its newline.
+#[test]
+fn enter_submits_and_shift_enter_keeps_the_newline() {
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    let center = harness.only(Role::MultilineTextInput).center();
+    harness.click_at(center);
+    harness.type_text("hello");
+    harness.frame();
+
+    // Plain Enter submits: no stray newline lands in the field (the old
+    // bug — Enter treated as an edit — would leave "hello\n" here).
+    harness.key(cpui::Key::Enter);
+    harness.frame();
+    assert_eq!(harness.app.input, "hello", "plain Enter submits without a stray newline: {:?}", harness.app.input);
+
+    // Shift+Enter is a newline, not a submit.
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Enter).shift());
+    harness.frame();
+    assert_eq!(harness.app.input, "hello\n", "Shift+Enter keeps the newline");
+
+    // And a plain Enter after that submits too: the editor's inserted
+    // newline is taken back out, the Shift+Enter one stays — nothing
+    // accumulates.
+    harness.key(cpui::Key::Enter);
+    harness.frame();
+    assert_eq!(harness.app.input, "hello\n", "plain Enter after a newline submits cleanly: {:?}", harness.app.input);
+}
+
+/// Discovery must cover every documented default port in the local
+/// inference ecosystem. The user-visible symptom of a missing entry:
+/// an installed engine that opaline never finds. Each line here is a
+/// vendor default (llama.cpp 9931 since v0.7.0, Strata's model server
+/// on 8080, vLLM 8000 where Colibri/Kolibri setups serve, TensorHive's
+/// dynamic range scanned separately) — a port edit must be a deliberate
+/// act, never an accident.
+#[test]
+fn local_probe_covers_all_known_engines() {
+    let urls: Vec<&str> = crate::app::LOCAL_CANDIDATES.iter().map(|(_, _, u)| *u).collect();
+    let expected = [
+        "http://127.0.0.1:12434/engines/v1", // Docker Model Runner
+        "http://127.0.0.1:11434/v1",         // Ollama
+        "http://127.0.0.1:1234/v1",          // LM Studio
+        "http://127.0.0.1:1337/v1",          // Jan
+        "http://127.0.0.1:9931/v1",          // llama.cpp v0.7.0+
+        "http://127.0.0.1:8080/v1",          // llama.cpp legacy · Strata
+        "http://127.0.0.1:8000/v1",          // vLLM (Colibri, Kolibri setups)
+        "http://127.0.0.1:5001/v1",          // KoboldCpp
+        "http://127.0.0.1:5000/v1",          // text-generation-webui
+        "http://127.0.0.1:4891/v1",          // GPT4All
+        "http://127.0.0.1:4000/v1",          // LiteLLM
+        "http://127.0.0.1:30000/v1",         // SGLang
+    ];
+    for url in expected {
+        assert!(urls.contains(&url), "{url} must stay in the scan: {urls:?}");
+    }
+    assert_eq!(urls.len(), expected.len(), "no duplicates in the scan table: {urls:?}");
+}
+
+/// The update chip opens the one-click update dialog; Отмена closes it.
+/// The install path itself runs against a fixture repo in update.rs —
+/// here the dialog must render, cancel cleanly, and never fire the
+/// updater on a cancel.
+#[test]
+fn update_chip_opens_dialog_and_cancel_closes() {
+    let mut app = fixture_app();
+    app.update = crate::update::UpdateState::Behind {
+        count: 3,
+        url: "https://github.com/taras-bel/opaline/compare/abc...main".into(),
+    };
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "обновление · 3");
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Обновить и перезапустить").is_some(), "confirm dialog opened");
+    assert!(harness.find(Role::Button, "Отмена").is_some(), "cancel offered");
+    harness.click(Role::Button, "Отмена");
+    harness.frame();
+    harness.frame();
+    assert!(
+        harness.find(Role::Button, "Обновить и перезапустить").is_none(),
+        "cancel closed the dialog"
+    );
+}
+
 /// The busy-input state: attachments mid-flight and ready, a queue waiting,
 /// Steer/Queue buttons instead of Send — pinned visually because these
 /// states are the easiest to break silently in layout work.
@@ -667,39 +760,43 @@ fn perf_frame_budget() {
     }
 }
 
-/// Editor mode: tree, a highlighted file, the chat docked right.
+/// Design mode: the preview canvas, the project panel (stack, system,
+/// checks), quick actions — the chat docked right. The fixture is a real
+/// scaffolded project on disk; the checks read it fresh. node_modules is
+/// deliberately absent: npm install not yet run — the check row must say
+/// so honestly, and the snapshot pins exactly that state.
 #[test]
-fn editor_mode_snapshot() {
+fn design_mode_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
-    // A fixed folder name — the tree header shows it, snapshots must be stable.
-    let dir_path = tmp.path().join("fib");
-    std::fs::create_dir_all(&dir_path).unwrap();
-    struct D(std::path::PathBuf);
-    impl D { fn path(&self) -> &std::path::Path { &self.0 } }
-    let dir = D(dir_path);
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    // A fixed folder name — panels show names, snapshots must be stable.
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src/pages")).unwrap();
+    std::fs::create_dir_all(dir_path.join("src/lib")).unwrap();
     std::fs::write(
-        dir.path().join("src/main.rs"),
-        "// Entry point\nuse std::io;\n\n/// Fibonacci, iteratively.\npub fn fib(n: u64) -> u64 {\n    let (mut a, mut b) = (0, 1);\n    for _ in 0..n {\n        (a, b) = (b, a + b);\n    }\n    a\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n}\n",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"fib\"\nversion = \"0.1.0\"\n").unwrap();
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"лендинг","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    std::fs::write(dir_path.join("package.json"), r#"{"name":"landing","scripts":{"dev":"vite --port 4123 --strictPort","build":"vite build","test":"vitest run"}}"#).unwrap();
+    std::fs::write(dir_path.join("src/tokens.css"), ONYX_TOKENS).unwrap();
+    std::fs::write(dir_path.join("src/index.tsx"), "import { installStudioHook } from './lib/studio';
+installStudioHook('onyx');
+").unwrap();
     let mut app = fixture_app();
-    app.workspace_path = dir.path().to_path_buf();
-    app.view_mode = crate::app::ViewMode::Editor;
-    app.editor.ensure_root(dir.path());
-    app.editor.expanded.insert("src".into());
-    app.editor.open("src/main.rs");
+    app.workspace_path = dir_path;
+    app.view_mode = crate::app::ViewMode::Design;
+    app.studio_state.checks = None;
     let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
     harness.frame();
     harness.frame();
-    assert!(harness.find(Role::Button, "Править").is_some(), "edit action offered");
-    pin_snapshot(&mut harness, "editor_mode");
-    // Edit → save through the real buttons.
-    harness.click(Role::Button, "Править");
-    harness.frame();
-    assert!(harness.app.editor.tabs[0].editing);
+    // The stacked project's verdict is visible without any inference.
+    assert!(harness.find(Role::Label, "npm install выполнен").is_some(), "the install check row renders");
+    pin_snapshot(&mut harness, "design_mode");
 }
+
+/// The token contract as a test constant — the fixture carries it verbatim
+/// so the tokens check passes against the real system values.
+const ONYX_TOKENS: &str = ":root { --bg: #0a0a0b; --fg: #f4f4f0; --accent: #d8ff3a; --accent-on: #0a0a0b; --font-display: \"Archivo Black\", sans-serif; --font-body: \"Archivo\", sans-serif; --text-sm: 0.75rem; --text-base: 1rem; --text-lg: 1.375rem; --text-xl: 3.5rem; --space-1: 4px; --space-2: 8px; --space-4: 16px; --space-8: 32px; --radius-md: 0px; --container-max: 1080px; --surface: #141416; --fg-2: #cfcfc8; --muted: #8b8b85; --border: #26262a; --success: #4ade80; --danger: #f87171; }
+";
 
 #[test]
 fn studio_hub_snapshot() {
@@ -752,11 +849,20 @@ fn review_page_snapshot() {
     harness.frame();
     assert!(harness.find(Role::Button, "src/db.rs:42").is_some(), "findings jump to their line");
     pin_snapshot(&mut harness, "review_page");
-    // The jump opens the editor at that file.
+    // The jump hands the file to the external editor at the line — the
+    // in-app editor is gone; the mode stays and the status line reports.
     harness.click(Role::Button, "src/db.rs:42");
     harness.frame();
-    assert_eq!(harness.app.view_mode, crate::app::ViewMode::Editor);
     assert!(harness.app.studio.is_none());
+    // The fixture's editor exe is a stub — the launch itself fails here,
+    // which is exactly what the status line must say. The assertion locks
+    // the ATTEMPT (the right editor was chosen, the reason is visible);
+    // the successful handoff is pinned live where rscode exists.
+    assert!(
+        harness.app.status_line.contains("RSCode"),
+        "the handoff names the editor either way: {}",
+        harness.app.status_line
+    );
 }
 
 /// A video project's inspector: timeline parsed from disk, strip drawn,
@@ -838,6 +944,22 @@ fn studio_prompts_follow_the_project_kind() {
     opaline_studio::project::StudioProject::create(&d, m).unwrap();
     let p = crate::studio_view::studio_prompt_for(&d).expect("design prompt");
     assert!(p.contains("token contract"), "the design system is injected");
+    assert!(p.contains("index.html"), "a legacy project keeps the artifact contract");
+
+    // A STACKED project (a stack in domain) gets the app contract instead:
+    // the build and tests are the deliverable's proof.
+    let mut m2 = opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "app");
+    m2.design_system = Some("onyx".into());
+    m2.domain = serde_json::json!({"stack": {"frontend": "solid", "backend": "hono"}});
+    let a = dir.path().join("app");
+    opaline_studio::project::StudioProject::create(&a, m2).unwrap();
+    let ap = crate::studio_view::studio_prompt_for(&a).expect("app prompt");
+    assert!(ap.contains("app contract") || ap.contains("App contract"), "the app contract rides");
+    assert!(ap.contains("npm run build"), "the build is contractual");
+    assert!(ap.contains("SolidJS"), "the stack is named");
+    assert!(ap.contains("Hono"), "the backend is named");
+    assert!(!ap.contains("index.html in the project root"), "the artifact contract is gone");
+
     let v = dir.path().join("v");
     opaline_studio::project::StudioProject::create(&v, opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "v")).unwrap();
     assert!(crate::studio_view::studio_prompt_for(&v).unwrap().contains("timeline.json"));

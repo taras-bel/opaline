@@ -47,12 +47,12 @@ pub struct AttachmentRef {
     pub thumb: Option<cpui::Bitmap>,
 }
 
-/// The two ways to look at a workspace: the conversation, or the code
-/// with the conversation docked beside it.
+/// The two ways to look at a workspace: the conversation, or the design
+/// workspace (preview, design system, checks — the conversation docked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Chat,
-    Editor,
+    Design,
 }
 
 pub struct OpalineApp {
@@ -87,12 +87,11 @@ pub struct OpalineApp {
     /// OPALINE_FPS=1: frame timing shown in the top bar — the honest way
     /// to judge the renderer on this machine, in this build.
     pub(crate) fps_text: Option<String>,
-    /// Chat or editor layout for the active workspace.
+    /// Chat or design layout for the active workspace.
     pub view_mode: ViewMode,
     /// A studio page in the main column (hub or review); None = workspace.
     pub studio: Option<crate::studio_view::StudioPage>,
     pub studio_state: crate::studio_view::StudioState,
-    pub editor: crate::editor::EditorState,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -181,7 +180,6 @@ impl OpalineApp {
             view_mode: ViewMode::Chat,
             studio: None,
             studio_state: crate::studio_view::StudioState::default(),
-            editor: crate::editor::EditorState::default(),
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
@@ -310,6 +308,15 @@ impl OpalineApp {
             .get(&self.active_workspace)
             .map(|h| h.run_snapshot.iter().map(|(_, _, out)| out.clone()).collect::<Vec<_>>().join("
 "))
+            .unwrap_or_default()
+    }
+
+    /// The run panel's actions for the active workspace — the test surface
+    /// for the scaffold's opaline.json contract.
+    pub fn debug_run_actions(&self) -> Vec<String> {
+        self.hosts
+            .get(&self.active_workspace)
+            .map(|h| h.project_config.scripts.run.iter().map(|a| a.name.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -892,6 +899,19 @@ impl OpalineApp {
         });
     }
 
+    /// One click → the detached updater takes over: wait for this process
+    /// to exit, pull, rebuild the release binaries, relaunch. This process
+    /// must be gone before the build starts (cargo cannot relink a
+    /// running exe) — quitting is the caller's move on success.
+    fn begin_self_update(&mut self) -> Result<(), String> {
+        let repo = crate::update::self_update_repo().ok_or_else(|| {
+            "рядом с исполняемым файлом нет git-копии — установленная копия обновляется установщиком".to_string()
+        })?;
+        crate::update::spawn_self_update(&repo)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Probe the well-known local inference servers. Dead ports on
     /// loopback refuse instantly, so the scan is cheap; live ones answer
     /// GET /models, which doubles as the model-list source. Inference on
@@ -905,20 +925,19 @@ impl OpalineApp {
         let tx = self.settings_tx.clone();
         let wake = wiring.wake.clone();
         wiring.tokio.spawn(async move {
-            let candidates = [
-                ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
-                ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
-                ("llama-server", "llama-server (llama.cpp)", "http://127.0.0.1:8080/v1"),
-                ("lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"),
-            ];
             let mut found = Vec::new();
-            for (id, title, base_url) in candidates {
-                let probe = opaline_providers::registry::fetch_models(base_url, None);
-                if let Ok(Ok(models)) = tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+            for (id, title, base_url) in LOCAL_CANDIDATES {
+                let probe = opaline_providers::registry::fetch_models_with_hint(base_url, None);
+                if let Ok(Ok((models, hint))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), probe).await
+                {
                     if !models.is_empty() {
                         found.push(settings::LocalCandidate {
                             id: id.into(),
-                            title: title.into(),
+                            // The server's own announcement wins over the
+                            // port guess — that is how an engine on a
+                            // custom port is still named right.
+                            title: hint.unwrap_or(title).to_string(),
                             base_url: base_url.into(),
                             models,
                         });
@@ -951,6 +970,33 @@ impl OpalineApp {
         });
     }
 }
+
+/// The well-known local inference endpoints the probe scans, in scan
+/// order — every documented default port the ecosystem actually uses.
+/// Port → title is the GUESS; a server that announces itself through
+/// `owned_by` in its own /models response overrides it (see
+/// `registry::engine_hint`), so a nonstandard port is still named right.
+/// Shared ports carry both names: 8080 is the legacy llama.cpp default
+/// AND Strata's model-server default; 8000 is vLLM's default, under which
+/// disk-streaming engines (Colibri) and Kolibri setups usually serve.
+/// llama.cpp carries both of its own defaults: 9931 since v0.7.0 — what
+/// the Microsoft Store "llama.cpp Server" build and any fresh download
+/// serve — and 8080 for older builds still in the wild. TensorHive is
+/// scanned separately over its dynamic range (8489..=8509).
+pub(crate) const LOCAL_CANDIDATES: [(&str, &str, &str); 12] = [
+    ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
+    ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+    ("lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    ("jan", "Jan", "http://127.0.0.1:1337/v1"),
+    ("llama.cpp", "llama.cpp", "http://127.0.0.1:9931/v1"),
+    ("llama.cpp", "llama.cpp / Strata", "http://127.0.0.1:8080/v1"),
+    ("vllm", "vLLM", "http://127.0.0.1:8000/v1"),
+    ("koboldcpp", "KoboldCpp", "http://127.0.0.1:5001/v1"),
+    ("text-gen-webui", "text-generation-webui", "http://127.0.0.1:5000/v1"),
+    ("gpt4all", "GPT4All", "http://127.0.0.1:4891/v1"),
+    ("litellm", "LiteLLM", "http://127.0.0.1:4000/v1"),
+    ("sglang", "SGLang", "http://127.0.0.1:30000/v1"),
+];
 
 impl App for OpalineApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -1072,13 +1118,13 @@ impl App for OpalineApp {
         // Responsive shell: the inspector steps aside first, then the
         // sidebar folds to a rail; explicit choices win over the width.
         let (win_w, _) = ui.window_size();
-        let editor_mode = self.view_mode == ViewMode::Editor && !self.vault_open && self.studio.is_none();
+        let design_mode = self.view_mode == ViewMode::Design && !self.vault_open && self.studio.is_none();
         let inspector_open = self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN)
             && !self.vault_open
-            && !editor_mode;
-        // The editor wants width: below 1500px it folds the sidebar to the
-        // rail on its own, unless the user chose otherwise.
-        let rail_threshold = if editor_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
+            && !design_mode;
+        // The design view wants width, too: below 1500px it folds the
+        // sidebar to the rail on its own, unless the user chose otherwise.
+        let rail_threshold = if design_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
         let rail = !self.sidebar_pref.unwrap_or(win_w > rail_threshold);
         let empty_chat = self
             .items
@@ -1103,8 +1149,8 @@ impl App for OpalineApp {
                             it.vault = crate::vault_view::vault_ui(&mut self.vault, ui);
                         } else if let Some(page) = self.studio {
                             crate::studio_view::studio_page(ui, self, &mut it, page);
-                        } else if editor_mode {
-                            crate::editor::editor_view(ui, self, &mut it);
+                        } else if design_mode {
+                            crate::design::design_view(ui, self, &mut it);
                         } else if empty_chat {
                             crate::shell::hero(ui, self, &mut it);
                         } else {
@@ -1169,6 +1215,44 @@ impl App for OpalineApp {
 
         if let Some(choice) = intents.appearance {
             it.appearance = Some(choice);
+        }
+
+        // Update confirmation — modal, exactly like the settings dialog.
+        // Confirm hands off to the detached updater and exits this
+        // process; the build needs the exe unlocked, and the new copy
+        // relaunches itself when ready.
+        if it.update_ask && !ui.is_dialog_open(crate::update::DIALOG_KEY) {
+            ui.open_dialog(crate::update::DIALOG_KEY);
+        }
+        let behind_count = match &self.update {
+            crate::update::UpdateState::Behind { count, .. } => Some(*count),
+            _ => None,
+        };
+        if let Some(count) = behind_count {
+            let upd = crate::update::render_confirm(ui, count);
+            if upd.close || ui.dialog_dismissed(crate::update::DIALOG_KEY) {
+                ui.close_dialog(crate::update::DIALOG_KEY);
+            }
+            if upd.install {
+                ui.close_dialog(crate::update::DIALOG_KEY);
+                match self.begin_self_update() {
+                    Ok(()) => ui.quit(),
+                    Err(e) => {
+                        self.items.push(DisplayItem::System {
+                            text: format!("обновление не запустилось: {e} — открываю GitHub"),
+                        });
+                        self.scroll_needed = true;
+                        if let crate::update::UpdateState::Behind { url, .. } = &self.update {
+                            crate::markdown::open_url(url);
+                        }
+                    }
+                }
+            }
+        } else if ui.is_dialog_open(crate::update::DIALOG_KEY) {
+            // The chip exists only while an update is known; if the state
+            // moved on while the dialog sat open, close it rather than
+            // leave a confirm for a phantom update.
+            ui.close_dialog(crate::update::DIALOG_KEY);
         }
 
         // Command palette (ctrl+k) — fast travel and common actions.
@@ -1348,6 +1432,24 @@ impl App for OpalineApp {
         }
         if let Some((provider, model)) = it.selection.take() {
             self.apply_selection(provider, model);
+        }
+        // The design view's actions — scaffold, shot, quick actions, system
+        // switch — ride the same post-declaration application pass.
+        if it.scaffold_design {
+            self.scaffold_design_project();
+        }
+        if it.design_shot {
+            let root = self.workspace_path.clone();
+            self.design_shot(&root);
+        }
+        if let Some(text) = it.quick_action.take() {
+            self.input = text;
+            if self.active_control().is_some() {
+                self.send_input(false);
+            }
+        }
+        if let Some(id) = it.switch_system.take() {
+            self.switch_design_system(&id);
         }
         // Mentor change: persisted in the user config, then the driver
         // rebuilds — the consult tool and its prompt section are baked in

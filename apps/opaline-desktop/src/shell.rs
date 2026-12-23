@@ -53,6 +53,14 @@ pub struct Intents {
     pub open_palette: bool,
     pub studio_page: Option<crate::studio_view::StudioPage>,
     pub view_mode: Option<crate::app::ViewMode>,
+    pub update_ask: bool,
+    /// The design view's actions: scaffold the project on the picked
+    /// stack, take a preview shot, fire a quick action into the chat,
+    /// switch the design system.
+    pub scaffold_design: bool,
+    pub design_shot: bool,
+    pub quick_action: Option<String>,
+    pub switch_system: Option<String>,
 }
 
 pub const LANES: [Lane; 5] = [Lane::InProgress, Lane::Review, Lane::Backlog, Lane::Done, Lane::Canceled];
@@ -425,7 +433,7 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                 let mut mode = app.view_mode;
                 let changed = ui.segmented(&mut mode).small().aria_label("Вид").children(|g| {
                     g.item(crate::app::ViewMode::Chat, "Чат").icon(IconName::MessageSquare);
-                    g.item(crate::app::ViewMode::Editor, "Редактор").icon(IconName::Code);
+                    g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
                 });
                 if changed {
                     it.view_mode = Some(mode);
@@ -434,10 +442,11 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
             if let Some(fps) = app.fps_text.as_deref().filter(|s| !s.is_empty()) {
                 widgets::chip(ui, fps, Some(tk.success));
             }
-            // Upstream commits this build lacks — information where the
-            // eye already is, a click away from the compare page. The
-            // tooltip carries the update path because opaline ships as
-            // source: pull, rebuild.
+            // Upstream commits this build lacks — one click away from
+            // being installed: the chip opens the confirm dialog and the
+            // detached updater pulls, rebuilds and relaunches on its own.
+            // Only source builds offer this (there must be a repo above
+            // the exe); an installed copy still goes to the compare page.
             if let crate::update::UpdateState::Behind { count, url } = &app.update {
                 let label = format!("обновление · {count}");
                 if ui
@@ -445,10 +454,14 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                     .icon(IconName::ArrowUp)
                     .small()
                     .outline()
-                    .tooltip(format!("На GitHub {count} нов. коммитов — git pull && cargo build --release"))
+                    .tooltip(format!("Обновить: {count} нов. коммитов — pull, сборка и перезапуск автоматически"))
                     .clicked()
                 {
-                    crate::markdown::open_url(url);
+                    if crate::update::self_update_repo().is_some() {
+                        it.update_ask = true;
+                    } else {
+                        crate::markdown::open_url(url);
+                    }
                 }
             }
             if app.turn_active {
@@ -884,14 +897,42 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             } else {
                 "Опишите задачу… @ — упомянуть файл"
             };
-            it.submitted = ui
+            // A multiline textarea never reports `submitted` — cpui's editor
+            // turns Enter into the newline itself and claims the key, so the
+            // global key_pressed is silent too. The submit is read off the
+            // widget-routed Enter instead: plain Enter sends, Shift+Enter
+            // keeps the newline the hint line promises.
+            let before = app.input.clone();
+            let area = ui
                 .textarea(&mut app.input)
                 .placeholder(placeholder)
                 .multiline(2)
                 .max_rows(10)
                 .unframed()
-                .w_fill()
-                .submitted();
+                .w_fill();
+            let resp = area.response();
+            let enter = ui.key_pressed_on(&resp, cpui::Key::Enter) && !ui.input().shift;
+            it.submitted = resp.submitted() || enter;
+            if enter {
+                // The editor has already inserted the newline at the caret.
+                // On send the field is cleared anyway; when the send is
+                // refused (empty text) or the caret sat mid-text, the stray
+                // newline must not survive into what the user sees or sends.
+                // Undo it only when it is exactly the one '\n' the key added.
+                let after = std::mem::take(&mut app.input);
+                let common = before
+                    .bytes()
+                    .zip(after.bytes())
+                    .take_while(|(b, a)| b == a)
+                    .count();
+                let mut restored = after.clone();
+                restored.replace_range(common..common + 1, "");
+                if after.len() == before.len() + 1 && restored == before {
+                    app.input = restored;
+                } else {
+                    app.input = after;
+                }
+            }
             // Controls wrap in their own area; the send/stop cluster sits
             // outside it, so no model name — however long — can push the
             // primary action off the card.
@@ -1121,8 +1162,8 @@ enum PaletteAction {
     Vault,
     Studios,
     Review,
-    Editor,
     Chat,
+    Design,
     Settings,
     Inspector,
     Theme,
@@ -1182,7 +1223,7 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
         ("Знания", IconName::Lightbulb, PaletteAction::Vault),
         ("Студии", IconName::Palette, PaletteAction::Studios),
         ("Ревью изменений", IconName::ShieldCheck, PaletteAction::Review),
-        ("Режим редактора", IconName::Code, PaletteAction::Editor),
+        ("Режим дизайна", IconName::Palette, PaletteAction::Design),
         ("Режим чата", IconName::MessageSquare, PaletteAction::Chat),
         ("Настройки", IconName::Settings, PaletteAction::Settings),
         ("Инспектор: показать / скрыть", IconName::PanelRight, PaletteAction::Inspector),
@@ -1284,7 +1325,7 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 PaletteAction::Vault => it.vault_toggle = true,
                 PaletteAction::Studios => it.studio_page = Some(crate::studio_view::StudioPage::Hub),
                 PaletteAction::Review => it.studio_page = Some(crate::studio_view::StudioPage::Review),
-                PaletteAction::Editor => it.view_mode = Some(crate::app::ViewMode::Editor),
+                PaletteAction::Design => it.view_mode = Some(crate::app::ViewMode::Design),
                 PaletteAction::Chat => it.view_mode = Some(crate::app::ViewMode::Chat),
                 PaletteAction::Settings => it.open_settings = true,
                 PaletteAction::Inspector => it.toggle_inspector = true,

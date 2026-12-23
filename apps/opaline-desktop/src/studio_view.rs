@@ -70,6 +70,10 @@ pub struct StudioState {
     pub form_name: String,
     pub form_brief: String,
     pub form_system: String,
+    /// The stack pickers of the design view (and the hub): slugs of
+    /// `opaline_design::stack::{Frontend,Backend}` — "solid"/"none" etc.
+    pub form_frontend: String,
+    pub form_backend: String,
     pub status: String,
     pub preview: Option<Arc<opaline_studio::preview::PreviewServer>>,
     pub preview_starting: bool,
@@ -77,6 +81,8 @@ pub struct StudioState {
     pub shot: Option<(PathBuf, cpui::Bitmap)>,
     pub shot_busy: bool,
     pub shot_error: Option<String>,
+    /// The device width the preview shot renders at — 390/768/1280.
+    pub design_viewport: u32,
     pub checks: Option<(PathBuf, Instant, Vec<(String, bool)>)>,
     pub timeline: Option<TimelineView>,
     pub render_busy: bool,
@@ -104,6 +110,8 @@ impl Default for StudioState {
             form_name: String::new(),
             form_brief: String::new(),
             form_system: String::new(),
+            form_frontend: opaline_design::stack::Frontend::Solid.slug().to_string(),
+            form_backend: opaline_design::stack::Backend::None.slug().to_string(),
             status: String::new(),
             preview: None,
             preview_starting: false,
@@ -111,6 +119,7 @@ impl Default for StudioState {
             shot: None,
             shot_busy: false,
             shot_error: None,
+            design_viewport: 1280,
             checks: None,
             timeline: None,
             render_busy: false,
@@ -192,12 +201,18 @@ impl StudioState {
 
 /// The studio system prompt for a workspace directory, when it is a studio
 /// project — prepended to the normal working discipline by the wiring.
+/// A scaffolded project (a stack in `domain`) gets the APP contract —
+/// build and tests are the deliverable's proof; a legacy project keeps
+/// the single-file artifact contract.
 pub fn studio_prompt_for(dir: &Path) -> Option<String> {
     let project = StudioProject::open(dir).ok()?;
     match project.manifest.kind {
         ProjectKind::DesignPrototype | ProjectKind::DesignSystem => {
             let system = project.manifest.design_system.as_deref().and_then(find_system);
-            let layers = opaline_design::compose::compose_design_prompt(system.as_ref(), &[], None);
+            let layers = match opaline_design::stack::StackSpec::from_domain(&project.manifest.domain) {
+                Some(stack) => opaline_design::compose::compose_app_prompt(system.as_ref(), stack, &[], None),
+                None => opaline_design::compose::compose_design_prompt(system.as_ref(), &[], None),
+            };
             Some(opaline_design::compose::render(&layers))
         }
         ProjectKind::Video => Some(opaline_video::agent::agent_prompt()),
@@ -243,10 +258,22 @@ impl OpalineApp {
         }
         let kind = if video { ProjectKind::Video } else { ProjectKind::DesignPrototype };
         let mut manifest = ProjectManifest::new(kind, &name);
-        if !video && !self.studio_state.form_system.is_empty() {
-            manifest.design_system = Some(self.studio_state.form_system.clone());
+        let mut stack: Option<opaline_design::stack::StackSpec> = None;
+        if !video {
+            if !self.studio_state.form_system.is_empty() {
+                manifest.design_system = Some(self.studio_state.form_system.clone());
+            }
+            // The stack chosen in the hub form rides in the domain — the
+            // scaffold and the app prompt both read it from there.
+            let spec = opaline_design::stack::StackSpec {
+                frontend: opaline_design::stack::Frontend::parse(&self.studio_state.form_frontend)
+                    .unwrap_or(opaline_design::stack::Frontend::Solid),
+                backend: opaline_design::stack::Backend::parse(&self.studio_state.form_backend)
+                    .unwrap_or(opaline_design::stack::Backend::None),
+            };
+            spec.into_domain(&mut manifest.domain);
+            stack = Some(spec);
         }
-        manifest.domain = serde_json::json!({ "brief": self.studio_state.form_brief.trim() });
         if let Err(e) = StudioProject::create(&root, manifest) {
             self.studio_state.status = format!("не удалось создать проект: {e:#}");
             return;
@@ -255,6 +282,7 @@ impl OpalineApp {
             let _ = std::fs::create_dir_all(root.join("media"));
         }
         let Some(ws_id) = self.insert_chat_workspace(&name, &root) else { return };
+        self.refresh_fleet();
         let brief = self.studio_state.form_brief.trim().to_string();
         self.studio_state.form_name.clear();
         self.studio_state.form_brief.clear();
@@ -271,8 +299,29 @@ impl OpalineApp {
             )
         } else {
             let system = self.studio_state.systems.iter().find(|s| Some(&s.id) == Some(&self.studio_state.form_system)).map(|s| s.name.clone()).unwrap_or_default();
+            // The scaffold runs NOW — the agent starts on a compiled
+            // skeleton, not an empty directory, so its first turn is real
+            // work rather than toolchain setup.
+            let scaffolded = match (stack, self.fleet_workspaces.iter().find(|w| w.id == ws_id)) {
+                (Some(spec), Some(ws)) => {
+                    let port = u16::try_from(ws.port).unwrap_or(4100);
+                    match self.scaffold_into(&root, spec, port) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            self.studio_state.status = format!("скелет не поднялся: {e:#}");
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            let scaffold_note = if scaffolded {
+                "Скелет уже поднят (src/, package.json, тесты) — работай на нём: `npm install` → реализуй бриф → `npm run build` и `npm test` зелёные → превью.\n\n"
+            } else {
+                "Скелет ещё не поднят — подними его кнопкой «Поднять проект» в режиме Дизайн.\n\n"
+            };
             format!(
-                "Новый дизайн-проект «{name}» в системе {system}.\n\n{}\n\nСоздай index.html в корне проекта.",
+                "Новый дизайн-проект «{name}» в системе {system}.\n\n{scaffold_note}{}\n",
                 if brief.is_empty() { "Бриф будет следующим сообщением." } else { brief.as_str() }
             )
         };
@@ -282,6 +331,196 @@ impl OpalineApp {
         } else {
             self.input = first;
         }
+    }
+
+    /// Generate the compiled skeleton into the project directory. The
+    /// report lands in the transcript (system line) and the run-panel
+    /// config reloads — opaline.json now exists.
+    fn scaffold_into(&mut self, root: &Path, spec: opaline_design::stack::StackSpec, port: u16) -> anyhow::Result<()> {
+        let system = {
+            let project = StudioProject::open(root)?;
+            project.manifest.design_system.as_deref().and_then(find_system)
+        };
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "project".into());
+        opaline_design::scaffold::scaffold(root, spec, system.as_ref(), &name, u16::try_from(port).unwrap_or(4100))?;
+        if let Some(host) = self.hosts.get_mut(&self.active_workspace) {
+            host.project_config = opaline_fleet::scripts::load(Path::new(root), Path::new(root));
+        }
+        Ok(())
+    }
+
+    /// The design view's "Поднять проект": the pickers carry the stack;
+    /// the manifest records it, the scaffold lands, the driver rebuilds
+    /// (the system prompt becomes the app contract).
+    pub(crate) fn scaffold_design_project(&mut self) {
+        let root = self.workspace_path.clone();
+        if opaline_design::scaffold::is_scaffolded(&root) {
+            self.studio_state.status = "скелет уже поднят".into();
+            return;
+        }
+        let Ok(mut project) = StudioProject::open(&root) else { return };
+        let spec = opaline_design::stack::StackSpec {
+            frontend: opaline_design::stack::Frontend::parse(&self.studio_state.form_frontend)
+                .unwrap_or(opaline_design::stack::Frontend::Solid),
+            backend: opaline_design::stack::Backend::parse(&self.studio_state.form_backend)
+                .unwrap_or(opaline_design::stack::Backend::None),
+        };
+        spec.into_domain(&mut project.manifest.domain);
+        if let Err(e) = std::fs::write(
+            root.join(opaline_studio::project::MANIFEST_FILE),
+            serde_json::to_string_pretty(&project.manifest).unwrap_or_default(),
+        ) {
+            self.studio_state.status = format!("манифест не записан: {e:#}");
+            return;
+        }
+        let port = self
+            .fleet_workspaces
+            .iter()
+            .find(|w| w.id == self.active_workspace)
+            .map(|w| u16::try_from(w.port).unwrap_or(4100))
+            .unwrap_or(4100u16);
+        match self.scaffold_into(&root, spec, port) {
+            Ok(()) => {
+                self.studio_state.status.clear();
+                self.items.push(crate::transcript::DisplayItem::System {
+                    text: "скелет поднят — npm install, затем dev/build/test в панели «Запуск»".into(),
+                });
+                self.scroll_needed = true;
+                let session = self.session_id.clone();
+                self.switch_session(session);
+            }
+            Err(e) => {
+                self.studio_state.status = format!("не удалось поднять скелет: {e:#}");
+            }
+        }
+    }
+
+    /// The design view's shot: a real browser screenshot of the site —
+    /// wrapped in the device frame so the viewport width is honest (media
+    /// queries fire). Stacked projects shoot the DEV server (its port is
+    /// baked into the scripts); legacy prototypes shoot the preview
+    /// server's mounted copy.
+    pub(crate) fn design_shot(&mut self, root: &Path) {
+        self.ensure_preview();
+        let stacked = StudioProject::open(root)
+            .ok()
+            .and_then(|p| opaline_design::stack::StackSpec::from_domain(&p.manifest.domain));
+        let viewport = self.studio_state.design_viewport;
+        let target = match stacked {
+            Some(_) => {
+                let port = self
+                    .fleet_workspaces
+                    .iter()
+                    .find(|w| w.id == self.active_workspace)
+                    .map(|w| w.port)
+                    .unwrap_or(4100);
+                format!("http://127.0.0.1:{port}/")
+            }
+            None => match self.preview_url(root) {
+                Some(url) => url,
+                None => {
+                    self.studio_state.shot_error =
+                        Some("сервер превью запускается — повторите через секунду".into());
+                    return;
+                }
+            },
+        };
+        let Some(server) = self.studio_state.preview.clone() else {
+            self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
+            return;
+        };
+        let url = server.frame_url(&target, viewport);
+        self.shoot_url(url, root.to_path_buf(), stacked.is_some());
+    }
+
+    /// The legacy prototype's shot (kept for the inspector panel).
+    fn take_screenshot(&mut self, root: PathBuf) {
+        self.ensure_preview();
+        let Some(url) = self.preview_url(&root) else {
+            self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
+            return;
+        };
+        self.shoot_url(url, root, false);
+    }
+
+    /// One browser screenshot job, shared by both preview paths. The wait
+    /// is longer for dev servers: the first request after `npm run dev`
+    /// compiles the site.
+    fn shoot_url(&mut self, url: String, root: PathBuf, dev_server: bool) {
+        let Some(wiring) = &self.wiring else { return };
+        let Some(host) = self.hosts.get(&self.active_workspace) else { return };
+        let store = host.store.clone();
+        self.studio_state.shot_busy = true;
+        self.studio_state.shot_error = None;
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            use opaline_tools::Tool;
+            let mut ctx = opaline_tools::ToolContext {
+                cwd: root.clone(),
+                session_id: "studio-shot".into(),
+                turn_seq: 0,
+                evidence: opaline_storage::EvidenceStore::new(store),
+            };
+            let wait = if dev_server { 4.0 } else { 1.2 };
+            let out = opaline_tools::browser::BrowserScreenshot
+                .execute(serde_json::json!({"url": url, "wait": wait, "return_image": true}), &mut ctx)
+                .await;
+            let r = match out {
+                Ok(o) if !o.images.is_empty() => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD.decode(&o.images[0].1).map_err(|e| e.to_string())
+                }
+                Ok(o) => Err(o.content.chars().take(300).collect()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(StudioEvent::Shot(root, r));
+            wake();
+        });
+    }
+
+    /// Switch the design system of the open project: the manifest updates,
+    /// a scaffolded app's tokens.css is rewritten from the new contract —
+    /// the site re-skins without the agent touching a line — and the
+    /// driver rebuilds so the prompt carries the new system's voice.
+    pub(crate) fn switch_design_system(&mut self, id: &str) {
+        let root = self.workspace_path.clone();
+        let Ok(mut project) = StudioProject::open(&root) else { return };
+        project.manifest.design_system = Some(id.to_string());
+        if let Err(e) = std::fs::write(
+            root.join(opaline_studio::project::MANIFEST_FILE),
+            serde_json::to_string_pretty(&project.manifest).unwrap_or_default(),
+        ) {
+            self.studio_state.status = format!("манифест не записан: {e:#}");
+            return;
+        }
+        let system = find_system(id);
+        if opaline_design::scaffold::is_scaffolded(&root) {
+            let tokens = system
+                .as_ref()
+                .map(|s| {
+                    format!(
+                        "/* {} — the :root contract, generated from the design system.\n   Every component references var(--…); a raw hex here is a\n   contract violation the inspector flags. */\n{}\n",
+                        s.manifest.name,
+                        s.root_block()
+                    )
+                })
+                .unwrap_or_else(|| "/* Unbranded project — the system failed to load. */\n".into());
+            if let Err(e) = std::fs::write(root.join("src/tokens.css"), tokens) {
+                self.studio_state.status = format!("tokens не переписаны: {e:#}");
+                return;
+            }
+        }
+        self.studio_state.checks = None;
+        self.items.push(crate::transcript::DisplayItem::System {
+            text: format!("дизайн-система переключена на {id} — скелет перекрашен, промпт пересобран"),
+        });
+        self.scroll_needed = true;
+        let session = self.session_id.clone();
+        self.switch_session(session);
     }
 
     /// Start the preview server once, in the background.
@@ -305,43 +544,6 @@ impl OpalineApp {
         let id = slugify(&root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         let _ = server.mount(&id, root.to_path_buf());
         Some(format!("{}index.html", server.project_url(&id)))
-    }
-
-    fn take_screenshot(&mut self, root: PathBuf) {
-        self.ensure_preview();
-        let Some(url) = self.preview_url(&root) else {
-            self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
-            return;
-        };
-        let Some(wiring) = &self.wiring else { return };
-        let Some(host) = self.hosts.get(&self.active_workspace) else { return };
-        let store = host.store.clone();
-        self.studio_state.shot_busy = true;
-        self.studio_state.shot_error = None;
-        let tx = self.studio_state.tx.clone();
-        let wake = wiring.wake.clone();
-        wiring.tokio.spawn(async move {
-            use opaline_tools::Tool;
-            let mut ctx = opaline_tools::ToolContext {
-                cwd: root.clone(),
-                session_id: "studio-shot".into(),
-                turn_seq: 0,
-                evidence: opaline_storage::EvidenceStore::new(store),
-            };
-            let out = opaline_tools::browser::BrowserScreenshot
-                .execute(serde_json::json!({"url": url, "wait": 1.2, "return_image": true}), &mut ctx)
-                .await;
-            let r = match out {
-                Ok(o) if !o.images.is_empty() => {
-                    use base64::Engine;
-                    base64::engine::general_purpose::STANDARD.decode(&o.images[0].1).map_err(|e| e.to_string())
-                }
-                Ok(o) => Err(o.content.chars().take(300).collect()),
-                Err(e) => Err(format!("{e:#}")),
-            };
-            let _ = tx.send(StudioEvent::Shot(root, r));
-            wake();
-        });
     }
 
     fn start_render(&mut self, root: PathBuf) {
@@ -561,6 +763,34 @@ fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                                     }
                                 }
                             });
+                        }
+                        // The stack the app compiles on — the picker IS the
+                        // product decision: SolidJS recommended, the user
+                        // overrides; the backend joins the dev scripts.
+                        // Video projects have no frontend stack.
+                        if !st.form_video {
+                        ui.row().w_fill().gap(10).children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("Фронтенд").text_size(12).text_color(tk.faint);
+                                let mut fe = st.form_frontend.clone();
+                                let options: Vec<(String, String)> = opaline_design::stack::StackSpec::FRONTENDS
+                                    .iter()
+                                    .map(|f| (f.slug().to_string(), f.label().to_string()))
+                                    .collect();
+                                ui.select(&mut fe, &options).small().w_fill();
+                                st.form_frontend = fe;
+                            });
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("Бэкенд").text_size(12).text_color(tk.faint);
+                                let mut be = st.form_backend.clone();
+                                let be_options: Vec<(String, String)> = opaline_design::stack::StackSpec::BACKENDS
+                                    .iter()
+                                    .map(|b| (b.slug().to_string(), b.label().to_string()))
+                                    .collect();
+                                ui.select(&mut be, &be_options).small().w_fill();
+                                st.form_backend = be;
+                            });
+                        });
                         }
                         ui.field("Бриф").children(|ui| {
                             ui.textarea(&mut st.form_brief)
@@ -809,12 +1039,19 @@ fn review_page(ui: &mut Ui<'_>, app: &mut OpalineApp) {
         app.start_review();
     }
     if let Some((path, line)) = jump {
+        // The in-app editor is gone (the design view took the tab); the
+        // finding's code surface is the preferred external editor, opened
+        // at the exact line. The status line names what happened either
+        // way — a silent no-op is how integrations rot.
         app.studio = None;
-        app.view_mode = crate::app::ViewMode::Editor;
-        let root = app.workspace_path.clone();
-        app.editor.ensure_root(&root);
-        app.editor.open(&path);
-        app.editor.status = format!("строка {line}");
+        let full = app.workspace_path.join(&path);
+        match app.editors.as_ref().and_then(|v| v.first()) {
+            Some(editor) => match editor.open_at(&app.workspace_path, Path::new(&path), line as usize) {
+                Ok(()) => app.status_line = format!("открыто в {}: строка {line}", editor.name),
+                Err(e) => app.status_line = format!("редактор не запустился: {e:#}"),
+            },
+            None => app.status_line = format!("редакторов нет — {}:{line}", full.display()),
+        }
     }
 }
 
@@ -836,7 +1073,18 @@ fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     ui.column().w_fill().p(12).gap(10).rounded(10).bg(t.surface).border(1, t.border).children(f)
 }
 
-fn design_checks(root: &Path, system: Option<&opaline_design::system::DesignSystem>) -> Vec<(String, bool)> {
+/// The studio's verdict. Two modes: a scaffolded project checks the
+/// COMPILED app (install done, build fresh, tests present, hook wired,
+/// tokens on the contract), a legacy prototype keeps its index.html
+/// string scans.
+pub fn design_checks(
+    root: &Path,
+    system: Option<&opaline_design::system::DesignSystem>,
+    stack: Option<&opaline_design::stack::StackSpec>,
+) -> Vec<(String, bool)> {
+    if let Some(_stack) = stack {
+        return app_checks(root, system);
+    }
     let html = std::fs::read_to_string(root.join("index.html")).unwrap_or_default();
     let mut checks = vec![("index.html создан".to_string(), !html.is_empty())];
     if html.is_empty() {
@@ -852,6 +1100,92 @@ fn design_checks(root: &Path, system: Option<&opaline_design::system::DesignSyst
     checks
 }
 
+/// The compiled app's checks. The build-freshness check is a real gate:
+/// dist/ must be NEWER than the newest source — a stale build means the
+/// site the preview shows is not the code that exists.
+fn app_checks(root: &Path, system: Option<&opaline_design::system::DesignSystem>) -> Vec<(String, bool)> {
+    let mut checks = Vec::new();
+    let installed = root.join("node_modules").is_dir();
+    checks.push(("npm install выполнен".to_string(), installed));
+
+    let pkg: Option<serde_json::Value> = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let scripts = pkg.as_ref().and_then(|p| p.get("scripts")).and_then(|s| s.as_object());
+    checks.push(("сборка объявлена (build)".to_string(), scripts.map(|s| s.contains_key("build")).unwrap_or(false)));
+    checks.push(("тесты объявлены (test)".to_string(), scripts.map(|s| s.contains_key("test")).unwrap_or(false)));
+
+    let tokens = std::fs::read_to_string(root.join("src/tokens.css")).unwrap_or_default();
+    let on_contract = match system {
+        Some(sys) => {
+            let contract = parse_root_tokens_compare(&sys.tokens_css);
+            let present = contract.iter().filter(|(k, v)| tokens.contains(&format!("{k}: {v}")) || tokens.contains(&format!("{k}:{v}"))).count();
+            !contract.is_empty() && present * 10 >= contract.len() * 9
+        }
+        None => tokens.contains("--accent"),
+    };
+    checks.push(("токены системы в src/tokens.css".to_string(), on_contract));
+
+    let src_str = read_src(root);
+    checks.push(("студийный хук установлен".to_string(), src_str.contains("__ostudio")));
+    checks.push(("без lorem ipsum в коде".to_string(), !src_str.to_lowercase().contains("lorem ipsum")));
+
+    // Build freshness: dist/ (or .next/) newer than the newest src file.
+    let dist = if root.join(".next").is_dir() { root.join(".next") } else { root.join("dist") };
+    let dist_mtime = dir_newest_mtime(&dist);
+    let src_mtime = dir_newest_mtime(&root.join("src"));
+    match (dist_mtime, src_mtime) {
+        (Some(dist), Some(src)) => checks.push(("сборка свежее кода".to_string(), dist >= src)),
+        _ => checks.push(("сборка ещё не запускалась".to_string(), false)),
+    }
+    checks
+}
+
+/// The system's token pairs — parsed once per check run.
+fn parse_root_tokens_compare(tokens_css: &str) -> Vec<(String, String)> {
+    opaline_design::tokens::parse_root_tokens(tokens_css)
+}
+
+fn read_src(root: &Path) -> String {
+    let mut buf = String::new();
+    let mut stack = vec![root.join("src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|ext| matches!(ext.to_str(), Some("ts" | "tsx" | "js" | "jsx" | "vue" | "css" | "html"))) {
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    buf.push_str(&t);
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(meta) = e.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    if newest.map(|n| mtime > n).unwrap_or(true) {
+                        newest = Some(mtime);
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
 fn design_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
     let tk = tokens(ui);
     let root = project.root.clone();
@@ -863,7 +1197,8 @@ fn design_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) 
         .unwrap_or(true);
     if stale {
         let sys = project.manifest.design_system.as_deref().and_then(find_system);
-        app.studio_state.checks = Some((root.clone(), Instant::now(), design_checks(&root, sys.as_ref())));
+        let stack = opaline_design::stack::StackSpec::from_domain(&project.manifest.domain);
+        app.studio_state.checks = Some((root.clone(), Instant::now(), design_checks(&root, sys.as_ref(), stack.as_ref())));
     }
     let checks = app.studio_state.checks.as_ref().map(|c| c.2.clone()).unwrap_or_default();
     let mut open = false;

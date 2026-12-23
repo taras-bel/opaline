@@ -166,3 +166,139 @@ fn alchemy_bundled_system_passes_the_contract() {
     let system = DesignSystem::load(&dir).expect("the bundled alchemy system must pass its own contract");
     assert_eq!(system.manifest.id, "alchemy");
 }
+
+// ─── app stacks: scaffold + the app prompt contract ───
+
+use opaline_design::scaffold::{is_scaffolded, scaffold};
+use opaline_design::stack::{Backend, Frontend, StackSpec, API_PORT};
+use opaline_design::compose::compose_app_prompt;
+
+fn scaffold_into(dir: &std::path::Path, spec: StackSpec) -> opaline_design::scaffold::ScaffoldReport {
+    scaffold(dir, spec, None, "Test Site", 4123).unwrap()
+}
+
+#[test]
+fn solid_scaffold_wires_the_full_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = scaffold_into(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::None });
+    assert!(!report.written.is_empty());
+    assert!(is_scaffolded(dir.path()), "package.json marks the project scaffolded");
+
+    let pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("package.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(pkg["name"], "test-site", "the name is slugged for npm");
+    assert!(pkg["scripts"]["test"].is_string(), "tests run as a script");
+    assert!(pkg["dependencies"]["solid-js"].is_string(), "the stack rides in dependencies");
+    assert!(pkg["dependencies"]["three"].is_string(), "3D embedding ships wired");
+
+    let tokens = std::fs::read_to_string(dir.path().join("src/tokens.css")).unwrap();
+    assert!(tokens.contains(":root"), "the token stylesheet exists even systemless");
+    let index = std::fs::read_to_string(dir.path().join("src/index.tsx")).unwrap();
+    assert!(index.contains("tokens.css"), "tokens load before component styles");
+    assert!(index.contains("installStudioHook"), "the studio hook is wired in the entry");
+    let home = std::fs::read_to_string(dir.path().join("src/pages/Home.tsx")).unwrap();
+    assert!(home.contains("navigateWithTransition"), "transitions are the navigation path");
+    let content = std::fs::read_to_string(dir.path().join("src/pages/HomeContent.tsx")).unwrap();
+    assert!(content.contains("Model3D"), "media embeds are demonstrated in the content");
+    assert!(
+        !content.contains("useNavigate") && !content.contains("@solidjs/router"),
+        "the content component is router-free — the test renders it without context"
+    );
+
+    let opaline: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("opaline.json")).unwrap(),
+    ).unwrap();
+    let names: Vec<&str> = opaline["scripts"]["run"].as_array().unwrap()
+        .iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["dev", "build", "test"], "the run panel drives the whole loop");
+}
+
+#[test]
+fn every_frontend_scaffold_is_complete_and_distinct() {
+    for frontend in StackSpec::FRONTENDS {
+        let dir = tempfile::tempdir().unwrap();
+        let report = scaffold_into(dir.path(), StackSpec { frontend, backend: Backend::None });
+        let pkg = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+        assert!(pkg.contains(&format!("\"name\"")), "{:?}: package.json valid", frontend);
+        assert!(is_scaffolded(dir.path()), "{frontend:?}: scaffolded");
+        // Each stack demonstrates both media embeds and the studio hook.
+        let all: String = report.written.iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect();
+        assert!(all.contains("__ostudio") || all.contains("installStudioHook"),
+            "{frontend:?}: studio hook present");
+        assert!(all.to_lowercase().contains("showreel"), "{frontend:?}: video embed present");
+        assert!(all.contains("Model3D") || all.to_lowercase().contains("model3d"),
+            "{frontend:?}: 3D embed present");
+        assert!(all.contains("navigateWithTransition"), "{frontend:?}: transitions wired");
+    }
+}
+
+#[test]
+fn backend_additions_land_in_package_and_server() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_into(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::Hono });
+    let pkg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("package.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(pkg["dependencies"]["hono"], "^4.6.0", "the backend rides in dependencies");
+    assert_eq!(pkg["scripts"]["dev:api"], "tsx watch server/index.ts", "the api runs as a script");
+    let server = std::fs::read_to_string(dir.path().join("server/index.ts")).unwrap();
+    assert!(server.contains("/api/health"), "the health route exists");
+    assert!(server.contains(&API_PORT.to_string()), "the api port is the studio contract port");
+    let opaline = std::fs::read_to_string(dir.path().join("opaline.json")).unwrap();
+    assert!(opaline.contains("dev:api"), "the run panel offers the api server");
+}
+
+#[test]
+fn rescaffold_never_overwrites_agent_work() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_into(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::None });
+    std::fs::write(dir.path().join("src/pages/Home.tsx"), "// the agent's work").unwrap();
+    let report = scaffold_into(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::None });
+    assert!(report.written.iter().all(|p| p.file_name().unwrap() != "Home.tsx"),
+        "the agent's file is never overwritten");
+    assert_eq!(std::fs::read_to_string(dir.path().join("src/pages/Home.tsx")).unwrap(), "// the agent's work");
+    assert!(!report.skipped.is_empty(), "existing files are reported as skipped");
+}
+
+#[test]
+fn system_tokens_flow_into_the_scaffold() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../studios/design-systems/onyx");
+    let system = DesignSystem::load(&sys_dir).expect("onyx loads");
+    scaffold(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::None }, Some(&system), "Onyx Site", 4123).unwrap();
+    let tokens = std::fs::read_to_string(dir.path().join("src/tokens.css")).unwrap();
+    assert!(tokens.contains("--accent: #d8ff3a"), "the system's paste-block IS the scaffold's tokens");
+}
+
+#[test]
+fn app_prompt_carries_the_build_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../studios/design-systems/terra");
+    let system = DesignSystem::load(&sys_dir).expect("terra loads");
+    let layers = compose_app_prompt(Some(&system), StackSpec::recommended(), &[], None);
+    let names: Vec<&str> = layers.iter().map(|l| l.name).collect();
+    assert_eq!(names, vec!["charter", "design-system", "app-contract"], "the app stack is ordered");
+    let prompt = opaline_design::compose::render(&layers);
+    assert!(prompt.contains("npm run build"), "the build is contractual");
+    assert!(prompt.contains("npm test"), "tests are contractual");
+    assert!(prompt.contains("prefers-reduced-motion"), "motion respect survives");
+    assert!(prompt.contains("public/models"), "3D embedding is contractual");
+    assert!(prompt.contains("SolidJS"), "the stack is named in the charter");
+    assert!(prompt.contains("How to apply the system in code"), "USAGE.md rides into app prompts");
+}
+
+#[test]
+fn bundled_systems_pass_the_v1_contract() {
+    for id in ["alchemy", "onyx", "terra"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../studios/design-systems").join(id);
+        let system = DesignSystem::load(&dir)
+            .unwrap_or_else(|e| panic!("bundled system {id} must pass its own contract: {e}"));
+        assert_eq!(system.manifest.id, id);
+        assert!(system.manifest.format == opaline_design::system::FORMAT, "{id}: manifest is v1");
+        assert!(system.manifest.source.is_some(), "{id}: provenance declared");
+        assert!(system.usage_md.is_some(), "{id}: USAGE.md ships");
+    }
+}

@@ -1,7 +1,18 @@
 {
+  "format": "opaline-design-system/v1",
   "id": "alchemy",
   "name": "Alchemy",
   "category": "Editorial",
   "description": "Ink on paper. Editorial seriousness, vermilion decisions, serif authority — for products that are read, not scrolled past.",
+  "source": {
+    "type": "bundled",
+    "origin": "opaline bundled — authored for this repo"
+  },
+  "files": {
+    "design": "DESIGN.md",
+    "tokens": "tokens.css",
+    "components": "components.html",
+    "usage": "USAGE.md"
+  },
   "preview": ["preview/index.html"]
 }

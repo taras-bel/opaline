@@ -220,3 +220,21 @@ fn pixel_analysis_detects_blank_vs_content() {
     assert!(!stats.monochrome, "a gradient is far from monochrome: {}", stats.unique_colors_estimate);
     assert!(stats.unique_colors_estimate > 8, "rich content buckets richly");
 }
+
+// ─── the device frame: honest viewport rendering for the design view ───
+
+#[tokio::test]
+async fn device_frame_wraps_loopback_targets_and_refuses_the_outside_world() {
+    let server = PreviewServer::start().await.unwrap();
+
+    // A loopback target passes and the iframe is real.
+    let url = server.frame_url("http://127.0.0.1:4310/", 390);
+    let raw = reqwest_get(&url).await;
+    assert!(raw.contains("<iframe"), "the wrapper carries the iframe");
+    assert!(raw.contains("width:390px"), "the viewport width is real");
+
+    // An external target is refused — the frame is not an SSRF door.
+    let url = server.frame_url("http://example.com/", 390);
+    let (status, _) = fetch(&url).await;
+    assert_eq!(status, 403, "non-loopback targets are refused");
+}

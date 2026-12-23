@@ -3,8 +3,7 @@
 
 pub mod app;
 pub mod bridge;
-pub mod editor;
-pub mod highlight;
+pub mod design;
 pub mod markdown;
 pub mod preview;
 pub mod settings;

@@ -1,0 +1,51 @@
+/* View-transition contract. The mechanics live here; the STYLE (cut,
+   wipe, rise) is the design system's decision — see its DESIGN.md.
+   `data-transition` is set by lib/transitions.ts for non-cut modes. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 160ms;
+  mix-blend-mode: normal;
+}
+
+/* "cut" — the default: no animation at all, the hard edge. */
+::view-transition-old(root) {
+  animation: none;
+}
+::view-transition-new(root) {
+  animation: none;
+}
+
+/* "rise" — old fades down, new fades up. */
+html[data-transition="rise"]::view-transition-old(root) {
+  animation: vt-out-rise 160ms ease-out both;
+}
+html[data-transition="rise"]::view-transition-new(root) {
+  animation: vt-in-rise 160ms ease-out both;
+}
+@keyframes vt-out-rise {
+  to { opacity: 0; transform: translateY(8px); }
+}
+@keyframes vt-in-rise {
+  from { opacity: 0; transform: translateY(-8px); }
+}
+
+/* "wipe" — an accent plane sweeps across. The accent comes from the
+   token contract; the direction stays left-to-right, always. */
+html[data-transition="wipe"]::view-transition-new(root) {
+  animation: vt-in-wipe 140ms cubic-bezier(0.8, 0, 0.2, 1) both;
+  clip-path: inset(0 0 0 0);
+}
+html[data-transition="wipe"]::view-transition-old(root) {
+  animation: none;
+}
+@keyframes vt-in-wipe {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
+}
