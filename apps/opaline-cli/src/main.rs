@@ -7,7 +7,6 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use opaline_core::{AgentRuntime, PermissionEngine, PermissionHandler, PermissionMode, RuntimeEvent};
-use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
 mod eval;
 mod fleet_cli;
@@ -40,6 +39,9 @@ enum Commands {
         /// OpenAI-compatible base URL.
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
         /// API key (or OPALINE_API_KEY env).
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
@@ -60,6 +62,9 @@ enum Commands {
     Ping {
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
         #[arg(long, default_value = "qwen3")]
         model: String,
         #[arg(long, env = "OPALINE_API_KEY")]
@@ -71,6 +76,9 @@ enum Commands {
         path: PathBuf,
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
         #[arg(long, default_value = "qwen3")]
         model: String,
         #[arg(long, env = "OPALINE_API_KEY")]
@@ -81,6 +89,9 @@ enum Commands {
     Verify {
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
         #[arg(long, default_value = "qwen3")]
         model: String,
         #[arg(long, env = "OPALINE_API_KEY")]
@@ -143,6 +154,9 @@ enum Commands {
         model: String,
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
         base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
         /// Outside voice: second-vendor endpoint. Both or neither.
@@ -332,21 +346,21 @@ fn parse_mode(mode: &str) -> anyhow::Result<PermissionMode> {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Ping { base_url, model, api_key } => ping(&base_url, &model, api_key).await,
-        Commands::Verify { base_url, model, api_key } => verify(&base_url, &model, api_key).await,
-        Commands::Eval { path, base_url, model, api_key } => {
-            eval::run_eval_path(&path, &base_url, &model, api_key).await
+        Commands::Ping { base_url, kind, model, api_key } => ping(&base_url, &kind, &model, api_key).await,
+        Commands::Verify { base_url, kind, model, api_key } => verify(&base_url, &kind, &model, api_key).await,
+        Commands::Eval { path, base_url, kind, model, api_key } => {
+            eval::run_eval_path(&path, &base_url, &kind, &model, api_key).await
         }
-        Commands::Run { message, workspace, model, base_url, api_key, mode, session, profile } => {
-            run(&message, &workspace, &model, &base_url, api_key, &parse_mode(&mode)?, session, &profile).await
+        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile } => {
+            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::TensorhiveInstall { tag } => tensorhive_install(tag).await,
         Commands::Serve { port } => serve::serve(port).await,
-        Commands::Review { workspace, base, diff_cap, model, base_url, api_key, outside_base_url, outside_model, outside_api_key } => {
-            review(&workspace, base, diff_cap, &model, &base_url, api_key, outside_base_url, outside_model, outside_api_key).await
+        Commands::Review { workspace, base, diff_cap, model, base_url, kind, api_key, outside_base_url, outside_model, outside_api_key } => {
+            review(&workspace, base, diff_cap, &model, &base_url, &kind, api_key, outside_base_url, outside_model, outside_api_key).await
         }
         Commands::Send { workspace, message, session, mode, json, reflect } => {
             send(&workspace, &message, session, &parse_mode(&mode)?, json, reflect).await
@@ -381,17 +395,26 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn ping(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
+/// Every CLI provider is born in the registry — the one birthplace.
+/// Construction was seven hand-rolled OpenAiCompatible::new sites once,
+/// which hardwired the OpenAI wire shape into commands that had no
+/// business caring: anthropic/gemini were simply unreachable headless.
+fn cli_provider(kind: &str, base_url: &str, api_key: Option<String>) -> anyhow::Result<std::sync::Arc<dyn opaline_providers::Provider>> {
+    opaline_providers::registry::build(kind, base_url, api_key.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("provider kind '{kind}' is unknown or missing its API key (known: openai-compatible, anthropic, gemini)"))
+}
+
+async fn ping(base_url: &str, kind: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
     use futures::StreamExt;
-    use opaline_providers::{CompletionRequest, Message, Provider, ProviderEvent};
-    let provider = OpenAiCompatible::new(base_url, api_key);
+    use opaline_providers::{CompletionRequest, Message, ProviderEvent};
+    let provider = cli_provider(kind, base_url, api_key)?;
     let req = CompletionRequest {
         model: model.into(),
         system: Some("You are concise.".into()),
         messages: vec![Message::user("Say the word 'ready' and nothing else.")],
         ..Default::default()
     };
-    let mut stream = Provider::stream_completion(&provider, req).await?;
+    let mut stream = provider.stream_completion(req).await?;
     let mut out = String::new();
     while let Some(event) = stream.next().await {
         match event {
@@ -771,6 +794,7 @@ async fn review(
     diff_cap: usize,
     model: &str,
     base_url: &str,
+    kind: &str,
     api_key: Option<String>,
     outside_base_url: Option<String>,
     outside_model: Option<String>,
@@ -805,8 +829,7 @@ async fn review(
     ];
     let engine = PermissionEngine::new(PermissionMode::Auto);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
-    let provider: Arc<dyn opaline_providers::Provider> =
-        Arc::new(OpenAiCompatible::new(base_url, api_key));
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         reviewer_tools.clone(),
@@ -818,8 +841,7 @@ async fn review(
     ));
     let outside = match (outside_base_url, outside_model) {
         (Some(url), Some(om)) => {
-            let op: Arc<dyn opaline_providers::Provider> =
-                Arc::new(OpenAiCompatible::new(url, outside_api_key));
+            let op: Arc<dyn opaline_providers::Provider> = cli_provider(kind, &url, outside_api_key)?;
             Some(Arc::new(AgentRuntime::new(
                 op,
                 reviewer_tools,
@@ -860,6 +882,7 @@ async fn run(
     workspace: &PathBuf,
     model: &str,
     base_url: &str,
+    kind: &str,
     api_key: Option<String>,
     mode: &PermissionMode,
     session: Option<String>,
@@ -881,8 +904,7 @@ async fn run(
     // for fresh ids; duplicate insert means the caller reused a session id —
     // that's the resume path and not an error worth crashing on.
 
-    let provider: Arc<dyn opaline_providers::Provider> =
-        Arc::new(OpenAiCompatible::new(base_url, api_key));
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
     // Plain-run memory: the workspace IS the project here — same vault
     // resolution, no fleet involved.
     let freehand = profile == "freehand";
@@ -1063,7 +1085,7 @@ fn now_id() -> u64 {
 
 /// Scripted verification of the control-flow milestones of M1. Each check
 /// prints PASS/FAIL; the process exit code reflects the aggregate.
-async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
+async fn verify(base_url: &str, kind: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
     let mut failures = 0u32;
 
     // --- Scenario 1: steering injection mid-turn -------------------------
@@ -1073,7 +1095,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
     let store = Store::open(&dir)?;
     let session_id = "verify-steer".to_string();
     opaline_core::SessionStore::new(store.clone()).create_session(&session_id, &dir.display().to_string(), model, "fullauto")?;
-    let provider: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key.clone())?;
     let runtime = Arc::new(AgentRuntime::new(
         provider,
         opaline_tools::default_tools(),
@@ -1135,7 +1157,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
     let store2 = Store::open(&dir2)?;
     let sid2 = "verify-int".to_string();
     opaline_core::SessionStore::new(store2.clone()).create_session(&sid2, &dir2.display().to_string(), model, "fullauto")?;
-    let provider2: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
+    let provider2: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key.clone())?;
     let runtime2 = Arc::new(AgentRuntime::new(
         provider2,
         opaline_tools::default_tools(),
@@ -1187,7 +1209,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
     let store3 = Store::open(&dir3)?;
     let sid3 = "verify-evidence".to_string();
     opaline_core::SessionStore::new(store3.clone()).create_session(&sid3, &dir3.display().to_string(), model, "fullauto")?;
-    let provider3: Arc<dyn opaline_providers::Provider> = Arc::new(OpenAiCompatible::new(base_url, api_key.clone()));
+    let provider3: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key.clone())?;
     let runtime3 = Arc::new(AgentRuntime::new(
         provider3,
         opaline_tools::default_tools(),

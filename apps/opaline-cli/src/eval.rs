@@ -7,7 +7,6 @@
 
 use anyhow::Context;
 use opaline_core::{AgentRuntime, ApproveAll, PermissionEngine, PermissionMode, RuntimeEvent};
-use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -66,6 +65,7 @@ struct RunRecord {
 pub async fn run_eval(
     file: &Path,
     base_url: &str,
+    kind: &str,
     model: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<bool> {
@@ -97,8 +97,7 @@ pub async fn run_eval(
         model,
         &eval.mode,
     )?;
-    let provider: Arc<dyn opaline_providers::Provider> =
-        Arc::new(OpenAiCompatible::new(base_url, api_key));
+    let provider: Arc<dyn opaline_providers::Provider> = crate::cli_provider(kind, base_url, api_key)?;
     let mode = match eval.mode.as_str() {
         "readonly" | "read-only" => PermissionMode::ReadOnly,
         "ask" => PermissionMode::Ask,
@@ -195,6 +194,7 @@ fn check(criterion: &Criterion, workspace: &PathBuf, record: &RunRecord) -> bool
 pub async fn run_eval_path(
     path: &Path,
     base_url: &str,
+    kind: &str,
     model: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
@@ -215,7 +215,7 @@ pub async fn run_eval_path(
     files.sort();
     let mut failed = Vec::new();
     for file in &files {
-        if !run_eval(file, base_url, model, api_key.clone()).await? {
+        if !run_eval(file, base_url, kind, model, api_key.clone()).await? {
             failed.push(file.display().to_string());
         }
     }
