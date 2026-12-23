@@ -9,6 +9,7 @@ pub mod mentor;
 pub mod journal;
 pub mod mentions;
 pub mod permission;
+pub mod prompt;
 pub mod review;
 pub mod session;
 pub mod subagent;

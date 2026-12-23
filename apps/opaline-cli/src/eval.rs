@@ -115,7 +115,7 @@ pub async fn run_eval(
         workspace.clone(),
     ));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (control, handle) = runtime.run(session_id, crate::system_prompt(), tx).await;
+    let (control, handle) = runtime.run(session_id, opaline_core::prompt::system_prompt(mode), tx).await;
     control.send(eval.task.clone());
 
     let mut record = RunRecord {

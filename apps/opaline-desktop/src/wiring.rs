@@ -7,7 +7,7 @@
 //! Implemented as `impl OpalineApp` blocks — the methods are the app's,
 //! this module just keeps them out of the rendering code.
 
-use crate::app::{now_id, system_prompt, OpalineApp};
+use crate::app::{now_id, OpalineApp};
 use crate::bridge::{spawn_forwarder, GuiEvent, GuiPermissionHandler};
 use crate::transcript::{append_historical, DisplayItem};
 use opaline_core::config::ProviderEntry;
@@ -483,7 +483,7 @@ impl OpalineApp {
                     let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
                         .map(|p| format!("{p}\n\n---\n\n"))
                         .unwrap_or_default();
-                    let full_prompt = format!("{studio}{}{}", system_prompt(self.mode), prompt_extra);
+                    let full_prompt = format!("{studio}{}{}", opaline_core::prompt::system_prompt(self.mode), prompt_extra);
                     if let Some(m) = mentor {
                         tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
                     }

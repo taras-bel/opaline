@@ -937,7 +937,7 @@ async fn run(
     // task tool — depth-1 is structural, not a counter. Everything else
     // (engine, handler, hooks, vault-armed prompt) is shared verbatim:
     // delegation must not weaken the control plane nor disarm the memory.
-    let system_prompt = if freehand { freehand_prompt() } else { format!("{}{}", system_prompt(), prompt_extra) };
+    let system_prompt = if freehand { opaline_core::prompt::freehand_prompt().to_string() } else { format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra) };
     if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
         eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
     }
@@ -1084,7 +1084,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
         dir.clone(),
     ));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (control, handle) = runtime.run(session_id, system_prompt(), tx).await;
+    let (control, handle) = runtime.run(session_id, opaline_core::prompt::base_system_prompt().to_string(), tx).await;
 
     control.send("Create ten files one.txt through ten.txt, each containing its own name. Do them strictly one at a time, in order — no batching.");
     // Event-driven timing: steering is sent the moment the first tool call
@@ -1146,7 +1146,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
         dir2.clone(),
     ));
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-    let (control2, handle2) = runtime2.run(sid2, system_prompt(), tx2).await;
+    let (control2, handle2) = runtime2.run(sid2, opaline_core::prompt::base_system_prompt().to_string(), tx2).await;
     control2.send("Run a shell command that sleeps for 60 seconds, then tell me when it finishes.");
 
     let interrupt_flag = control2.inbox.clone();
@@ -1198,7 +1198,7 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
         dir3.clone(),
     ));
     let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
-    let (control3, handle3) = runtime3.run(sid3, system_prompt(), tx3).await;
+    let (control3, handle3) = runtime3.run(sid3, opaline_core::prompt::base_system_prompt().to_string(), tx3).await;
     control3.send("Write a python script that prints the numbers 1 to 3000 each on its own line, run it, then retrieve the END of its output and report the final number. Do not guess — actually retrieve it.");
 
     let mut final_text = String::new();
@@ -1242,36 +1242,6 @@ async fn verify(base_url: &str, model: &str, api_key: Option<String>) -> anyhow:
         anyhow::bail!("VERIFY: {failures} scenario(s) failed")
     }
 }
-
-pub(crate) fn system_prompt() -> String {
-    "You are opaline, an agentic development tool operating in a workspace directory.
-
-Working discipline:
-- Prefer tools over guessing: read files before editing them, run tests to verify changes.
-- Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
-- Exploring unfamiliar code: start with code_gather or code_search — they understand the codebase semantically and through the call graph, replacing grep chains and sequential file reads. Use code_impact before editing a function anything else calls.
-- edit_file requires exact strings: include enough surrounding context for uniqueness.
-- Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
-- Be concise in your final answers: report what changed and what you verified."
-        .into()
-}
-
-
-/// The freehand-profile prompt — deliberately minimal, purely descriptive
-/// of the mechanism, no strategy. Their paper's shape: the environment
-/// explains itself and nothing more; workflow is the model's to invent.
-/// The transcript-editing passage is injected by the runtime itself when
-/// the mechanism is enabled (machinery-injected, session-specific path) —
-/// it does not belong here.
-pub(crate) fn freehand_prompt() -> String {
-    "You are an agent completing a task in a workspace directory.
-
-You have one tool: a shell. Use it for everything — reading, writing, building, testing, searching, and creating your own scripts and tools as you need them. Commands time out; run long jobs detached and check their output later — the tool description says how on this platform. Command output is truncated in the middle when large; the full output is stored and the truncation note says how to read it.
-
-Work until the task is completely done. A reply without a tool call ends the task, so end your turn only when the work is finished or you are truly blocked."
-        .into()
-}
-
 
 /// `opaline send`: the fleet's headless dispatch. Provider comes from the
 /// user's configuration (env seeding included) — fleet scripting must not
@@ -1531,7 +1501,7 @@ async fn run_headless_impl(
         path.clone(),
     ));
 
-    let full_prompt = format!("{}{}", system_prompt(), prompt_extra);
+    let full_prompt = format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra);
     // OPALINE_DEBUG_PROMPT dumps the composed system prompt before the turn —
     // injection bugs are invisible from outside otherwise: an empty catalog
     // and an ignored catalog look identical in the transcript.
