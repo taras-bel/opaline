@@ -33,6 +33,13 @@ pub struct SettingsState {
     /// Set by the preset action; the next declaration scrolls the existing
     /// add-provider form into view instead of opening a parallel one.
     pub scroll_form_pending: bool,
+    /// The devin key being typed in the subscriptions row — one cog_ token
+    /// feeds BOTH surfaces (windsurf swe models + the devin mcp server), so
+    /// the row writes both rather than making the user understand that.
+    pub devin_key: String,
+    /// Whether ~/.opaline/mcp.json carries the devin server — filesystem
+    /// truth cached once per dialog opening, never read per frame.
+    pub devin_mcp_mounted: Option<bool>,
 }
 
 /// A local OpenAI-compatible server found alive on a well-known port:
@@ -61,6 +68,8 @@ impl SettingsState {
             probing: false,
             subscriptions: None,
             scroll_form_pending: false,
+            devin_key: String::new(),
+            devin_mcp_mounted: None,
         }
     }
 }
@@ -91,6 +100,9 @@ pub struct Intents {
     pub close: bool,
     /// "system" | "light" | "dark" — the appearance picker's choice.
     pub appearance: Option<&'static str>,
+    /// The devin row's key save — writes both the windsurf provider entry
+    /// and the mcp.json server in one action.
+    pub save_devin_key: bool,
 }
 
 impl Intents {
@@ -106,6 +118,7 @@ impl Intents {
             prefill_provider: None,
             close: false,
             appearance: None,
+            save_devin_key: false,
         }
     }
 }
@@ -154,6 +167,51 @@ pub fn render_dialog(
                     }
                     for harness in subscriptions.iter() {
                         render_subscription_row(ui, harness, config, &mut intents);
+                    }
+                }
+
+                // ── Devin: one cog_ token, two surfaces ──
+                // The windsurf provider (swe models) and the devin MCP
+                // server share the same personal access token. The row
+                // exists whether or not anything is configured yet —
+                // unlike harness rows, there is nothing to detect: the
+                // subscription is the account, not an install.
+                {
+                    let mcp_mounted = *state
+                        .devin_mcp_mounted
+                        .get_or_insert_with(|| opaline_tools::mcp_client::user_mcp_server_spec("devin").is_some());
+                    let swe_configured = config.providers.iter().any(|p| p.kind == ProviderKind::Windsurf);
+                    ui.row()
+                        .w_fill()
+                        .p(10)
+                        .gap(10)
+                        .items_center()
+                        .rounded(10)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            ui.icon(cpui::IconName::Zap).size(16).text_color(tk.accent);
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text("Devin — swe-модели + облачные сессии").text_sm().font_semibold();
+                                ui.text("один cog_ ключ открывает и провайдера windsurf (swe-2.1 бесплатно), и mcp-инструменты devin. Минтится в Devin → Settings → Devin API.")
+                                    .text_size(12)
+                                    .text_color(tk.faint)
+                                    .line_height(16);
+                            });
+                            if swe_configured {
+                                crate::widgets::icon_chip(ui, cpui::IconName::Check, "swe", Some(tk.success));
+                            }
+                            if mcp_mounted {
+                                crate::widgets::icon_chip(ui, cpui::IconName::Check, "mcp", Some(tk.success));
+                            }
+                        });
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text_input(&mut state.devin_key).w_fill().placeholder("cog_ ключ — пишется в оба места разом…").password();
+                        if ui.button("сохранить").small().primary().clicked() {
+                            intents.save_devin_key = true;
+                        }
+                    });
+                    if let Some(status) = state.status.get("devin") {
+                        ui.text(status).text_size(12).text_color(tk.warning);
                     }
                 }
 

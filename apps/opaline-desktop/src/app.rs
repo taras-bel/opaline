@@ -110,6 +110,10 @@ pub struct OpalineApp {
     /// that every session owns its model/provider.
     pub(crate) selection: Option<(String, String)>,
     pub(crate) settings: SettingsState,
+    /// Test-only seam: when set, the devin key flow writes mcp.json here
+    /// instead of the user's real ~/.opaline/mcp.json. Production leaves
+    /// it None; anything else means a test can clobber the user's keys.
+    pub mcp_path_override: Option<std::path::PathBuf>,
     pub(crate) settings_rx: std::sync::mpsc::Receiver<settings::SettingsEvent>,
     pub(crate) settings_tx: std::sync::mpsc::Sender<settings::SettingsEvent>,
     pub(crate) update: crate::update::UpdateState,
@@ -194,6 +198,7 @@ impl OpalineApp {
             config,
             selection: None,
             settings: SettingsState::new(),
+            mcp_path_override: None,
             settings_rx,
             settings_tx,
             update: crate::update::UpdateState::Unknown,
@@ -1497,6 +1502,9 @@ impl App for OpalineApp {
             self.settings.probe_done = false;
             self.spawn_local_probe();
         }
+        if intents.save_devin_key {
+            self.save_devin_key_everywhere();
+        }
         if let Some(idx) = intents.add_local {
             if let Some(cand) = self.settings.local_candidates.get(idx).cloned() {
                 // Id collision means the user already has a provider with
@@ -1567,6 +1575,80 @@ impl OpalineApp {
             .status
             .insert("form".into(), format!("вставьте ключ: {}", preset.api_key_hint));
         self.settings.scroll_form_pending = true;
+    }
+
+    /// One cog_ token, two surfaces: the windsurf provider entry (swe
+    /// models as a first-class driver) and the devin MCP server (cloud
+    /// session delegation). The settings row must never make the user
+    /// understand that split — the save writes both, and both success and
+    /// failure are reported in one status line.
+    fn save_devin_key_everywhere(&mut self) {
+        let key = self.settings.devin_key.trim().to_string();
+        if key.is_empty() {
+            self.settings.status.insert("devin".into(), "ключ пустой".into());
+            return;
+        }
+        if !key.starts_with("cog_") {
+            self.settings.status.insert("devin".into(), "похоже, не тот ключ — devin выдаёт cog_…".into());
+            return;
+        }
+
+        // Surface 1: the windsurf provider entry — create or rekey.
+        if let Some(entry) = self.config.providers.iter_mut().find(|p| p.kind == opaline_core::config::ProviderKind::Windsurf) {
+            entry.api_key = Some(key.clone());
+        } else {
+            self.config.providers.push(opaline_core::config::ProviderEntry {
+                id: "windsurf".into(),
+                kind: opaline_core::config::ProviderKind::Windsurf,
+                base_url: "https://server.codeium.com".into(),
+                api_key: Some(key.clone()),
+                models: Vec::new(),
+                enabled: true,
+            });
+        }
+        let _ = self.config.save();
+
+        // Surface 2: the devin MCP server — the delegation core plus the
+        // deepwiki research four; the other 23 tools are org-admin noise
+        // that costs prompt context on every turn.
+        let spec = opaline_tools::mcp_client::McpServerSpec {
+            url: Some("https://mcp.devin.ai/mcp".into()),
+            headers: [("Authorization".to_string(), format!("Bearer {key}"))].into_iter().collect(),
+            timeout_secs: Some(600),
+            tools: [
+                "devin_session_create",
+                "devin_session_interact",
+                "devin_session_events",
+                "devin_session_gather",
+                "devin_session_search",
+                "ask_wiki_question",
+                "read_wiki_contents",
+                "read_wiki_structure",
+                "list_wiki_repos",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        let write = match &self.mcp_path_override {
+            Some(path) => opaline_tools::mcp_client::upsert_mcp_server_at(path, "devin", &spec),
+            None => opaline_tools::mcp_client::upsert_user_mcp_server("devin", &spec),
+        };
+        match write {
+            Ok(()) => {
+                self.settings.devin_mcp_mounted = Some(true);
+                lines.push("mcp — после перезапуска".to_string());
+            }
+            Err(e) => lines.push(format!("mcp.json не записался: {e:#}")),
+        }
+        lines.push("swe — каталог обновляется…".to_string());
+        self.settings.status.insert("devin".into(), lines.join("; "));
+        self.settings.devin_key.clear();
+        // The catalog fetch doubles as the live key check — a bad key
+        // surfaces in the provider row status within seconds.
+        self.spawn_settings_work("windsurf".into(), true);
     }
 
     fn add_provider_from_form(&mut self) {

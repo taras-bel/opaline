@@ -24,27 +24,27 @@ use tokio::sync::{oneshot, Mutex};
 /// instead of learning yet another format. Two server kinds share the
 /// shape: a stdio command line, or a remote streamable-HTTP endpoint when
 /// `url` is present (the remote claude-desktop shape) — url wins.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct McpServerSpec {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
     /// Remote streamable-HTTP endpoint. The server already runs somewhere;
     /// nothing is spawned locally.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Extra headers for the HTTP transport — Authorization lives here.
     /// `${VAR}` inside a value interpolates from the process environment
     /// at spawn time, so keys can live outside the shareable json file.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
     /// Per-call timeout override in seconds. Remote long-poll tools
     /// (devin's session gather waits for settled state) justify far
     /// larger budgets than a wedged local server ever does.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Tool allow-list: when non-empty, only these names mount. Every
     /// mounted spec is a context tax on every turn of every session —
@@ -653,11 +653,73 @@ pub fn load_mcp_specs(workspace: &std::path::Path) -> Vec<(String, McpServerSpec
     merged.into_iter().collect()
 }
 
-fn user_mcp_path() -> Option<std::path::PathBuf> {
+pub fn user_mcp_path() -> Option<std::path::PathBuf> {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .ok()
         .map(|h| std::path::PathBuf::from(h).join(".opaline").join("mcp.json"))
+}
+
+
+/// Insert or replace one server in the USER-level `~/.opaline/mcp.json`,
+/// preserving every other server and the file's wrapper shape. This is the
+/// write half of the settings UI's devin key flow — the file stays the
+/// user-owned truth, edited surgically rather than regenerated.
+pub fn upsert_user_mcp_server(name: &str, spec: &McpServerSpec) -> anyhow::Result<()> {
+    let Some(path) = user_mcp_path() else {
+        anyhow::bail!("no home directory for ~/.opaline/mcp.json");
+    };
+    upsert_mcp_server_at(&path, name, spec)
+}
+
+/// The path-explicit half, split so tests never touch the user's real file.
+pub fn upsert_mcp_server_at(path: &std::path::Path, name: &str, spec: &McpServerSpec) -> anyhow::Result<()> {
+    let mut root: Value = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({"mcpServers": {}})),
+        Err(_) => json!({"mcpServers": {}}),
+    };
+    // Both shapes exist in the wild — bare object and the mcpServers
+    // wrapper. The write normalizes to the wrapper, which every loader in
+    // the ecosystem understands; a bare file gains the wrapper harmlessly.
+    if root.get("mcpServers").is_none() {
+        let existing = root.as_object().cloned().unwrap_or_default();
+        let mut wrapped = serde_json::Map::new();
+        if !existing.is_empty() {
+            let mut servers = serde_json::Map::new();
+            for (k, v) in existing {
+                servers.insert(k, v);
+            }
+            wrapped.insert("mcpServers".to_string(), Value::Object(servers));
+        } else {
+            wrapped.insert("mcpServers".to_string(), json!({}));
+        }
+        root = Value::Object(wrapped);
+    }
+    let spec_value = serde_json::to_value(spec).context("serialize mcp spec")?;
+    root.pointer_mut("/mcpServers")
+        .and_then(|v| v.as_object_mut())
+        .context("mcpServers is not an object")?
+        .insert(name.to_string(), spec_value);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(&root)?;
+    std::fs::write(&path, text)?;
+    Ok(())
+}
+
+/// Whether the user-level config carries a server under this name — the
+/// settings row's mounted/not-mounted truth.
+pub fn user_mcp_server_spec(name: &str) -> Option<McpServerSpec> {
+    user_server_spec_at(&user_mcp_path()?, name)
+}
+
+/// The path-explicit half, split so tests never touch the user's real file.
+pub fn user_server_spec_at(path: &std::path::Path, name: &str) -> Option<McpServerSpec> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let spec_value = value.pointer(&format!("/mcpServers/{name}"))?.clone();
+    serde_json::from_value(spec_value).ok()
 }
 
 /// Spawn every configured server and flatten its tools into opaline Tool
@@ -682,4 +744,58 @@ pub async fn spawn_all(
         }
     }
     (connections, tools)
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use super::*;
+
+    #[test]
+    fn upsert_preserves_other_servers_and_normalizes_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        // Pre-existing bare-shape file with another server.
+        std::fs::write(&path, r#"{"local-fs": {"command": "fs-server", "args": ["--fast"]}}"#).unwrap();
+        let spec = McpServerSpec {
+            url: Some("https://mcp.devin.ai/mcp".into()),
+            headers: [("Authorization".into(), "Bearer cog_x".into())].into_iter().collect(),
+            timeout_secs: Some(600),
+            tools: vec!["devin_session_create".into()],
+            ..Default::default()
+        };
+        upsert_mcp_server_at(&path, "devin", &spec).unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // The wrapper shape normalized, the old server survived.
+        assert!(written.pointer("/mcpServers/local-fs/command").is_some(), "other server preserved: {written}");
+        assert_eq!(
+            written.pointer("/mcpServers/devin/url").and_then(|v| v.as_str()),
+            Some("https://mcp.devin.ai/mcp")
+        );
+        // The spec round-trips through the write with the allow-list intact.
+        let back = user_server_spec_at(&path, "devin").expect("devin readable");
+        assert_eq!(back.tools, vec!["devin_session_create".to_string()]);
+        assert!(back.command.is_empty(), "http spec carries no command");
+    }
+
+    #[test]
+    fn upsert_replaces_key_without_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let spec = McpServerSpec {
+            url: Some("https://x.test/mcp".into()),
+            headers: [("Authorization".into(), "Bearer old".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        upsert_mcp_server_at(&path, "devin", &spec).unwrap();
+        let rotated = McpServerSpec {
+            url: Some("https://x.test/mcp".into()),
+            headers: [("Authorization".into(), "Bearer new".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        upsert_mcp_server_at(&path, "devin", &rotated).unwrap();
+        let back = user_server_spec_at(&path, "devin").unwrap();
+        assert_eq!(back.headers.get("Authorization").map(|s| s.as_str()), Some("Bearer new"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("mcpServers").count(), 1, "no duplicated wrapper keys");
+    }
 }

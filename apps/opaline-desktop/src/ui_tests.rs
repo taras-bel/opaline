@@ -41,6 +41,18 @@ fn fixture_app() -> OpalineApp {
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
     let mut app = OpalineApp::new(PathBuf::from("fixture"), config);
+    // Machine-state seam: without this every test exercising the devin key
+    // flow would write the user's REAL ~/.opaline/mcp.json — a lesson
+    // learned by doing exactly that once.
+    app.mcp_path_override = Some(
+        std::env::temp_dir()
+            .join(format!("opaline-uitest-mcp-{}", std::process::id()))
+            .join("mcp.json"),
+    );
+    // Snapshot determinism: the devin row reads the host's real mcp.json
+    // lazily, so without injection the chips depend on what the machine
+    // happens to have mounted — the same discipline as the harness rows.
+    app.settings.devin_mcp_mounted = Some(true);
     app.selection = Some(("moonshot".into(), "kimi-k3".into()));
     app.startup_failed = true;
     app.force_ready = true;
@@ -832,6 +844,59 @@ fn windsurf_manual_form_writes_an_entry_without_url() {
     assert!(provider.base_url.is_empty(), "empty url means the default cloud");
     let saved = std::fs::read_to_string(cfg.path().join("config.json")).unwrap();
     assert!(saved.contains("\"windsurf\""), "the entry persisted: {saved}");
+}
+
+/// The devin subscriptions row: one key field writing both surfaces. The
+/// config half is verifiable in-harness; the mcp.json half is covered by
+/// opaline-tools upsert tests because writing the user's real file from a
+/// test is out of the question.
+#[test]
+fn devin_row_writes_the_windsurf_provider_entry() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.settings.probe_done = true;
+    // No windsurf provider yet — the row must CREATE it.
+    app.config.providers.retain(|p| p.kind != ProviderKind::Windsurf);
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+
+    assert!(
+        harness.find(Role::Label, "Devin — swe-модели + облачные сессии").is_some(),
+        "the devin row renders in Подписки"
+    );
+
+    harness.app.settings.devin_key = "cog_ui_test_key".into();
+    harness.frame();
+    harness.click(Role::Button, "сохранить");
+    harness.frame();
+
+    let provider = harness.app.config.provider("windsurf").expect("the row created the provider entry");
+    assert_eq!(provider.kind, ProviderKind::Windsurf);
+    assert_eq!(provider.api_key.as_deref(), Some("cog_ui_test_key"));
+    assert!(harness.app.settings.devin_key.is_empty(), "a successful save clears the field");
+    // The mcp half landed at the override path — both surfaces, one click.
+    let mcp_path = harness.app.mcp_path_override.clone().unwrap();
+    let written = std::fs::read_to_string(&mcp_path).expect("mcp.json written at the override");
+    assert!(written.contains("cog_ui_test_key"), "the key reached the mcp server spec: {written}");
+    assert!(written.contains("devin_session_gather"), "the delegation-core allow-list is in the write");
+    assert!(
+        !written.contains("devin_billing_tag_manage"),
+        "org-admin noise must NOT be mounted: {written}"
+    );
+    // A non-cog key is refused before touching anything.
+    harness.app.settings.devin_key = "sk-wrong-shape".into();
+    harness.frame();
+    harness.click(Role::Button, "сохранить");
+    harness.frame();
+    assert!(
+        harness.app.settings.status.get("devin").is_some_and(|s| s.contains("cog_")),
+        "the shape hint explains the refusal: {:?}",
+        harness.app.settings.status
+    );
 }
 
 #[test]
