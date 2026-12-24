@@ -172,9 +172,9 @@ fn run_cli(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), timeout: std::time::
     // can drain on this thread: a blocking read would never observe the
     // deadline, so both ride threads forwarding into channels, and the
     // threads are never JOINED — a grandchild that inherited a pipe keeps
-    // it open past the child's death (a killed cmd.exe leaves its tar or
-    // ping running), and joining would wedge the installer on exactly the
-    // timeout path this function exists to make safe.
+    // it open past the child's death (a killed opaline.exe leaves its tar
+    // or version probe running), and joining would wedge the installer on
+    // exactly the timeout path this function exists to make safe.
     let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
     if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
