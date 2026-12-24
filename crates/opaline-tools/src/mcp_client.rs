@@ -46,6 +46,13 @@ pub struct McpServerSpec {
     /// larger budgets than a wedged local server ever does.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Tool allow-list: when non-empty, only these names mount. Every
+    /// mounted spec is a context tax on every turn of every session —
+    /// devin's server offers 32 tools (deepwiki, playbooks, knowledge,
+    /// automations) when the delegation core is 5. Filtering at discovery
+    /// (not at call time) means the model never sees what it cannot use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -326,7 +333,7 @@ impl McpConnection {
         // exactly the same MCP.
         if let Some(url) = &spec.url {
             let plumbing = Plumbing::Http(HttpPlumbing::new(url, &spec.headers, spec.timeout_secs));
-            return Self::finish_connect(server_name, plumbing, None).await;
+            return Self::finish_connect(server_name, plumbing, None, &spec.tools).await;
         }
         if spec.command.is_empty() {
             anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
@@ -401,7 +408,7 @@ impl McpConnection {
             pending,
             next_id: AtomicU64::new(1),
         });
-        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child))).await
+        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), &spec.tools).await
     }
 
     /// Handshake and tool discovery — the wire-agnostic half of connect.
@@ -411,6 +418,7 @@ impl McpConnection {
         server_name: &str,
         plumbing: Plumbing,
         child: Option<Mutex<Child>>,
+        allow: &[String],
     ) -> anyhow::Result<Arc<Self>> {
         // Handshake: offer the newest protocol we speak, accept whatever
         // the server picks — negotiation is the server's choice by spec.
@@ -457,6 +465,7 @@ impl McpConnection {
                         .unwrap_or(false),
                 })
             })
+            .filter(|info| allow.is_empty() || allow.iter().any(|a| a == &info.name))
             .collect::<Vec<_>>();
 
         Ok(Arc::new(McpConnection {

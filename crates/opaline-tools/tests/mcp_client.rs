@@ -33,6 +33,7 @@ fn obscura_spec() -> Option<McpServerSpec> {
         url: None,
         headers: Default::default(),
         timeout_secs: None,
+        tools: vec![],
     })
 }
 
@@ -107,6 +108,7 @@ async fn garbage_command_degrades_to_error_not_hang() {
         url: None,
         headers: Default::default(),
         timeout_secs: None,
+        tools: vec![],
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -124,7 +126,7 @@ async fn garbage_command_degrades_to_error_not_hang() {
 async fn spawn_all_swallows_one_rotten_server() {
     let mut specs = vec![(
         "rotten".to_string(),
-        McpServerSpec { command: "nope-not-real".into(), args: vec![], env: Default::default(), url: None, headers: Default::default(), timeout_secs: None },
+        McpServerSpec { command: "nope-not-real".into(), args: vec![], env: Default::default(), url: None, headers: Default::default(), timeout_secs: None, tools: vec![] },
     )];
     if let Some(good) = obscura_spec() {
         specs.push(("obscura".to_string(), good));
@@ -558,6 +560,28 @@ async fn http_401_surfaces_auth_hint_loudly_not_a_hang() {
         Ok(Ok(_)) => panic!("a 401 must never handshake"),
         Err(_) => panic!("auth failure must surface in seconds, not hang"),
     }
+    mock.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_allowlist_mounts_only_listed_tools() {
+    // The context-tax control: a server offering N tools must not cost N
+    // specs of prompt when the agent needs 2. Empty list = no filtering,
+    // anything else is the ceiling.
+    let mut mock = mock_mcp_http::Mock::start(mock_mcp_http::Mode::PlainJson);
+
+    let spec = http_spec(mock.port, |s| s.tools = vec!["echo".to_string()]);
+    let conn = McpConnection::spawn("mock-allow", &spec).await.expect("handshake");
+    assert_eq!(conn.tools.len(), 1, "the listed tool mounts");
+
+    let spec = http_spec(mock.port, |s| s.tools = vec!["never-heard-of-it".to_string()]);
+    let conn = McpConnection::spawn("mock-deny", &spec).await.expect("handshake");
+    assert_eq!(conn.tools.len(), 0, "unlisted tools never reach the prompt");
+
+    let spec = http_spec(mock.port, |_| {});
+    let conn = McpConnection::spawn("mock-open", &spec).await.expect("handshake");
+    assert_eq!(conn.tools.len(), 1, "empty allow-list is no filter at all");
+
     mock.stop();
 }
 
