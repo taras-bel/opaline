@@ -628,10 +628,12 @@ async fn live_devin_handshake_and_readonly_session_listing() {
     // Read-only proof of life: listing sessions mutates nothing and costs
     // no ACUs. An invalid key is the whole point of the gate — anonymous
     // mode handshakes fine but this call must fail or return real data.
+    // session_search takes no required args and lists what the org has —
+    // the cheapest possible proof the org context resolved.
     let (text, is_error, _) = conn
-        .call_tool("devin_session_interact", serde_json::json!({"action": "list"}))
+        .call_tool("devin_session_search", serde_json::json!({"first": 3}))
         .await
-        .expect("session listing call completes");
+        .expect("session search call completes");
     assert!(
         !is_error,
         "a valid key lists sessions; an invalid one errors here even though the handshake passed: {text}"
