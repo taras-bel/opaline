@@ -21,14 +21,31 @@ use tokio::sync::{oneshot, Mutex};
 
 /// One configured server, from `.opaline/mcp.json` — the widespread
 /// claude-desktop shape so users reuse configurations they already have
-/// instead of learning yet another format.
-#[derive(Debug, Clone, serde::Deserialize)]
+/// instead of learning yet another format. Two server kinds share the
+/// shape: a stdio command line, or a remote streamable-HTTP endpoint when
+/// `url` is present (the remote claude-desktop shape) — url wins.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct McpServerSpec {
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Remote streamable-HTTP endpoint. The server already runs somewhere;
+    /// nothing is spawned locally.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Extra headers for the HTTP transport — Authorization lives here.
+    /// `${VAR}` inside a value interpolates from the process environment
+    /// at spawn time, so keys can live outside the shareable json file.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Per-call timeout override in seconds. Remote long-poll tools
+    /// (devin's session gather waits for settled state) justify far
+    /// larger budgets than a wedged local server ever does.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,13 +60,13 @@ pub struct McpToolInfo {
 /// The shared plumbing behind one server process: write half, the demux
 /// table, id counter. Exists before the connection so the handshake can
 /// ride the same machinery instead of a parallel one-off path.
-struct Plumbing {
+struct StdioPlumbing {
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
 }
 
-impl Plumbing {
+impl StdioPlumbing {
     async fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -89,6 +106,204 @@ impl Plumbing {
     }
 }
 
+/// `${VAR}` interpolation for header values — the claude-desktop env
+/// pattern, so `Bearer ${DEVIN_API_KEY}` in a shareable mcp.json resolves
+/// from the process environment and the key never sits in the file.
+/// Undefined variables interpolate empty — a missing key surfaces as the
+/// server's own 401, which is the honest failure either way.
+fn interpolate_env(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 2..];
+        match tail.find('}') {
+            Some(end) => {
+                let name = &tail[..end];
+                out.push_str(&std::env::var(name).unwrap_or_default());
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Streamable-HTTP transport (MCP 2025-06-18). Every JSON-RPC message is
+/// one POST to the endpoint; the response rides the same HTTP response —
+/// either a single json body or an SSE stream whose `data:` frames carry
+/// interleaved notifications before the matching reply. No persistent
+/// reader task exists because there is no persistent connection: the
+/// request/response cycle IS the demux.
+struct HttpPlumbing {
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    session_id: Mutex<Option<String>>,
+    protocol_version: Mutex<String>,
+    next_id: AtomicU64,
+    timeout: std::time::Duration,
+}
+
+impl HttpPlumbing {
+    fn new(url: &str, headers: &HashMap<String, String>, timeout_secs: Option<u64>) -> Self {
+        HttpPlumbing {
+            client: reqwest::Client::new(),
+            url: url.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.clone(), interpolate_env(v)))
+                .collect(),
+            session_id: Mutex::new(None),
+            protocol_version: Mutex::new("2025-06-18".to_string()),
+            next_id: AtomicU64::new(1),
+            // Remote long-poll tools (a session gather waits for real work
+            // to settle) need minutes, not the 30s a wedged local server
+            // earns. Configurable because neither default fits everyone.
+            timeout: std::time::Duration::from_secs(timeout_secs.unwrap_or(300)),
+        }
+    }
+
+    async fn post(&self, frame: Value) -> anyhow::Result<reqwest::Response> {
+        let mut req = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", self.protocol_version.lock().await.clone())
+            .json(&frame);
+        for (k, v) in &self.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(sid) = self.session_id.lock().await.clone() {
+            req = req.header("mcp-session-id", sid);
+        }
+        let resp = tokio::time::timeout(self.timeout, req.send())
+            .await
+            .map_err(|_| anyhow::anyhow!("mcp http: timed out after {}s", self.timeout.as_secs()))??;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt: String = body.chars().take(300).collect();
+            let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
+                " — authentication rejected; check the key/headers in mcp.json"
+            } else {
+                ""
+            };
+            anyhow::bail!("mcp http {status}{hint}: {excerpt}");
+        }
+        Ok(resp)
+    }
+
+    async fn capture_session(&self, resp: &reqwest::Response) {
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        {
+            *self.session_id.lock().await = Some(sid.to_string());
+        }
+    }
+
+    /// Parse one SSE body into its JSON-RPC messages. Frames are
+    /// `data: {json}` lines grouped by blank-line separators; event/id/
+    /// retry fields carry no payload for us. Chunked reading must
+    /// tolerate frame splits anywhere, so the buffer drains complete
+    /// lines only and the remainder waits for the next chunk.
+    async fn read_sse_messages(resp: reqwest::Response) -> anyhow::Result<Vec<Value>> {
+        use futures::StreamExt;
+        let mut messages = Vec::new();
+        let mut buf = String::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim_end_matches('\r').to_string();
+                buf = buf[nl + 1..].to_string();
+                if let Some(data) = line.strip_prefix("data:") {
+                    let data = data.trim();
+                    if !data.is_empty() {
+                        if let Ok(msg) = serde_json::from_str::<Value>(data) {
+                            messages.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+        // A trailing unterminated data line is still a valid final frame.
+        let tail = buf.trim_end_matches('\r');
+        if let Some(data) = tail.strip_prefix("data:") {
+            if let Ok(msg) = serde_json::from_str::<Value>(data.trim()) {
+                messages.push(msg);
+            }
+        }
+        Ok(messages)
+    }
+}
+
+/// The transport dispatch: one logical rpc/notify surface over either
+/// wire. The handshake and tool discovery above them are wire-agnostic —
+/// negotiation, tool shapes, and error honesty do not care how bytes move.
+enum Plumbing {
+    Stdio(StdioPlumbing),
+    Http(HttpPlumbing),
+}
+
+impl Plumbing {
+    async fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        match self {
+            Plumbing::Stdio(p) => p.rpc(method, params).await,
+            Plumbing::Http(p) => {
+                let id = p.next_id.fetch_add(1, Ordering::SeqCst);
+                let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+                let resp = p.post(frame).await?;
+                p.capture_session(&resp).await;
+                let is_sse = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|ct| ct.contains("event-stream"))
+                    .unwrap_or(false);
+                let messages = if is_sse {
+                    HttpPlumbing::read_sse_messages(resp).await?
+                } else {
+                    vec![resp.json::<Value>().await?]
+                };
+                // Notifications may interleave ahead of the reply inside an
+                // SSE stream — match on id, never on position.
+                let reply = messages
+                    .into_iter()
+                    .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id))
+                    .ok_or_else(|| anyhow::anyhow!("mcp http {method}: no reply for id {id} in response"))?;
+                if let Some(err) = reply.get("error") {
+                    anyhow::bail!("mcp {method} error: {err}");
+                }
+                Ok(reply)
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        match self {
+            Plumbing::Stdio(p) => p.notify(method, params).await,
+            Plumbing::Http(p) => {
+                let frame = json!({"jsonrpc": "2.0", "method": method, "params": params});
+                // Notifications expect a bare 202/200 with no body to parse —
+                // but the post itself must still succeed or the handshake
+                // completion never happened.
+                p.post(frame).await.map(|_| ())
+            }
+        }
+    }
+}
+
 /// Live connection to one server. The child is held so Drop kills it —
 /// an MCP server must never outlive the session that spawned it; orphaned
 /// browser processes are how machines fill with invisible chromium.
@@ -96,7 +311,7 @@ pub struct McpConnection {
     pub server_name: String,
     plumbing: Plumbing,
     #[allow(dead_code)]
-    child: Mutex<Child>,
+    child: Option<Mutex<Child>>,
     pub tools: Vec<McpToolInfo>,
 }
 
@@ -105,6 +320,17 @@ impl McpConnection {
     /// handshake is not a connection — the error propagates and the
     /// caller degrades honestly.
     pub async fn spawn(server_name: &str, spec: &McpServerSpec) -> anyhow::Result<Arc<Self>> {
+        // A url makes the server remote: it already runs somewhere, so no
+        // process spawns — the transport switches to streamable HTTP and
+        // everything above the wire (handshake, discovery, proxies) is
+        // exactly the same MCP.
+        if let Some(url) = &spec.url {
+            let plumbing = Plumbing::Http(HttpPlumbing::new(url, &spec.headers, spec.timeout_secs));
+            return Self::finish_connect(server_name, plumbing, None).await;
+        }
+        if spec.command.is_empty() {
+            anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
+        }
         let mut command = Command::new(&spec.command);
         command
             .args(&spec.args)
@@ -170,12 +396,22 @@ impl McpConnection {
             });
         }
 
-        let plumbing = Plumbing {
+        let plumbing = Plumbing::Stdio(StdioPlumbing {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
-        };
+        });
+        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child))).await
+    }
 
+    /// Handshake and tool discovery — the wire-agnostic half of connect.
+    /// Both transports end here because MCP above the bytes is one
+    /// protocol: negotiate, acknowledge, list, done.
+    async fn finish_connect(
+        server_name: &str,
+        plumbing: Plumbing,
+        child: Option<Mutex<Child>>,
+    ) -> anyhow::Result<Arc<Self>> {
         // Handshake: offer the newest protocol we speak, accept whatever
         // the server picks — negotiation is the server's choice by spec.
         let init = plumbing
@@ -226,7 +462,7 @@ impl McpConnection {
         Ok(Arc::new(McpConnection {
             server_name: server_name.to_string(),
             plumbing,
-            child: Mutex::new(child),
+            child,
             tools,
         }))
     }
