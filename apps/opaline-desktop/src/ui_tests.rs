@@ -6,7 +6,8 @@
 use crate::app::OpalineApp;
 use crate::transcript::{DisplayItem, ToolStatus};
 use cpui_test::{Harness, Role, Setup};
-use opaline_core::config::{MentorSelection, OpalineConfig};
+use opaline_core::config::{MentorSelection, OpalineConfig, ProviderKind};
+use opaline_core::subscriptions::{find_preset, HarnessSurfaces, ProviderPreset};
 use opaline_core::{CliMentor, ModelMech};
 use std::path::PathBuf;
 
@@ -110,6 +111,15 @@ fn fixture_app() -> OpalineApp {
         },
         DisplayItem::System { text: "— прервано —".into() },
     ];
+    app.settings.subscriptions = Some(vec![
+        surface_fixture(
+            "qwen",
+            "qwen (cli)",
+            &["qwen3-coder-plus", "qwen3-coder-flash", "qwen3-coder-next"],
+            None,
+        ),
+        surface_fixture("zcode", "zcode/z.ai", &[], find_preset("zai")),
+    ]);
     app
 }
 
@@ -123,6 +133,24 @@ fn cli_fixture(id: &str, model_mech: ModelMech, models: Vec<&'static str>) -> Cl
         stdin_prompt: true,
         model_mech,
         models,
+    }
+}
+
+/// Subscription detection probes the real machine; fixtures inject the
+/// report rows so settings snapshots are identical on every host.
+fn surface_fixture(
+    cli_id: &str,
+    label: &str,
+    models: &[&str],
+    provider_preset: Option<&'static ProviderPreset>,
+) -> HarnessSurfaces {
+    HarnessSurfaces {
+        cli_id: cli_id.into(),
+        label: label.into(),
+        mentor: true,
+        contractor: false,
+        provider_preset,
+        models: models.iter().map(|m| (*m).to_string()).collect(),
     }
 }
 
@@ -705,7 +733,69 @@ fn settings_dialog_snapshot() {
     harness.frame();
     harness.frame();
     assert!(harness.find(Role::Button, "Закрыть").is_some(), "dialog open");
+    assert!(harness.find(Role::Label, "ПОДПИСКИ").is_some(), "subscriptions section visible");
+    assert!(harness.find(Role::Label, "qwen (cli)").is_some(), "catalog-carrying harness row");
+    assert!(
+        harness
+            .find(Role::Label, "модели: qwen3-coder-plus, qwen3-coder-flash · ещё 1")
+            .is_some(),
+        "catalog summary names examples and the remaining count"
+    );
+    assert!(harness.find(Role::Label, "zcode/z.ai").is_some(), "preset-bearing harness row");
+    assert!(harness.find(Role::Label, "модели: каталог не задан").is_some(), "empty catalog stays honest");
+    assert!(harness.find(Role::Button, "добавить провайдера z.ai").is_some(), "z.ai preset action");
     pin_snapshot(&mut harness, "settings");
+}
+
+/// The z.ai action is not a parallel provider writer: it fills the same
+/// add-provider form the user would otherwise fill by hand, and the form's
+/// own Добавить path is what writes the config entry.
+#[test]
+fn subscription_preset_prefills_the_existing_provider_form() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.settings.probe_done = true;
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+
+    harness.click(Role::Button, "добавить провайдера z.ai");
+    harness.frame();
+    harness.frame();
+
+    assert_eq!(harness.app.settings.form_id, "zai");
+    assert_eq!(harness.app.settings.form_kind, ProviderKind::Anthropic);
+    assert_eq!(harness.app.settings.form_url, "https://api.z.ai/api/anthropic/v1");
+    assert!(harness.app.settings.form_key.is_empty(), "the user pastes the key — detection never invents one");
+    assert!(
+        harness.app.settings.status.get("form").is_some_and(|s| s.contains("https://z.ai/manage-apikey")),
+        "the form points at the official key page: {:?}",
+        harness.app.settings.status
+    );
+    let add = harness.get(Role::Button, "Добавить").rect();
+    let close = harness.get(Role::Button, "Закрыть").rect();
+    assert!(
+        add.y + add.h <= close.y,
+        "the action scrolls the existing form into the dialog viewport: add={add:?}, close={close:?}"
+    );
+
+    harness.app.settings.form_key = "sk-zai-test".into();
+    harness.frame();
+    harness.click(Role::Button, "Добавить");
+    harness.frame();
+
+    let provider = harness.app.config.provider("zai").expect("the existing form path wrote the preset provider");
+    assert_eq!(provider.kind, ProviderKind::Anthropic);
+    assert_eq!(provider.base_url, "https://api.z.ai/api/anthropic/v1");
+    assert_eq!(provider.api_key.as_deref(), Some("sk-zai-test"));
+    let saved = std::fs::read_to_string(cfg.path().join("config.json")).unwrap();
+    assert!(saved.contains("\"id\": \"zai\""), "the existing form path persisted the entry: {saved}");
+    assert!(harness.app.settings.status.get("form").is_none(), "a successful add retires the key hint");
+    harness.frame();
+    assert!(harness.find(Role::Label, "провайдер добавлен").is_some(), "the row stops offering a duplicate");
 }
 
 #[test]

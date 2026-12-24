@@ -11,6 +11,7 @@ use crate::preview::{Preview, PreviewJob};
 use crate::transcript::{DisplayItem, ToolStatus};
 use cpui::{App, Ui};
 use opaline_core::config::OpalineConfig;
+use opaline_core::subscriptions::{parse_provider_kind, ProviderPreset};
 use opaline_core::{PermissionMode, RuntimeEvent};
 use opaline_fleet::{Repo, Workspace};
 use opaline_providers::Usage;
@@ -1476,6 +1477,9 @@ impl App for OpalineApp {
             }
             self.apply_effort();
         }
+        if let Some(preset) = intents.prefill_provider {
+            self.prefill_provider_form(preset);
+        }
         if intents.add {
             self.add_provider_from_form();
         }
@@ -1543,6 +1547,28 @@ impl App for OpalineApp {
 }
 
 impl OpalineApp {
+    /// Fill the ordinary add-provider form from a subscription preset.
+    /// The write still belongs to `add_provider_from_form` — this action
+    /// only saves the user the kind/base-url transcription, never creates
+    /// a provider behind their back.
+    fn prefill_provider_form(&mut self, preset: &ProviderPreset) {
+        let Some(kind) = parse_provider_kind(preset.kind) else {
+            self.settings
+                .status
+                .insert("form".into(), format!("в шаблоне {} неизвестный тип {}", preset.id, preset.kind));
+            self.settings.scroll_form_pending = true;
+            return;
+        };
+        self.settings.form_id = preset.id.to_string();
+        self.settings.form_kind = kind;
+        self.settings.form_url = preset.base_url.to_string();
+        self.settings.form_key.clear();
+        self.settings
+            .status
+            .insert("form".into(), format!("вставьте ключ: {}", preset.api_key_hint));
+        self.settings.scroll_form_pending = true;
+    }
+
     fn add_provider_from_form(&mut self) {
         let id = self.settings.form_id.trim().to_string();
         let url = self.settings.form_url.trim().to_string();
@@ -1567,6 +1593,7 @@ impl OpalineApp {
             self.config.default_provider = Some(id.clone());
         }
         let _ = self.config.save();
+        self.settings.status.remove("form");
         self.settings.form_id.clear();
         self.settings.form_url.clear();
         self.settings.form_key.clear();

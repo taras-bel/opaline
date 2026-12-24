@@ -7,6 +7,7 @@
 
 use cpui::Ui;
 use opaline_core::config::{OpalineConfig, ProviderEntry, ProviderKind};
+use opaline_core::subscriptions::{HarnessSurfaces, ProviderPreset};
 use std::collections::HashMap;
 
 pub struct SettingsState {
@@ -24,6 +25,14 @@ pub struct SettingsState {
     /// The probe runs once per dialog opening; probing again is a click.
     pub probe_done: bool,
     pub probing: bool,
+    /// Detected subscription harnesses, cached after the first scan —
+    /// detection probes the filesystem and must never run per frame.
+    /// Tests inject the rows because the host machine's installs are not
+    /// snapshot-stable data.
+    pub subscriptions: Option<Vec<HarnessSurfaces>>,
+    /// Set by the preset action; the next declaration scrolls the existing
+    /// add-provider form into view instead of opening a parallel one.
+    pub scroll_form_pending: bool,
 }
 
 /// A local OpenAI-compatible server found alive on a well-known port:
@@ -50,6 +59,8 @@ impl SettingsState {
             local_candidates: Vec::new(),
             probe_done: false,
             probing: false,
+            subscriptions: None,
+            scroll_form_pending: false,
         }
     }
 }
@@ -74,6 +85,9 @@ pub struct Intents {
     pub save_key: Option<String>,
     pub add_local: Option<usize>,
     pub reprobe: bool,
+    /// A subscription preset whose values go into the existing add form —
+    /// the action never writes a provider entry itself.
+    pub prefill_provider: Option<&'static ProviderPreset>,
     pub close: bool,
     /// "system" | "light" | "dark" — the appearance picker's choice.
     pub appearance: Option<&'static str>,
@@ -89,6 +103,7 @@ impl Intents {
             save_key: None,
             add_local: None,
             reprobe: false,
+            prefill_provider: None,
             close: false,
             appearance: None,
         }
@@ -104,7 +119,7 @@ pub fn render_dialog(
     let tk = crate::theme::tokens(ui);
     let t = ui.theme();
     ui.dialog(DIALOG_KEY).title("Настройки").children(|ui| {
-        ui.scroll().w_fill().h(460).children(|ui| {
+        let (_, settings_scroll) = ui.scroll().w_fill().h(460).children_with_response(|ui| {
             ui.column().w_fill().gap(10).pr(6).children(|ui| {
                 // ── Appearance ──
                 crate::widgets::section_label(ui, "Оформление");
@@ -120,6 +135,26 @@ pub fn render_dialog(
                 });
                 if changed {
                     intents.appearance = Some(appearance);
+                }
+
+                // ── Subscriptions ──
+                // Detection is the mentor scan plus fixed-install probes:
+                // cheap, but filesystem IO all the same. Cache it exactly
+                // like the mentor picker does — never per frame.
+                crate::widgets::section_label(ui, "Подписки");
+                {
+                    let subscriptions = state
+                        .subscriptions
+                        .get_or_insert_with(opaline_core::subscriptions::detect_subscriptions);
+                    if subscriptions.is_empty() {
+                        ui.text("CLI-агенты не найдены. Установленные claude, codex, qwen, zcode и другие появятся здесь автоматически.")
+                            .text_size(12)
+                            .text_color(tk.faint)
+                            .line_height(18);
+                    }
+                    for harness in subscriptions.iter() {
+                        render_subscription_row(ui, harness, config, &mut intents);
+                    }
                 }
 
                 // ── Providers ──
@@ -219,6 +254,10 @@ pub fn render_dialog(
                     });
             });
         });
+        if state.scroll_form_pending {
+            ui.scroll_to_end(&settings_scroll);
+            state.scroll_form_pending = false;
+        }
         ui.row().w_fill().pt(10).children(|ui| {
             ui.spacer();
             if ui.button("Закрыть").outline().clicked() {
@@ -227,6 +266,67 @@ pub fn render_dialog(
         });
     });
     intents
+}
+
+fn render_subscription_row(
+    ui: &mut Ui<'_>,
+    harness: &HarnessSurfaces,
+    config: &OpalineConfig,
+    intents: &mut Intents,
+) {
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(7)
+        .rounded(10)
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.icon(cpui::IconName::CreditCard).size(15).text_color(tk.accent);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(harness.label.as_str()).text_sm().font_semibold().truncate();
+                    ui.text(catalog_summary(&harness.models)).text_size(12).text_color(tk.faint).truncate();
+                });
+                if harness.mentor {
+                    crate::widgets::icon_chip(ui, cpui::IconName::Check, "ментор", Some(tk.success));
+                }
+            });
+            if let Some(preset) = harness.provider_preset {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(preset.label).text_size(12).text_color(tk.faint).truncate();
+                    ui.spacer();
+                    if config.providers.iter().any(|p| p.id == preset.id) {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Check, "провайдер добавлен", Some(tk.success));
+                    } else if ui.button("добавить провайдера z.ai").icon(cpui::IconName::Plus).small().primary().clicked() {
+                        intents.prefill_provider = Some(preset);
+                    }
+                });
+            }
+        });
+}
+
+/// Catalogs are advisory data: show enough examples to recognize the
+/// family and keep the count honest, instead of dumping a drifting vendor
+/// list into a settings row.
+fn catalog_summary(models: &[String]) -> String {
+    if models.is_empty() {
+        return "модели: каталог не задан".into();
+    }
+    let shown = models
+        .iter()
+        .take(2)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = models.len().saturating_sub(2);
+    if rest == 0 {
+        format!("модели: {shown}")
+    } else {
+        format!("модели: {shown} · ещё {rest}")
+    }
 }
 
 fn render_provider_row(
