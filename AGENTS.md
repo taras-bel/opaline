@@ -280,6 +280,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **CI runners carry MORE than bare metal, not less** — windows runners ship docker in windows-containers mode (alpine cannot pull: no windows/amd64 manifest) and ffmpeg in PATH. `docker version` answering does not mean linux containers run — probe `docker info` OSType. And any UI state live-resolved during render (ffmpeg presence) makes snapshots machine-dependent: inject it into state so tests pin hermetically.
 - **`gh run rerun <id> --failed`** re-runs only failed/cancelled jobs on the SAME commit — a runner-queue cancellation is not a code failure; don't pay a full matrix cycle for it.
 
+
+## MCP pool + UI freeze operational facts (2026-12-24)
+
+- **The bug**: every session/workspace/model/effort/mentor switch routes through `switch_session`, which rebuilds the driver UNCONDITIONALLY — and the rebuild mounted MCP servers synchronously (`tokio.block_on(spawn_all)`) on the UI thread. Against mcp.devin.ai one handshake is TLS + initialize + tools/list = **measured 2.7–4.0 s of hard freeze per switch** (`crates/opaline-tools/examples/mcp_spawn_timing.rs` reproduces the measurement live).
+- **The fix**: `McpPool` in `opaline-tools::mcp_client` — process-wide, keyed by `specs_fingerprint` (order-insensitive over servers/headers/env; key rotation changes the hash so stale auth never serves). First mount pays once, repeats are Arc clones — measured **3.8 s → 1.5–4.5 µs**. Regression locks: `pool_tests` (fingerprint stability, failure-never-cached) + `pool_serves_repeat_mounts_from_live_connections` in tests/mcp_client.rs (ptr-equality of the connection Arcs against real obscura — no mocks, per discipline).
+- **Failure policy**: a mount with zero connections is NOT cached — the next switch retries, exactly the pre-pool behavior, so a transient network outage at startup can't disable MCP for the whole run.
+- **Residual, honestly unfixed**: the FIRST driver build of the app run still pays the handshake inside the startup path (bootstrap_fleet → switch_workspace → switch_session) — perceived as slower startup, not an interactive freeze. The true fix for that is building the driver asynchronously (control arrives when ready, input queues) — real surgery on `host.control` consumers, deliberately not done in the pool change.
+- Manual probe: `cargo run -p opaline-tools --example mcp_spawn_timing --release` — raw vs pooled cost against the real user mcp.json.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.

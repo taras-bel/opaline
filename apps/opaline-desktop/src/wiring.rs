@@ -33,6 +33,11 @@ pub struct Wiring {
     pub events_tx: std_mpsc::Sender<GuiEvent>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub workspaces_root: PathBuf,
+    /// MCP mounts shared across driver rebuilds — a remote handshake is
+    /// seconds of network, and switch_session rebuilds the driver on
+    /// every switch, so without the pool each switch froze the UI thread
+    /// for the full handshake. One mount per unique spec set per process.
+    pub mcp_pool: opaline_tools::mcp_client::McpPool,
 }
 
 /// Everything the app knows about one fleet workspace beyond its registry
@@ -146,6 +151,7 @@ impl OpalineApp {
                 events_tx,
                 wake,
                 workspaces_root,
+                mcp_pool: opaline_tools::mcp_client::McpPool::default(),
             })
         })();
         match result {
@@ -462,10 +468,14 @@ impl OpalineApp {
                     // The proxies hold Arcs to their connections, so the
                     // servers live exactly as long as the toolset does.
                     let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace_path);
-                    let (_mcp_conn, mcp_tools) = wiring
-                        .tokio
-                        .block_on(opaline_tools::mcp_client::spawn_all(mcp_specs));
-                    tools.extend(mcp_tools);
+                    let mcp_mount = if mcp_specs.is_empty() {
+                        None
+                    } else {
+                        Some(wiring.tokio.block_on(wiring.mcp_pool.mount(mcp_specs)))
+                    };
+                    if let Some(mount) = mcp_mount {
+                        tools.extend(mount.1.iter().cloned());
+                    }
                     // Subagent wiring — same contract as the CLI: the
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach

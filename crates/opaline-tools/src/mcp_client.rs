@@ -746,6 +746,145 @@ pub async fn spawn_all(
     (connections, tools)
 }
 
+
+/// What a successful mount yields — the live connections plus their tool
+/// proxies. The proxies hold Arcs into the connections, so the toolset
+/// alone keeps the servers alive.
+pub type McpMount = (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>);
+
+/// Stable fingerprint of a resolved spec set — the pool key. HashMap
+/// iteration order is unstable, so env/headers are sorted first, and the
+/// server list itself is sorted by name: the same configuration must
+/// fingerprint identically regardless of serialization order. Editing
+/// mcp.json — key rotation included — changes the fingerprint, so stale
+/// auth is never served from the pool.
+pub fn specs_fingerprint(specs: &[(String, McpServerSpec)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut named: Vec<_> = specs.iter().collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, spec) in named {
+        name.hash(&mut hasher);
+        spec.command.hash(&mut hasher);
+        spec.args.hash(&mut hasher);
+        spec.url.hash(&mut hasher);
+        spec.timeout_secs.hash(&mut hasher);
+        let mut tool_filter = spec.tools.clone();
+        tool_filter.sort();
+        tool_filter.hash(&mut hasher);
+        let mut env: Vec<_> = spec.env.iter().collect();
+        env.sort();
+        for (k, v) in env {
+            k.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
+        let mut headers: Vec<_> = spec.headers.iter().collect();
+        headers.sort();
+        for (k, v) in headers {
+            k.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Process-wide pool of MCP mounts, keyed by spec fingerprint. The GUI
+/// rebuilds its agent driver on every session/workspace/model switch, and
+/// the handshake behind `spawn_all` is network-scale for remote servers
+/// (TLS + initialize + tools/list — measured 2.7–3.3 s against
+/// mcp.devin.ai): without pooling every switch froze the UI thread solid.
+/// With the pool the cost is paid once per unique spec set per process
+/// and every later build reuses the live connections — the mount is a
+/// handful of Arc clones.
+///
+/// Failure policy: a mount that yielded zero connections is NOT cached —
+/// the next switch retries, exactly the pre-pool behavior for dead or
+/// unreachable servers, so a transient network failure at startup does
+/// not disable MCP for the whole app run.
+///
+/// Threading: in practice only the GUI thread consults the pool (driver
+/// builds are serialized there); the Mutex is cheap insurance, not a
+/// contention point.
+#[derive(Default)]
+pub struct McpPool {
+    entries: std::sync::Mutex<HashMap<u64, Arc<McpMount>>>,
+}
+
+impl McpPool {
+    /// The mount for this spec set — from the pool when a matching
+    /// handshake already succeeded, freshly spawned otherwise. Concurrent
+    /// callers may duplicate a first-time handshake (harmless extra load,
+    /// no corruption); the GUI never does this because its builds are
+    /// serialized on one thread.
+    pub async fn mount(&self, specs: Vec<(String, McpServerSpec)>) -> Arc<McpMount> {
+        let key = specs_fingerprint(&specs);
+        if let Some(mount) = self.entries.lock().unwrap().get(&key) {
+            return mount.clone();
+        }
+        let mount: McpMount = spawn_all(specs).await;
+        if mount.0.is_empty() {
+            // Nothing connected — do not cache failure. Retry semantics
+            // stay exactly what they were before pooling existed.
+            return Arc::new(mount);
+        }
+        let mount = Arc::new(mount);
+        self.entries.lock().unwrap().insert(key, mount.clone());
+        mount
+    }
+}
+
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn spec_with_headers(pairs: &[(&str, &str)]) -> McpServerSpec {
+        McpServerSpec {
+            url: Some("https://x.test/mcp".into()),
+            headers: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_order_insensitive_and_content_sensitive() {
+        // Same logical spec, headers inserted in different order.
+        let a = vec![("devin".to_string(), spec_with_headers(&[("Authorization", "Bearer k"), ("X-Trace", "1")]))];
+        let b = vec![("devin".to_string(), spec_with_headers(&[("X-Trace", "1"), ("Authorization", "Bearer k")]))];
+        assert_eq!(specs_fingerprint(&a), specs_fingerprint(&b), "header order must not matter");
+
+        // Server order in the vec must not matter either.
+        let two_ab = vec![
+            ("aaa".to_string(), spec_with_headers(&[])),
+            ("bbb".to_string(), spec_with_headers(&[])),
+        ];
+        let two_ba = vec![
+            ("bbb".to_string(), spec_with_headers(&[])),
+            ("aaa".to_string(), spec_with_headers(&[])),
+        ];
+        assert_eq!(specs_fingerprint(&two_ab), specs_fingerprint(&two_ba));
+
+        // A rotated key is a DIFFERENT fingerprint — stale auth never serves.
+        let rotated = vec![("devin".to_string(), spec_with_headers(&[("Authorization", "Bearer k2"), ("X-Trace", "1")]))];
+        assert_ne!(specs_fingerprint(&a), specs_fingerprint(&rotated), "key rotation must re-spawn");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_mount_is_not_cached() {
+        let pool = McpPool::default();
+        let specs = vec![("garbage".to_string(), McpServerSpec {
+            command: "definitely-not-a-real-binary-xyz".into(),
+            ..Default::default()
+        })];
+        let first = pool.mount(specs.clone()).await;
+        assert!(first.0.is_empty(), "garbage must not connect");
+        assert!(
+            pool.entries.lock().unwrap().is_empty(),
+            "a failed mount must never enter the pool — retry semantics stay pre-pool"
+        );
+    }
+}
+
 #[cfg(test)]
 mod upsert_tests {
     use super::*;

@@ -15,6 +15,7 @@
 
 use opaline_tools::mcp_client::{load_mcp_specs, spawn_all, McpConnection, McpServerSpec};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn obscura_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("OPALINE_BROWSER") {
@@ -661,5 +662,38 @@ async fn live_devin_handshake_and_readonly_session_listing() {
     assert!(
         !is_error,
         "a valid key lists sessions; an invalid one errors here even though the handshake passed: {text}"
+    );
+}
+
+/// The GUI-freeze regression lock. The driver rebuilds on every
+/// session/workspace/model switch, and each rebuild mounted MCP fresh —
+/// seconds of network handshake per server, synchronously, on the UI
+/// thread. The pool must serve the second mount of an identical spec set
+/// from the live connections: same Arcs, near-zero time.
+#[tokio::test(flavor = "multi_thread")]
+async fn pool_serves_repeat_mounts_from_live_connections() {
+    use opaline_tools::mcp_client::McpPool;
+    let Some(spec) = obscura_spec() else {
+        eprintln!("obscura binary not installed — skipping (binary discipline)");
+        return;
+    };
+    let specs = vec![("obscura".to_string(), spec)];
+    let pool = McpPool::default();
+
+    let first = pool.mount(specs.clone()).await;
+    assert!(!first.0.is_empty(), "obscura must connect");
+
+    let t = std::time::Instant::now();
+    let second = pool.mount(specs.clone()).await;
+    let repeat_cost = t.elapsed();
+
+    assert_eq!(first.1.len(), second.1.len(), "same toolset");
+    assert!(
+        first.0.iter().zip(second.0.iter()).all(|(a, b)| Arc::ptr_eq(a, b)),
+        "the repeat mount must BE the first mount's connections, not a re-handshake"
+    );
+    assert!(
+        repeat_cost < std::time::Duration::from_millis(100),
+        "a pooled repeat is Arc clones, not network: took {repeat_cost:?}"
     );
 }
