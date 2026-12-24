@@ -121,10 +121,30 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(Log)) -> Summary {
         }
     }
 
+    // Detection is zero-cost and zero-download, so it always runs — no
+    // checkbox. A failure here is a warning by design: the report is
+    // information, never a reason to fail an otherwise working install.
+    log(Log::Step("Подписки и CLI-агенты"));
+    if cli_placed {
+        run_subscriptions(&opts.dir, log);
+    } else {
+        log(Log::Warn("opaline.exe не записан — отчёт о подписках пропущен".into()));
+    }
+
     Summary { errors }
 }
 
-fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<String>) {
+enum CliFailure {
+    Spawn(std::io::Error),
+    Exit(std::process::ExitStatus),
+    Wait(std::io::Error),
+}
+
+/// Run one fresh-CLI subcommand with stdout/stderr streaming into the
+/// wizard log. The failure shape stays with the caller: managed-tool
+/// downloads are install errors, while the subscriptions report is only
+/// ever a warning.
+fn run_cli(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log)) -> Result<(), CliFailure> {
     use std::io::{BufRead, BufReader};
     let exe = dir.join("opaline.exe");
     log(Log::Ok(format!("opaline {cmd} …")));
@@ -135,11 +155,7 @@ fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<St
         .spawn();
     let mut child = match child {
         Ok(c) => c,
-        Err(e) => {
-            errors.push(e.to_string());
-            log(Log::Err(format!("{cmd}: не запустить opaline.exe: {e}")));
-            return;
-        }
+        Err(e) => return Err(CliFailure::Spawn(e)),
     };
     // Both pipes must drain CONCURRENTLY or a full pipe deadlocks the
     // child (the MCP stderr lesson, applied to ourselves): stderr rides
@@ -164,15 +180,42 @@ fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<St
         }
     }
     match child.wait() {
-        Ok(st) if st.success() => log(Log::Ok(format!("{cmd}: готово"))),
-        Ok(st) => {
+        Ok(st) if st.success() => Ok(()),
+        Ok(st) => Err(CliFailure::Exit(st)),
+        Err(e) => Err(CliFailure::Wait(e)),
+    }
+}
+
+fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<String>) {
+    match run_cli(dir, cmd, log) {
+        Ok(()) => log(Log::Ok(format!("{cmd}: готово"))),
+        Err(CliFailure::Spawn(e)) => {
+            errors.push(e.to_string());
+            log(Log::Err(format!("{cmd}: не запустить opaline.exe: {e}")));
+        }
+        Err(CliFailure::Exit(st)) => {
             errors.push(format!("{cmd}: exit {st}"));
             log(Log::Warn(format!("{cmd}: выход {st} — можно повторить позже: opaline {cmd}")));
         }
-        Err(e) => {
+        Err(CliFailure::Wait(e)) => {
             errors.push(e.to_string());
             log(Log::Err(format!("{cmd}: {e}")));
         }
+    }
+}
+
+fn run_subscriptions(dir: &Path, log: &mut dyn FnMut(Log)) {
+    match run_cli(dir, "subscriptions", log) {
+        Ok(()) => log(Log::Ok("subscriptions: готово".into())),
+        Err(CliFailure::Spawn(e)) => log(Log::Warn(format!(
+            "subscriptions: не запустить opaline.exe: {e} — можно повторить позже: opaline subscriptions"
+        ))),
+        Err(CliFailure::Exit(st)) => log(Log::Warn(format!(
+            "subscriptions: выход {st} — можно повторить позже: opaline subscriptions"
+        ))),
+        Err(CliFailure::Wait(e)) => log(Log::Warn(format!(
+            "subscriptions: {e} — можно повторить позже: opaline subscriptions"
+        ))),
     }
 }
 
@@ -196,6 +239,8 @@ fn write_side_files(dir: &Path, log: &mut dyn FnMut(Log)) {
         "  opaline.exe          — CLI (run/workspace/review/serve, *-install)\r\n\r\n",
         "studios/ лежит рядом с бинарями — десктоп находит design systems\r\n",
         "по exe-relative резолюции, ничего настраивать не надо.\r\n",
+        "Подписки: opaline subscriptions показывает найденные CLI-агенты\r\n",
+        "и подсказывает следующий шаг (например, opaline providers add zai).\r\n",
         "Managed-инструменты (браузер, ffmpeg, tensorhive) перекачиваются\r\n",
         "в любой момент: opaline browser-install / ffmpeg-install / tensorhive-install\r\n",
     );
