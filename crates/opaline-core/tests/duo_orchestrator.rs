@@ -1,0 +1,413 @@
+//! Duo orchestrator mechanism tests — the concurrent blackboard contract:
+//!
+//! 1. CONCURRENCY IS REAL: both sides run their first turns at the same
+//!    time. The barrier test deadlocks any sequential machine — the
+//!    alternating predecessor of this orchestrator could never have
+//!    passed it — and passes trivially when both completions are truly
+//!    in flight together.
+//! 2. Each side reads the mirrored projection: its own speech as
+//!    assistant, the partner's as user-role with the name prefix.
+//! 3. Consensus is both chairs holding standing proposals at once; a
+//!    proposal followed by continued ordinary work is withdrawn, and
+//!    silence never counts as consent.
+//! 4. The move budget is real: endless work without consensus stops
+//!    instead of burning the accounts down.
+//!
+//! Scripted providers per the project discipline: mechanism here,
+//! production inference in the live test.
+
+use opaline_core::duo::{DuoOrchestrator, DuoSide, ProposeDoneTool};
+use opaline_core::{AgentRuntime, PermissionEngine, PermissionMode, SessionStore};
+use opaline_providers::{CompletionRequest, EventStream, Message, ProviderEvent, ToolSpec};
+use opaline_tools::{RiskClass, Tool, ToolContext, ToolOutput};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+/// A probe tool both sides carry — the duo toolset is the full execution
+/// set, so the runtime must actually execute tools mid-turn for the
+/// transcript to interleave honestly.
+struct EchoTool;
+
+#[async_trait::async_trait]
+impl Tool for EchoTool {
+    fn name(&self) -> &'static str {
+        "echo_probe"
+    }
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "echo_probe".into(),
+            description: "probe".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+    fn risk(&self, _args: &Value) -> RiskClass {
+        RiskClass::Read
+    }
+    async fn execute(&self, _args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+        Ok(ToolOutput { content: "echo ok".into(), evidence: None, is_error: false, images: Vec::new() })
+    }
+}
+
+#[derive(Default)]
+struct SideLog {
+    /// How many completions this side served.
+    calls: usize,
+    /// The roles+prefixes of what the LAST request carried — projection
+    /// evidence: own speech assistant, partner's user-prefixed.
+    last_roles: Vec<String>,
+}
+
+/// A scripted side: emits from a script queue — each entry is what one
+/// completion returns. A dry script emits a harmless empty end-turn
+/// rather than panicking: concurrent timing is legitimately nondetermin-
+/// istic at the edges, and the assertions that matter (consensus,
+/// withdrawal, budget) never depend on noise moves existing or not.
+struct ScriptedSide {
+    script: Mutex<Vec<Vec<ProviderEvent>>>,
+    log: Mutex<SideLog>,
+    /// When set, the FIRST completion awaits this barrier before
+    /// answering — the concurrency proof. A sequential machine parks one
+    /// side while the other waits at the barrier forever: deadlock, test
+    /// timeout, honest failure. Both sides in flight together: the
+    /// barrier releases and the machine proceeds.
+    first_barrier: Option<Arc<tokio::sync::Barrier>>,
+    barrier_used: Mutex<bool>,
+}
+
+impl ScriptedSide {
+    fn role_sketch(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| {
+                let prefix = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        opaline_providers::Part::Text { text } => Some(text.chars().take(24).collect::<String>()),
+                        _ => None,
+                    })
+                    .next()
+                    .unwrap_or_default();
+                format!("{:?}:{prefix}", m.role)
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for ScriptedSide {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        if let Some(barrier) = &self.first_barrier {
+            // Scope the guard off the await — a MutexGuard held across
+            // it is not Send and the spawn fails to compile, rightly.
+            let should_wait = {
+                let mut used = self.barrier_used.lock().unwrap();
+                if !*used {
+                    *used = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_wait {
+                // Hold the completion until the partner arrives at hers.
+                barrier.wait().await;
+            }
+        }
+        let mut log = self.log.lock().unwrap();
+        log.calls += 1;
+        log.last_roles = Self::role_sketch(&req.messages);
+        drop(log);
+        let events = {
+            let mut script = self.script.lock().unwrap();
+            if script.is_empty() {
+                vec![ProviderEvent::TextDelta("…".into()), ProviderEvent::Done { stop_reason: "end_turn".into() }]
+            } else {
+                script.remove(0)
+            }
+        };
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+    fn name(&self) -> &str {
+        "scripted-side"
+    }
+}
+
+fn text_end(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Done { stop_reason: "end_turn".into() },
+    ]
+}
+
+fn propose_done(summary: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolCallStart { index: 0, id: "pd1".into(), name: "propose_done".into() },
+        ProviderEvent::ToolCallArgsDelta { index: 0, delta: serde_json::json!({"summary": summary}).to_string() },
+        ProviderEvent::ToolCallEnd { index: 0 },
+        ProviderEvent::Done { stop_reason: "tool_use".into() },
+    ]
+}
+
+fn scripted(script: Vec<Vec<ProviderEvent>>) -> Arc<ScriptedSide> {
+    Arc::new(ScriptedSide {
+        script: Mutex::new(script),
+        log: Mutex::new(SideLog::default()),
+        first_barrier: None,
+        barrier_used: Mutex::new(false),
+    })
+}
+
+fn build_side(
+    provider: Arc<dyn opaline_providers::Provider>,
+    author: &'static str,
+    label: &str,
+    store: opaline_storage::Store,
+    workspace: std::path::PathBuf,
+) -> DuoSide {
+    let engine = PermissionEngine::new(PermissionMode::FullAuto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(opaline_core::ApproveAll);
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(EchoTool), Arc::new(ProposeDoneTool)];
+    let runtime = AgentRuntime::new(provider, tools, store, engine, handler, label, workspace)
+        .with_author(author)
+        .with_auto_compact(false);
+    DuoSide { runtime: Arc::new(runtime), author, label: label.into() }
+}
+
+/// Collect events until the predicate or the deadline — the test driver
+/// shape every scenario shares.
+async fn wait_for<F>(events_rx: &mut tokio::sync::mpsc::UnboundedReceiver<opaline_core::RuntimeEvent>, secs: u64, pred: F) -> bool
+where
+    F: Fn(&opaline_core::RuntimeEvent) -> bool,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        match events_rx.try_recv() {
+            Ok(ev) => {
+                if pred(&ev) {
+                    return true;
+                }
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    false
+}
+
+/// THE concurrency proof: both first completions block on a shared
+/// barrier that only releases when BOTH arrive. A sequential orchestrator
+/// deadlocks here — one side would wait at the barrier while the other
+/// never starts. Consensus then closes normally, proving the machine is
+/// not just concurrent but correct.
+#[tokio::test]
+async fn both_sides_work_simultaneously_then_reach_consensus() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-c", "w", "m", "full-auto").unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mk = |script| Arc::new(ScriptedSide {
+        script: Mutex::new(script),
+        log: Mutex::new(SideLog::default()),
+        first_barrier: Some(barrier.clone()),
+        barrier_used: Mutex::new(false),
+    });
+    // Both sides: barrier-gated work move, then a proposal move (flare +
+    // closing words — the flare is a tool, the turn continues after it).
+    let a = mk(vec![
+        text_end("alpha building the frame"),
+        propose_done("frame built and checked"),
+        text_end("frame stands — proposing done"),
+    ]);
+    let b = mk(vec![
+        text_end("beta verifying the frame"),
+        propose_done("confirmed — nothing remains"),
+        text_end("confirmed, nothing remains"),
+    ]);
+
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 30).with_park_timeout(2);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-c".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("build the frame together");
+
+    // If the machine were sequential this deadline would never be met:
+    // the barrier pins the first completion of whichever side moves
+    // first, and the second side never starts to release it.
+    let consensus = wait_for(&mut events_rx, 15, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("консенсус"))
+    })
+    .await;
+    assert!(consensus, "consensus never arrived — concurrency or its detection broken");
+
+    // Both sides passed their barriers: at least the work completion each.
+    assert!(a.log.lock().unwrap().calls >= 1, "alpha never completed");
+    assert!(b.log.lock().unwrap().calls >= 1, "beta never completed");
+
+    // The mirror in practice: by the time beta scripted her proposal she
+    // had seen alpha's speech partner-prefixed in her projection.
+    let roles = b.log.lock().unwrap().last_roles.clone();
+    let sketch = roles.join(" | ");
+    assert!(
+        roles.iter().any(|r| r.starts_with("User") && r.contains("[напарница alpha]")),
+        "alpha's speech reached beta as partner-prefixed user text: {sketch}"
+    );
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+/// Withdrawal mechanics: alpha proposes early, beta keeps working, alpha
+/// wakes on beta's work and does ordinary work — the proposal counts as
+/// withdrawn. When beta finally proposes, consensus must NOT fire (alpha
+/// holds nothing). Only alpha's renewed proposal closes the machine.
+#[tokio::test]
+async fn continued_work_withdraws_the_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-w", "w", "m", "full-auto").unwrap();
+
+    let a = scripted(vec![
+        // Move 1: premature proposal.
+        propose_done("done already, trust me"),
+        text_end("proposing done early"),
+        // Move 2 (woken by beta's continued work): ordinary work — the
+        // withdrawal. Any completion without a trailing lone flare.
+        text_end("hmm, beta found more — fixing the joint"),
+        // Move 3 (woken by beta's proposal): the real proposal.
+        propose_done("now truly done — joint fixed and verified"),
+        text_end("proposing done for real"),
+    ]);
+    let b = scripted(vec![
+        // Move 1: review finds more work — NO proposal.
+        text_end("the joint is loose — tightening it"),
+        // Move 2: propose.
+        propose_done("joint tightened, all verified"),
+        text_end("proposing after the fix"),
+    ]);
+
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 30).with_park_timeout(2);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-w".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("build and verify the frame");
+
+    // Track the consensus note AND the move count at the moment it fires.
+    let consensus = wait_for(&mut events_rx, 15, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("консенсус"))
+    })
+    .await;
+    assert!(consensus, "consensus never arrived");
+
+    // Alpha MUST have consumed her withdrawal move and her re-proposal —
+    // if consensus fired early (off the stale standing proposal), alpha's
+    // script would still hold unconsumed entries. The exact count varies
+    // with timing noise; what matters is the withdrawal move was spoken.
+    let transcript = SessionStore::new(store.clone()).load_messages_authored("duo-w").unwrap();
+    let sketch: Vec<String> = transcript
+        .iter()
+        .filter_map(|(m, author)| {
+            m.parts.iter().filter_map(|p| match p {
+                opaline_providers::Part::Text { text } => Some(format!("{author}:{text}")),
+                _ => None,
+            }).next()
+        })
+        .collect();
+    assert!(
+        sketch.iter().any(|s| s.contains("fixing the joint")),
+        "alpha's withdrawal move never happened — consensus would have been stale: {sketch:?}"
+    );
+    assert!(
+        sketch.iter().any(|s| s.contains("proposing done for real")),
+        "alpha's renewed proposal never happened: {sketch:?}"
+    );
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+/// The budget: neither side ever proposes — the machine stops instead of
+/// burning both accounts in a polite infinite discussion.
+#[tokio::test]
+async fn budget_stops_endless_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-b", "w", "m", "full-auto").unwrap();
+
+    // Dry scripts emit noise forever — the budget is the only exit.
+    let a = scripted(vec![text_end("alpha polishing")]);
+    let b = scripted(vec![text_end("beta polishing")]);
+
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 6).with_park_timeout(1);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-b".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("polish forever");
+
+    let budget_note = wait_for(&mut events_rx, 20, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("лимит ходов"))
+    })
+    .await;
+    assert!(budget_note, "the budget never closed the cycle");
+
+    let total = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
+    // Moves are counted per completed turn; completions per turn vary.
+    // The honest bound: far fewer than infinity, at least the budget.
+    assert!(total >= 2, "barely any work happened: {total}");
+    assert!(total < 200, "the budget failed to contain the burn: {total}");
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+/// No self-answering: a side whose partner never speaks does not keep
+/// moving on its own output. Beta speaks once and falls silent (her dry
+/// script still emits noise, but the ASSERTION is on move counts): alpha
+/// must not out-move beta by more than the freshness rule allows — every
+/// alpha move beyond the first requires beta speech in between.
+#[tokio::test]
+async fn parked_sides_never_answer_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-p", "w", "m", "full-auto").unwrap();
+
+    // Beta is a brick: one noise script entry, then dry noise. Both sides
+    // are noise machines — the ONLY ordering force is freshness-parking.
+    // Under a broken park, move counts explode asymmetrically; under the
+    // real one, they stay locked within one move of each other (plus the
+    // timeout-release jitter bounded by the short park timeout).
+    let a = scripted(vec![]);
+    let b = scripted(vec![]);
+
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 8).with_park_timeout(1);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-p".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("noise test");
+
+    let budget_note = wait_for(&mut events_rx, 20, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("лимит ходов"))
+    })
+    .await;
+    assert!(budget_note, "the budget never closed the noise machine");
+
+    let am = a.log.lock().unwrap().calls;
+    let bm = b.log.lock().unwrap().calls;
+    // The freshness lockstep: neither side laps the other. The timeout-
+    // release note breaks ties — authored "" — and counts as freshness
+    // for both, so perfect equality is NOT required; a small skew is the
+    // honest signature of the deadlock-breaker doing its job.
+    let skew = am.abs_diff(bm);
+    assert!(skew <= 3, "self-answering detected — alpha {am} moves, beta {bm} moves");
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}

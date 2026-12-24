@@ -13,7 +13,10 @@ pub enum ToolStatus {
 
 pub enum DisplayItem {
     User { text: String, attachments: Vec<crate::app::AttachmentRef> },
-    Assistant { text: String, done: bool },
+    /// `author` is the raw authorship cell ("a"/"b"/"user"/"") — the
+    /// renderer maps it through the arrangement to a model label. Empty
+    /// is the solo default and renders exactly as before.
+    Assistant { text: String, done: bool, author: String },
     Reasoning { text: String },
     Tool { name: String, summary: String, status: ToolStatus, preview: String },
     System { text: String },
@@ -36,8 +39,14 @@ pub enum DisplayItem {
 pub use crate::transcript_view::render_item;
 
 /// Rebuild one persisted message into display items. Tool rows are marked
-/// done — history only knows finished outcomes.
+/// done — history only knows finished outcomes. The author cell rides
+/// along for assistant speech: duo transcripts attribute every voice.
 pub fn append_historical(items: &mut Vec<DisplayItem>, message: &opaline_providers::Message) {
+    append_historical_authored(items, message, "")
+}
+
+/// The authored form — same reconstruction, attribution intact.
+pub fn append_historical_authored(items: &mut Vec<DisplayItem>, message: &opaline_providers::Message, author: &str) {
     use opaline_providers::{Part, Role};
     let text_of = |parts: &[Part]| -> String {
         parts
@@ -79,7 +88,7 @@ pub fn append_historical(items: &mut Vec<DisplayItem>, message: &opaline_provide
         Role::Assistant => {
             let text = text_of(&message.parts);
             if !text.is_empty() {
-                items.push(DisplayItem::Assistant { text, done: true });
+                items.push(DisplayItem::Assistant { text, done: true, author: author.to_string() });
             }
             for part in &message.parts {
                 if let Part::ToolCall { name, arguments, .. } = part {

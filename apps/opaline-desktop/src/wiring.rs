@@ -9,7 +9,7 @@
 
 use crate::app::{now_id, OpalineApp};
 use crate::bridge::{spawn_forwarder, GuiEvent, GuiPermissionHandler};
-use crate::transcript::{append_historical, DisplayItem};
+use crate::transcript::DisplayItem;
 use opaline_core::config::ProviderEntry;
 use opaline_core::{AgentRuntime, ConversationControl, PermissionEngine, SessionStore};
 use opaline_fleet::scripts::RunTable;
@@ -513,7 +513,14 @@ impl OpalineApp {
                         opaline_core::orchestra::Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
                         _ => None,
                     };
-                    let mentor = if mentor_arrangement.is_none() {
+                    let duo_arrangement = match &arrangement {
+                        opaline_core::orchestra::Arrangement::Duo { a, b } => Some((a.clone(), b.clone())),
+                        _ => None,
+                    };
+                    // The consult-mentor is the SOLO arrangement's second
+                    // brain — mentor sessions ARE the inverse topology and
+                    // duo sessions already carry two full brains.
+                    let mentor = if mentor_arrangement.is_none() && duo_arrangement.is_none() {
                         opaline_core::mentor::build_mentor(&self.config.mentor, &self.config)
                     } else {
                         None
@@ -532,7 +539,11 @@ impl OpalineApp {
                     let hooks = opaline_core::HookSet::load(&workspace_path);
                     let mut driver_provider = provider.clone();
                     let mut driver_model = model.clone();
-                    if let Some((driver_ref, ward_ref)) = mentor_arrangement {
+                    if duo_arrangement.is_some() {
+                        // Duo assembles per-side inside its own fork below —
+                        // neither the mentor's read-only shell nor the solo
+                        // subagent belongs in the shared base.
+                    } else if let Some((driver_ref, ward_ref)) = mentor_arrangement {
                         // Mentor arrangement: the strong model drives with
                         // read-only inspection + delegate, the ward executes
                         // on its own provider. Same factory as the CLI —
@@ -574,19 +585,6 @@ impl OpalineApp {
                             hooks.clone(),
                         )));
                     }
-                    let runtime = Arc::new(
-                        AgentRuntime::new(
-                            driver_provider,
-                            tools,
-                            host.store.clone(),
-                            wiring.engine.clone(),
-                            handler_dyn,
-                            driver_model,
-                            workspace_path.clone(),
-                        )
-                        .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
-                        .with_hooks(hooks),
-                    );
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(
                         wiring.tokio.handle(),
@@ -600,9 +598,72 @@ impl OpalineApp {
                     // full_prompt is already computed above — the subagent
                     // factory needed it before runtime construction.
                     let events_for_monitor = events_tx.clone();
-                    let (ctrl, driver_handle) = wiring
-                        .tokio
-                        .block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await });
+
+                    // The spawn fork: duo is two runtimes under one
+                    // orchestrator, everything else is the single driver.
+                    // Unresolvable duo refs fall THROUGH to the solo build —
+                    // a provider removed from config must never brick the
+                    // session, it degrades to the topology that works.
+                    let duo_build = duo_arrangement.and_then(|(a_ref, b_ref)| {
+                        let pa = self.config.provider(&a_ref.provider).cloned().and_then(|e| build_provider(&e));
+                        let pb = self.config.provider(&b_ref.provider).cloned().and_then(|e| build_provider(&e));
+                        pa.zip(pb).map(|pair| (a_ref, b_ref, pair))
+                    });
+                    let (ctrl, driver_handle) = if let Some((a_ref, b_ref, (provider_a, provider_b))) = duo_build {
+                        // Per-side assembly: the base toolset cloned for
+                        // each, plus propose_done — the consensus flare is
+                        // the only duo-specific instrument. Both runtimes
+                        // carry their author tag so the shared transcript
+                        // attributes honestly, and compaction is OFF: the
+                        // shared transcript is one truth, projection
+                        // truncation is the orchestrator's job.
+                        let duo_section_a = opaline_core::duo::duo_prompt_section(&a_ref.model, &b_ref.model);
+                        let duo_section_b = opaline_core::duo::duo_prompt_section(&b_ref.model, &a_ref.model);
+                        let prompt_a = format!("{full_prompt}{duo_section_a}");
+                        let prompt_b = format!("{full_prompt}{duo_section_b}");
+                        let mk_side = |provider: Arc<dyn opaline_providers::Provider>,
+                                       model: &str,
+                                       author: &'static str| {
+                            let mut side_tools = tools.clone();
+                            side_tools.push(Arc::new(opaline_core::duo::ProposeDoneTool));
+                            let runtime = AgentRuntime::new(
+                                provider,
+                                side_tools,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn.clone(),
+                                model,
+                                workspace_path.clone(),
+                            )
+                            .with_author(author)
+                            .with_auto_compact(false)
+                            .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
+                            .with_hooks(hooks.clone());
+                            opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
+                        };
+                        let side_a = mk_side(provider_a, &a_ref.model, "a");
+                        let side_b = mk_side(provider_b, &b_ref.model, "b");
+                        let max_moves = 60usize; // concurrent: both sides spend from one purse
+                        let orchestrator = opaline_core::duo::DuoOrchestrator::new(side_a, side_b, host.store.clone(), max_moves);
+                        let sess = session_for_driver.clone();
+                        let ev = events_tx.clone();
+                        wiring.tokio.block_on(async move { orchestrator.run(sess, prompt_a, prompt_b, ev) })
+                    } else {
+                        let runtime = Arc::new(
+                            AgentRuntime::new(
+                                driver_provider,
+                                tools,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn,
+                                driver_model,
+                                workspace_path.clone(),
+                            )
+                            .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
+                            .with_hooks(hooks),
+                        );
+                        wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })
+                    };
                     // The final safety net. Panics inside the driver are
                     // already caught at the turn boundary and the supervisor
                     // boundary, and both report through the events channel —
@@ -708,13 +769,26 @@ impl OpalineApp {
         let ws_id = self.active_workspace.clone();
         let Some(host) = self.hosts.get(&ws_id) else { return };
         let sessions = SessionStore::new(host.store.clone());
-        let messages = sessions.load_messages(session_id).unwrap_or_default();
+        let messages = sessions.load_messages_authored(session_id).unwrap_or_default();
         if messages.is_empty() {
             self.items.push(DisplayItem::System { text: format!("сессия {session_id} — пусто, начните диалог") });
             return;
         }
-        for message in &messages {
-            append_historical(&mut self.items, message);
+        // Resolve the raw authorship cells into display labels HERE, at
+        // ingestion: "a"/"b" are chairs, the user reads model names. The
+        // arrangement in the session row is the mapping's source.
+        let arrangement = opaline_core::orchestra::Arrangement::from_column(
+            &sessions.arrangement_cell(session_id).ok().flatten().unwrap_or_default(),
+        );
+        let label_of = |author: &str| -> String {
+            match (&arrangement, author) {
+                (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model.clone(),
+                (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model.clone(),
+                _ => String::new(),
+            }
+        };
+        for (message, author) in &messages {
+            crate::transcript::append_historical_authored(&mut self.items, message, &label_of(author));
         }
         // Mentor-mode transcripts: pair every delegate row with its ward
         // segment — the nested block is the only window into the hands.

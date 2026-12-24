@@ -105,6 +105,10 @@ pub struct OpalineApp {
     pub(crate) pending_permission: Option<Arc<crate::bridge::PermissionRequest>>,
     pub(crate) usage: Usage,
     pub(crate) turn_active: bool,
+    /// Duo runs two turns at once — the bool derives from this count.
+    /// Saturating because error paths can end a turn without its finish
+    /// event; the next turn always re-establishes the truth.
+    pub(crate) open_turns: usize,
     pub(crate) config: OpalineConfig,
     /// (provider id, model) of the current session — per the product rule
     /// that every session owns its model/provider.
@@ -198,6 +202,7 @@ impl OpalineApp {
             pending_permission: None,
             usage: Usage::default(),
             turn_active: false,
+            open_turns: 0,
             config,
             selection: None,
             settings: SettingsState::new(),
@@ -276,7 +281,7 @@ impl OpalineApp {
             .iter()
             .map(|item| match item {
                 DisplayItem::User { text, .. } => format!("user: {}", text.lines().next().unwrap_or("")),
-                DisplayItem::Assistant { text, done } => format!("assistant{}: {}", if *done { "" } else { "…" }, text.lines().next().unwrap_or("")),
+                DisplayItem::Assistant { text, done, .. } => format!("assistant{}: {}", if *done { "" } else { "…" }, text.lines().next().unwrap_or("")),
                 DisplayItem::Reasoning { text } => format!("reasoning: {}", text.lines().next().unwrap_or("")),
                 DisplayItem::Tool { name, status, .. } => format!("tool:{name}:{}", match status {
                     ToolStatus::Running => "running",
@@ -657,13 +662,50 @@ impl OpalineApp {
         }
     }
 
+    /// Map a duo chair ("a"/"b") to the model label the transcript
+    /// displays. Reads the session arrangement once per event — cheap
+    /// enough at event rates, honest when the arrangement never changes.
+    fn duo_label_of(&self, author: &str) -> String {
+        let ws_id = self.active_workspace.clone();
+        let Some(host) = self.hosts.get(&ws_id) else { return author.to_string() };
+        let sessions = opaline_core::SessionStore::new(host.store.clone());
+        let cell = sessions.arrangement_cell(&self.session_id).ok().flatten().unwrap_or_default();
+        match (opaline_core::orchestra::Arrangement::from_column(&cell), author) {
+            (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model,
+            (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model,
+            _ => author.to_string(),
+        }
+    }
+
     fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+        // Duo streams arrive wrapped — peel the chair tag off and thread
+        // it through as raw authorship. Solo events are bare; their
+        // author is empty and every arm below behaves exactly as before.
+        let (author, event) = match event {
+            RuntimeEvent::Authored(author, inner) => (self.duo_label_of(&author), *inner),
+            bare => (String::new(), bare),
+        };
         self.scroll_needed = true;
         match event {
-            RuntimeEvent::TextDelta(delta) => match self.items.last_mut() {
-                Some(DisplayItem::Assistant { text, .. }) => text.push_str(&delta),
-                _ => self.items.push(DisplayItem::Assistant { text: delta, done: false }),
-            },
+            RuntimeEvent::Authored(..) => unreachable!("peeled above"),
+            RuntimeEvent::TextDelta(delta) => {
+                // Concurrent voices never share a bubble: the stream
+                // appends only to an OPEN bubble of the SAME author,
+                // otherwise a new bubble starts. Interleaving splits
+                // speech exactly the way the blackboard records it —
+                // the visual order stays honest about who said what when.
+                let appendable = matches!(
+                    self.items.last_mut(),
+                    Some(DisplayItem::Assistant { author: a, done: false, .. }) if *a == author
+                );
+                if appendable {
+                    if let Some(DisplayItem::Assistant { text, .. }) = self.items.last_mut() {
+                        text.push_str(&delta);
+                    }
+                } else {
+                    self.items.push(DisplayItem::Assistant { text: delta, done: false, author: author.clone() });
+                }
+            }
             RuntimeEvent::ReasoningDelta(delta) => match self.items.last_mut() {
                 Some(DisplayItem::Reasoning { text }) => text.push_str(&delta),
                 _ => self.items.push(DisplayItem::Reasoning { text: delta }),
@@ -676,7 +718,13 @@ impl OpalineApp {
                 self.items.push(DisplayItem::Tool { name, summary, status: ToolStatus::Running, preview: String::new() });
             }
             RuntimeEvent::ToolCompleted { name, preview, is_error, millis } => {
-                if let Some(DisplayItem::Tool { status, preview: p, .. }) = self.items.last_mut() {
+                // Concurrent sides interleave tool rows — the completion
+                // belongs to the most recent RUNNING row of the same tool,
+                // which is not necessarily the last item anymore.
+                let row = self.items.iter_mut().rev().find(|it| {
+                    matches!(it, DisplayItem::Tool { name: n, status: ToolStatus::Running, .. } if *n == name)
+                });
+                if let Some(DisplayItem::Tool { status, preview: p, .. }) = row {
                     *status = if is_error { ToolStatus::Errored } else { ToolStatus::Done };
                     *p = format!("{} ({}ms)", preview.lines().next().unwrap_or(""), millis);
                 }
@@ -702,13 +750,15 @@ impl OpalineApp {
             }
             RuntimeEvent::ToolPermissionAsked { .. } => {}
             RuntimeEvent::TurnStarted { seq } => {
+                self.open_turns = self.open_turns.saturating_add(1);
                 self.turn_active = true;
                 self.queued.clear();
                 self.status_line = format!("turn {seq} — работаю");
             }
             RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
                 self.refresh_sessions();
-                self.turn_active = false;
+                self.open_turns = self.open_turns.saturating_sub(1);
+                self.turn_active = self.open_turns > 0;
                 self.usage.input += usage.input;
                 self.usage.output += usage.output;
                 self.usage.cache_read += usage.cache_read;
@@ -718,8 +768,12 @@ impl OpalineApp {
                     *done = true;
                 }
             }
+            RuntimeEvent::SystemNote(text) => {
+                self.items.push(DisplayItem::System { text });
+            }
             RuntimeEvent::Interrupted => {
                 self.items.push(DisplayItem::System { text: "— прервано —".into() });
+                self.open_turns = 0;
                 self.turn_active = false;
                 // Interrupt discards the queue in the core — the strip
                 // reflects that honestly instead of promising work that
@@ -737,7 +791,8 @@ impl OpalineApp {
             }
             RuntimeEvent::Error(e) => {
                 self.items.push(DisplayItem::System { text: format!("ошибка: {e}") });
-                self.turn_active = false;
+                self.open_turns = self.open_turns.saturating_sub(1);
+                self.turn_active = self.open_turns > 0;
             }
             RuntimeEvent::Compacted { before_messages, after_messages } => {
                 self.items.push(DisplayItem::System {

@@ -1094,8 +1094,22 @@ async fn run(
     // Renderer task: stream events to stdout as they happen.
     let renderer = tokio::spawn(async move {
         let mut in_reasoning = false;
-        while let Some(event) = events_rx.recv().await {
+        // Duo voices arrive wrapped — the peel remembers which chair is
+        // currently speaking and prints a voice marker at every change,
+        // so two concurrent streams stay readable on one terminal.
+        let mut voice = String::new();
+        while let Some(raw) = events_rx.recv().await {
+            let (chair, event) = match raw {
+                RuntimeEvent::Authored(chair, inner) => (chair, *inner),
+                bare => (String::new(), bare),
+            };
+            if !chair.is_empty() && chair != voice {
+                println!("
+[1m—— {chair} ——[0m");
+                voice = chair;
+            }
             match event {
+                RuntimeEvent::Authored(..) => unreachable!("peeled above"),
                 RuntimeEvent::TextDelta(t) => {
                     if in_reasoning {
                         print!("[0m
@@ -1136,6 +1150,7 @@ async fn run(
                     println!("\n[turn done: {stop_reason}, in={} out={} cached={}]",
                         usage.input, usage.output, usage.cache_read);
                 }
+                RuntimeEvent::SystemNote(text) => println!("\n\x1b[2m— {text} —\x1b[0m"),
                 RuntimeEvent::Interrupted => println!("\n[interrupted]"),
                 RuntimeEvent::SteeringInjected { text } => {
                     println!("[steering] {}", text.lines().next().unwrap_or(""));

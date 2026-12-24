@@ -35,8 +35,16 @@ pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
                 });
             });
         }
-        DisplayItem::Assistant { text, .. } => {
+        DisplayItem::Assistant { text, author, .. } => {
             ui.column().w_fill().pt(4).children(|ui| {
+                // Duo attribution: the voice's name rides above its words,
+                // small and tinted by chair — in solo the label is empty
+                // and the layout is pixel-identical to before.
+                if !author.is_empty() {
+                    ui.row().gap(6).pb(2).items_center().children(|ui| {
+                        ui.text(author).text_size(11).text_color(tk.faint).font_medium();
+                    });
+                }
                 if let Some(url) = markdown::render(ui, text) {
                     markdown::open_url(&url);
                 }

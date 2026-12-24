@@ -26,6 +26,12 @@ impl SessionStore {
         SessionStore { store }
     }
 
+    /// Escape hatch for queries the typed API does not shape — the duo
+    /// freshness SQL joins messages against turns in one statement.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn create_session(&self, id: &str, workspace: &str, model: &str, mode: &str) -> anyhow::Result<()> {
         self.create_session_full(id, workspace, model, "", mode)
     }
@@ -246,6 +252,25 @@ impl SessionStore {
         let seq: i64 = self.store.lock().query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE session_id = ?1",
             [session_id],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    /// Open a turn and allocate its sequence atomically — one INSERT
+    /// under the write lock, so concurrent drivers (the duo pair) can
+    /// never read the same MAX+1 and collide on UNIQUE(session_id, seq).
+    /// Returns the allocated seq. Solo paths keep next_turn_seq+open_turn
+    /// because they never race; anything concurrent MUST use this.
+    pub fn open_turn_atomic(&self, session_id: &str) -> anyhow::Result<i64> {
+        let lock = self.store.lock();
+        lock.execute(
+            "INSERT INTO turns (session_id, seq, status, started_at)              SELECT ?1, COALESCE(MAX(seq), 0) + 1, 'running', ?2 FROM turns WHERE session_id = ?1",
+            rusqlite::params![session_id, now_millis()],
+        )?;
+        let seq: i64 = lock.query_row(
+            "SELECT seq FROM turns WHERE id = last_insert_rowid()",
+            [],
             |r| r.get(0),
         )?;
         Ok(seq)

@@ -110,6 +110,7 @@ fn fixture_app() -> OpalineApp {
         DisplayItem::Assistant {
             text: "I will create **fib.py** with a `fib` function.\n\n```python\ndef fib(n):\n    a, b = 0, 1\n```".into(),
             done: true,
+            author: String::new(),
         },
         DisplayItem::Tool {
             name: "write_file".into(),
@@ -665,6 +666,7 @@ fn rich_app(dir: &std::path::Path) -> OpalineApp {
         DisplayItem::Assistant {
             text: "## План\n\nСделаю так:\n- модуль `fib.py` с итеративной функцией\n- тесты на **граничные** случаи\n  - n = 0 и n = 1\n1. запуск тестов\n\n```python\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```".into(),
             done: true,
+            author: String::new(),
         },
         DisplayItem::Tool { name: "write_file".into(), summary: "fib.py".into(), status: ToolStatus::Done, preview: "wrote 6 lines (12ms)".into() },
         DisplayItem::Tool { name: "shell".into(), summary: "pytest -q".into(), status: ToolStatus::Running, preview: String::new() },
@@ -1053,6 +1055,7 @@ fn heavy_app() -> OpalineApp {
         items.push(DisplayItem::Assistant {
             text: format!("## Итерация {i}\n\nСделал так:\n- прочитал `src/lib.rs`\n- нашёл **ошибку** в разборе\n\n| файл | статус |\n|---|---|\n| a.rs | ok |\n| b.rs | fail |\n\n```rust\nfn main() {{\n    println!(\"{i}\");\n}}\n```\nГотово."),
             done: true,
+            author: String::new(),
         });
         items.push(DisplayItem::Tool { name: "shell".into(), summary: "cargo test".into(), status: ToolStatus::Done, preview: "test result: ok. 12 passed".into() });
     }
@@ -1770,6 +1773,7 @@ fn delegation_block_renders_nested_ward_work() {
             crate::transcript::DisplayItem::Assistant {
                 text: "WARD REPORT: created hello.txt with 'hi', verified by reading the bytes back".into(),
                 done: true,
+                author: String::new(),
             },
         ],
     });
@@ -1797,4 +1801,45 @@ fn delegation_block_renders_nested_ward_work() {
         "ward report rendered inside the block"
     );
     pin_snapshot(&mut harness, "delegation_block");
+}
+
+
+/// Duo attribution: concurrent voices carry their model labels above the
+/// bubbles — the transcript reads as a playbill, not a monologue. The
+/// visual pin covers the label rendering; the behavioral half (per-author
+/// streaming bubbles) is covered by construction in apply_runtime_event.
+#[test]
+fn duo_transcript_attributes_voices() {
+    let mut app = fixture_app();
+    app.items.push(crate::transcript::DisplayItem::User { text: "создайте duo-proof.txt вместе".into(), attachments: Vec::new() });
+    app.items.push(crate::transcript::DisplayItem::Assistant {
+        text: "Беру запись файла на себя — напарница проверит.".into(),
+        done: true,
+        author: "swe-2-1".into(),
+    });
+    app.items.push(crate::transcript::DisplayItem::Tool {
+        name: "write_file".into(),
+        summary: "duo-proof.txt".into(),
+        status: crate::transcript::ToolStatus::Done,
+        preview: "wrote 15 bytes (12ms)".into(),
+    });
+    app.items.push(crate::transcript::DisplayItem::Assistant {
+        text: "Прочитала: содержимое точно `consensus-works`, 15 байт. Подтверждаю.".into(),
+        done: true,
+        author: "glm-5.3-fast".into(),
+    });
+    app.items.push(crate::transcript::DisplayItem::System { text: "консенсус — работа завершена обеими".into() });
+    let mut harness = Harness::with(Setup::new().size(900, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    // Both labels in the tree — the voices are attributed.
+    assert!(
+        harness.all(Role::Label).iter().any(|el| el.name() == Some("swe-2-1")),
+        "chair A label rendered"
+    );
+    assert!(
+        harness.all(Role::Label).iter().any(|el| el.name() == Some("glm-5.3-fast")),
+        "chair B label rendered"
+    );
+    pin_snapshot(&mut harness, "duo_attributed_transcript");
 }

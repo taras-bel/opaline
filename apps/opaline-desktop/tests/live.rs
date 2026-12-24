@@ -1330,3 +1330,91 @@ fn live_mentor_mode_delegates_and_the_ward_delivers() {
         "at least one finished delegation with ward turns inside: {delegations:?}"
     );
 }
+
+/// Duo mode end to end through the real interface: two peer models
+/// alternate in one transcript, finish by consensus, and the file they
+/// agreed on lands on disk. Providers mirror the mentor live test —
+/// windsurf in chair A, opencode in chair B — read from the machine's
+/// own config at test time.
+#[test]
+fn live_duo_mode_reaches_consensus_and_delivers() {
+    use opaline_core::orchestra::{Arrangement, ModelRef};
+    let real = OpalineConfig::load();
+    let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("windsurf provider not configured — skipping duo live test");
+        return;
+    };
+    let Some(oc) = real.providers.iter().find(|p| p.id == "opencode" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("opencode provider not configured — skipping duo live test");
+        return;
+    };
+    let mut config = OpalineConfig::default();
+    config.providers.push(ws);
+    config.providers.push(oc);
+    config.default_provider = Some("windsurf".into());
+    config.default_model = Some("swe-2-1".into());
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    config.arrangement = Some(Arrangement::Duo {
+        a: ModelRef::new("windsurf", "swe-2-1"),
+        b: ModelRef::new("opencode", "glm-5.3-fast"),
+    });
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("duo"));
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+    harness.frame();
+
+    assert!(
+        matches!(harness.app.arrangement(), Arrangement::Duo { .. }),
+        "duo arrangement seeded from config"
+    );
+
+    send_message(
+        &mut harness,
+        "Create a file called duo-proof.txt containing exactly the text: consensus-works.          One of you writes it, the other verifies it by reading. When both agree it is done, finish.",
+    );
+
+    // The pair alternates: each turn streams, tools fire, permission
+    // cards surface through the SAME shared engine — auto-approved here,
+    // which is itself part of the proof. Consensus or the safety net
+    // ends the cycle; budget covers several alternations of two clouds.
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut consensus_seen = false;
+    let mut cycle_ended = false;
+    while Instant::now() < deadline {
+        harness.frame();
+        if harness.app.pending_permission_tool().is_some() {
+            harness.click(Role::Button, "Разрешить");
+        }
+        if harness.app.debug_items().iter().any(|i| i.contains("консенсус")) {
+            consensus_seen = true;
+        }
+        if consensus_seen && !harness.app.is_turn_active() && harness.app.pending_permission_tool().is_none() {
+            cycle_ended = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    harness.frame();
+    harness.frame();
+    assert!(consensus_seen, "consensus never arrived: {:?}", harness.app.debug_items());
+    assert!(cycle_ended, "the cycle never settled: {:?}", harness.app.debug_items());
+
+    // The deliverable: written by one, verified by the other, real on disk.
+    let proof = root.join("duo-proof.txt");
+    assert!(proof.exists(), "duo-proof.txt on disk; items: {:?}", harness.app.debug_items());
+    let body = std::fs::read_to_string(&proof).unwrap();
+    assert!(body.contains("consensus-works"), "file content: {body:?}");
+
+    // Both voices in the transcript: assistant items from both chairs.
+    // (Live rendering is one stream; the authored truth is verifiable in
+    // the store — but the transcript must at minimum carry the tool rows
+    // and final words of a real collaboration.)
+    let items = harness.app.debug_items();
+    assert!(
+        items.iter().any(|i| i.starts_with("tool:write_file:done") || i.starts_with("tool:edit_file:done")),
+        "somebody wrote through real tools: {items:?}"
+    );
+}

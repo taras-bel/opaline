@@ -50,6 +50,15 @@ pub enum RuntimeEvent {
     Error(String),
     /// Emitted when compaction drops or summarizes history.
     Compacted { before_messages: usize, after_messages: usize },
+    /// Structure, not conversation: orchestration-level notes the
+    /// transcript should show as dividers — handoff outcomes, consensus,
+    /// budget exhaustion. Duo emits these; solo never does.
+    SystemNote(String),
+    /// Concurrent duos run two event streams at once — the wrapper
+    /// carries which chair spoke so the interface never garbles two
+    /// voices into one bubble. Solo and mentor never wrap: their events
+    /// arrive bare exactly as before.
+    Authored(String, Box<RuntimeEvent>),
 }
 
 #[async_trait::async_trait]
@@ -107,6 +116,8 @@ pub struct AgentRuntime {
     /// thesis, and a harness that rewrites the transcript under a model
     /// curating it itself is two gardeners fighting over one plot.
     auto_compact: bool,
+    /// See `with_author` — stamped on every persisted message.
+    author: String,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -144,7 +155,9 @@ impl UserInput {
 #[derive(Clone)]
 pub struct ConversationControl {
     pub inbox: mpsc::UnboundedSender<UserInput>,
-    interrupt: Arc<AtomicBool>,
+    /// Crate-visible: the duo orchestrator builds its own control with
+    /// the same shape as the runtime's driver — one flag, one inbox.
+    pub(crate) interrupt: Arc<AtomicBool>,
 }
 
 impl ConversationControl {
@@ -191,7 +204,17 @@ impl AgentRuntime {
             transcript_editing: false,
             auto_compact: true,
             hooks: HookSet::default(),
+            author: String::new(),
         }
+    }
+
+    /// Duo authorship: every message this runtime persists carries the
+    /// tag, so the shared transcript can be projected from either side
+    /// and rendered with honest attribution. Empty means natural
+    /// authorship — the solo/mentor default, zero cost there.
+    pub fn with_author(mut self, author: impl Into<String>) -> Self {
+        self.author = author.into();
+        self
     }
 
     pub fn with_hooks(mut self, hooks: HookSet) -> Self {
@@ -212,6 +235,18 @@ impl AgentRuntime {
     pub fn with_context_window(mut self, bytes: usize) -> Self {
         self.context_window = bytes;
         self
+    }
+
+    /// The projection budget for duo handoffs — the same bytes-as-tokens
+    /// guard the compaction trigger uses.
+    pub fn context_window_bytes(&self) -> usize {
+        self.context_window
+    }
+
+    /// Session rows need the workspace path — the duo orchestrator
+    /// ensures its own session and reads it from here.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.workspace
     }
 
     pub fn with_transcript_editing(mut self, enabled: bool) -> Self {
@@ -565,6 +600,71 @@ impl AgentRuntime {
         }
     }
 
+    /// Every message the runtime speaks in a turn persists through here —
+    /// the single place authorship is stamped. The stamp keys off the
+    /// ROLE, not the call site: user-role messages (steering injected
+    /// mid-turn, harness notes) are the user's channel even when the
+    /// runtime writes them, and stamping them with the model's tag would
+    /// lie in the duo rendering. Assistant and tool speech is the
+    /// runtime's own. Empty author is the solo/mentor default and writes
+    /// exactly what always was written.
+    fn persist(&self, sessions: &SessionStore, session_id: &str, seq: i64, msg: &Message) -> anyhow::Result<()> {
+        let author = if matches!(msg.role, opaline_providers::Role::User) { "" } else { self.author.as_str() };
+        sessions.append_message_authored(session_id, seq, msg, author)
+    }
+
+    /// The duo turn-level seam: one full turn into the shared session
+    /// with the history the CALLER constructed — the mirrored projection,
+    /// not the raw transcript. The orchestrator owns whose turn it is,
+    /// the projection, the round limit and the consensus logic; this is
+    /// exactly `run_delegated`'s level with the history source inverted.
+    ///
+    /// What the runtime still owns inside the turn: streaming, tool
+    /// execution with the shared permission engine, steering injection
+    /// from the inbox (the orchestrator passes the one user inbox through
+    /// whichever turn is active — at most one ever is), interruption on
+    /// the shared flag, and persistence of everything it speaks into the
+    /// shared session with its author tag. What it never does here:
+    /// compaction — the duo transcript is the shared truth and projection
+    /// truncation is the orchestrator's job, so auto_compact must be off
+    /// for duo runtimes by construction at the wiring.
+    pub async fn run_projected_turn(
+        &self,
+        session_id: &str,
+        system_prompt: &str,
+        projected_history: Vec<Message>,
+        inbox: &mut mpsc::UnboundedReceiver<UserInput>,
+        interrupt: &Arc<AtomicBool>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        held: &mut Vec<UserInput>,
+    ) -> anyhow::Result<(Usage, String)> {
+        let sessions = SessionStore::new(self.store.clone());
+        // Atomic allocation — duo sides open turns concurrently and the
+        // read-then-write pair would race the UNIQUE(session_id, seq).
+        let seq = sessions.open_turn_atomic(session_id)?;
+        let mut history = projected_history;
+        let result = self
+            .run_turn(session_id, seq, system_prompt, &mut history, inbox, interrupt, events, held, None)
+            .await;
+        // The projected path owns its own pairing: the multi-turn driver
+        // emits TurnFinished in its outer loop, but that loop is not what
+        // runs here — without this emission every duo turn leaks the UI's
+        // open-turn count and the interface never settles. One Started,
+        // exactly one Finished, on success and failure alike.
+        match result {
+            Ok((usage, stop)) => {
+                sessions.close_turn(session_id, seq, "done", usage)?;
+                let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
+                Ok((usage, stop))
+            }
+            Err(e) => {
+                sessions.close_turn(session_id, seq, "error", Usage::default())?;
+                let _ = events.send(RuntimeEvent::TurnFinished { seq, usage: Usage::default(), stop_reason: "error".into() });
+                Err(e)
+            }
+        }
+    }
+
     /// One turn: stream completions and execute tools until the model stops
     /// calling tools or the turn is interrupted.
     async fn run_turn(
@@ -618,14 +718,14 @@ impl AgentRuntime {
                     crate::transcript_edit::AdoptOutcome::Adopted { messages, note } => {
                         *history = messages;
                         let msg = Message::user(note);
-                        sessions.append_message(session_id, seq, &msg)?;
+                        self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
                         // re-baseline so the note itself is part of the file
                         let _ = proj.write(history);
                     }
                     crate::transcript_edit::AdoptOutcome::Invalid { note } => {
                         let msg = Message::user(note);
-                        sessions.append_message(session_id, seq, &msg)?;
+                        self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
                         let _ = proj.write(history);
                     }
@@ -669,7 +769,7 @@ impl AgentRuntime {
                                 e.to_string().chars().take(600).collect::<String>()
                             );
                             let msg = Message::user(note);
-                            sessions.append_message(session_id, seq, &msg)?;
+                            self.persist(&sessions, session_id, seq, &msg)?;
                             history.push(msg);
                             let _ = proj.write(history);
                             handled = true;
@@ -781,7 +881,7 @@ impl AgentRuntime {
                 parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: args });
             }
             let assistant = Message { role: opaline_providers::Role::Assistant, parts };
-            sessions.append_message(session_id, seq, &assistant)?;
+            self.persist(&sessions, session_id, seq, &assistant)?;
             history.push(assistant);
 
             // A completed call means the API accepted the transcript as
@@ -810,7 +910,7 @@ impl AgentRuntime {
                     interrupted_mid_batch = true;
                     let note = "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.";
                     let result_msg = Message::tool_result(id.clone(), note, true);
-                    sessions.append_message(session_id, seq, &result_msg)?;
+                    self.persist(&sessions, session_id, seq, &result_msg)?;
                     history.push(result_msg);
                     continue;
                 }
@@ -840,7 +940,7 @@ impl AgentRuntime {
                     error_streak = 0;
                 }
                 let result_msg = Message::tool_result(id.clone(), rendered, output.is_error);
-                sessions.append_message(session_id, seq, &result_msg)?;
+                self.persist(&sessions, session_id, seq, &result_msg)?;
                 history.push(result_msg);
                 // Vision channel: a tool that produced images (screenshots
                 // first among them) gets them to the model through the one
@@ -853,7 +953,7 @@ impl AgentRuntime {
                 if has_images {
                     let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
                     let msg = Message::user_with_images(note, output.images);
-                    sessions.append_message(session_id, seq, &msg)?;
+                    self.persist(&sessions, session_id, seq, &msg)?;
                     history.push(msg);
                 }
             }
@@ -890,7 +990,7 @@ impl AgentRuntime {
                     ));
                 }
                 let msg = Message::user(meter);
-                sessions.append_message(session_id, seq, &msg)?;
+                self.persist(&sessions, session_id, seq, &msg)?;
                 history.push(msg);
             }
 
@@ -917,7 +1017,12 @@ impl AgentRuntime {
                 } else {
                     Message::user_with_images(joined, images)
                 };
-                sessions.append_message(session_id, seq, &msg)?;
+                // Steering is the HUMAN speaking mid-turn — authored so the
+                // duo projection prefixes it [пользователь] instead of
+                // reading it as machinery. persist() keys the author off the
+                // role (user-role means machinery there), so the honest tag
+                // is written here explicitly.
+                sessions.append_message_authored(session_id, seq, &msg, "user")?;
                 history.push(msg);
             }
 

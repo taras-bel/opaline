@@ -960,22 +960,29 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 let mode_entries = [
                     ("solo".to_string(), "Соло".to_string()),
                     ("mentor".to_string(), "Ментор".to_string()),
+                    ("duo".to_string(), "Дуо".to_string()),
                 ];
                 let mut mode_value = match &app.arrangement {
                     Arrangement::Mentor { .. } => "mentor".to_string(),
+                    Arrangement::Duo { .. } => "duo".to_string(),
                     _ => "solo".to_string(),
                 };
                 let mode_before = mode_value.clone();
                 ui.select(&mut mode_value, &mode_entries).small().w(104);
                 if mode_value != mode_before {
+                    let fallback = ModelRef::new(selected_provider.clone(), selected_model.clone());
                     let next = if mode_value == "mentor" {
                         // Sensible slots: the config's last mentor pair if
                         // there is one, else the current selection in both —
                         // the user refines from there, never types an id.
-                        let fallback = ModelRef::new(selected_provider.clone(), selected_model.clone());
                         match &app.config.arrangement {
                             Some(Arrangement::Mentor { driver, ward }) => Arrangement::Mentor { driver: driver.clone(), ward: ward.clone() },
                             _ => Arrangement::Mentor { driver: fallback.clone(), ward: fallback },
+                        }
+                    } else if mode_value == "duo" {
+                        match &app.config.arrangement {
+                            Some(Arrangement::Duo { a, b }) => Arrangement::Duo { a: a.clone(), b: b.clone() },
+                            _ => Arrangement::Duo { a: fallback.clone(), b: fallback },
                         }
                     } else {
                         Arrangement::Solo
@@ -993,7 +1000,28 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
                     _ => None,
                 };
-                if let Some((driver, ward)) = mentor_pair {
+                let duo_pair = match &app.arrangement {
+                    Arrangement::Duo { a, b } => Some((a.clone(), b.clone())),
+                    _ => None,
+                };
+                if let Some((a, b)) = duo_pair {
+                    // Duo: two peer cascades — no hierarchy, the letters
+                    // are just chairs. Picking either slot preserves the other.
+                    let a_trigger = format!("A: {}/{}", a.provider, a.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &a_trigger, 180, "Напарница A") {
+                        it.arrangement = Some(Arrangement::Duo {
+                            a: ModelRef::new(p, m),
+                            b: b.clone(),
+                        });
+                    }
+                    let b_trigger = format!("B: {}/{}", b.provider, b.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &b_trigger, 180, "Напарница B") {
+                        it.arrangement = Some(Arrangement::Duo {
+                            a: a.clone(),
+                            b: ModelRef::new(p, m),
+                        });
+                    }
+                } else if let Some((driver, ward)) = mentor_pair {
                     // Mentor mode: two cascades, role-prefixed so neither
                     // trigger is ambiguous — Водитель drives, Подопечная
                     // executes.
