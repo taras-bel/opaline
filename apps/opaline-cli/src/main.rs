@@ -57,6 +57,15 @@ enum Commands {
         /// A/B measurement of the freedom thesis, not for production.
         #[arg(long, default_value = "standard")]
         profile: String,
+        /// Mentor arrangement: the strong model DRIVING the session, as
+        /// `provider/model` resolved from the user config. Requires
+        /// --mentor-ward; both absent means the solo arrangement.
+        #[arg(long)]
+        mentor_driver: Option<String>,
+        /// Mentor arrangement: the executor the driver delegates to, as
+        /// `provider/model` resolved from the user config.
+        #[arg(long)]
+        mentor_ward: Option<String>,
     },
     /// Smoke-check the provider connection: one streaming completion, no tools.
     Ping {
@@ -379,8 +388,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Eval { path, base_url, kind, model, api_key } => {
             eval::run_eval_path(&path, &base_url, &kind, &model, api_key).await
         }
-        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile } => {
-            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile).await
+        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile, mentor_driver, mentor_ward } => {
+            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile, mentor_driver, mentor_ward).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
@@ -919,6 +928,8 @@ async fn run(
     mode: &PermissionMode,
     session: Option<String>,
     profile: &str,
+    mentor_driver: Option<String>,
+    mentor_ward: Option<String>,
 ) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -987,21 +998,67 @@ async fn run(
         }
     }
 
-    // Subagent wiring: the child's toolset is the parent's own MINUS the
-    // task tool — depth-1 is structural, not a counter. Everything else
-    // (engine, handler, hooks, vault-armed prompt) is shared verbatim:
-    // delegation must not weaken the control plane nor disarm the memory.
-    let system_prompt = if freehand { opaline_core::prompt::freehand_prompt().to_string() } else { format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra) };
-    if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
-        eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
-    }
+    // The mentor arrangement — a different session topology, not a tool:
+    // the strong model DRIVES (read-only inspection + delegate), the ward
+    // executes with the full toolset on its own provider. Both refs are
+    // `provider/model` resolved from the user config, so the cloud-brain /
+    // local-hands split is one pair of flags. Mutually required: half an
+    // arrangement is a configuration error, not a partial mode.
+    let mentor_refs = match (&mentor_driver, &mentor_ward) {
+        (Some(d), Some(w)) => Some((d.clone(), w.clone())),
+        (None, None) => None,
+        _ => anyhow::bail!("--mentor-driver and --mentor-ward come together or not at all"),
+    };
+    let mut driver_provider = provider;
+    let mut driver_model: String = model.into();
+    // Subagent wiring (solo arrangement): the child's toolset is the
+    // parent's own MINUS the task tool — depth-1 is structural, not a
+    // counter. Everything else (engine, handler, hooks, vault-armed
+    // prompt) is shared verbatim: delegation must not weaken the control
+    // plane nor disarm the memory.
+    let mut system_prompt = if freehand { opaline_core::prompt::freehand_prompt().to_string() } else { format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra) };
     let engine = PermissionEngine::new(*mode);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let hooks = opaline_core::HookSet::load(&workspace);
-    if !freehand {
+    if let Some((driver_ref, ward_ref)) = &mentor_refs {
+        if freehand {
+            anyhow::bail!("mentor arrangement contradicts the freehand profile — one shell tool is the measurement");
+        }
+        let config = opaline_core::config::OpalineConfig::load();
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, String)> {
+            let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
+            let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
+            let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
+            Ok((p, pid.to_string(), m.to_string()))
+        };
+        let (mentor_p, _mentor_pid, mentor_m) = resolve(driver_ref)?;
+        let (ward_p, ward_pid, ward_m) = resolve(ward_ref)?;
+        // The base toolset is everything assembled so far MINUS the
+        // consult-mentor — a mentor-driven session has no use for the
+        // inverse topology's tool riding along.
+        tools.retain(|t| t.name() != "consult_mentor");
+        let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
+            &tools,
+            ward_p,
+            &ward_m,
+            &ward_pid,
+            store.clone(),
+            engine.clone(),
+            handler.clone(),
+            workspace.clone(),
+            &system_prompt,
+            hooks.clone(),
+        );
+        tools = mentor_tools;
+        system_prompt = mentor_prompt;
+        driver_provider = mentor_p;
+        driver_model = mentor_m.clone();
+        eprintln!("[arrangement] mentor — driver {driver_ref}, ward {ward_ref}");
+    } else if !freehand {
         let child_tools = tools.clone();
         tools.push(Arc::new(opaline_core::SubagentTool::new(
-            provider.clone(),
+            driver_provider.clone(),
             child_tools,
             store.clone(),
             engine.clone(),
@@ -1012,13 +1069,16 @@ async fn run(
             hooks.clone(),
         )));
     }
+    if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
+        eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
+    }
     let runtime = Arc::new(AgentRuntime::new(
-        provider,
+        driver_provider,
         tools,
         store,
         engine,
         handler,
-        model,
+        &driver_model,
         workspace.clone(),
     )
     .with_hooks(hooks)

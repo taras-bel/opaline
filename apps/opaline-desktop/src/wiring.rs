@@ -395,6 +395,18 @@ impl OpalineApp {
             None => (String::new(), String::new()),
         };
 
+        // The orchestration arrangement is a session fact, full stop:
+        // the row's cell IS the truth, empty means solo. The config
+        // default only seeds brand-new rows at creation (below) — an
+        // existing empty cell is a session that IS solo, including the
+        // deliberate switch-back, and must not resurrect the default.
+        let arrangement = self
+            .hosts
+            .get(&ws_id)
+            .and_then(|h| SessionStore::new(h.store.clone()).arrangement_cell(&session_id).ok().flatten())
+            .map(|cell| opaline_core::orchestra::Arrangement::from_column(&cell))
+            .unwrap_or_default();
+
         // Row creation + effort reconciliation, exactly the ordering the
         // M2 live test pinned: INSERT first, write-back after.
         let effort = {
