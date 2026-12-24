@@ -380,3 +380,85 @@ big-bang.
 - Budget is a configured consult cap (default 12) with
   pause-and-ask exhaustion, never vendor-quota introspection — CLI
   harnesses expose none (settled in builder review).
+
+## Revision (2026-12-23, post-phase-1): the landscape research
+
+Phase 1 shipped. Three research threads then rewrote parts of this map.
+Facts below are live-verified or source-cited; they supersede guesses made
+earlier in this document.
+
+### What the opencode server probe proved
+
+opencode is not a CLI-agent in the claude/codex sense — it is a
+server-first embedding platform (MIT) with a documented HTTP/SSE API,
+managed-service discovery (state-dir service.json + Basic auth), and a
+generated Rust client. Live on the user's machine with zero credentials:
+`opencode serve` answers `/api/model` with 59 free hosted models
+(tools-capable). However the anonymous `Bearer public` tier is a demo:
+`/chat/completions` against `opencode.ai/inference/openai/v1` returns
+`FreeUsageLimitError` almost immediately — not a working-horse surface.
+Embedding opencode-as-backend (paths A/C discussed in-session) remains a
+valid open fork but is deprioritized: the user's own subscriptions cover
+the need, and two engines in one product is a real cost. The full session
+brokering (ChatGPT/Copilot OAuth inside opencode) is documented here as
+reference implementation, not as a dependency.
+
+### OAuth-per-vendor verdicts (researched against vendor ToS + opencode-upstream sources)
+
+- **ChatGPT Plus/Pro** — the most sanctioned surface that exists:
+  user-owned dynamic client registration, scope `chatgpt.tokens.use.direct`,
+  tokens hit the official `https://api.openai.com/v1`. Implementable; the
+  user holds no subscription — untestable, deferred until testable.
+- **GitHub Copilot** — device flow, two-layer token, endpoints are
+  OpenAI-shaped (`/chat/completions` and `/responses` per model family).
+  Implementable; same testability deferral.
+- **Google AI Ultra** — NOT reusable: per-app allowlisted OAuth clients,
+  DPoP required, and Google's 2026-12 ToS explicitly forbids using
+  Antigravity/gemini OAuth tokens in third-party software. The same ToS
+  explicitly PERMITS running the unmodified `agy` CLI over ACP/headless —
+  so Google access is delegation-only (agy becomes a harness-table entry
+  when installed).
+- **xAI / Grok Build** — the one real OAuth build candidate: device-code
+  flow against `auth.x.ai`, no client secret, no DPoP, free tier exists,
+  third-party reuse already proven in the wild (pi-grok-cli). Queued as
+  the first OAuth integration when the user logs in.
+- **Kimi Code** — subscription benefit (~$20/mo tier) with an OFFICIAL
+  subscriber-minted API key for third-party tools: no OAuth reuse needed,
+  key-path only when the user subscribes.
+- **Devin** — no completion surface exists anywhere; agent-shaped by
+  nature. See phase 5 below — this revision's substance.
+
+### Devin surface (docs.devin.ai, v3 API + MCP)
+
+- Official MCP server `https://mcp.devin.ai/mcp` (streamable HTTP,
+  `Authorization: Bearer cog_…`, optional `X-Org-Id`): session create
+  (prompt/title/playbook/tags/ACU limit), gather (parallel settle-wait),
+  interact (message/sleep/terminate/read), events inspection, playbooks,
+  knowledge, schedules, automations, review, code scans, DeepWiki.
+- v3 REST mirrors it; `devin_mode` selects normal/fast/lite/ultra/fusion
+  (fusion = multi-model routing). Sessions are CLOUD agents: they execute
+  in Devin's infrastructure and return PRs/results — a different breed
+  from phase-3 local contractors, complementary not competing.
+- Devin CLI (standalone, `irm static.devin.ai/cli/setup.ps1`) is a real
+  terminal product: positional/`-p` prompts, `--model opus|sonnet|codex|
+  swe|fusion`, `--permission-mode` incl. accept-edits/bypass for hands-off
+  runs. LOCAL execution — the phase-3 contractor shape powered by the
+  user's most-used subscription. Verification pending at build time.
+
+## Phase 5 — Devin cloud delegation (this build)
+
+1. **Streamable-HTTP transport for opaline's MCP client** — the existing
+   client speaks stdio NDJSON only. Add the HTTP transport with custom
+   headers, bearer auth, and honest failure on auth/transport errors.
+   This is ecosystem infrastructure, not a devin-specific cost: every
+   remote MCP server in the industry rides this wire.
+2. **Devin entry in settings «Подписки»** — guided key minting (deep link
+   to Settings → Devin API), key field stored in credentials (never in
+   syncable config), optional org id, a connect-probe that lists sessions
+   live as proof.
+3. **Verification gate** — the user mints one `cog_` key; opaline creates
+   one real devin session with a small `max_acu_limit`, watches it via
+   events/gather to settled, reports the outcome. End-to-end delegation
+   proven, or the phase does not close.
+4. Devin-CLI-as-local-contractor folds into phase 3's harness table once
+   its headless shape is verified on the installed binary.
