@@ -3806,6 +3806,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "flate2",
  "futures",
  "reqwest",
  "serde",

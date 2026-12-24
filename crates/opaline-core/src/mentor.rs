@@ -635,17 +635,12 @@ fn build_mentor_from_detected(
     config: &crate::config::OpalineConfig,
     detected_clis: &[CliMentor],
 ) -> Option<Arc<Mentor>> {
-    use crate::config::{MentorSelection, ProviderKind};
+    use crate::config::MentorSelection;
     match selection {
         MentorSelection::Off => None,
         MentorSelection::Provider { provider, model } => {
             let entry = config.provider(provider)?;
-            let kind = match entry.kind {
-                ProviderKind::OpenAiCompatible => "openai-compatible",
-                ProviderKind::Anthropic => "anthropic",
-                ProviderKind::Gemini => "gemini",
-            };
-            let p = opaline_providers::registry::build(kind, &entry.base_url, entry.api_key.as_deref())?;
+            let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())?;
             Some(Arc::new(Mentor {
                 backend: MentorBackend::Provider { provider: p, model: model.clone() },
                 label: format!("{provider}/{model}"),

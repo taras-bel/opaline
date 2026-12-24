@@ -887,7 +887,7 @@ impl OpalineApp {
         let wake = wiring.wake.clone();
         self.settings.status.insert(provider_id.clone(), "проверяю…".into());
         wiring.tokio.spawn(async move {
-            let outcome = opaline_providers::registry::fetch_models(&entry.base_url, entry.api_key.as_deref())
+            let outcome = opaline_providers::registry::fetch_models_for_kind(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .await
                 .map_err(|e| format!("{e:#}"));
             let event = if fetch_models {
@@ -1572,7 +1572,10 @@ impl OpalineApp {
     fn add_provider_from_form(&mut self) {
         let id = self.settings.form_id.trim().to_string();
         let url = self.settings.form_url.trim().to_string();
-        if id.is_empty() || url.is_empty() {
+        // Windsurf's host is fixed (server.codeium.com) — an empty url means
+        // "the default cloud", so demanding one would be pure confusion.
+        let needs_url = self.settings.form_kind != opaline_core::config::ProviderKind::Windsurf;
+        if id.is_empty() || (needs_url && url.is_empty()) {
             self.settings.status.insert("form".into(), "нужны id и base url".into());
             return;
         }

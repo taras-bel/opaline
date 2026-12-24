@@ -18,6 +18,11 @@ pub fn build(kind: &str, base_url: &str, api_key: Option<&str>) -> Option<Arc<dy
         ))),
         "anthropic" => api_key.map(|key| Arc::new(build_anthropic(base_url, key)) as Arc<dyn Provider>),
         "gemini" => api_key.map(|key| Arc::new(build_gemini(base_url, key)) as Arc<dyn Provider>),
+        "windsurf" => api_key.map(|key| {
+            let w = crate::Windsurf::new(key.to_string());
+            let w = if base_url.is_empty() { w } else { w.with_host(base_url) };
+            Arc::new(w) as Arc<dyn Provider>
+        }),
         _ => None,
     }
 }
@@ -110,6 +115,21 @@ pub async fn fetch_models_with_hint(
 /// models listing doubles as the connectivity check.
 pub async fn ping(base_url: &str, api_key: Option<&str>) -> anyhow::Result<()> {
     fetch_models(base_url, api_key).await.map(|_| ())
+}
+
+/// Kind-aware model listing: every wire family enumerates its own way —
+/// OpenAI-compatible has GET /models, windsurf has the Connect-RPC catalog.
+/// Anything the picker shows must come through here or the user is typing
+/// model ids by hand, which is the failure this function exists to prevent.
+pub async fn fetch_models_for_kind(kind: &str, base_url: &str, api_key: Option<&str>) -> anyhow::Result<Vec<String>> {
+    match kind {
+        "windsurf" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("windsurf needs the cog_ personal access token"))?;
+            let host = if base_url.is_empty() { "https://server.codeium.com" } else { base_url };
+            crate::windsurf::list_enabled_models(key, host).await
+        }
+        _ => fetch_models(base_url, api_key).await,
+    }
 }
 
 #[cfg(test)]

@@ -4,12 +4,15 @@
 //! permissions or tools beyond their JSON-schema descriptions.
 
 pub mod anthropic;
+pub mod windsurf;
+pub mod wire;
 pub mod failover;
 pub mod gemini;
 pub mod openai;
 pub mod types;
 
 pub use anthropic::Anthropic;
+pub use windsurf::Windsurf;
 pub use gemini::Gemini;
 pub use failover::{Failover, Link};
 pub use openai::OpenAiCompatible;
@@ -48,6 +51,17 @@ impl Provider for Gemini {
 
     fn name(&self) -> &str {
         "gemini"
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Windsurf {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        Windsurf::stream_completion(self, req).await
+    }
+
+    fn name(&self) -> &str {
+        "windsurf"
     }
 }
 

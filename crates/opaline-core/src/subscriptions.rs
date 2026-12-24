@@ -49,6 +49,19 @@ static PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.z.ai/api/coding/paas/v4",
         api_key_hint: "https://z.ai/manage-apikey",
     },
+    ProviderPreset {
+        id: "windsurf",
+        label: "Devin SWE models (windsurf cloud, free tier)",
+        kind: "windsurf",
+        // Explicit for transparency — the user should see where prompts go.
+        // The registry treats this as a host override identical to the
+        // built-in default, so the value is documentation, not configuration.
+        base_url: "https://server.codeium.com",
+        // No stable deep link verified — the path inside the app is the
+        // honest instruction. The token is the SAME cog_ key the Devin MCP
+        // server consumes, so a user who mounted devin already owns one.
+        api_key_hint: "Devin → Settings → Devin API → personal access token (cog_...)",
+    },
 ];
 
 pub fn provider_presets() -> &'static [ProviderPreset] {
@@ -81,6 +94,7 @@ pub fn parse_provider_kind(kind: &str) -> Option<ProviderKind> {
         "openai-compatible" => Some(ProviderKind::OpenAiCompatible),
         "anthropic" => Some(ProviderKind::Anthropic),
         "gemini" => Some(ProviderKind::Gemini),
+        "windsurf" => Some(ProviderKind::Windsurf),
         _ => None,
     }
 }

@@ -94,6 +94,24 @@ pub enum ProviderKind {
     OpenAiCompatible,
     Anthropic,
     Gemini,
+    /// Cognition's cloud (server.codeium.com) — SWE models over Connect-RPC,
+    /// keyed by a Devin personal access token. Gray-zone honesty: the wire
+    /// is reverse-engineered and undocumented; it can break with any
+    /// Cognition deploy, and the picker must say so rather than pretend.
+    Windsurf,
+}
+
+impl ProviderKind {
+    /// The registry wire key — must match opaline_providers::registry::build
+    /// and fetch_models_for_kind exactly.
+    pub fn wire_key(&self) -> &'static str {
+        match self {
+            ProviderKind::OpenAiCompatible => "openai-compatible",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::Windsurf => "windsurf",
+        }
+    }
 }
 
 impl OpalineConfig {
@@ -196,6 +214,20 @@ mod tests {
         config.save_to(&path).unwrap();
         let loaded = OpalineConfig::load_from(&path);
         assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn windsurf_kind_roundtrips_through_json() {
+        // kebab-case serde is the config-file spelling; the registry wire
+        // key is a different namespace (open-ai-compatible vs
+        // openai-compatible). Windsurf is a single word so the two agree —
+        // pin that, because the picker reads the file and the runtime
+        // resolves through the wire key.
+        let json = serde_json::to_string(&ProviderKind::Windsurf).unwrap();
+        assert_eq!(json, "\"windsurf\"");
+        let back: ProviderKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ProviderKind::Windsurf);
+        assert_eq!(back.wire_key(), "windsurf");
     }
 
     #[test]

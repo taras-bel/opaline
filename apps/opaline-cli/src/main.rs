@@ -1697,12 +1697,7 @@ fn seed_from_env(config: &mut opaline_core::config::OpalineConfig) {
 }
 
 fn kind_wire_name(kind: opaline_core::config::ProviderKind) -> &'static str {
-    use opaline_core::config::ProviderKind as K;
-    match kind {
-        K::OpenAiCompatible => "openai-compatible",
-        K::Anthropic => "anthropic",
-        K::Gemini => "gemini",
-    }
+    kind.wire_key()
 }
 
 /// `opaline subscriptions`: the detection report — which harnesses are
@@ -1780,7 +1775,7 @@ async fn providers_add(preset_id: &str, api_key: Option<String>, force: bool) ->
     // config write that is the whole point of the command.
     let fetch = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        opaline_providers::registry::fetch_models(&entry.base_url, entry.api_key.as_deref()),
+        opaline_providers::registry::fetch_models_for_kind(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref()),
     )
     .await;
     match fetch {

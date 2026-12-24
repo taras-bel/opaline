@@ -232,6 +232,7 @@ pub fn render_dialog(
                             (ProviderKind::OpenAiCompatible, "openai-compatible"),
                             (ProviderKind::Anthropic, "anthropic"),
                             (ProviderKind::Gemini, "gemini"),
+                            (ProviderKind::Windsurf, "windsurf — swe (devin token)"),
                         ];
                         ui.field("тип").children(|ui| {
                             ui.select(&mut state.form_kind, &kinds).w_fill();
@@ -389,6 +390,7 @@ pub fn kind_name(kind: ProviderKind) -> &'static str {
         ProviderKind::OpenAiCompatible => "openai-compatible",
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Gemini => "gemini",
+        ProviderKind::Windsurf => "windsurf",
     }
 }
 

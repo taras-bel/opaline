@@ -798,6 +798,42 @@ fn subscription_preset_prefills_the_existing_provider_form() {
     assert!(harness.find(Role::Label, "провайдер добавлен").is_some(), "the row stops offering a duplicate");
 }
 
+/// The windsurf manual-form path is the user's "выборы из devin": pick the
+/// kind, paste the cog_ token, no url — the host is fixed, so the form must
+/// not demand one. The catalog fetch is live-verified in opaline-providers;
+/// what this pins is the config write the picker reads.
+#[test]
+fn windsurf_manual_form_writes_an_entry_without_url() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.settings.probe_done = true;
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+
+    harness.app.settings.form_id = "windsurf".into();
+    harness.app.settings.form_kind = ProviderKind::Windsurf;
+    harness.app.settings.form_key = "cog_test_token".into();
+    // The form lives at the bottom of the settings scroll — the preset
+    // action scrolls it into view through this same flag, and the harness
+    // only clicks what actually rendered.
+    harness.app.settings.scroll_form_pending = true;
+    harness.frame();
+    harness.frame();
+    harness.click(Role::Button, "Добавить");
+    harness.frame();
+
+    let provider = harness.app.config.provider("windsurf").expect("windsurf entry written");
+    assert_eq!(provider.kind, ProviderKind::Windsurf);
+    assert_eq!(provider.api_key.as_deref(), Some("cog_test_token"));
+    assert!(provider.base_url.is_empty(), "empty url means the default cloud");
+    let saved = std::fs::read_to_string(cfg.path().join("config.json")).unwrap();
+    assert!(saved.contains("\"windsurf\""), "the entry persisted: {saved}");
+}
+
 #[test]
 fn workspace_dialog_snapshot() {
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
