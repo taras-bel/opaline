@@ -6,6 +6,7 @@ pub mod agent;
 pub mod config;
 pub mod hooks;
 pub mod mentor;
+pub mod orchestra;
 pub mod journal;
 pub mod mentions;
 pub mod permission;

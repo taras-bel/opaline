@@ -83,6 +83,28 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The orchestration arrangement cell — raw text, empty for solo.
+    /// Parsing lives in `orchestra::Arrangement::from_column`; storage
+    /// stays dumb about the shape so a future arrangement variant is a
+    /// core change, not a schema change.
+    pub fn arrangement_cell(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.store.lock();
+        let mut stmt = conn.prepare("SELECT arrangement FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query([session_id])?;
+        match rows.next()? {
+            Some(row) => row.get(0).map(Some).map_err(Into::into),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_arrangement(&self, session_id: &str, cell: &str) -> anyhow::Result<()> {
+        self.store.lock().execute(
+            "UPDATE sessions SET arrangement = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![session_id, cell, now_millis()],
+        )?;
+        Ok(())
+    }
+
     pub fn open_turn(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
         self.store.lock().execute(
             "INSERT INTO turns (session_id, seq, status, started_at) VALUES (?1, ?2, 'running', ?3)",
@@ -237,5 +259,31 @@ mod tests {
         assert_eq!(list[0].id, "b");
         assert_eq!(list[0].first_user_preview.as_deref(), Some("hello from b"));
         assert_eq!(list[1].first_user_preview.as_deref(), Some("hello from a"));
+    }
+
+    #[test]
+    fn arrangement_roundtrips_and_defaults_empty() {
+        use crate::orchestra::{Arrangement, ModelRef};
+        let store = opaline_storage::Store::open_memory().unwrap();
+        let sessions = SessionStore::new(store);
+        sessions.create_session("a", "/w", "m", "ask").unwrap();
+
+        // A fresh row reads as solo — the migration default is the
+        // behavior sessions always had.
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(Arrangement::from_column(&cell), Arrangement::Solo);
+
+        let duo = Arrangement::Duo {
+            a: ModelRef::new("windsurf", "swe-2-1"),
+            b: ModelRef::new("opencode", "glm-5-free"),
+        };
+        sessions.update_arrangement("a", &duo.to_column()).unwrap();
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(Arrangement::from_column(&cell), duo);
+
+        // Back to solo writes the empty cell, not a json null.
+        sessions.update_arrangement("a", &Arrangement::Solo.to_column()).unwrap();
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(cell, "");
     }
 }

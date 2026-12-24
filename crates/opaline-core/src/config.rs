@@ -32,6 +32,11 @@ pub struct OpalineConfig {
     /// call at startup must be a choice the user can revoke.
     #[serde(default)]
     pub update_check: Option<bool>,
+    /// The orchestration arrangement new sessions start in — the mode
+    /// switcher's memory across restarts. `None` is solo; sessions
+    /// already created keep whatever their own row carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement: Option<crate::orchestra::Arrangement>,
     /// Where this config persists. Remembered at load, overridable in
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
@@ -40,7 +45,7 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, config_path: None }
     }
 }
 

@@ -106,6 +106,13 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL
     );
     "#,
+    // v5 — the orchestration arrangement of the session: empty is solo,
+    // anything else is the serde-json of the Arrangement enum. Text, not
+    // normalized columns, because the arrangement is one atomic fact —
+    // nobody ever queries "all sessions whose ward is X" in sql.
+    r#"
+    ALTER TABLE sessions ADD COLUMN arrangement TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
