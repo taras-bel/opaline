@@ -654,8 +654,10 @@ fn build_mentor_from_detected(
         MentorSelection::Cli { cli, model } => {
             let mut detected = detected_clis.iter().find(|c| c.id == *cli)?.clone();
             let (argv_additions, env_additions) = model_injection(&detected, model.as_deref());
-            // Placement is positional, never a blind append: the index rule
-            // lives in injection_insertion_index, with the reasons.
+            // Placement is positional, never a blind append: before the
+            // flag that owns a `{prompt}` value, immediately before a bare
+            // positional placeholder, at the end for trailing-prompt
+            // templates. The reasons live on injection_insertion_index.
             let at = injection_insertion_index(&detected.args);
             detected.args.splice(at..at, argv_additions);
             detected.env.extend(env_additions);
