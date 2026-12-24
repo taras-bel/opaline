@@ -22,6 +22,8 @@ fn kimi_config() -> Option<OpalineConfig> {
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some(api_key),
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     config.default_provider = Some("moonshot".into());
@@ -600,6 +602,8 @@ three
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused".into()),
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     config.default_provider = Some("moonshot".into());
@@ -699,6 +703,8 @@ fn quick_switch_palette_jumps_between_workspaces() {
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused".into()),
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     config.default_provider = Some("moonshot".into());
@@ -789,6 +795,8 @@ fn run_scripts_stream_into_the_terminal_panel() {
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused-in-this-test".into()),
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     config.default_provider = Some("moonshot".into());

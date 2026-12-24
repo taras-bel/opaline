@@ -950,21 +950,25 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     it.attach = true;
                 }
                 if !providers.is_empty() {
-                    let mut current_provider = selected_provider.clone();
-                    ui.select(&mut current_provider, &providers).small().w(124);
-                    if current_provider != selected_provider {
-                        if let Some(model) = app.config.provider(&current_provider).and_then(|p| p.models.first()) {
-                            it.selection = Some((current_provider.clone(), model.clone()));
-                        }
-                    }
-                    if !models.is_empty() {
-                        // Combobox, not select: the windsurf catalog alone is
-                        // 300+ entries — a flat dropdown is unnavigable at
-                        // that size, while typing two letters is not.
-                        let mut current_model = selected_model.clone();
-                        if ui.combobox(&mut current_model, &models).small().w(200).changed() {
-                            it.selection = Some((current_provider.clone(), current_model.clone()));
-                        }
+                    // One cascade picker replaces the provider+model pair:
+                    // providers as rows, each opening its models beside —
+                    // free block first, then paid — and a filter input on
+                    // top, because typing two letters is the only
+                    // navigation that scales at 300+ catalogs.
+                    let groups: Vec<crate::widgets::CascadeProvider> = app
+                        .config
+                        .providers
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .map(crate::widgets::cascade_group)
+                        .collect();
+                    let trigger = if selected_model.is_empty() {
+                        selected_provider.clone()
+                    } else {
+                        format!("{selected_provider}/{selected_model}")
+                    };
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &trigger, 200, "Провайдер и модель") {
+                        it.selection = Some((p, m));
                     }
                 }
                 ui.select(&mut app.mode, &MODES).small().w(132);

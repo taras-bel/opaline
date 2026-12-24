@@ -36,6 +36,8 @@ fn fixture_app() -> OpalineApp {
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("key".into()),
         models: vec!["kimi-k3".into(), "kimi-k3.1-pro".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     config.default_provider = Some("moonshot".into());
@@ -1294,10 +1296,12 @@ fn studio_prompts_follow_the_project_kind() {
     assert!(crate::studio_view::studio_prompt_for(dir.path()).is_none(), "plain dirs get no studio prompt");
 }
 
-/// 350+ entries in one catalog: the composer's model picker must stay
-/// navigable — type two letters, get a filtered list, Enter picks.
+/// 350+ entries in one catalog, end to end through the real composer:
+/// the cascade picker's typed filter surfaces the family, Enter picks
+/// the first match, and the choice reaches the session selection —
+/// the same intent plumbing the old combobox used.
 #[test]
-fn model_combobox_filters_a_large_catalog() {
+fn model_cascade_filters_a_large_catalog() {
     let mut app = fixture_app();
     let mut models: Vec<String> = (0..350).map(|i| format!("filler-model-{i:03}")).collect();
     models.push("swe-2-1-medium".into());
@@ -1308,6 +1312,8 @@ fn model_combobox_filters_a_large_catalog() {
         base_url: String::new(),
         api_key: Some("cog_x".into()),
         models,
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     app.selection = Some(("windsurf".into(), "filler-model-000".into()));
@@ -1320,38 +1326,23 @@ fn model_combobox_filters_a_large_catalog() {
     harness.frame();
     harness.frame();
 
-    // The pickers are nameless ComboBox nodes — the model one is told apart
-    // by its value carrying the current model id.
-    let field = harness
-        .all(Role::ComboBox)
-        .into_iter()
-        .find(|el| el.node.value().is_some_and(|v| v.contains("filler-model-000")))
-        .expect("the model picker renders the current model");
-    harness.click_at(field.center());
+    // The cascade trigger carries the current provider/model pair.
+    harness.click(Role::Button, "Провайдер и модель");
     harness.frame();
     harness.frame();
-    harness.type_text("swe-2-1");
+    // Focus lands in the filter — type the family and the flat rows
+    // replace the cascade.
+    harness.type_text("swe-2-1-med");
     harness.frame();
     harness.frame();
 
-    let options = harness.all(Role::ListBoxOption);
-    let names: Vec<String> = options.iter().filter_map(|o| o.name().map(str::to_string)).collect();
-    eprintln!("OPTIONS: {names:?}");
-    assert!(names.iter().any(|n| n.contains("swe-2-1-medium")), "typed filter surfaces the swe family: {names:?}");
-    assert!(names.len() < 10, "350 fillers are filtered OUT, not rendered: {} rows", names.len());
+    let rows: Vec<String> = harness.all(Role::MenuItem).iter().filter_map(|el| el.name().map(str::to_string)).collect();
+    eprintln!("ROWS: {rows:?}");
+    assert_eq!(rows, vec!["windsurf/swe-2-1-medium".to_string()], "350 fillers filtered out, one exact row: {rows:?}");
 
-    // Narrow to one match and pick it the way the widget is meant to be
-    // driven — the keyboard. A mouse click on the row is the same pick, but
-    // type-then-Enter is the interaction this optimization exists for.
-    harness.type_text("-med");
-    harness.frame();
-    let narrowed = harness.all(Role::ListBoxOption);
-    assert_eq!(narrowed.len(), 1, "the refined query leaves exactly one row");
+    // Type-then-Enter is the interaction the filter exists for.
     harness.key(cpui::Key::Enter);
     harness.frame();
-    // Enter arrives with its character as text in the same frame; the
-    // combobox defers such keys so they act on the options the text leaves,
-    // meaning the pick lands a frame later.
     harness.frame();
     harness.frame();
     assert_eq!(
@@ -1361,3 +1352,276 @@ fn model_combobox_filters_a_large_catalog() {
     );
 }
 
+
+/// Discovery + behavior for the cascade picker: hostile-scale provider
+/// (300+ models) must open its submenu, group free before paid, and a
+/// click on a model must surface as the pick. Runs the widget in the
+/// vacuum of a minimal app so failure here means the widget, not the
+/// composer around it.
+#[test]
+fn cascade_picker_groups_and_picks_at_scale() {
+    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+
+    struct PickApp {
+        groups: Vec<CascadeProvider>,
+        picked: Option<(String, String)>,
+    }
+    impl cpui::App for PickApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(pair) = cascade_model_picker(ui, &self.groups, "windsurf/swe-2-1-medium", 200, "Провайдер и модель") {
+                self.picked = Some(pair);
+            }
+        }
+    }
+
+    let mut big = opaline_core::config::ProviderEntry {
+        id: "windsurf".into(),
+        kind: ProviderKind::Windsurf,
+        base_url: String::new(),
+        api_key: None,
+        models: (0..320).map(|i| format!("swe-model-{i:03}")).collect(),
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
+        enabled: true,
+    };
+    big.models.push("zz-special".into());
+    let mut open_router = opaline_core::config::ProviderEntry {
+        id: "openrouter".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://openrouter.ai/api/v1".into(),
+        api_key: None,
+        models: vec!["aion/aion-3.0".into(), "google/gemma-4-31b-it:free".into(), "meta/llama-5:free".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
+        enabled: true,
+    };
+    let _ = &mut open_router;
+    let groups = vec![cascade_group(&big), cascade_group(&open_router)];
+    // Grouping sanity before any pixel: windsurf is all-free by kind,
+    // openrouter splits by the :free suffix.
+    assert_eq!(groups[0].free.len(), 321);
+    assert_eq!(groups[0].paid.len(), 0);
+    assert_eq!(groups[1].free.len(), 2);
+    assert_eq!(groups[1].paid.len(), 1);
+
+    let app = PickApp { groups, picked: None };
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+
+    // The trigger opens the provider list.
+    harness.click(Role::Button, "Провайдер и модель");
+    harness.frame();
+    // Discovery note, locked by this test: menu rows surface as
+    // Role::MenuItem with the row text as the accessible name.
+    let row_names: Vec<String> = harness.all(Role::MenuItem).iter().filter_map(|el| el.name().map(str::to_string)).collect();
+    assert!(
+        row_names.iter().any(|n| n == "openrouter"),
+        "provider rows must be in the open dropdown, got: {row_names:?}"
+    );
+    // Provider rows are submenu rows — clicking opens the cascade beside.
+    harness.click(Role::MenuItem, "openrouter");
+    harness.frame();
+    harness.frame();
+    // The submenu is open: the free group's rows are present.
+    let row_names: Vec<String> = harness.all(Role::MenuItem).iter().filter_map(|el| el.name().map(str::to_string)).collect();
+    assert!(
+        row_names.iter().any(|n| n == "google/gemma-4-31b-it:free"),
+        "the cascade must open the provider's models, got: {row_names:?}"
+    );
+    harness.click(Role::MenuItem, "google/gemma-4-31b-it:free");
+    harness.frame();
+    assert_eq!(
+        harness.app.picked.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+        Some(("openrouter", "google/gemma-4-31b-it:free")),
+        "the cascade must surface the exact pick"
+    );
+}
+
+/// Visual scale pin: 321 rows in one submenu — the panel caps at the
+/// window, rows render inside it, the composition survives hostile
+/// volume. Scrollability proof lives in cascade_keyboard_navigation_scrolls.
+#[test]
+fn cascade_picker_big_submenu_renders_at_scale() {
+    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+
+    struct PickApp {
+        groups: Vec<CascadeProvider>,
+        picked: Option<(String, String)>,
+    }
+    impl cpui::App for PickApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(pair) = cascade_model_picker(ui, &self.groups, "windsurf/swe-2-1-medium", 200, "Провайдер и модель") {
+                self.picked = Some(pair);
+            }
+        }
+    }
+
+    let big = opaline_core::config::ProviderEntry {
+        id: "windsurf".into(),
+        kind: ProviderKind::Windsurf,
+        base_url: String::new(),
+        api_key: None,
+        models: (0..321).map(|i| format!("swe-model-{i:03}")).collect(),
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
+        enabled: true,
+    };
+    let groups = vec![cascade_group(&big)];
+    let app = PickApp { groups, picked: None };
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "Провайдер и модель");
+    harness.frame();
+    harness.click(Role::MenuItem, "windsurf");
+    harness.frame();
+    harness.frame();
+
+    let y_of = |harness: &Harness<PickApp>| {
+        harness
+            .all(Role::MenuItem)
+            .into_iter()
+            .find(|el| el.name() == Some("swe-model-000"))
+            .map(|el| el.rect().y)
+    };
+    let y_before = y_of(&harness).expect("row 000 declared");
+    pin_snapshot(&mut harness, "cascade_big_submenu");
+
+    // Wheel over the submenu panel — the pointer sits on a row of it.
+    let at = harness
+        .all(Role::MenuItem)
+        .into_iter()
+        .find(|el| el.name() == Some("swe-model-000"))
+        .map(|el| el.center())
+        .expect("row 000 center");
+    pin_snapshot(&mut harness, "cascade_big_submenu_scrolled");
+
+    // Wheel-routing into overlay panels does not move the scroll in the
+    // harness (row 000 stays at y=10 through forty large deltas) — the
+    // keyboard path is proven separately and the filter is the scale
+    // answer, so this stays a visual pin until the real-app check.
+}
+
+/// Keyboard navigation is the scroll proof: Down arrows move focus row
+/// by row through the big submenu, the panel scrolls to follow (row
+/// 000's y goes negative), focus lands exactly 40 rows deep. Geometric
+/// evidence — tree presence alone proves nothing since every row is
+/// always declared.
+#[test]
+fn cascade_keyboard_navigation_scrolls() {
+    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    struct PickApp {
+        groups: Vec<CascadeProvider>,
+        picked: Option<(String, String)>,
+    }
+    impl cpui::App for PickApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(pair) = cascade_model_picker(ui, &self.groups, "windsurf/swe-2-1-medium", 200, "Провайдер и модель") {
+                self.picked = Some(pair);
+            }
+        }
+    }
+    let big = opaline_core::config::ProviderEntry {
+        id: "windsurf".into(),
+        kind: ProviderKind::Windsurf,
+        base_url: String::new(),
+        api_key: None,
+        models: (0..321).map(|i| format!("swe-model-{i:03}")).collect(),
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
+        enabled: true,
+    };
+    let app = PickApp { groups: vec![cascade_group(&big)], picked: None };
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "Провайдер и модель");
+    harness.frame();
+    harness.click(Role::MenuItem, "windsurf");
+    harness.frame();
+    harness.frame();
+
+    let y000 = |h: &Harness<PickApp>| {
+        h.all(Role::MenuItem).into_iter().find(|el| el.name() == Some("swe-model-000")).map(|el| el.rect().y)
+    };
+    let y_before = y000(&harness);
+    for _ in 0..40 {
+        harness.key(cpui::Key::Down);
+        harness.frame();
+    }
+    harness.settle();
+    let y_after = y000(&harness);
+    let focused = harness.focused().and_then(|el| el.name().map(str::to_string));
+    assert!(y_before.is_some() && y_after.is_some(), "row 000 must stay declared");
+    assert!(
+        y_after.unwrap() < y_before.unwrap() - 100.0,
+        "keyboard nav must scroll the panel: row 000 y before={:?} after={:?}",
+        y_before, y_after
+    );
+    assert_eq!(focused.as_deref(), Some("swe-model-039"), "focus follows 40 presses");
+}
+
+/// The filter is the scale answer: typing flattens the world into
+/// matching rows across all providers, a click picks the exact pair.
+/// Covers the popover composition end to end — focus lands in the
+/// input on open (typed text must arrive), the flat rows replace the
+/// cascade, and the pick closes the chain with the right values.
+#[test]
+fn cascade_picker_filter_flattens_and_picks() {
+    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    struct PickApp {
+        groups: Vec<CascadeProvider>,
+        picked: Option<(String, String)>,
+    }
+    impl cpui::App for PickApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(pair) = cascade_model_picker(ui, &self.groups, "провайдер/модель", 200, "Провайдер и модель") {
+                self.picked = Some(pair);
+            }
+        }
+    }
+    let mk = |id: &str, kind: ProviderKind, models: &[&str]| {
+        let entry = opaline_core::config::ProviderEntry {
+            id: id.into(),
+            kind,
+            base_url: String::new(),
+            api_key: None,
+            models: models.iter().map(|s| s.to_string()).collect(),
+            free_models: Vec::new(),
+            paid_models: Vec::new(),
+            enabled: true,
+        };
+        cascade_group(&entry)
+    };
+    let app = PickApp {
+        groups: vec![
+            mk("windsurf", ProviderKind::Windsurf, &["swe-2-1", "swe-2-1-medium", "gpt-5"]),
+            mk("opencode", ProviderKind::OpenCode, &["kimi-k2.5-free", "glm-5-free", "gpt-5-mini"]),
+        ],
+        picked: None,
+    };
+    let mut harness = Harness::with(Setup::new().size(900, 600).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "Провайдер и модель");
+    harness.frame();
+    harness.frame();
+
+    // Focus must be in the filter input already — typed text arrives
+    // without clicking it first.
+    harness.type_text("gpt-5");
+    harness.frame();
+    harness.settle();
+
+    let rows: Vec<String> = harness.all(Role::MenuItem).iter().filter_map(|el| el.name().map(str::to_string)).collect();
+    eprintln!("filtered rows: {rows:?}");
+    // Flat cross-provider matches — the cascade rows are gone.
+    assert!(rows.iter().any(|n| n == "windsurf/gpt-5"), "rows: {rows:?}");
+    assert!(rows.iter().any(|n| n == "opencode/gpt-5-mini"), "rows: {rows:?}");
+    assert!(!rows.iter().any(|n| n == "kimi-k2.5-free"), "non-matching must be gone: {rows:?}");
+    assert!(!rows.iter().any(|n| n == "windsurf" && !n.contains('/')), "cascade provider rows replaced: {rows:?}");
+
+    harness.click(Role::MenuItem, "opencode/gpt-5-mini");
+    harness.frame();
+    harness.settle();
+    assert_eq!(harness.app.picked, Some(("opencode".into(), "gpt-5-mini".into())));
+    // The pick closes the popover — no menu rows survive.
+    assert!(harness.all(Role::MenuItem).is_empty(), "popover must close on pick");
+}

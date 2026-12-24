@@ -191,3 +191,142 @@ mod tests {
         assert_eq!(relative_time(0, now), "", "unknown time renders nothing, not 'epoch'");
     }
 }
+
+/// One provider's models pre-grouped for the cascade: data preparation
+/// happens once outside the frame loop, the picker itself only declares.
+pub struct CascadeProvider {
+    pub id: String,
+    pub free: Vec<String>,
+    pub paid: Vec<String>,
+}
+
+/// Group one provider entry's models by cost class, alphabetical inside
+/// each group so families cluster. Empty providers yield both vecs empty
+/// and the picker skips them.
+pub fn cascade_group(p: &opaline_core::config::ProviderEntry) -> CascadeProvider {
+    let mut free: Vec<String> = Vec::new();
+    let mut paid: Vec<String> = Vec::new();
+    for m in &p.models {
+        if p.cost_class_of(m) == opaline_providers::pricing::CostClass::Free {
+            free.push(m.clone());
+        } else {
+            paid.push(m.clone());
+        }
+    }
+    free.sort();
+    paid.sort();
+    CascadeProvider { id: p.id.clone(), free, paid }
+}
+
+/// The cascading provider→model picker: trigger shows the current
+/// selection, the popover opens with a filter input on top. Empty query
+/// browses the cascade — provider rows, each opening its models in a
+/// submenu beside, free block first then paid, the user's exact visual.
+/// A typed query flattens the world: matching models of every provider
+/// as direct rows — at 300+ catalogs typing two letters is the only
+/// navigation that scales, the cascade is for browsing.
+///
+/// cpui's machinery does the heavy lifting and the docs promise it: a
+/// popover keeps the input's focus while typing, submenus belong in
+/// popovers, a menu_item click closes the chain. The query lives in
+/// ui-local state keyed by the aria label — distinct per picker, so
+/// several pickers (the orchestration modes need two) coexist.
+///
+/// Returns the picked (provider, model) pair on a click inside.
+pub fn cascade_model_picker(
+    ui: &mut Ui<'_>,
+    groups: &[CascadeProvider],
+    trigger_label: &str,
+    width: impl Into<cpui::Sizing> + Copy,
+    aria_label: &str,
+) -> Option<(String, String)> {
+    let mut picked: Option<(String, String)> = None;
+    let trigger = ui
+        .button(trigger_label)
+        .icon(IconName::ChevronDown)
+        .small()
+        .outline()
+        .w(width)
+        .aria_label(aria_label)
+        .response();
+    let state_key = ("cascade-filter", aria_label);
+    ui.popover(&trigger).children(|ui| {
+        // The filter input, focused when the popover opens — the user
+        // types the moment the panel appears, no click first. The state
+        // dance: clone the query out of ui-local, edit the copy through
+        // the input's binding, write it back — local_mut's closure sees
+        // the value only, not the ui.
+        let mut query: String = ui.local(state_key, String::new);
+        let submitted = ui
+            .text_input(&mut query)
+            .placeholder("Фильтр…")
+            .small()
+            .w_fill()
+            .autofocus()
+            .submitted();
+        ui.local_mut(state_key, String::new, |slot| *slot = query.clone());
+        let needle = query.trim().to_lowercase();
+        ui.separator();
+
+        if needle.is_empty() {
+            // Browse mode: the cascade. Providers as rows, models in the
+            // submenu — free block first, then paid, labels only when
+            // both groups exist.
+            for group in groups {
+                if group.free.is_empty() && group.paid.is_empty() {
+                    continue;
+                }
+                ui.submenu(&group.id).children(|ui| {
+                    let both = !group.free.is_empty() && !group.paid.is_empty();
+                    if both {
+                        ui.menu_label("Бесплатные");
+                    }
+                    for m in &group.free {
+                        if ui.menu_item(m).clicked() {
+                            picked = Some((group.id.clone(), m.clone()));
+                        }
+                    }
+                    if both {
+                        ui.menu_separator();
+                        ui.menu_label("Платные");
+                    }
+                    for m in &group.paid {
+                        if ui.menu_item(m).clicked() {
+                            picked = Some((group.id.clone(), m.clone()));
+                        }
+                    }
+                });
+            }
+        } else {
+            // Filter mode: flat rows across all providers, labeled
+            // provider/model — the provider prefix is the grouping.
+            let mut matches: Vec<(&str, &str)> = Vec::new();
+            for group in groups {
+                for m in group.free.iter().chain(group.paid.iter()) {
+                    if m.to_lowercase().contains(&needle) || group.id.to_lowercase().contains(&needle) {
+                        matches.push((group.id.as_str(), m.as_str()));
+                    }
+                }
+            }
+            matches.sort();
+            if matches.is_empty() {
+                ui.menu_label("Ничего не найдено");
+            }
+            // Type-then-Enter is the interaction the filter exists for:
+            // submission picks the first row exactly as a click would.
+            if submitted && picked.is_none() {
+                if let Some(&(provider, model)) = matches.first() {
+                    picked = Some((provider.to_string(), model.to_string()));
+                    ui.close_popover();
+                }
+            }
+            for (provider, model) in matches {
+                let label = format!("{provider}/{model}");
+                if ui.menu_item(&label).clicked() {
+                    picked = Some((provider.to_string(), model.to_string()));
+                }
+            }
+        }
+    });
+    picked
+}
