@@ -138,14 +138,24 @@ enum CliFailure {
     Spawn(std::io::Error),
     Exit(std::process::ExitStatus),
     Wait(std::io::Error),
+    /// The deadline passed with the child still running; it was killed.
+    /// Half-finished work must never read as success, so a timed-out child
+    /// is this shape regardless of what its exit status turned out to be.
+    Timeout,
 }
 
 /// Run one fresh-CLI subcommand with stdout/stderr streaming into the
-/// wizard log. The failure shape stays with the caller: managed-tool
-/// downloads are install errors, while the subscriptions report is only
-/// ever a warning.
-fn run_cli(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log)) -> Result<(), CliFailure> {
+/// wizard log, bounded by `timeout`: a wedged child is killed and reported
+/// as CliFailure::Timeout instead of freezing the install forever. The
+/// deadline is the caller's policy — the subscriptions probe is pure
+/// filesystem inspection and 20s is generous, while the tooling downloads
+/// move 100+ MB over unknown networks and get a wide backstop instead.
+/// The failure shape stays with the caller: managed-tool downloads are
+/// install errors, while the subscriptions report is only ever a warning.
+fn run_cli(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), timeout: std::time::Duration) -> Result<(), CliFailure> {
     use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
     let exe = dir.join("opaline.exe");
     log(Log::Ok(format!("opaline {cmd} …")));
     let child = std::process::Command::new(&exe)
@@ -158,36 +168,145 @@ fn run_cli(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log)) -> Result<(), CliFai
         Err(e) => return Err(CliFailure::Spawn(e)),
     };
     // Both pipes must drain CONCURRENTLY or a full pipe deadlocks the
-    // child (the MCP stderr lesson, applied to ourselves): stderr rides
-    // its own thread, stdout drains here.
-    let err_lines = child.stderr.take().map(|err| {
+    // child (the MCP stderr lesson, applied to ourselves). Neither pipe
+    // can drain on this thread: a blocking read would never observe the
+    // deadline, so both ride threads forwarding into channels, and the
+    // threads are never JOINED — a grandchild that inherited a pipe keeps
+    // it open past the child's death (a killed cmd.exe leaves its tar or
+    // ping running), and joining would wedge the installer on exactly the
+    // timeout path this function exists to make safe.
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
-            BufReader::new(err).lines().map_while(Result::ok).collect::<Vec<_>>()
-        })
-    });
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if err_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    } else {
+        drop(err_tx);
+    }
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if !line.trim().is_empty() {
-                log(Log::Ok(line));
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if out_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    } else {
+        drop(out_tx);
+    }
+    let tick = Duration::from_millis(100);
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut stdout_open = true;
+    let mut exited_at: Option<Instant> = None;
+    let mut killed_at: Option<Instant> = None;
+    loop {
+        if stdout_open {
+            match out_rx.recv_timeout(tick) {
+                Ok(line) => {
+                    if !line.trim().is_empty() {
+                        log(Log::Ok(line));
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => stdout_open = false,
+            }
+            // Drain the burst the forwarding thread queued during the
+            // blocking recv — bounded so a flooding child cannot starve
+            // the deadline checks below.
+            for _ in 0..200 {
+                match out_rx.try_recv() {
+                    Ok(line) => {
+                        if !line.trim().is_empty() {
+                            log(Log::Ok(line));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else {
+            std::thread::sleep(tick);
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    status = Some(st);
+                    exited_at = Some(Instant::now());
+                }
+                Ok(None) => {}
+                Err(e) => return Err(CliFailure::Wait(e)),
+            }
+        }
+        let now = Instant::now();
+        if status.is_none() && killed_at.is_none() && now >= deadline {
+            let _ = child.kill();
+            killed_at = Some(now);
+        }
+        // A kill the OS will not reap is pathological; waiting on it past
+        // a few seconds trades the installer's survival for a corpse.
+        if status.is_none() && killed_at.is_some_and(|k| now.duration_since(k) > Duration::from_secs(5)) {
+            break;
+        }
+        if let Some(exited) = exited_at {
+            // Normally the pipe closes within milliseconds of the exit and
+            // the channel disconnect drains the tail lines. The grace cap
+            // covers a grandchild inheriting the pipe — losing tail lines
+            // beats wedging the install.
+            if !stdout_open || now.duration_since(exited) > Duration::from_secs(2) {
+                break;
             }
         }
     }
-    if let Some(handle) = err_lines {
-        for line in handle.join().unwrap_or_default() {
-            if !line.trim().is_empty() {
-                log(Log::Ok(line));
-            }
+    // Tail lines that arrived during the exit window.
+    while let Ok(line) = out_rx.try_recv() {
+        if !line.trim().is_empty() {
+            log(Log::Ok(line));
         }
     }
-    match child.wait() {
-        Ok(st) if st.success() => Ok(()),
-        Ok(st) => Err(CliFailure::Exit(st)),
-        Err(e) => Err(CliFailure::Wait(e)),
+    // stderr tail, logged after stdout as before — a bounded drain, never
+    // a join: in the normal case the channel disconnects within milliseconds
+    // of the exit, and the cap exists for the grandchild-holds-the-pipe case.
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match err_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                if !line.trim().is_empty() {
+                    log(Log::Ok(line));
+                }
+            }
+            Err(_) => break,
+        }
+        if Instant::now() >= drain_deadline {
+            break;
+        }
+    }
+    if killed_at.is_some() {
+        return Err(CliFailure::Timeout);
+    }
+    match status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => Err(CliFailure::Exit(st)),
+        None => Err(CliFailure::Timeout),
     }
 }
 
+/// The tooling downloads move 100+ MB over whatever network the machine
+/// has; there is no honest tight total-time bound. Thirty minutes is the
+/// backstop against a wedged child, not a performance expectation — a
+/// healthy run streams progress and finishes far sooner.
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The subscriptions report is pure filesystem inspection — seconds in
+/// reality, so twenty is already generous.
+const SUBSCRIPTIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<String>) {
-    match run_cli(dir, cmd, log) {
+    match run_cli(dir, cmd, log, TOOL_TIMEOUT) {
         Ok(()) => log(Log::Ok(format!("{cmd}: готово"))),
         Err(CliFailure::Spawn(e)) => {
             errors.push(e.to_string());
@@ -201,11 +320,15 @@ fn run_tool(dir: &Path, cmd: &str, log: &mut dyn FnMut(Log), errors: &mut Vec<St
             errors.push(e.to_string());
             log(Log::Err(format!("{cmd}: {e}")));
         }
+        Err(CliFailure::Timeout) => {
+            errors.push(format!("{cmd}: timeout"));
+            log(Log::Warn(format!("{cmd}: не завершился вовремя — можно повторить позже: opaline {cmd}")));
+        }
     }
 }
 
 fn run_subscriptions(dir: &Path, log: &mut dyn FnMut(Log)) {
-    match run_cli(dir, "subscriptions", log) {
+    match run_cli(dir, "subscriptions", log, SUBSCRIPTIONS_TIMEOUT) {
         Ok(()) => log(Log::Ok("subscriptions: готово".into())),
         Err(CliFailure::Spawn(e)) => log(Log::Warn(format!(
             "subscriptions: не запустить opaline.exe: {e} — можно повторить позже: opaline subscriptions"
@@ -216,6 +339,9 @@ fn run_subscriptions(dir: &Path, log: &mut dyn FnMut(Log)) {
         Err(CliFailure::Wait(e)) => log(Log::Warn(format!(
             "subscriptions: {e} — можно повторить позже: opaline subscriptions"
         ))),
+        Err(CliFailure::Timeout) => log(Log::Warn(
+            "subscriptions: не завершился вовремя — можно повторить позже: opaline subscriptions".into(),
+        )),
     }
 }
 
