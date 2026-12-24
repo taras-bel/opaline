@@ -187,6 +187,11 @@ pub fn model_injection(cli: &CliMentor, model: Option<&str>) -> (Vec<String>, Ve
     let Some(model) = model else {
         return (Vec::new(), Vec::new());
     };
+    // An empty or whitespace-only model is not a selection — injecting it
+    // would override the harness default with garbage (`--model ""`).
+    if model.trim().is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     match cli.model_mech {
         ModelMech::Flag(flag) => (vec![flag.to_string(), model.to_string()], Vec::new()),
         ModelMech::EnvVar(var) => (Vec::new(), vec![(var.to_string(), model.to_string())]),
@@ -581,6 +586,31 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     }
 }
 
+/// Where argv additions land in an invocation template. Neither flat-append
+/// nor insert-at-placeholder is right for every shape — a parser that stops
+/// flag-scanning at the first positional silently drops a `--model` that
+/// lands after the substituted brief, which is the failure this rule exists
+/// to prevent (user picks opus, gets the default, no error):
+/// - trailing-prompt templates (no `{prompt}` element) append at the end —
+///   consult_cli appends the runtime prompt after all template args, so the
+///   injected flags still precede it;
+/// - a placeholder that is a flag's VALUE (`-p`, `{prompt}`) takes the
+///   insertion before the OWNING flag — inserting immediately before the
+///   placeholder would split the flag from its value;
+/// - a bare positional placeholder takes the insertion immediately before
+///   itself. Subcommands precede the placeholder or its owning flag in every
+///   template shape, so injected flags can never land before them.
+fn injection_insertion_index(args: &[String]) -> usize {
+    let Some(idx) = args.iter().position(|a| a.contains("{prompt}")) else {
+        return args.len();
+    };
+    if idx > 0 && args[idx - 1].starts_with('-') {
+        idx - 1
+    } else {
+        idx
+    }
+}
+
 /// Assemble a mentor from the user's selection. `Off` and unresolvable
 /// selections both yield None — a mentor that cannot be built is absent,
 /// never a broken tool dangling in the toolset.
@@ -624,11 +654,10 @@ fn build_mentor_from_detected(
         MentorSelection::Cli { cli, model } => {
             let mut detected = detected_clis.iter().find(|c| c.id == *cli)?.clone();
             let (argv_additions, env_additions) = model_injection(&detected, model.as_deref());
-            // Append, never prepend: subcommand-shaped templates (`exec`,
-            // `run`, `chat`) need flags after the subcommand, and the
-            // trailing positional prompt is still later — consult_cli
-            // appends it after all template args at invocation time.
-            detected.args.extend(argv_additions);
+            // Placement is positional, never a blind append: the index rule
+            // lives in injection_insertion_index, with the reasons.
+            let at = injection_insertion_index(&detected.args);
+            detected.args.splice(at..at, argv_additions);
             detected.env.extend(env_additions);
             Some(Arc::new(Mentor {
                 label: detected.label.clone(),
@@ -821,6 +850,106 @@ mod tests {
             ],
             "the harness env is preserved and the model env rides after it"
         );
+    }
+
+    /// Build a cli mentor end-to-end and hand back its final argv — the
+    /// placement tests below are pure shape pins, so the construction
+    /// boilerplate lives here exactly once.
+    fn built_cli_args(template: &[&str], model: Option<&str>) -> Vec<String> {
+        let detected = vec![cli_fixture("probe", template, ModelMech::Flag("--model"))];
+        let selection = crate::config::MentorSelection::Cli {
+            cli: "probe".into(),
+            model: model.map(str::to_string),
+        };
+        let mentor = build_mentor_from_detected(&selection, &crate::config::OpalineConfig::default(), &detected)
+            .expect("detected cli selection builds");
+        let MentorBackend::Cli(cli) = &mentor.backend else {
+            panic!("cli selection must build a cli mentor");
+        };
+        cli.args.clone()
+    }
+
+    #[test]
+    fn build_mentor_trailing_prompt_template_appends_injection_at_end() {
+        // claude's shape: no `{prompt}` element anywhere — nothing positional
+        // ever lands in argv for a stdin/trailing harness, so the append can
+        // never be shadowed by the brief.
+        assert_eq!(
+            built_cli_args(&["-p"], Some("opus")),
+            vec!["-p", "--model", "opus"],
+            "trailing-prompt shape keeps the append semantics"
+        );
+    }
+
+    #[test]
+    fn build_mentor_subcommand_template_keeps_flags_after_the_subcommand() {
+        // codex's shape: `--model` is documented ON the `exec` subcommand,
+        // exactly where the append lands it.
+        assert_eq!(
+            built_cli_args(&["exec"], Some("gpt-5.2-codex")),
+            vec!["exec", "--model", "gpt-5.2-codex"],
+            "subcommand shape is unchanged: flags ride after the subcommand, before the runtime prompt"
+        );
+    }
+
+    #[test]
+    fn build_mentor_flag_value_placeholder_inserts_before_the_owning_flag() {
+        // gemini's shape: the placeholder is `-p`'s VALUE. Appending would
+        // land `--model` after the substituted brief — a positional many
+        // parsers stop flag-scanning at — and inserting immediately before
+        // the placeholder would split `-p` from its value.
+        assert_eq!(
+            built_cli_args(&["-p", "{prompt}"], Some("pro")),
+            vec!["--model", "pro", "-p", "{prompt}"],
+            "injection precedes the owning flag, keeping flag and value adjacent"
+        );
+        // copilot's shape adds a preceding unrelated flag: the insertion
+        // must land between it and the owning flag, not before it.
+        assert_eq!(
+            built_cli_args(&["-s", "-p", "{prompt}"], Some("gpt")),
+            vec!["-s", "--model", "gpt", "-p", "{prompt}"],
+            "template args before the owning flag are preserved in place"
+        );
+        // aider's shape proves args after the placeholder survive intact.
+        assert_eq!(
+            built_cli_args(&["--message", "{prompt}", "--yes-always", "--no-stream"], Some("x")),
+            vec!["--model", "x", "--message", "{prompt}", "--yes-always", "--no-stream"],
+            "trailing template args after the placeholder stay in order"
+        );
+    }
+
+    #[test]
+    fn build_mentor_bare_positional_placeholder_inserts_immediately_before_it() {
+        // No harness in the table uses this shape yet, but the rule must be
+        // pinned: with no owning flag, the placeholder itself is the first
+        // positional, so the flags land immediately before it — never after,
+        // where flag-scanning may already have stopped.
+        assert_eq!(
+            built_cli_args(&["chat", "{prompt}"], Some("x")),
+            vec!["chat", "--model", "x", "{prompt}"],
+            "injection lands after the subcommand and before the positional placeholder"
+        );
+        assert_eq!(
+            built_cli_args(&["{prompt}"], Some("x")),
+            vec!["--model", "x", "{prompt}"],
+            "a placeholder at index 0 takes the injection at the head of argv"
+        );
+    }
+
+    #[test]
+    fn injection_with_a_blank_model_is_a_noop() {
+        // "" or whitespace is not a selection: injecting it would override
+        // the harness default with garbage (`--model ""`).
+        let claude = cli_fixture("claude", &["-p"], ModelMech::Flag("--model"));
+        for blank in ["", "   ", " \t "] {
+            let (argv, env) = model_injection(&claude, Some(blank));
+            assert!(argv.is_empty(), "blank model {blank:?} must not inject argv");
+            assert!(env.is_empty(), "blank model {blank:?} must not inject env");
+        }
+        let goose = cli_fixture("goose", &["run"], ModelMech::EnvVar("GOOSE_MODEL"));
+        let (argv, env) = model_injection(&goose, Some("  "));
+        assert!(argv.is_empty(), "blank model must not inject argv even for env mechanisms");
+        assert!(env.is_empty(), "blank model must not inject env even for env mechanisms");
     }
 
     /// The detection table is the single source of truth for per-harness
