@@ -291,6 +291,7 @@ pub fn render_dialog(
                             (ProviderKind::Anthropic, "anthropic"),
                             (ProviderKind::Gemini, "gemini"),
                             (ProviderKind::Windsurf, "windsurf — swe (devin token)"),
+                            (ProviderKind::OpenCode, "opencode — go subscription"),
                         ];
                         ui.field("тип").children(|ui| {
                             ui.select(&mut state.form_kind, &kinds).w_fill();
@@ -444,12 +445,10 @@ fn render_provider_row(
 }
 
 pub fn kind_name(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenAiCompatible => "openai-compatible",
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::Gemini => "gemini",
-        ProviderKind::Windsurf => "windsurf",
-    }
+    // One source of truth: the enum's own wire key in opaline-core. This
+    // used to be a parallel match — exactly the duplication that lets a
+    // new kind compile here and silently not dispatch at runtime.
+    kind.wire_key()
 }
 
 pub fn kind_wire_name(kind: ProviderKind) -> &'static str {

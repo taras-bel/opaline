@@ -21,6 +21,7 @@ pub struct Anthropic {
     base_url: String,
     api_key: String,
     version: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl Anthropic {
@@ -30,11 +31,19 @@ impl Anthropic {
             base_url: "https://api.anthropic.com/v1".into(),
             api_key: api_key.into(),
             version: "2023-06-01".into(),
+            extra_headers: Vec::new(),
         }
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Gateways fronting the messages wire sometimes need their own headers
+    /// on top of the anthropic ones — opencode's session affinity is one.
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((key.into(), value.into()));
         self
     }
 
@@ -79,12 +88,16 @@ impl Anthropic {
         req: CompletionRequest,
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>> {
         let body = Self::body(&req);
-        let response = self
+        let mut http = self
             .client
             .post(format!("{}/messages", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", &self.version)
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        for (k, v) in &self.extra_headers {
+            http = http.header(k, v);
+        }
+        let response = http
             .json(&body)
             .send()
             .await

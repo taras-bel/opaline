@@ -9,6 +9,7 @@ pub mod wire;
 pub mod failover;
 pub mod gemini;
 pub mod openai;
+pub mod opencode;
 pub mod types;
 
 pub use anthropic::Anthropic;
@@ -16,6 +17,7 @@ pub use windsurf::Windsurf;
 pub use gemini::Gemini;
 pub use failover::{Failover, Link};
 pub use openai::OpenAiCompatible;
+pub use opencode::OpenCode;
 pub use types::{CompletionRequest, Message, Part, ProviderEvent, Role, ToolSpec, Usage};
 
 use futures::Stream;

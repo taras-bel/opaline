@@ -99,6 +99,15 @@ pub enum ProviderKind {
     /// is reverse-engineered and undocumented; it can break with any
     /// Cognition deploy, and the picker must say so rather than pretend.
     Windsurf,
+    /// OpenCode Go (opencode.ai/inference/go) — one subscription proxied
+    /// over many upstreams. Not one wire but a matrix: the composite
+    /// provider resolves chat-completions vs messages per model off the
+    /// live catalog, so the kind is a dispatch, not a protocol.
+    /// serde rename pins the file spelling to the wire key: kebab-case
+    /// would give "open-code", repeating the open-ai-compatible namespace
+    /// split — a trap no new kind should reintroduce.
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl ProviderKind {
@@ -110,6 +119,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
             ProviderKind::Windsurf => "windsurf",
+            ProviderKind::OpenCode => "opencode",
         }
     }
 }
@@ -228,6 +238,18 @@ mod tests {
         let back: ProviderKind = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ProviderKind::Windsurf);
         assert_eq!(back.wire_key(), "windsurf");
+    }
+
+    #[test]
+    fn opencode_kind_roundtrips_through_json() {
+        // Same pin as windsurf: a single-word kind, so the serde spelling
+        // and the registry wire key agree — the file the picker reads and
+        // the dispatch the runtime resolves are the same string.
+        let json = serde_json::to_string(&ProviderKind::OpenCode).unwrap();
+        assert_eq!(json, "\"opencode\"");
+        let back: ProviderKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ProviderKind::OpenCode);
+        assert_eq!(back.wire_key(), "opencode");
     }
 
     #[test]

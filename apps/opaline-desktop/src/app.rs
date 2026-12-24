@@ -1654,9 +1654,12 @@ impl OpalineApp {
     fn add_provider_from_form(&mut self) {
         let id = self.settings.form_id.trim().to_string();
         let url = self.settings.form_url.trim().to_string();
-        // Windsurf's host is fixed (server.codeium.com) — an empty url means
+        // Windsurf's and opencode's hosts are fixed — an empty url means
         // "the default cloud", so demanding one would be pure confusion.
-        let needs_url = self.settings.form_kind != opaline_core::config::ProviderKind::Windsurf;
+        let needs_url = !matches!(
+            self.settings.form_kind,
+            opaline_core::config::ProviderKind::Windsurf | opaline_core::config::ProviderKind::OpenCode
+        );
         if id.is_empty() || (needs_url && url.is_empty()) {
             self.settings.status.insert("form".into(), "нужны id и base url".into());
             return;

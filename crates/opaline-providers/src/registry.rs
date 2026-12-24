@@ -23,6 +23,7 @@ pub fn build(kind: &str, base_url: &str, api_key: Option<&str>) -> Option<Arc<dy
             let w = if base_url.is_empty() { w } else { w.with_host(base_url) };
             Arc::new(w) as Arc<dyn Provider>
         }),
+        "opencode" => api_key.map(|key| Arc::new(crate::OpenCode::new(key.to_string(), base_url)) as Arc<dyn Provider>),
         _ => None,
     }
 }
@@ -127,6 +128,10 @@ pub async fn fetch_models_for_kind(kind: &str, base_url: &str, api_key: Option<&
             let key = api_key.ok_or_else(|| anyhow::anyhow!("windsurf needs the cog_ personal access token"))?;
             let host = if base_url.is_empty() { "https://server.codeium.com" } else { base_url };
             crate::windsurf::list_enabled_models(key, host).await
+        }
+        "opencode" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("opencode needs the oc_sk_ api key"))?;
+            crate::opencode::list_models(key, base_url).await
         }
         _ => fetch_models(base_url, api_key).await,
     }

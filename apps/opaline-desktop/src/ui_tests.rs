@@ -870,6 +870,37 @@ fn windsurf_manual_form_writes_an_entry_without_url() {
     assert!(saved.contains("\"windsurf\""), "the entry persisted: {saved}");
 }
 
+
+/// The opencode manual-form path: pick the kind, paste the oc_sk_ token,
+/// no url — the Go proxy host is fixed, same relaxation as windsurf.
+#[test]
+fn opencode_manual_form_writes_an_entry_without_url() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.settings.probe_done = true;
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+
+    harness.app.settings.form_id = "opencode".into();
+    harness.app.settings.form_kind = ProviderKind::OpenCode;
+    harness.app.settings.form_key = "oc_sk_test_token".into();
+    harness.app.settings.scroll_form_pending = true;
+    harness.frame();
+    harness.frame();
+    harness.click(Role::Button, "Добавить");
+    harness.frame();
+
+    let provider = harness.app.config.provider("opencode").expect("opencode entry written");
+    assert_eq!(provider.kind, ProviderKind::OpenCode);
+    assert_eq!(provider.api_key.as_deref(), Some("oc_sk_test_token"));
+    assert!(provider.base_url.is_empty(), "empty url means the default Go proxy");
+    assert_eq!(provider.kind.wire_key(), "opencode", "the registry dispatch key");
+}
+
 /// The devin subscriptions row: one key field writing both surfaces. The
 /// config half is verifiable in-harness; the mcp.json half is covered by
 /// opaline-tools upsert tests because writing the user's real file from a

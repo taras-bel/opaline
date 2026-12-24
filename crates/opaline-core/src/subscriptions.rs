@@ -62,6 +62,15 @@ static PRESETS: &[ProviderPreset] = &[
         // server consumes, so a user who mounted devin already owns one.
         api_key_hint: "Devin → Settings → Devin API → personal access token (cog_...)",
     },
+    ProviderPreset {
+        id: "opencode",
+        label: "OpenCode Go subscription (multi-upstream proxy)",
+        kind: "opencode",
+        // Explicit for transparency, same as windsurf: identical to the
+        // provider's built-in default, so the value is documentation.
+        base_url: "https://opencode.ai/inference/go",
+        api_key_hint: "opencode.ai console → Go → api key (oc_sk_...)",
+    },
 ];
 
 pub fn provider_presets() -> &'static [ProviderPreset] {
@@ -95,6 +104,7 @@ pub fn parse_provider_kind(kind: &str) -> Option<ProviderKind> {
         "anthropic" => Some(ProviderKind::Anthropic),
         "gemini" => Some(ProviderKind::Gemini),
         "windsurf" => Some(ProviderKind::Windsurf),
+        "opencode" => Some(ProviderKind::OpenCode),
         _ => None,
     }
 }
@@ -182,6 +192,10 @@ fn surfaces_from_mentors(mentors: &[CliMentor]) -> Vec<HarnessSurfaces> {
 fn preset_for_harness(cli_id: &str) -> Option<&'static ProviderPreset> {
     match cli_id {
         "zcode" => find_preset("zai"),
+        // An installed opencode implies the account behind it, and the Go
+        // subscription's api keys are a sanctioned surface — the inference
+        // proxy documents OPENCODE_API_KEY for exactly this use.
+        "opencode" => find_preset("opencode"),
         _ => None,
     }
 }
