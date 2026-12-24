@@ -62,6 +62,12 @@ pub const PROPOSE_DONE_TOOL: &str = "propose_done";
 /// pair minutes rather than the session.
 const PARK_TIMEOUT_SECS: u64 = 90;
 
+/// The park recheck cadence. Freshness is SQL-truth and cheap to ask;
+/// the Notify is only a hint, and `notify_waiters` stores no permit —
+/// a wakeup lost in the check-then-sleep window costs at most one
+/// cadence instead of the whole deadlock timeout.
+const PARK_RECHECK_MS: u64 = 2_000;
+
 /// The consensus tool, offered to both participants. It is a signal
 /// flare, not an action: execution records nothing, because the
 /// orchestrator reads the transcript — the one truth — and the transcript
@@ -322,6 +328,7 @@ impl DuoOrchestrator {
         // detection itself lives in the side loops (they see their own
         // turn ends first) — here we only watch the flags they set.
         let mut cycle_close: Option<String>;
+        let mut inbox_open = true;
         loop {
             // Consensus is checked BEFORE the interrupt flag on purpose:
             // the consensus path sets both (the interrupt is how the
@@ -340,17 +347,27 @@ impl DuoOrchestrator {
                 cycle_close = Some("budget".into());
                 break;
             }
-            // User input: forward into the blackboard immediately.
-            match tokio::time::timeout(std::time::Duration::from_millis(250), inbox.recv()).await {
-                Ok(Some(input)) => {
-                    let _ = forwarder_tx.send(input);
+            // User input: forward into the blackboard immediately. A
+            // CLOSED inbox is not an interruption — it is the one-shot
+            // discipline (the CLI drops control after sending, so the
+            // driver exits when work finishes). The in-flight cycle is
+            // real and already paid for: it closes by its own causes
+            // (consensus, budget, the actual interrupt flag), and the
+            // outer drive loop is where channel closure ends the machine.
+            if inbox_open {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), inbox.recv()).await {
+                    Ok(Some(input)) => {
+                        let _ = forwarder_tx.send(input);
+                    }
+                    Ok(None) => {
+                        inbox_open = false;
+                    }
+                    Err(_) => {} // poll cadence — re-check the flags
                 }
-                Ok(None) => {
-                    // Inbox closed — the app dropped us. Treat as interrupt.
-                    cycle_close = Some("interrupted".into());
-                    break;
-                }
-                Err(_) => {} // poll cadence — re-check the flags
+            } else {
+                // No input will ever arrive — the poll cadence becomes a
+                // plain sleep so the closing conditions still re-check.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
 
@@ -511,6 +528,7 @@ impl DuoOrchestrator {
                 // not projected. Acting again on identical input would
                 // re-produce the move just made — noise at inference
                 // prices. Freshness is the only legitimate wake.
+                let park_start = std::time::Instant::now();
                 loop {
                     if interrupt.load(Ordering::SeqCst) || state.consensus.load(Ordering::SeqCst) {
                         return;
@@ -552,23 +570,24 @@ impl DuoOrchestrator {
                     if fresh {
                         break;
                     }
-                    match tokio::time::timeout(std::time::Duration::from_secs(park_timeout_secs), activity.notified()).await {
-                        Ok(()) => continue, // activity hint — re-verify the watermark
-                        Err(_) => {
-                            // The timeout-release: both sides may be parked
-                            // on each other. Wake with a machinery note that
-                            // resolves the deadlock into work or consensus.
-                            let note = opaline_providers::Message::user(
-                                "[opaline] обе напарницы молчат. Если работа не закончена — продолжи её; если закончена и проверена — вызови propose_done. Не жди напарницу: она ждёт тебя.".to_string(),
-                            );
-                            let seq = sessions.next_turn_seq(&session_id).unwrap_or(0);
-                            let _ = sessions.append_message_authored(&session_id, seq, &note, "");
-                            // The note is freshness for the partner too —
-                            // a parked mutual wait breaks for BOTH sides,
-                            // not just the one whose timeout fired first.
-                            activity.notify_waiters();
-                            break;
-                        }
+                    // Sleep at most one cadence: the Notify hint usually
+                    // cuts it short, and a lost wakeup costs seconds, not
+                    // the deadlock budget.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(PARK_RECHECK_MS), activity.notified()).await;
+                    if park_start.elapsed() >= std::time::Duration::from_secs(park_timeout_secs) {
+                        // The timeout-release: both sides may be parked
+                        // on each other. Wake with a machinery note that
+                        // resolves the deadlock into work or consensus.
+                        let note = opaline_providers::Message::user(
+                            "[opaline] обе напарницы молчат. Если работа не закончена — продолжи её; если закончена и проверена — вызови propose_done. Не жди напарницу: она ждёт тебя.".to_string(),
+                        );
+                        let seq = sessions.next_turn_seq(&session_id).unwrap_or(0);
+                        let _ = sessions.append_message_authored(&session_id, seq, &note, "");
+                        // The note is freshness for the partner too —
+                        // a parked mutual wait breaks for BOTH sides,
+                        // not just the one whose timeout fired first.
+                        activity.notify_waiters();
+                        break;
                     }
                 }
             }

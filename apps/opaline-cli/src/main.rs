@@ -66,6 +66,13 @@ enum Commands {
         /// `provider/model` resolved from the user config.
         #[arg(long)]
         mentor_ward: Option<String>,
+        /// Duo arrangement: chair A as `provider/model` — both peers work
+        /// SIMULTANEOUSLY on one shared transcript. Requires --duo-b.
+        #[arg(long)]
+        duo_a: Option<String>,
+        /// Duo arrangement: chair B as `provider/model`.
+        #[arg(long)]
+        duo_b: Option<String>,
     },
     /// Smoke-check the provider connection: one streaming completion, no tools.
     Ping {
@@ -388,8 +395,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Eval { path, base_url, kind, model, api_key } => {
             eval::run_eval_path(&path, &base_url, &kind, &model, api_key).await
         }
-        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile, mentor_driver, mentor_ward } => {
-            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile, mentor_driver, mentor_ward).await
+        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile, mentor_driver, mentor_ward, duo_a, duo_b } => {
+            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile, mentor_driver, mentor_ward, duo_a, duo_b).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
@@ -930,6 +937,8 @@ async fn run(
     profile: &str,
     mentor_driver: Option<String>,
     mentor_ward: Option<String>,
+    duo_a: Option<String>,
+    duo_b: Option<String>,
 ) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -1009,6 +1018,17 @@ async fn run(
         (None, None) => None,
         _ => anyhow::bail!("--mentor-driver and --mentor-ward come together or not at all"),
     };
+    // The duo arrangement — two peers on one blackboard. Mutually
+    // required like the mentor pair, and mutually EXCLUSIVE with it: a
+    // session has one topology.
+    let duo_refs = match (&duo_a, &duo_b) {
+        (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+        (None, None) => None,
+        _ => anyhow::bail!("--duo-a and --duo-b come together or not at all"),
+    };
+    if mentor_refs.is_some() && duo_refs.is_some() {
+        anyhow::bail!("mentor and duo arrangements exclude each other — one topology per session");
+    }
     let mut driver_provider = provider;
     let mut driver_model: String = model.into();
     // Subagent wiring (solo arrangement): the child's toolset is the
@@ -1072,24 +1092,69 @@ async fn run(
     if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
         eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
     }
-    let runtime = Arc::new(AgentRuntime::new(
-        driver_provider,
-        tools,
-        store,
-        engine,
-        handler,
-        &driver_model,
-        workspace.clone(),
-    )
-    .with_hooks(hooks)
-    .with_transcript_editing(freehand)
-    // Editable history INSTEAD of forced compaction is the thesis —
-    // enabling one while keeping the other is two gardeners, one plot.
-    .with_auto_compact(!freehand));
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (control, handle) = runtime
-        .run(session_id.clone(), system_prompt, events_tx)
-        .await;
+    let (control, handle) = if let Some((a_ref, b_ref)) = &duo_refs {
+        // The duo fork: two runtimes under the concurrent orchestrator.
+        // Both carry the full toolset plus the consensus flare, author
+        // tags stamp the blackboard, compaction is OFF — projection
+        // truncation is the orchestrator's job, the transcript is one
+        // truth neither side may rewrite under the other.
+        let config = opaline_core::config::OpalineConfig::load();
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String)> {
+            let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
+            let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
+            let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
+            Ok((p, m.to_string()))
+        };
+        let (provider_a, model_a) = resolve(a_ref)?;
+        let (provider_b, model_b) = resolve(b_ref)?;
+        let section_a = opaline_core::duo::duo_prompt_section(&model_a, &model_b);
+        let section_b = opaline_core::duo::duo_prompt_section(&model_b, &model_a);
+        let prompt_a = format!("{system_prompt}{section_a}");
+        let prompt_b = format!("{system_prompt}{section_b}");
+        let mk_side = |provider: Arc<dyn opaline_providers::Provider>, model: &str, author: &'static str| {
+            let mut side_tools = tools.clone();
+            side_tools.retain(|t| t.name() != "consult_mentor" && t.name() != "delegate");
+            side_tools.push(Arc::new(opaline_core::duo::ProposeDoneTool));
+            let runtime = AgentRuntime::new(
+                provider,
+                side_tools,
+                store.clone(),
+                engine.clone(),
+                handler.clone(),
+                model,
+                workspace.clone(),
+            )
+            .with_author(author)
+            .with_auto_compact(false)
+            .with_hooks(hooks.clone());
+            opaline_core::duo::DuoSide { runtime: Arc::new(runtime), author, label: model.to_string() }
+        };
+        let side_a = mk_side(provider_a, &model_a, "a");
+        let side_b = mk_side(provider_b, &model_b, "b");
+        eprintln!("[arrangement] duo — {a_ref} + {b_ref}, concurrent blackboard");
+        let orchestrator = opaline_core::duo::DuoOrchestrator::new(side_a, side_b, store.clone(), 40);
+        orchestrator.run(session_id.clone(), prompt_a, prompt_b, events_tx)
+    } else {
+        let runtime = Arc::new(AgentRuntime::new(
+            driver_provider,
+            tools,
+            store,
+            engine,
+            handler,
+            &driver_model,
+            workspace.clone(),
+        )
+        .with_hooks(hooks)
+        .with_transcript_editing(freehand)
+        // Editable history INSTEAD of forced compaction is the thesis —
+        // enabling one while keeping the other is two gardeners, one plot.
+        .with_auto_compact(!freehand));
+        runtime
+            .run(session_id.clone(), system_prompt, events_tx)
+            .await
+    };
 
     // Renderer task: stream events to stdout as they happen.
     let renderer = tokio::spawn(async move {

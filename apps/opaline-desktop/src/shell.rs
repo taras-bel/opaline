@@ -953,9 +953,7 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 // The orchestration mode switcher: one select, and the
                 // pickers after it reshape to the topology — solo keeps
                 // the single cascade, mentor replaces it with the driver
-                // and ward pair. Duo joins the list when its orchestrator
-                // lands — an exposed mode that silently solos would be a
-                // lie in the interface.
+                // and ward pair, duo with the two peer chairs.
                 use opaline_core::orchestra::{Arrangement, ModelRef};
                 let mode_entries = [
                     ("solo".to_string(), "Соло".to_string()),
