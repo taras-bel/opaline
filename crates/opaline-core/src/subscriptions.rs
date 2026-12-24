@@ -119,6 +119,8 @@ pub fn preset_entry(preset: &ProviderPreset, api_key: Option<String>) -> Option<
         base_url: preset.base_url.to_string(),
         api_key,
         models: Vec::new(),
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     })
 }

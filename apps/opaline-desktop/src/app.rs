@@ -1522,6 +1522,8 @@ impl App for OpalineApp {
                     base_url: cand.base_url,
                     api_key: None,
                     models: cand.models,
+                    free_models: Vec::new(),
+                    paid_models: Vec::new(),
                     enabled: true,
                 });
                 if self.config.default_provider.is_none() {
@@ -1603,6 +1605,8 @@ impl OpalineApp {
                 base_url: "https://server.codeium.com".into(),
                 api_key: Some(key.clone()),
                 models: Vec::new(),
+                free_models: Vec::new(),
+                paid_models: Vec::new(),
                 enabled: true,
             });
         }
@@ -1675,6 +1679,8 @@ impl OpalineApp {
             base_url: url,
             api_key: if key.is_empty() { None } else { Some(key) },
             models: Vec::new(),
+            free_models: Vec::new(),
+            paid_models: Vec::new(),
             enabled: true,
         });
         if self.config.default_provider.is_none() {

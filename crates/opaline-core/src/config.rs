@@ -77,8 +77,30 @@ pub struct ProviderEntry {
     /// never makes the user type model ids when the provider can list them.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Manual free/paid reassignments for the picker's grouping — the
+    /// user knows their own billing better than any heuristic (an
+    /// employer's proxy, a promo tier). Both optional; when a model sits
+    /// in both, paid wins — the conservative reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paid_models: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl ProviderEntry {
+    /// The picker's grouping axis for one model of this entry — delegates
+    /// to the pricing layer's verified heuristics, overrides first.
+    pub fn cost_class_of(&self, model: &str) -> opaline_providers::pricing::CostClass {
+        opaline_providers::pricing::cost_class(
+            self.kind.wire_key(),
+            &self.base_url,
+            model,
+            self.free_models.iter().any(|m| m == model),
+            self.paid_models.iter().any(|m| m == model),
+        )
+    }
 }
 
 fn default_true() -> bool {
@@ -208,6 +230,8 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             api_key: Some("key".into()),
             models: models.iter().map(|m| m.to_string()).collect(),
+            free_models: Vec::new(),
+            paid_models: Vec::new(),
             enabled: true,
         }
     }

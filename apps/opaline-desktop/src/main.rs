@@ -55,6 +55,8 @@ fn seed_from_env(config: &mut OpalineConfig) {
         base_url,
         api_key: Some(key),
         models: vec![model.clone()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
     });
     if config.default_provider.is_none() {

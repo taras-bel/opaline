@@ -59,6 +59,79 @@ pub fn pricing_for(model: &str) -> Option<Pricing> {
         .map(|(_, pricing)| *pricing)
 }
 
+
+/// Free or paid — the picker's grouping axis. This is NOT the pricing
+/// table's job: the table prices tokens for cost display, while "free"
+/// is a household truth about who eats the bill. Verified against the
+/// live catalogs 2026-12-24:
+///
+/// - **windsurf / opencode** — subscription inference: every catalog
+///   model is included (opencode usage returns `cost: 0` with
+///   `billing_source: "go"`; the Go catalog's cost fields are null
+///   because the subscription, not the token, is the unit).
+/// - **local servers** — loopback/LAN base urls: your hardware, your
+///   electricity, no bill.
+/// - **`:free` suffix** — OpenRouter's naming convention for its
+///   zero-cost tier, exact and stable across its 455-model catalog.
+/// - everything else prices by the table, and unknown models group as
+///   PAID: a wrong "free" label spends the user's money, a wrong "paid"
+///   label only undersells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostClass {
+    Free,
+    Paid,
+}
+
+/// Classify one model of one provider. `wire_key` is the provider kind's
+/// registry key (openai-compatible, windsurf, opencode, ...), `base_url`
+/// the entry's, overrides the user's manual reassignments from the config
+/// — they win over every heuristic because the user knows their own
+/// billing better than any table.
+pub fn cost_class(
+    wire_key: &str,
+    base_url: &str,
+    model: &str,
+    free_override: bool,
+    paid_override: bool,
+) -> CostClass {
+    if paid_override {
+        return CostClass::Paid;
+    }
+    if free_override {
+        return CostClass::Free;
+    }
+    if matches!(wire_key, "windsurf" | "opencode") {
+        return CostClass::Free;
+    }
+    if is_local_base(base_url) {
+        return CostClass::Free;
+    }
+    if model.ends_with(":free") {
+        return CostClass::Free;
+    }
+    CostClass::Paid
+}
+
+/// Loopback or RFC1918 — the server is yours. `localhost` in any case,
+/// explicit v4 loopback, and the private ranges a home docker/lan server
+/// actually lives on.
+pub fn is_local_base(base_url: &str) -> bool {
+    let lower = base_url.to_lowercase();
+    let host = lower
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
+    if host == "localhost" || host.ends_with(".localhost") || host == "host.docker.internal" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +157,37 @@ mod tests {
     #[test]
     fn unknown_model_is_unpriced_not_guessed() {
         assert!(pricing_for("some-local-model").is_none());
+    }
+
+
+    #[test]
+    fn subscription_providers_are_free_regardless_of_model() {
+        assert_eq!(cost_class("windsurf", "https://server.codeium.com", "swe-2-1-medium", false, false), CostClass::Free);
+        assert_eq!(cost_class("opencode", "https://opencode.ai/inference/go", "kimi-k3", false, false), CostClass::Free);
+    }
+
+    #[test]
+    fn local_base_urls_are_free_cloud_is_not() {
+        assert_eq!(cost_class("openai-compatible", "http://127.0.0.1:12434/engines/v1", "anything", false, false), CostClass::Free);
+        assert_eq!(cost_class("openai-compatible", "http://localhost:8080/v1", "anything", false, false), CostClass::Free);
+        assert_eq!(cost_class("openai-compatible", "http://192.168.1.50:8080/v1", "anything", false, false), CostClass::Free);
+        assert_eq!(cost_class("openai-compatible", "https://api.moonshot.ai/v1", "kimi-k3", false, false), CostClass::Paid);
+    }
+
+    #[test]
+    fn openrouter_free_suffix_and_unknown_defaults_paid() {
+        assert_eq!(cost_class("openai-compatible", "https://openrouter.ai/api/v1", "google/gemma-4-31b-it:free", false, false), CostClass::Free);
+        assert_eq!(cost_class("openai-compatible", "https://openrouter.ai/api/v1", "aion-labs/aion-3.0", false, false), CostClass::Paid);
+        // Unknown models group as paid — a wrong "free" spends money.
+        assert_eq!(cost_class("openai-compatible", "https://x.example/v1", "never-heard-of-it", false, false), CostClass::Paid);
+    }
+
+    #[test]
+    fn overrides_win_over_heuristics() {
+        assert_eq!(cost_class("openai-compatible", "https://api.moonshot.ai/v1", "kimi-k3", true, false), CostClass::Free);
+        assert_eq!(cost_class("opencode", "", "kimi-k3", false, true), CostClass::Paid);
+        // Contradictory overrides: paid wins — the conservative reading.
+        assert_eq!(cost_class("opencode", "", "kimi-k3", true, true), CostClass::Paid);
     }
 
     #[test]
