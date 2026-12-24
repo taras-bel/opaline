@@ -1625,3 +1625,176 @@ fn cascade_picker_filter_flattens_and_picks() {
     // The pick closes the popover — no menu rows survive.
     assert!(harness.all(Role::MenuItem).is_empty(), "popover must close on pick");
 }
+
+/// Mode switching end to end through the real composer: solo shows the
+/// single cascade, switching to Ментор writes the arrangement and the
+/// pickers reshape into the driver/ward pair — and switching back
+/// restores solo without a trace of the pair.
+#[test]
+fn mode_switcher_reshapes_the_composer() {
+    use opaline_core::orchestra::Arrangement;
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.session_id = "gui-1".into();
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+
+    // Solo: the single cascade trigger is present, no role-prefixed pair.
+    assert!(
+        harness.all(Role::Button).iter().any(|el| el.name() == Some("Провайдер и модель")),
+        "solo cascade present"
+    );
+    assert!(
+        !harness.all(Role::Button).iter().any(|el| el.name() == Some("Водитель — сильная модель")),
+        "no driver picker in solo"
+    );
+
+    // Switch to mentor through the mode select: it is the ComboBox whose
+    // current value is "Соло".
+    let mode_select = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|el| el.node.value() == Some("Соло"))
+        .expect("mode select exists and starts in solo");
+    harness.click_at(mode_select.center());
+    harness.frame();
+    harness.frame();
+    harness.click(Role::ListBoxOption, "Ментор");
+    harness.frame();
+    harness.frame();
+
+    // The arrangement flipped to Mentor with the current selection in both
+    // slots — the user refines from there, never types an id.
+    match &harness.app.arrangement {
+        Arrangement::Mentor { driver, ward } => {
+            assert_eq!(driver.provider, "moonshot");
+            assert_eq!(driver.model, "kimi-k3");
+            assert_eq!(ward.provider, "moonshot");
+            assert_eq!(ward.model, "kimi-k3");
+        }
+        other => panic!("expected Mentor arrangement after the switch, got {other:?}"),
+    }
+
+    // The pickers reshaped: the pair replaces the single cascade, and the
+    // consult-mentor row is gone — it configures nothing in this topology.
+    assert!(
+        harness.all(Role::Button).iter().any(|el| el.name() == Some("Водитель — сильная модель")),
+        "driver cascade present in mentor"
+    );
+    assert!(
+        harness.all(Role::Button).iter().any(|el| el.name() == Some("Подопечная — исполнитель")),
+        "ward cascade present in mentor"
+    );
+    assert!(
+        !harness.all(Role::Button).iter().any(|el| el.name() == Some("Провайдер и модель")),
+        "single cascade hidden in mentor"
+    );
+    assert!(
+        harness
+            .all(Role::ComboBox)
+            .iter()
+            .all(|el| el.node.value() != Some("Ментор: выкл")),
+        "consult-mentor row hidden in mentor"
+    );
+
+    // Refining a slot through the cascade: the ward pick keeps the driver.
+    let ward_trigger = harness
+        .all(Role::Button)
+        .into_iter()
+        .find(|el| el.name() == Some("Подопечная — исполнитель"))
+        .expect("ward cascade present");
+    harness.click_at(ward_trigger.center());
+    harness.frame();
+    harness.frame();
+    // Type into the filter: kimi-k3.1-pro is the ward upgrade target.
+    // Focus is already in the filter input — autofocus rides the cascade —
+    // so text arrives without clicking anything.
+    harness.type_text("k3.1");
+    harness.frame();
+    harness.settle();
+    harness.click(Role::MenuItem, "moonshot/kimi-k3.1-pro");
+    harness.frame();
+    harness.settle();
+    match &harness.app.arrangement {
+        Arrangement::Mentor { driver, ward } => {
+            assert_eq!(ward.model, "kimi-k3.1-pro", "ward refined through the cascade");
+            assert_eq!(driver.model, "kimi-k3", "driver preserved");
+        }
+        other => panic!("arrangement lost after ward refinement: {other:?}"),
+    }
+
+    // Switching back to solo: the single cascade returns, arrangement is Solo.
+    let mode_select = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|el| el.node.value() == Some("Ментор"))
+        .expect("mode select now shows mentor");
+    harness.click_at(mode_select.center());
+    harness.frame();
+    harness.frame();
+    harness.click(Role::ListBoxOption, "Соло");
+    harness.frame();
+    harness.frame();
+    assert!(
+        matches!(harness.app.arrangement, Arrangement::Solo),
+        "arrangement back to solo"
+    );
+    assert!(
+        harness.all(Role::Button).iter().any(|el| el.name() == Some("Провайдер и модель")),
+        "solo cascade restored"
+    );
+}
+
+/// The delegation block renders the ward's work nested under the mentor's
+/// instruction — snapshot pins the visual language: rail, collapsible,
+/// status line.
+#[test]
+fn delegation_block_renders_nested_ward_work() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.items.push(crate::transcript::DisplayItem::User { text: "сделай hello.txt".into(), attachments: Vec::new() });
+    app.items.push(crate::transcript::DisplayItem::Delegation {
+        description: String::new(),
+        instruction: "Create a file hello.txt containing exactly 'hi', then verify by reading it back".into(),
+        status: crate::transcript::ToolStatus::Done,
+        nested: vec![
+            crate::transcript::DisplayItem::Tool {
+                name: "write_file".into(),
+                summary: "hello.txt".into(),
+                status: crate::transcript::ToolStatus::Done,
+                preview: String::new(),
+            },
+            crate::transcript::DisplayItem::Assistant {
+                text: "WARD REPORT: created hello.txt with 'hi', verified by reading the bytes back".into(),
+                done: true,
+            },
+        ],
+    });
+    let mut harness = Harness::with(Setup::new().size(900, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    // Open the collapsible so the nested rows are in the tree — the header
+    // is a Button whose name carries the truncated instruction.
+    let header = harness
+        .all(Role::Button)
+        .into_iter()
+        .find(|el| el.name().is_some_and(|n| n.starts_with("делегирование")))
+        .expect("delegation header present");
+    harness.click_at(header.center());
+    harness.frame();
+    harness.settle();
+    // The ward's work is in the tree: the nested write_file row and report.
+    assert!(
+        harness.all(Role::Label).iter().any(|el| el.name() == Some("write_file")),
+        "nested ward tool row rendered"
+    );
+    assert!(
+        harness.find(Role::Label, "WARD REPORT: created hello.txt with 'hi', verified by reading the bytes back").is_some()
+            || harness.all(Role::Label).iter().any(|el| el.name().is_some_and(|n| n.contains("WARD REPORT"))),
+        "ward report rendered inside the block"
+    );
+    pin_snapshot(&mut harness, "delegation_block");
+}

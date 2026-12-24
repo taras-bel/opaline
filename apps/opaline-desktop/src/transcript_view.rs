@@ -57,6 +57,7 @@ pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
             });
         }
         DisplayItem::Tool { name, summary, status, preview } => tool_row(ui, name, summary, *status, preview),
+        DisplayItem::Delegation { instruction, status, nested, .. } => delegation_block(ui, instruction, *status, nested),
         DisplayItem::System { text } => {
             // A divider with the note in the middle: session boundaries and
             // interruptions are structure, not conversation.
@@ -158,6 +159,68 @@ fn tool_row(ui: &mut Ui<'_>, name: &str, summary: &str, status: ToolStatus, prev
                 });
             }
         }
+    });
+}
+
+/// A mentor-mode delegation: the row reads as a tool call — icon, what
+/// the ward was asked, status — and opening it reveals the ward's own
+/// turns nested under a rail. The user never meets the ward anywhere
+/// else; this block is the entire window into what the hands did.
+fn delegation_block(ui: &mut Ui<'_>, instruction: &str, status: ToolStatus, nested: &[DisplayItem]) {
+    let tk = tokens(ui);
+    let t = ui.theme();
+    let failed = matches!(status, ToolStatus::Errored | ToolStatus::Denied);
+    ui.column().w_fill().gap(4).children(|ui| {
+        let header = format!("делегирование — {}", truncate(instruction.lines().next().unwrap_or(""), 70));
+        ui.collapsible(&header).children(|ui| {
+            ui.row().w_fill().gap(10).pl(8).children(|ui| {
+                ui.column().w(2).h_fill().bg(t.border_strong).rounded(1).children(|_| {});
+                ui.column().w_fill().gap(6).children(|ui| {
+                    // The full instruction first — it is the mentor's own
+                    // words, the contract the ward worked against.
+                    ui.text(truncate(instruction, 800))
+                        .text_sm()
+                        .text_color(t.muted_foreground)
+                        .line_height(20)
+                        .selectable();
+                    if nested.is_empty() {
+                        let note = match status {
+                            ToolStatus::Running => "подопечная работает…",
+                            _ => "ходов подопечной не записано",
+                        };
+                        ui.text(note).text_size(12).text_color(tk.faint);
+                    } else {
+                        for item in nested {
+                            render_item(ui, item);
+                        }
+                    }
+                });
+            });
+        });
+        // The status line rides under the header, same visual language as
+        // tool rows — a running delegation must read as live at a glance.
+        ui.row().w_fill().pl(28).gap(8).items_center().children(|ui| {
+            let icon_color = if failed { tk.danger } else { t.muted_foreground };
+            ui.icon(IconName::Users).size(14).text_color(icon_color);
+            match status {
+                ToolStatus::Running => {
+                    ui.spinner().size(12);
+                    ui.text("подопечная выполняет").text_size(12).text_color(tk.faint);
+                }
+                ToolStatus::Done => {
+                    ui.icon(IconName::Check).size(13).text_color(tk.success);
+                    ui.text(format!("{} — ходов: {}", "завершено", nested.len())).text_size(12).text_color(tk.faint);
+                }
+                ToolStatus::Errored => {
+                    ui.icon(IconName::Close).size(13).text_color(tk.danger);
+                    ui.text("делегация failed").text_size(12).text_color(tk.danger);
+                }
+                ToolStatus::Denied => {
+                    ui.icon(IconName::Ban).size(13).text_color(tk.warning);
+                    ui.text("запрещено").text_size(12).text_color(tk.warning);
+                }
+            }
+        });
     });
 }
 

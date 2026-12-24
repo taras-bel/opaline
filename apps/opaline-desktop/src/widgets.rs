@@ -241,6 +241,18 @@ pub fn cascade_model_picker(
     aria_label: &str,
 ) -> Option<(String, String)> {
     let mut picked: Option<(String, String)> = None;
+    // cpui buttons paint their text at natural width — nothing clips it —
+    // so a long model id would bleed over the neighbouring controls (the
+    // width_720 snapshot caught exactly this). The trigger therefore
+    // truncates to a budget derived from its own fixed width: icon plus
+    // padding cost ~40px, small-font latin/cyrillic averages ~7px a char.
+    // Crude typography, honest pixels — the full id is one popover away.
+    let px = match width.into() {
+        cpui::Sizing::Fixed(px) => px,
+        _ => 200.0,
+    };
+    let budget = ((px - 40.0) / 7.0).max(8.0) as usize;
+    let trigger_label = crate::transcript::truncate(trigger_label, budget);
     let trigger = ui
         .button(trigger_label)
         .icon(IconName::ChevronDown)

@@ -37,6 +37,7 @@ pub struct Intents {
     pub open_settings: bool,
     pub selection: Option<(String, String)>,
     pub mentor: Option<opaline_core::config::MentorSelection>,
+    pub arrangement: Option<opaline_core::orchestra::Arrangement>,
     pub send: bool,
     pub submitted: bool,
     pub stop: bool,
@@ -949,19 +950,73 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 if icon_button(ui, IconName::Paperclip, "Прикрепить файл") {
                     it.attach = true;
                 }
-                if !providers.is_empty() {
+                // The orchestration mode switcher: one select, and the
+                // pickers after it reshape to the topology — solo keeps
+                // the single cascade, mentor replaces it with the driver
+                // and ward pair. Duo joins the list when its orchestrator
+                // lands — an exposed mode that silently solos would be a
+                // lie in the interface.
+                use opaline_core::orchestra::{Arrangement, ModelRef};
+                let mode_entries = [
+                    ("solo".to_string(), "Соло".to_string()),
+                    ("mentor".to_string(), "Ментор".to_string()),
+                ];
+                let mut mode_value = match &app.arrangement {
+                    Arrangement::Mentor { .. } => "mentor".to_string(),
+                    _ => "solo".to_string(),
+                };
+                let mode_before = mode_value.clone();
+                ui.select(&mut mode_value, &mode_entries).small().w(104);
+                if mode_value != mode_before {
+                    let next = if mode_value == "mentor" {
+                        // Sensible slots: the config's last mentor pair if
+                        // there is one, else the current selection in both —
+                        // the user refines from there, never types an id.
+                        let fallback = ModelRef::new(selected_provider.clone(), selected_model.clone());
+                        match &app.config.arrangement {
+                            Some(Arrangement::Mentor { driver, ward }) => Arrangement::Mentor { driver: driver.clone(), ward: ward.clone() },
+                            _ => Arrangement::Mentor { driver: fallback.clone(), ward: fallback },
+                        }
+                    } else {
+                        Arrangement::Solo
+                    };
+                    it.arrangement = Some(next);
+                }
+                let groups: Vec<crate::widgets::CascadeProvider> = app
+                    .config
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(crate::widgets::cascade_group)
+                    .collect();
+                let mentor_pair = match &app.arrangement {
+                    Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
+                    _ => None,
+                };
+                if let Some((driver, ward)) = mentor_pair {
+                    // Mentor mode: two cascades, role-prefixed so neither
+                    // trigger is ambiguous — Водитель drives, Подопечная
+                    // executes.
+                    let d_trigger = format!("В: {}/{}", driver.provider, driver.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &d_trigger, 190, "Водитель — сильная модель") {
+                        it.arrangement = Some(Arrangement::Mentor {
+                            driver: ModelRef::new(p, m),
+                            ward: ward.clone(),
+                        });
+                    }
+                    let w_trigger = format!("П: {}/{}", ward.provider, ward.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &w_trigger, 190, "Подопечная — исполнитель") {
+                        it.arrangement = Some(Arrangement::Mentor {
+                            driver: driver.clone(),
+                            ward: ModelRef::new(p, m),
+                        });
+                    }
+                } else if !providers.is_empty() {
                     // One cascade picker replaces the provider+model pair:
                     // providers as rows, each opening its models beside —
                     // free block first, then paid — and a filter input on
                     // top, because typing two letters is the only
                     // navigation that scales at 300+ catalogs.
-                    let groups: Vec<crate::widgets::CascadeProvider> = app
-                        .config
-                        .providers
-                        .iter()
-                        .filter(|p| p.enabled)
-                        .map(crate::widgets::cascade_group)
-                        .collect();
                     let trigger = if selected_model.is_empty() {
                         selected_provider.clone()
                     } else {
@@ -979,10 +1034,12 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     ("high".to_string(), "Усилие: высокое"),
                 ];
                 ui.select(&mut app.effort, &efforts).small().w(140);
-                // The mentor — second brain of the session. Values are
-                // indices into `keys` because model ids carry colons of
-                // their own; index 0 is always "off".
-                {
+                // The consult-mentor — the solo arrangement's second brain,
+                // hidden in mentor mode where the inverse topology is the
+                // driver itself and the row would configure nothing.
+                // Values are indices into `keys` because model ids carry
+                // colons of their own; index 0 is always "off".
+                if matches!(app.arrangement, Arrangement::Solo) {
                     use opaline_core::config::MentorSelection;
                     let clis = app.cli_mentors.get_or_insert_with(opaline_core::detect_cli_mentors).clone();
                     let mut keys: Vec<MentorSelection> = vec![MentorSelection::Off];

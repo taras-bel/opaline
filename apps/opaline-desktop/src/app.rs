@@ -159,6 +159,9 @@ pub struct OpalineApp {
     /// What the running driver was built with — the composer select
     /// compares against this to detect a change needing a driver rebuild.
     pub(crate) mentor_in_driver: opaline_core::config::MentorSelection,
+    /// The orchestration arrangement of the active session, synced from
+    /// its row on every switch — the mode switcher's display state.
+    pub(crate) arrangement: opaline_core::orchestra::Arrangement,
 }
 
 impl OpalineApp {
@@ -220,6 +223,7 @@ impl OpalineApp {
             editors: None,
             cli_mentors: None,
             mentor_in_driver,
+            arrangement: opaline_core::orchestra::Arrangement::default(),
             scroll_needed: true,
         }
     }
@@ -282,6 +286,12 @@ impl OpalineApp {
                 }),
                 DisplayItem::System { text } => format!("system: {text}"),
                 DisplayItem::Todos { items } => format!("todos: {} items", items.len()),
+                DisplayItem::Delegation { nested, status, .. } => format!("delegation:{}:{}", match status {
+                    ToolStatus::Running => "running",
+                    ToolStatus::Done => "done",
+                    ToolStatus::Errored => "error",
+                    ToolStatus::Denied => "denied",
+                }, nested.len()),
             })
             .collect()
     }
@@ -389,6 +399,12 @@ impl OpalineApp {
     /// Configured provider ids — debug/test surface.
     pub fn provider_models(&self, id: &str) -> Vec<String> {
         self.config.provider(id).map(|p| p.models.clone()).unwrap_or_default()
+    }
+
+    /// The session's orchestration topology — solo, or who drives and who
+    /// executes. Tests assert the seeding; the composer reads the field.
+    pub fn arrangement(&self) -> &opaline_core::orchestra::Arrangement {
+        &self.arrangement
     }
 
     pub fn usage(&self) -> (u64, u64) {
@@ -666,6 +682,19 @@ impl OpalineApp {
                 }
                 if name == "todo_write" && !is_error {
                     self.refresh_todos_item();
+                }
+                if name == "delegate" && !is_error {
+                    // The ward finished — its segment is persisted now, so
+                    // the bare tool row becomes the nested block without
+                    // waiting for a session rebuild.
+                    let ws_id = self.active_workspace.clone();
+                    if let Some(host) = self.hosts.get(&ws_id) {
+                        let sessions = opaline_core::SessionStore::new(host.store.clone());
+                        let ward = sessions
+                            .load_messages(&format!("{}-ward", self.session_id))
+                            .unwrap_or_default();
+                        crate::transcript::stitch_delegations(&mut self.items, &ward);
+                    }
                 }
             }
             RuntimeEvent::ToolDenied { name, reason } => {
@@ -1470,6 +1499,13 @@ impl App for OpalineApp {
                     self.switch_session(session);
                 }
             }
+        }
+        // Arrangement change: the session row is the truth, the config
+        // remembers the choice for future new sessions, the driver
+        // rebuilds — the topology is baked into the assembly exactly like
+        // provider/model/effort.
+        if let Some(arr) = it.arrangement.take() {
+            self.apply_arrangement(arr);
         }
         // Effort follows the same rule as provider/model: the session row
         // remembers, the driver rebuilds — a resume must not silently

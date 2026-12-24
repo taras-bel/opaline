@@ -395,23 +395,16 @@ impl OpalineApp {
             None => (String::new(), String::new()),
         };
 
-        // The orchestration arrangement is a session fact, full stop:
-        // the row's cell IS the truth, empty means solo. The config
-        // default only seeds brand-new rows at creation (below) — an
-        // existing empty cell is a session that IS solo, including the
-        // deliberate switch-back, and must not resurrect the default.
-        let arrangement = self
-            .hosts
-            .get(&ws_id)
-            .and_then(|h| SessionStore::new(h.store.clone()).arrangement_cell(&session_id).ok().flatten())
-            .map(|cell| opaline_core::orchestra::Arrangement::from_column(&cell))
-            .unwrap_or_default();
 
         // Row creation + effort reconciliation, exactly the ordering the
         // M2 live test pinned: INSERT first, write-back after.
         let effort = {
             let Some(host) = self.hosts.get(&ws_id) else { return };
             let sessions = SessionStore::new(host.store.clone());
+            // Seeding is decided BEFORE the insert: a row that does not
+            // exist yet is the only kind that inherits the config default
+            // arrangement. Existing rows keep their truth, empty included.
+            let is_fresh = sessions.arrangement_cell(&session_id).ok().flatten().is_none();
             let _ = sessions.create_session_full(
                 &session_id,
                 &workspace_path.display().to_string(),
@@ -419,6 +412,11 @@ impl OpalineApp {
                 &provider_id,
                 crate::app::mode_name(self.mode),
             );
+            if is_fresh {
+                if let Some(default_arrangement) = &self.config.arrangement {
+                    let _ = sessions.update_arrangement(&session_id, &default_arrangement.to_column());
+                }
+            }
             let row_effort = sessions.effort(&session_id).ok().flatten().unwrap_or_default();
             let effort = if row_effort.is_empty() { self.effort.clone() } else { row_effort.clone() };
             if effort != row_effort {
@@ -428,6 +426,19 @@ impl OpalineApp {
         };
         self.effort = effort.clone();
         self.effort_in_driver = effort.clone();
+
+        // The orchestration arrangement is a session fact, read after the
+        // seeding above so a fresh row already carries it: the cell IS the
+        // truth, empty means solo. An existing empty cell is a session
+        // that IS solo — including the deliberate switch-back — and must
+        // not resurrect the config default.
+        let arrangement = self
+            .hosts
+            .get(&ws_id)
+            .and_then(|h| SessionStore::new(h.store.clone()).arrangement_cell(&session_id).ok().flatten())
+            .map(|cell| opaline_core::orchestra::Arrangement::from_column(&cell))
+            .unwrap_or_default();
+        self.arrangement = arrangement.clone();
 
         // Build the driver. Channels are tagged; the old control dropping
         // closes the old driver's inbox and it winds down on its own.
@@ -494,43 +505,83 @@ impl OpalineApp {
                     // the user transparently), and the vault-armed prompt.
                     // Studio workspaces speak their studio first: the design
                     // charter and system, or the video timeline model.
-                    // The mentor — second brain of the session. When the
-                    // user configured one, the consult tool joins the
-                    // toolset and the prompt teaches when to use it; the
-                    // meter's error-streak nudge does the reminding.
-                    let mentor = opaline_core::mentor::build_mentor(&self.config.mentor, &self.config);
+                    // The consult-mentor is the SOLO arrangement's second
+                    // brain — in a mentor-arranged session the inverse
+                    // topology already IS the driver, and carrying both
+                    // would be two mentors, no hands.
+                    let mentor_arrangement = match &arrangement {
+                        opaline_core::orchestra::Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
+                        _ => None,
+                    };
+                    let mentor = if mentor_arrangement.is_none() {
+                        opaline_core::mentor::build_mentor(&self.config.mentor, &self.config)
+                    } else {
+                        None
+                    };
                     if let Some(m) = &mentor {
                         prompt_extra.push_str(&opaline_core::mentor::mentor_prompt_section(&m.label));
                     }
                     let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
                         .map(|p| format!("{p}\n\n---\n\n"))
                         .unwrap_or_default();
-                    let full_prompt = format!("{studio}{}{}", opaline_core::prompt::system_prompt(self.mode), prompt_extra);
+                    let mut full_prompt = format!("{studio}{}{}", opaline_core::prompt::system_prompt(self.mode), prompt_extra);
                     if let Some(m) = mentor {
                         tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
                     }
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
-                    let child_tools = tools.clone();
-                    tools.push(Arc::new(opaline_core::SubagentTool::new(
-                        provider.clone(),
-                        child_tools,
-                        host.store.clone(),
-                        wiring.engine.clone(),
-                        handler_dyn.clone(),
-                        model.clone(),
-                        workspace_path.clone(),
-                        full_prompt.clone(),
-                        hooks.clone(),
-                    )));
+                    let mut driver_provider = provider.clone();
+                    let mut driver_model = model.clone();
+                    if let Some((driver_ref, ward_ref)) = mentor_arrangement {
+                        // Mentor arrangement: the strong model drives with
+                        // read-only inspection + delegate, the ward executes
+                        // on its own provider. Same factory as the CLI —
+                        // one topology, two front-ends. Unresolvable refs
+                        // degrade the session to solo rather than bricking
+                        // it: a provider removed from config must not make
+                        // the session unopenable.
+                        let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e)))
+                            .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e))));
+                        if let Some(((mentor_p, _), (ward_p, _ward_entry))) = pair {
+                            let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
+                                &tools,
+                                ward_p,
+                                &ward_ref.model,
+                                &ward_ref.provider,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn.clone(),
+                                workspace_path.clone(),
+                                &full_prompt,
+                                hooks.clone(),
+                            );
+                            tools = mentor_tools;
+                            full_prompt = mentor_prompt;
+                            driver_provider = mentor_p;
+                            driver_model = driver_ref.model.clone();
+                        }
+                    } else {
+                        let child_tools = tools.clone();
+                        tools.push(Arc::new(opaline_core::SubagentTool::new(
+                            provider.clone(),
+                            child_tools,
+                            host.store.clone(),
+                            wiring.engine.clone(),
+                            handler_dyn.clone(),
+                            model.clone(),
+                            workspace_path.clone(),
+                            full_prompt.clone(),
+                            hooks.clone(),
+                        )));
+                    }
                     let runtime = Arc::new(
                         AgentRuntime::new(
-                            provider,
+                            driver_provider,
                             tools,
                             host.store.clone(),
                             wiring.engine.clone(),
                             handler_dyn,
-                            model.clone(),
+                            driver_model,
                             workspace_path.clone(),
                         )
                         .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
@@ -616,6 +667,30 @@ impl OpalineApp {
         self.switch_session(session);
     }
 
+    /// Arrangement change: written to the session row (the truth) and
+    /// the config (the default for future new sessions), then the driver
+    /// rebuilds — the topology is baked into the assembly, not per-call.
+    pub(crate) fn apply_arrangement(&mut self, arrangement: opaline_core::orchestra::Arrangement) {
+        if self.session_id.is_empty() || self.active_workspace.is_empty() {
+            return;
+        }
+        let ws_id = self.active_workspace.clone();
+        if let Some(host) = self.hosts.get(&ws_id) {
+            let sessions = SessionStore::new(host.store.clone());
+            let _ = sessions.update_arrangement(&self.session_id, &arrangement.to_column());
+        }
+        // The mode switcher's memory: solo clears the default (absence IS
+        // solo), anything else seeds the next new session.
+        self.config.arrangement = match &arrangement {
+            opaline_core::orchestra::Arrangement::Solo => None,
+            other => Some(other.clone()),
+        };
+        let _ = self.config.save();
+        self.arrangement = arrangement;
+        let session = self.session_id.clone();
+        self.switch_session(session);
+    }
+
     /// Effort change: the driver rebuilds because the wire parameter is
     /// baked into the runtime, not per-call.
     pub(crate) fn apply_effort(&mut self) {
@@ -640,6 +715,12 @@ impl OpalineApp {
         }
         for message in &messages {
             append_historical(&mut self.items, message);
+        }
+        // Mentor-mode transcripts: pair every delegate row with its ward
+        // segment — the nested block is the only window into the hands.
+        let ward_messages = sessions.load_messages(&format!("{session_id}-ward")).unwrap_or_default();
+        if !ward_messages.is_empty() {
+            crate::transcript::stitch_delegations(&mut self.items, &ward_messages);
         }
         self.items.push(DisplayItem::System { text: "— история восстановлена из базы —".into() });
         // The task list is current state, not history — it re-reads from

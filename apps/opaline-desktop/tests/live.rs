@@ -1234,3 +1234,99 @@ fn design_stack_scaffolds_builds_and_tests_end_to_end() {
     });
     assert!(green, "checks green: {:?}", harness.app.studio_state.checks.as_ref().map(|c| c.2.clone()));
 }
+
+/// Mentor mode end to end through the real interface: the strong model
+/// drives, delegates to the ward, the ward executes with real tools, the
+/// delegation renders as a nested block — and the file lands on disk.
+/// Provider split mirrors the user's real usage: windsurf drives (the
+/// brain), opencode executes (the hands) — both entries read from the
+/// machine's own config at test time, so no key ever enters the repo and
+/// the test skips cleanly anywhere else.
+#[test]
+fn live_mentor_mode_delegates_and_the_ward_delivers() {
+    use opaline_core::orchestra::{Arrangement, ModelRef};
+    let real = OpalineConfig::load();
+    let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("windsurf provider not configured — skipping mentor live test");
+        return;
+    };
+    let Some(oc) = real.providers.iter().find(|p| p.id == "opencode" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("opencode provider not configured — skipping mentor live test");
+        return;
+    };
+    let mut config = OpalineConfig::default();
+    config.providers.push(ws);
+    config.providers.push(oc);
+    config.default_provider = Some("windsurf".into());
+    config.default_model = Some("swe-2-1".into());
+    // Writes never touch the user's real config.
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    config.arrangement = Some(Arrangement::Mentor {
+        driver: ModelRef::new("windsurf", "swe-2-1"),
+        ward: ModelRef::new("opencode", "glm-5.3-fast"),
+    });
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("mentor"));
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+    harness.frame();
+
+    // The arrangement seeded: the composer shows the pair, not the single cascade.
+    assert!(
+        matches!(harness.app.arrangement(), Arrangement::Mentor { .. }),
+        "arrangement seeded from config"
+    );
+
+    send_message(
+        &mut harness,
+        "Create a file called mentor-proof.txt containing exactly the text: delegation-works. Then stop.",
+    );
+
+    // The chain is long — mentor plans, delegates, the ward runs its own
+    // turns, the mentor verifies. Auto-approve every permission card the
+    // ward's work raises: the shared engine surfaces them in this GUI,
+    // which is itself part of what is being proven.
+    let deadline = Instant::now() + Duration::from_secs(480);
+    let mut delegation_seen = false;
+    let mut finished = false;
+    while Instant::now() < deadline {
+        harness.frame();
+        if harness.app.pending_permission_tool().is_some() {
+            harness.click(Role::Button, "Разрешить");
+        }
+        if harness.app.debug_items().iter().any(|i| i.starts_with("delegation:")) {
+            delegation_seen = true;
+        }
+        if delegation_seen && !harness.app.is_turn_active() && harness.app.pending_permission_tool().is_none() {
+            // A quiet beat after the turn — the stitch lands on completion.
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    harness.frame();
+    harness.frame();
+    assert!(finished, "mentor chain never completed: {:?}", harness.app.debug_items());
+
+    // The truth on disk — the ward really wrote through real tools.
+    let proof = root.join("mentor-proof.txt");
+    assert!(proof.exists(), "mentor-proof.txt on disk; items: {:?}", harness.app.debug_items());
+    let body = std::fs::read_to_string(&proof).unwrap();
+    assert!(body.contains("delegation-works"), "file content: {body:?}");
+
+    // The transcript carries the delegation as a nested block — the only
+    // window into the ward's work the user ever gets.
+    let delegations: Vec<String> = harness
+        .app
+        .debug_items()
+        .into_iter()
+        .filter(|i| i.starts_with("delegation:"))
+        .collect();
+    assert!(!delegations.is_empty(), "delegation blocks: {:?}", harness.app.debug_items());
+    assert!(
+        delegations.iter().any(|d| d.starts_with("delegation:done:") && !d.ends_with(":0")),
+        "at least one finished delegation with ward turns inside: {delegations:?}"
+    );
+}
