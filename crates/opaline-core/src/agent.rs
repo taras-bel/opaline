@@ -491,8 +491,10 @@ impl AgentRuntime {
     }
 
     /// One delegated turn for the subagent machinery: no inbox, no
-    /// steering, no multi-turn loop — exactly one user prompt in, the
-    /// final assistant report out. Runs entirely on the caller's future,
+    /// steering, no multi-turn loop — one user prompt in, the final
+    /// assistant report out. Resuming: an existing session id continues
+    /// its transcript with full memory, a fresh one starts empty.
+    /// Runs entirely on the caller's future,
     /// which is what makes interruption structurally clean: dropping the
     /// future drops the child with it, so orphaned subagents are
     /// impossible by construction. Events sink into a void channel; the
@@ -516,7 +518,12 @@ impl AgentRuntime {
             &self.model,
             "delegated",
         );
-        let mut history: Vec<Message> = Vec::new();
+        // Resume semantics: an existing session's transcript IS the
+        // starting context — the mentor's ward must remember its own work
+        // and its own mistakes across delegations, and a one-shot child
+        // simply finds nothing. Goldfish delegation would make the ward
+        // topology pointless.
+        let mut history: Vec<Message> = sessions.load_messages(session_id).unwrap_or_default();
         let seq = sessions.next_turn_seq(session_id)?;
         sessions.open_turn(session_id, seq)?;
         let user_msg = Message::user(prompt);

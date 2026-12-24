@@ -144,32 +144,48 @@ impl SessionStore {
     }
 
     pub fn append_message(&self, session_id: &str, turn_seq: i64, message: &Message) -> anyhow::Result<()> {
+        self.append_message_authored(session_id, turn_seq, message, "")
+    }
+
+    /// The general form: `author` names the actual speaker when it is not
+    /// the natural one for the role — duo tags each assistant row with the
+    /// model that produced it. Empty keeps the row indistinguishable from
+    /// everything written before the column existed.
+    pub fn append_message_authored(&self, session_id: &str, turn_seq: i64, message: &Message, author: &str) -> anyhow::Result<()> {
         let role = serde_json::to_string(&message.role)?;
         let parts = serde_json::to_string(&message.parts)?;
         self.store.lock().execute(
-            "INSERT INTO messages (session_id, turn_seq, role, parts, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![session_id, turn_seq, role.trim_matches('"'), parts, now_millis()],
+            "INSERT INTO messages (session_id, turn_seq, role, parts, author, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![session_id, turn_seq, role.trim_matches('"'), parts, author, now_millis()],
         )?;
         Ok(())
     }
 
     /// Load the full message history of a session, ordered by insertion.
     pub fn load_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
+        Ok(self.load_messages_authored(session_id)?.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// The authored form: each message paired with its author cell —
+    /// empty for natural authorship. Duo rendering and the mirrored
+    /// projection both key off this.
+    pub fn load_messages_authored(&self, session_id: &str) -> anyhow::Result<Vec<(Message, String)>> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare(
-            "SELECT role, parts FROM messages WHERE session_id = ?1 ORDER BY id",
+            "SELECT role, parts, author FROM messages WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([session_id], |row| {
             let role: String = row.get(0)?;
             let parts: String = row.get(1)?;
-            Ok((role, parts))
+            let author: String = row.get(2)?;
+            Ok((role, parts, author))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (role, parts) = row?;
+            let (role, parts, author) = row?;
             let role = serde_json::from_str(&format!("\"{role}\""))?;
             let parts = serde_json::from_str(&parts)?;
-            out.push(Message { role, parts });
+            out.push((Message { role, parts }, author));
         }
         Ok(out)
     }

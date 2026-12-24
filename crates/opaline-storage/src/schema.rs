@@ -113,6 +113,14 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE sessions ADD COLUMN arrangement TEXT NOT NULL DEFAULT '';
     "#,
+    // v6 — per-message authorship for multi-agent transcripts: empty is
+    // the natural author of the role (the session's model for assistant,
+    // the user for user), anything else names the actual speaker — duo
+    // renders "windsurf/swe-2-1" over its half of the rows. Default-empty
+    // means every pre-existing row is already correct without backfill.
+    r#"
+    ALTER TABLE messages ADD COLUMN author TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
