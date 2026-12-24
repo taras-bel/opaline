@@ -811,10 +811,18 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
         .map(|(p, _)| p.clone())
         .or_else(|| providers.first().map(|(id, _)| id.clone()))
         .unwrap_or_default();
+    // The combobox label is the FULL id, not short_model: filtering matches
+    // against the label, and a truncated label would hide any model whose
+    // distinguishing middle got cut — a real failure mode at 300+ entries.
+    // Sorted so families cluster when browsing the unfiltered list.
     let models: Vec<(String, String)> = app
         .config
         .provider(&selected_provider)
-        .map(|p| p.models.iter().map(|m| (m.clone(), short_model(m))).collect())
+        .map(|p| {
+            let mut v: Vec<(String, String)> = p.models.iter().map(|m| (m.clone(), m.clone())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        })
         .unwrap_or_default();
     let selected_model = app
         .selection
@@ -950,9 +958,11 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         }
                     }
                     if !models.is_empty() {
+                        // Combobox, not select: the windsurf catalog alone is
+                        // 300+ entries — a flat dropdown is unnavigable at
+                        // that size, while typing two letters is not.
                         let mut current_model = selected_model.clone();
-                        ui.select(&mut current_model, &models).small().w(200);
-                        if current_model != selected_model {
+                        if ui.combobox(&mut current_model, &models).small().w(200).changed() {
                             it.selection = Some((current_provider.clone(), current_model.clone()));
                         }
                     }
@@ -977,7 +987,9 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         for m in &p.models {
                             keys.push(MentorSelection::Provider { provider: p.id.clone(), model: m.clone() });
                             let idx = (keys.len() - 1).to_string();
-                            options.push((idx, format!("M: {}/{}", p.id, short_model(m))));
+                            // Full id, not short_model — same filtering-fidelity reason as the
+                            // model combobox: the query matches against this label.
+                            options.push((idx, format!("M: {}/{}", p.id, m)));
                         }
                     }
                     for c in &clis {
@@ -998,8 +1010,10 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     }
                     let cur = keys.iter().position(|k| *k == app.mentor_in_driver).unwrap_or(0).to_string();
                     let mut picked = cur.clone();
-                    ui.select(&mut picked, &options).small().w(150);
-                    if picked != cur {
+                    // Same scale problem as the model picker, squared: the
+                    // list is providers × models, so one large catalog
+                    // multiplies into hundreds of rows.
+                    if ui.combobox(&mut picked, &options).small().w(150).changed() {
                         if let Some(sel) = picked.parse::<usize>().ok().and_then(|i| keys.get(i)).cloned() {
                             it.mentor = Some(sel);
                         }

@@ -228,8 +228,20 @@ fn enter_submits_and_shift_enter_keeps_the_newline() {
 
     // Plain Enter submits: no stray newline lands in the field (the old
     // bug — Enter treated as an edit — would leave "hello\n" here).
+    eprintln!("before enter: rows={} input={:?} focused={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.input,
+        harness.focused().and_then(|f| f.node.value().map(str::to_string)));
     harness.key(cpui::Key::Enter);
+    eprintln!("after enter: rows={} input={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.input);
     harness.frame();
+    harness.frame();
+    eprintln!("settled: rows={} selection={:?} focused={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.selection,
+        harness.focused().and_then(|f| f.node.value().map(str::to_string)));
+    for el in harness.all(Role::ComboBox) {
+        eprintln!("combobox value: {:?}", el.node.value());
+    }
     assert_eq!(harness.app.input, "hello", "plain Enter submits without a stray newline: {:?}", harness.app.input);
 
     // Shift+Enter is a newline, not a submit.
@@ -240,8 +252,20 @@ fn enter_submits_and_shift_enter_keeps_the_newline() {
     // And a plain Enter after that submits too: the editor's inserted
     // newline is taken back out, the Shift+Enter one stays — nothing
     // accumulates.
+    eprintln!("before enter: rows={} input={:?} focused={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.input,
+        harness.focused().and_then(|f| f.node.value().map(str::to_string)));
     harness.key(cpui::Key::Enter);
+    eprintln!("after enter: rows={} input={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.input);
     harness.frame();
+    harness.frame();
+    eprintln!("settled: rows={} selection={:?} focused={:?}",
+        harness.all(Role::ListBoxOption).len(), harness.app.selection,
+        harness.focused().and_then(|f| f.node.value().map(str::to_string)));
+    for el in harness.all(Role::ComboBox) {
+        eprintln!("combobox value: {:?}", el.node.value());
+    }
     assert_eq!(harness.app.input, "hello\n", "plain Enter after a newline submits cleanly: {:?}", harness.app.input);
 }
 
@@ -1238,3 +1262,71 @@ fn studio_prompts_follow_the_project_kind() {
     assert!(crate::studio_view::studio_prompt_for(&v).unwrap().contains("timeline.json"));
     assert!(crate::studio_view::studio_prompt_for(dir.path()).is_none(), "plain dirs get no studio prompt");
 }
+
+/// 350+ entries in one catalog: the composer's model picker must stay
+/// navigable — type two letters, get a filtered list, Enter picks.
+#[test]
+fn model_combobox_filters_a_large_catalog() {
+    let mut app = fixture_app();
+    let mut models: Vec<String> = (0..350).map(|i| format!("filler-model-{i:03}")).collect();
+    models.push("swe-2-1-medium".into());
+    models.push("swe-2-1-max".into());
+    app.config.providers.push(opaline_core::config::ProviderEntry {
+        id: "windsurf".into(),
+        kind: ProviderKind::Windsurf,
+        base_url: String::new(),
+        api_key: Some("cog_x".into()),
+        models,
+        enabled: true,
+    });
+    app.selection = Some(("windsurf".into(), "filler-model-000".into()));
+    // apply_selection refuses to run without an active session — it writes
+    // the choice into the session row, not just memory — so the fixture
+    // must model one, or the pick is silently dropped exactly like a real
+    // no-session window would drop it.
+    app.session_id = "gui-1".into();
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+
+    // The pickers are nameless ComboBox nodes — the model one is told apart
+    // by its value carrying the current model id.
+    let field = harness
+        .all(Role::ComboBox)
+        .into_iter()
+        .find(|el| el.node.value().is_some_and(|v| v.contains("filler-model-000")))
+        .expect("the model picker renders the current model");
+    harness.click_at(field.center());
+    harness.frame();
+    harness.frame();
+    harness.type_text("swe-2-1");
+    harness.frame();
+    harness.frame();
+
+    let options = harness.all(Role::ListBoxOption);
+    let names: Vec<String> = options.iter().filter_map(|o| o.name().map(str::to_string)).collect();
+    eprintln!("OPTIONS: {names:?}");
+    assert!(names.iter().any(|n| n.contains("swe-2-1-medium")), "typed filter surfaces the swe family: {names:?}");
+    assert!(names.len() < 10, "350 fillers are filtered OUT, not rendered: {} rows", names.len());
+
+    // Narrow to one match and pick it the way the widget is meant to be
+    // driven — the keyboard. A mouse click on the row is the same pick, but
+    // type-then-Enter is the interaction this optimization exists for.
+    harness.type_text("-med");
+    harness.frame();
+    let narrowed = harness.all(Role::ListBoxOption);
+    assert_eq!(narrowed.len(), 1, "the refined query leaves exactly one row");
+    harness.key(cpui::Key::Enter);
+    harness.frame();
+    // Enter arrives with its character as text in the same frame; the
+    // combobox defers such keys so they act on the options the text leaves,
+    // meaning the pick lands a frame later.
+    harness.frame();
+    harness.frame();
+    assert_eq!(
+        harness.app.selection.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+        Some(("windsurf", "swe-2-1-medium")),
+        "the pick reached the composer selection"
+    );
+}
+
