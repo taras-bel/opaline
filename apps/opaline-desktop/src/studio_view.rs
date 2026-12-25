@@ -88,7 +88,7 @@ pub struct StudioState {
     /// setup (no browser, dead port) must cost one honest error, not a
     /// per-frame subprocess storm. Turn finishes re-shoot through their
     /// own event path, so nothing is lost.
-    pub last_auto_decision: Option<AutoShot>,
+    pub(crate) last_auto_decision: Option<AutoShot>,
     pub shot_error: Option<String>,
     /// The device width the preview shot renders at — 390/768/1280.
     pub design_viewport: u32,
