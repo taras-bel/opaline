@@ -255,6 +255,17 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
     });
     ui.column().w_fill().h(1).bg(t.border).children(|_| {});
 
+    let dev_alive = app
+        .hosts
+        .get(&app.active_workspace)
+        .map(|h| h.run_snapshot.iter().any(|(n, alive, _)| n == "dev" && *alive))
+        .unwrap_or(false);
+    let has_dev_script = app
+        .hosts
+        .get(&app.active_workspace)
+        .map(|h| h.project_config.scripts.run.iter().any(|a| a.name == "dev"))
+        .unwrap_or(false);
+    let dev_down = stacked && !dev_alive;
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.row().w_fill().justify_center().py(16).children(|ui| {
             match &app.studio_state.shot {
@@ -264,7 +275,39 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                     let max_w = ui.available_width() - 48.0;
                     let max_h = 640.0;
                     let scale = (max_w / w.max(1) as f32).min(max_h / h.max(1) as f32).min(1.0);
-                    ui.image(bmp).size(w as f32 * scale, h as f32 * scale).alt("превью проекта");
+                    ui.column().items_center().gap(8).children(|ui| {
+                        ui.image(bmp).size(w as f32 * scale, h as f32 * scale).alt("превью проекта");
+                        if dev_down {
+                            ui.text("dev-сервер остановлен — снимок показывает прошлое состояние, не текущее")
+                                .text_size(11)
+                                .text_color(tk.warning);
+                        }
+                    });
+                }
+                _ if dev_down => {
+                    // The honest card: the preview is a live dev server
+                    // and there is nothing to shoot until it runs. The
+                    // button rides the run panel's own machinery; the
+                    // post-start shot is automatic (the empty-state loop
+                    // fires the moment the snapshot flips alive).
+                    ui.column().w(340.0).gap(10).items_center().py(24).children(|ui| {
+                        ui.icon(IconName::Terminal).size(24).text_color(tk.faint);
+                        ui.text("dev-сервер не работает").text_sm().font_semibold();
+                        ui.text("Превью снимается с живого dev-сервера проекта. Запустите его — снимок сделается сам, как только сервер поднимется.")
+                            .text_size(12)
+                            .text_color(tk.faint)
+                            .line_height(18);
+                        if has_dev_script {
+                            if ui.button("Запустить dev").icon(IconName::Play).primary().clicked() {
+                                it.run_start = Some("dev".into());
+                            }
+                        } else {
+                            ui.text("Скрипт «dev» не объявлен в opaline.json этого проекта.")
+                                .text_size(12)
+                                .text_color(tk.warning)
+                                .line_height(18);
+                        }
+                    });
                 }
                 _ => {
                     // The panel should never sit empty when there is

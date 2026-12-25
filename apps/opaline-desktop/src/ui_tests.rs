@@ -1118,6 +1118,14 @@ installStudioHook('onyx');
     app.workspace_path = dir_path;
     app.view_mode = crate::app::ViewMode::Design;
     app.studio_state.checks = None;
+    // The common real-world state of a stacked project: the dev script is
+    // declared (the scaffold writes it) but the server is not running —
+    // pins the honest dev-down card WITH the launch button.
+    let ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    app.host_open(&ws_a).unwrap();
+    app.hosts.get_mut("ws-a").unwrap().project_config.scripts.run = vec![
+        opaline_fleet::scripts::RunAction { name: "dev".into(), command: "npm run dev".into(), stop_command: String::new(), mode: String::new() },
+    ];
     let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
     harness.frame();
     harness.frame();
