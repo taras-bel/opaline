@@ -424,10 +424,6 @@ fn slugify(name: &str) -> String {
 }
 
 impl OpalineApp {
-    fn wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.wiring.as_ref().map(|w| w.wake.clone())
-    }
-
     /// Create a studio project as a real workspace and hand the brief to its
     /// agent as the first message.
     pub(crate) fn create_studio_project(&mut self) {
