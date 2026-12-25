@@ -1126,6 +1126,18 @@ installStudioHook('onyx');
     app.hosts.get_mut("ws-a").unwrap().project_config.scripts.run = vec![
         opaline_fleet::scripts::RunAction { name: "dev".into(), command: "npm run dev".into(), stop_command: String::new(), mode: String::new() },
     ];
+    // Browser probes of the latest shot, pinned with a mixed verdict:
+    // the section label, the pass grammar and the failure grammar
+    // (ban icon, danger color) all render in one row set.
+    app.studio_state.probes = Some((
+        app.workspace_path.clone(),
+        vec![
+            ("страница не пустая (пиксели)".into(), true),
+            ("не монохром — контент рендерится".into(), true),
+            ("токены применены в браузере".into(), true),
+            ("без горизонтального скролла".into(), false),
+        ],
+    ));
     let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
     harness.frame();
     harness.frame();

@@ -206,6 +206,32 @@ fn project_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                 ui.text(label).text_size(12).text_color(if ok { fg } else { tk.faint });
             });
         }
+        // Browser probes — MEASURED truth about the rendered page, riding
+        // the latest shot. The grammar differs deliberately: a failing
+        // static check is a todo (circle), a failing probe is a verified
+        // breakage (ban, danger) — the page was rendered and found broken.
+        let probes = app
+            .studio_state
+            .probes
+            .as_ref()
+            .filter(|(r, _)| r == &root)
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default();
+        if !probes.is_empty() {
+            ui.row().w_fill().pt(6).children(|ui| {
+                ui.text("в браузере").text_size(10).text_color(tk.faint);
+            });
+            for (label, ok) in probes {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ok {
+                        ui.icon(IconName::Check).size(13).text_color(tk.success);
+                    } else {
+                        ui.icon(IconName::Ban).size(13).text_color(tk.danger);
+                    }
+                    ui.text(label).text_size(12).text_color(if ok { fg } else { tk.danger });
+                });
+            }
+        }
     });
 
     // Quick actions — the OpenDesign "browser use" idea: one-click

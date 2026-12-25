@@ -49,6 +49,9 @@ pub struct ProjectRow {
 
 pub enum StudioEvent {
     Shot(PathBuf, Result<Vec<u8>, String>),
+    /// The browser probes riding one shot: pixel analysis of the capture
+    /// plus the studio hook's self-test verdicts, labeled for the panel.
+    Probes(PathBuf, Vec<(String, bool)>),
     Rendered(PathBuf, Result<String, String>),
     Review(Result<opaline_core::review::ReviewOutcome, String>),
     Preview(Result<Arc<opaline_studio::preview::PreviewServer>, String>),
@@ -84,6 +87,9 @@ pub struct StudioState {
     /// The device width the preview shot renders at — 390/768/1280.
     pub design_viewport: u32,
     pub checks: Option<(PathBuf, Instant, Vec<(String, bool)>)>,
+    /// Browser-side verdicts of the latest shot — keyed by root exactly
+    /// like the shot, so a workspace switch never inherits foreign truth.
+    pub probes: Option<(PathBuf, Vec<(String, bool)>)>,
     pub timeline: Option<TimelineView>,
     pub render_busy: bool,
     pub render_result: Option<(PathBuf, Result<String, String>)>,
@@ -121,6 +127,7 @@ impl Default for StudioState {
             shot_error: None,
             design_viewport: 1280,
             checks: None,
+            probes: None,
             timeline: None,
             render_busy: false,
             render_result: None,
@@ -235,6 +242,52 @@ pub(crate) enum AutoShot {
     Busy,
     NoPreview,
     DevDown,
+}
+
+/// Parse the hook's self-test answer out of a browser_eval stdout. The
+/// eval script prints either the JSON-serialized verdict object or the
+/// bare token "no-hook" — obscura may surround the payload with its own
+/// noise, so the object is dug out by brace span, never by whole-output
+/// parse. Unknown keys pass through with their raw name: the hook is the
+/// app's own contract and future keys must surface without a desktop
+/// rebuild.
+pub(crate) fn parse_probe_eval(stdout: &str) -> Vec<(String, bool)> {
+    if stdout.contains("no-hook") {
+        return vec![("студийный хук на странице".into(), false)];
+    }
+    let start = stdout.find('{');
+    let end = stdout.rfind('}');
+    let (Some(start), Some(end)) = (start, end) else { return Vec::new() };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&stdout[start..=end]) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for (key, val) in &map {
+        let Some(ok) = val.as_bool() else { continue };
+        if key == "hook-installed" {
+            continue; // implied by the answer existing — a row would be tautology
+        }
+        let label = match key.as_str() {
+            "tokens-imported" => "токены применены в браузере".to_string(),
+            "no-horizontal-overflow" => "без горизонтального скролла".to_string(),
+            other => format!("{other} (хук)"),
+        };
+        rows.push((label, ok));
+    }
+    rows
+}
+
+/// The pixel probes invert verify's death signals into panel rows: the
+/// white screen of death and the monochrome stall read as FAILING rows,
+/// which is how the panel's pass/fail grammar stays uniform.
+pub(crate) fn pixel_probe_rows(stats: &opaline_studio::verify::PixelStats) -> Vec<(String, bool)> {
+    vec![
+        ("страница не пустая (пиксели)".into(), !stats.blank),
+        ("не монохром — контент рендерится".into(), !stats.monochrome),
+    ]
 }
 
 pub(crate) fn auto_shot_decision(stacked: bool, dev_alive: bool, preview_ready: bool, shot_busy: bool) -> AutoShot {
@@ -463,7 +516,7 @@ impl OpalineApp {
             return;
         };
         let url = server.frame_url(&target, viewport);
-        self.shoot_url(url, root.to_path_buf(), stacked.is_some());
+        self.shoot_url(url, root.to_path_buf(), stacked.is_some(), target);
     }
 
     /// The legacy prototype's shot (kept for the inspector panel).
@@ -473,13 +526,15 @@ impl OpalineApp {
             self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
             return;
         };
-        self.shoot_url(url, root, false);
+        self.shoot_url(url.clone(), root, false, url);
     }
 
     /// One browser screenshot job, shared by both preview paths. The wait
     /// is longer for dev servers: the first request after `npm run dev`
-    /// compiles the site.
-    fn shoot_url(&mut self, url: String, root: PathBuf, dev_server: bool) {
+    /// compiles the site. `probe_url` is the RAW target — never the device
+    /// frame — because the hook lives in the inner page and the frame
+    /// would measure its own chrome instead of the design.
+    fn shoot_url(&mut self, url: String, root: PathBuf, dev_server: bool, probe_url: String) {
         let Some(wiring) = &self.wiring else { return };
         let Some(host) = self.hosts.get(&self.active_workspace) else { return };
         let store = host.store.clone();
@@ -507,7 +562,34 @@ impl OpalineApp {
                 Ok(o) => Err(o.content.chars().take(300).collect()),
                 Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send(StudioEvent::Shot(root, r));
+            // Browser probes ride a successful capture: the panel's
+            // verdicts are about the page the shot proves exists. A failed
+            // shot means an unreachable page — probing it would only
+            // restate the death the shot error already owns.
+            let mut probe_rows: Vec<(String, bool)> = Vec::new();
+            if let Ok(png) = &r {
+                if let Ok(img) = image::load_from_memory(png) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let stats = opaline_studio::verify::analyze_pixels(rgba.as_raw(), w as usize, h as usize);
+                    probe_rows.extend(pixel_probe_rows(&stats));
+                }
+                // The hook's self-tests — evaluated on the RAW page in a
+                // second browser pass. The completion value is the object
+                // itself: obscura serializes it as bare JSON (verified
+                // live), and the missing-hook path prints the bare token.
+                let script = r#"window.__ostudio&&window.__ostudio.runSelfTests?window.__ostudio.runSelfTests():"no-hook""#;
+                let eval = opaline_tools::browser::BrowserEval
+                    .execute(serde_json::json!({"url": probe_url, "script": script}), &mut ctx)
+                    .await;
+                if let Ok(o) = eval {
+                    probe_rows.extend(parse_probe_eval(&o.content));
+                }
+            }
+            let _ = tx.send(StudioEvent::Shot(root.clone(), r));
+            if !probe_rows.is_empty() {
+                let _ = tx.send(StudioEvent::Probes(root, probe_rows));
+            }
             wake();
         });
     }
@@ -742,6 +824,9 @@ impl OpalineApp {
                         Some(bmp) => self.studio_state.shot = Some((root, bmp)),
                         None => self.studio_state.shot_error = Some("снимок не получен — установлен ли браузер (opaline browser-install)?".into()),
                     }
+                }
+                StudioEvent::Probes(root, rows) => {
+                    self.studio_state.probes = Some((root, rows));
                 }
                 StudioEvent::Rendered(root, r) => {
                     self.studio_state.render_busy = false;
@@ -1480,6 +1565,49 @@ mod tests {
         assert_eq!(auto_shot_decision(false, false, true, true), AutoShot::Busy);
         // Busy outranks everything — even a stacked dev-down project.
         assert_eq!(auto_shot_decision(true, false, true, true), AutoShot::Busy);
+    }
+
+    #[test]
+    fn probe_eval_parses_hook_verdicts() {
+        // The hook's canonical answer: every key true.
+        let v = parse_probe_eval(r#"{"tokens-imported":true,"no-horizontal-overflow":true,"hook-installed":true}"#);
+        assert!(v.iter().any(|(l, ok)| l.contains("токены") && *ok), "tokens row present and passing: {v:?}");
+        assert!(v.iter().any(|(l, ok)| l.contains("скролл") && *ok), "overflow row present and passing: {v:?}");
+        // hook-installed is implied by the answer existing — no row for it.
+        assert!(!v.iter().any(|(l, _)| l.contains("хук")), "no tautological hook row: {v:?}");
+    }
+
+    #[test]
+    fn probe_eval_surfaces_failures_and_noise() {
+        // A failing verdict survives as a failing row.
+        let v = parse_probe_eval(r#"{"tokens-imported":false,"no-horizontal-overflow":true,"hook-installed":true}"#);
+        assert!(v.iter().any(|(l, ok)| l.contains("токены") && !*ok), "failing tokens row: {v:?}");
+        // The hook absent entirely — the page carries no verification surface.
+        let v = parse_probe_eval("no-hook");
+        assert_eq!(v.len(), 1);
+        assert!(!v[0].1, "missing hook is a failing row");
+        assert!(v[0].0.contains("хук"), "names the hook: {:?}", v[0]);
+        // obscura noise around the payload must not sink the parse — the
+        // JSON object is found inside surrounding output.
+        let v = parse_probe_eval(r#"some browser noise
+{"tokens-imported":true,"no-horizontal-overflow":true,"hook-installed":true}
+trailing"#);
+        assert!(!v.is_empty(), "payload dug out of noise");
+        // Garbage in — no rows out, never a panic.
+        assert!(parse_probe_eval("<<<not json>>>").is_empty());
+        assert!(parse_probe_eval("").is_empty());
+    }
+
+    #[test]
+    fn pixel_probes_invert_the_death_signals() {
+        // A blank page is the white screen of death — rows must fail.
+        let blank = opaline_studio::verify::PixelStats { unique_colors_estimate: 1, mean_luma: 255.0, blank: true, monochrome: true };
+        let v = pixel_probe_rows(&blank);
+        assert!(v.iter().all(|(_, ok)| !*ok), "blank fails every pixel row: {v:?}");
+        // A living page passes both.
+        let alive = opaline_studio::verify::PixelStats { unique_colors_estimate: 400, mean_luma: 120.0, blank: false, monochrome: false };
+        let v = pixel_probe_rows(&alive);
+        assert!(v.iter().all(|(_, ok)| *ok), "alive passes every pixel row: {v:?}");
     }
 
     #[test]
