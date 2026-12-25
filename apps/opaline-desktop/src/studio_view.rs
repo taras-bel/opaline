@@ -220,6 +220,36 @@ pub fn studio_prompt_for(dir: &Path) -> Option<String> {
     }
 }
 
+/// The preview mount id of a project root — one derivation shared by
+/// mounting, poking and URL building, because three copies would drift.
+pub(crate) fn studio_mount_id(root: &Path) -> String {
+    slugify(&root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+}
+
+/// The auto-shot decision, extracted pure for tests. Auto paths skip
+/// silently in every negative case — the manual button is the only
+/// error-reporting surface, per the studio's noise discipline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoShot {
+    Shoot,
+    Busy,
+    NoPreview,
+    DevDown,
+}
+
+pub(crate) fn auto_shot_decision(stacked: bool, dev_alive: bool, preview_ready: bool, shot_busy: bool) -> AutoShot {
+    if shot_busy {
+        return AutoShot::Busy;
+    }
+    if !preview_ready {
+        return AutoShot::NoPreview;
+    }
+    if stacked && !dev_alive {
+        return AutoShot::DevDown;
+    }
+    AutoShot::Shoot
+}
+
 fn slugify(name: &str) -> String {
     let s: String = name
         .trim()
@@ -482,6 +512,44 @@ impl OpalineApp {
         });
     }
 
+    /// Whether the workspace's dev server is alive by the run panel's own
+    /// snapshot — the same truth the user sees, never a parallel guess.
+    fn dev_server_alive(&self) -> bool {
+        self.hosts
+            .get(&self.active_workspace)
+            .map(|h| h.run_snapshot.iter().any(|(n, alive, _)| n == "dev" && *alive))
+            .unwrap_or(false)
+    }
+
+    /// The after-turn studio ritual: the browser preview reloads itself
+    /// and the center panel re-shoots, so the user watches the design
+    /// move in the agent's rhythm without touching anything. Every skip
+    /// is silent — auto paths never surface errors; the manual button
+    /// owns the honest error reporting.
+    pub(crate) fn studio_after_turn(&mut self) {
+        let root = self.workspace_path.clone();
+        let Ok(project) = StudioProject::open(&root) else { return };
+        if !matches!(project.manifest.kind, ProjectKind::DesignPrototype | ProjectKind::DesignSystem) {
+            return;
+        }
+        // Live-reload: pages the user opened in a real browser refresh on
+        // the poke. Costs nothing with zero listeners — the broadcast
+        // simply has no receivers.
+        if let Some(server) = &self.studio_state.preview {
+            server.poke_reload(&studio_mount_id(&root));
+        }
+        let stacked = opaline_design::stack::StackSpec::from_domain(&project.manifest.domain).is_some();
+        let decision = auto_shot_decision(
+            stacked,
+            self.dev_server_alive(),
+            self.studio_state.preview.is_some(),
+            self.studio_state.shot_busy,
+        );
+        if decision == AutoShot::Shoot {
+            self.design_shot(&root);
+        }
+    }
+
     /// Switch the design system of the open project: the manifest updates,
     /// a scaffolded app's tokens.css is rewritten from the new contract —
     /// the site re-skins without the agent touching a line — and the
@@ -524,7 +592,7 @@ impl OpalineApp {
     }
 
     /// Start the preview server once, in the background.
-    fn ensure_preview(&mut self) {
+    pub(crate) fn ensure_preview(&mut self) {
         if self.studio_state.preview.is_some() || self.studio_state.preview_starting {
             return;
         }
@@ -541,7 +609,7 @@ impl OpalineApp {
 
     fn preview_url(&mut self, root: &Path) -> Option<String> {
         let server = self.studio_state.preview.clone()?;
-        let id = slugify(&root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        let id = studio_mount_id(root);
         let _ = server.mount(&id, root.to_path_buf());
         Some(format!("{}index.html", server.project_url(&id)))
     }
@@ -643,6 +711,21 @@ impl OpalineApp {
                             if let Some(root) = self.studio_state.pending_open.take() {
                                 if let Some(url) = self.preview_url(&root) {
                                     crate::wiring::open_in_browser(&url);
+                                }
+                            }
+                            // The server arriving is the first moment a
+                            // shot can ever succeed — fire it for design
+                            // workspaces that have none, so the panel is
+                            // alive on open without waiting for a turn.
+                            let root = self.workspace_path.clone();
+                            if self.studio_state.shot.is_none() {
+                                if let Ok(p) = StudioProject::open(&root) {
+                                    if matches!(p.manifest.kind, ProjectKind::DesignPrototype | ProjectKind::DesignSystem) {
+                                        let stacked = opaline_design::stack::StackSpec::from_domain(&p.manifest.domain).is_some();
+                                        if auto_shot_decision(stacked, self.dev_server_alive(), true, self.studio_state.shot_busy) == AutoShot::Shoot {
+                                            self.design_shot(&root);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1377,4 +1460,35 @@ fn timeline_strip(ui: &mut Ui<'_>, tl: &opaline_video::timeline::Timeline) {
         }
         p.line((0.0, h - 1.0), (w, h - 1.0), 1.0, border);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_shot_decision_covers_every_skip() {
+        // The happy path: prototype (unstacked) with a ready server shoots.
+        assert_eq!(auto_shot_decision(false, false, true, false), AutoShot::Shoot);
+        // Stacked with a live dev server shoots.
+        assert_eq!(auto_shot_decision(true, true, true, false), AutoShot::Shoot);
+        // Stacked without dev is the silent skip — the card owns the honesty.
+        assert_eq!(auto_shot_decision(true, false, true, false), AutoShot::DevDown);
+        // No server yet — the Preview-arrival path reshoots, not this one.
+        assert_eq!(auto_shot_decision(false, false, false, false), AutoShot::NoPreview);
+        // A shot in flight never overlaps itself.
+        assert_eq!(auto_shot_decision(false, false, true, true), AutoShot::Busy);
+        // Busy outranks everything — even a stacked dev-down project.
+        assert_eq!(auto_shot_decision(true, false, true, true), AutoShot::Busy);
+    }
+
+    #[test]
+    fn mount_id_is_the_single_derivation() {
+        let root = Path::new("/workspaces/studio/лендинг маркетплейса");
+        // Cyrillic is alphanumeric — slugified lowercase with dashes for spaces.
+        let id = studio_mount_id(root);
+        assert!(!id.is_empty());
+        assert!(!id.contains(' '), "slug never carries spaces: {id}");
+        assert!(!id.contains('/'), "slug never carries slashes: {id}");
+    }
 }

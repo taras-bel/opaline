@@ -767,6 +767,10 @@ impl OpalineApp {
                 if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
                     *done = true;
                 }
+                // The studio's live loop: browser previews reload and the
+                // design panel re-shoots in the agent's rhythm. No-op for
+                // non-studio workspaces by construction inside.
+                self.studio_after_turn();
             }
             RuntimeEvent::SystemNote(text) => {
                 self.items.push(DisplayItem::System { text });

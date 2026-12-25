@@ -267,6 +267,35 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                     ui.image(bmp).size(w as f32 * scale, h as f32 * scale).alt("превью проекта");
                 }
                 _ => {
+                    // The panel should never sit empty when there is
+                    // something honest to shoot: opening the view IS the
+                    // request. Skips are silent — the dev-down card and
+                    // the manual button own the messaging.
+                    {
+                        let proj = StudioProject::open(&app.workspace_path).ok();
+                        let stacked = proj
+                            .as_ref()
+                            .and_then(|p| opaline_design::stack::StackSpec::from_domain(&p.manifest.domain))
+                            .is_some();
+                        let dev_alive = app
+                            .hosts
+                            .get(&app.active_workspace)
+                            .map(|h| h.run_snapshot.iter().any(|(n, alive, _)| n == "dev" && *alive))
+                            .unwrap_or(false);
+                        let decision = crate::studio_view::auto_shot_decision(
+                            stacked,
+                            dev_alive,
+                            app.studio_state.preview.is_some(),
+                            app.studio_state.shot_busy,
+                        );
+                        if decision == crate::studio_view::AutoShot::Shoot {
+                            it.design_shot = true;
+                        } else if app.studio_state.preview.is_none() {
+                            // No server yet — start it so the Preview-arrival
+                            // path can fire the first shot when it lands.
+                            app.ensure_preview();
+                        }
+                    }
                     ui.column().gap(8).items_center().children(|ui| {
                         ui.icon(IconName::Camera).size(22).text_color(tk.faint);
                         ui.text(if app.studio_state.shot_busy { "снимаю…" } else { "Снимка ещё нет — нажмите «Снимок»" })
