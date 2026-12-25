@@ -112,6 +112,22 @@ impl PulsarClient {
 
     /// Set an object's world position. `changed: true` in the reply is the
     /// engine's own confirmation; anything less is an error here.
+    /// Spawn with explicit components — the full-fidelity path scene sync
+    /// uses when the object carries a mesh. Wire shape measured: components
+    /// use `properties`, never the level file's `data`.
+    pub async fn spawn_mesh_object(&self, name: &str, position: [f64; 3], components: Vec<Value>) -> Result<Value> {
+        self.call_structured(
+            "level_editor_spawn_object",
+            json!({
+                "name": name,
+                "kind": "empty",
+                "position": position,
+                "components": components,
+            }),
+        )
+        .await
+    }
+
     pub async fn set_position(&self, id: &str, position: [f64; 3]) -> Result<()> {
         let value = self
             .call_structured("level_editor_set_transform", json!({ "id": id, "position": position }))

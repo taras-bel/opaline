@@ -14,4 +14,5 @@ pub mod object;
 pub mod pipeline;
 pub mod project;
 pub mod resolve;
+pub mod scene;
 pub mod supervise;

@@ -93,6 +93,12 @@ fn default_strength() -> f64 {
 }
 
 impl GameObject {
+    /// Display name — the id is the name in v1: objects are files, and the
+    /// filename is already the human handle.
+    pub fn name(&self) -> &str {
+        &self.id
+    }
+
     pub fn new(id: &str) -> Self {
         Self {
             format: OBJECT_FORMAT.into(),
