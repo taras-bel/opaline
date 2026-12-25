@@ -83,6 +83,12 @@ pub struct StudioState {
     pub pending_open: Option<PathBuf>,
     pub shot: Option<(PathBuf, cpui::Bitmap)>,
     pub shot_busy: bool,
+    /// The auto-shot loop is EDGE-triggered: it fires when the decision
+    /// transitions INTO Shoot, never while it merely IS Shoot — a failing
+    /// setup (no browser, dead port) must cost one honest error, not a
+    /// per-frame subprocess storm. Turn finishes re-shoot through their
+    /// own event path, so nothing is lost.
+    pub last_auto_decision: Option<AutoShot>,
     pub shot_error: Option<String>,
     /// The device width the preview shot renders at — 390/768/1280.
     pub design_viewport: u32,
@@ -124,6 +130,7 @@ impl Default for StudioState {
             pending_open: None,
             shot: None,
             shot_busy: false,
+            last_auto_decision: None,
             shot_error: None,
             design_viewport: 1280,
             checks: None,

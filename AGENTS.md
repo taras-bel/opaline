@@ -272,6 +272,13 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Palette-only skins are legal** — a skin without an assets dir is a palette/param override, not a broken one. Validators that demand asset directories per skin make the cheapest reskin class impossible.
 - **logic.js simulation runs on boa_engine (pure-Rust JS, rustc >=1.91)** — deterministic `init`/`step` headlessly, no browser. Input injection is a single honest rewrite pass — clever multi-pass rewriting was simplified away after it rewrote its own output.
 - Small-model live pipelines are stochastic: an agent can finish in 68s having written NOTHING. Live pipeline tests must dump the transcript on failure — debugging blind is token waste.
+### The design live loop (2026-12-25)
+
+- **The preview server's `poke_reload` existed unwired for months** — the SSE bridge was injected into every page and no byte ever rode it. The wiring: `studio_after_turn` on TurnFinished pokes the project's channel and re-shoots the center panel. Lesson: when a channel exists, grep for its caller before trusting it is live — injection is not usage.
+- **obscura `--eval` wire format, verified live**: the completion value serializes bare — an object completion prints raw JSON (`{"a":true}`), a string completion prints unquoted (`no-hook`). Never `JSON.stringify` in the eval script (double-encoding); return the object itself. The missing-surface probe idiom: `window.__x&&window.__x.run?window.__x.run():"no-hook"`.
+- **Probes must evaluate the RAW page, never the device frame** — the frame is an iframe wrapper, so evaluating it measures the frame's chrome, and the iframe is cross-origin anyway (dev server on another port). Width-honesty at the design viewport is carried by the pixel analysis of the framed screenshot instead; hook verdicts are width-natural truths. Divide probes by what each layer can honestly measure.
+- **Panel grammar: failing static check = todo (circle), failing browser probe = verified breakage (ban, danger)** — the page was rendered and found broken, which is a stronger statement than a file not yet written.
+- **obscura has no viewport-width flag and no console capture** in the one-shot machinery. Console-cleanliness probing is impossible without a stateful session — blank-page pixel detection catches most of those deaths anyway.
 
 ## Video studio (ffmpeg) operational facts
 

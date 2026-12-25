@@ -357,7 +357,24 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                             app.studio_state.preview.is_some(),
                             app.studio_state.shot_busy,
                         );
-                        if decision == crate::studio_view::AutoShot::Shoot {
+                        // Edge-triggered: fire on the TRANSITION into
+                        // Shoot — dev flipping alive, the server arriving,
+                        // the view opening. A steady Shoot never refires:
+                        // a broken setup shows its one honest error below
+                        // instead of storming subprocesses per frame.
+                        use crate::studio_view::AutoShot;
+                        // The entry edges only: view-open (None), dev
+                        // flipping alive (DevDown), server arriving
+                        // (NoPreview). Busy→Shoot is deliberately NOT an
+                        // edge — it is how a FAILED shot ends, and treating
+                        // it as one would retry a broken setup forever.
+                        let edge = decision == AutoShot::Shoot
+                            && matches!(
+                                app.studio_state.last_auto_decision,
+                                None | Some(AutoShot::DevDown) | Some(AutoShot::NoPreview)
+                            );
+                        app.studio_state.last_auto_decision = Some(decision);
+                        if edge {
                             it.design_shot = true;
                         } else if app.studio_state.preview.is_none() {
                             // No server yet — start it so the Preview-arrival
