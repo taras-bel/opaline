@@ -1659,9 +1659,9 @@ fn review_page(ui: &mut Ui<'_>, app: &mut OpalineApp) {
         app.start_review();
     }
     if let Some((path, line)) = jump {
-        // The in-app editor is gone (the design view took the tab); the
-        // finding's code surface is the preferred external editor, opened
-        // at the exact line. The status line names what happened either
+        // The in-app IDE opens files but has no exact-line jump yet; the
+        // finding's code surface is therefore the preferred external editor,
+        // opened at the exact line. The status line names what happened either
         // way — a silent no-op is how integrations rot.
         app.studio = None;
         let full = app.workspace_path.join(&path);

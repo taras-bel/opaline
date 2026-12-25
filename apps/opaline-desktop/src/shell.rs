@@ -431,13 +431,19 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                 });
             });
 
-            // Chat or editor — the workspace as a conversation, or as code
-            // with the conversation docked (RSCode's layout, natively).
+            // Chat plus the workspace's own work surface: code gets the
+            // IDE, a design project gets the studio surface. Offering the
+            // other one would open a dead/foreign view.
             if !app.vault_open && app.studio.is_none() {
+                let design_workspace = app.active_workspace_is_design();
                 let mut mode = app.view_mode;
                 let changed = ui.segmented(&mut mode).small().aria_label("Вид").children(|g| {
                     g.item(crate::app::ViewMode::Chat, "Чат").icon(IconName::MessageSquare);
-                    g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
+                    if design_workspace {
+                        g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
+                    } else {
+                        g.item(crate::app::ViewMode::Editor, "IDE").icon(IconName::Code);
+                    }
                 });
                 if changed {
                     it.view_mode = Some(mode);
@@ -1278,6 +1284,7 @@ enum PaletteAction {
     Studios,
     Review,
     Chat,
+    Editor,
     Design,
     Settings,
     Inspector,
@@ -1332,13 +1339,19 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             entries.push(PaletteEntry::Session { id: s.id.clone(), title });
         }
     }
+    let design_workspace = app.active_workspace_is_design();
+    let mode_action = if design_workspace {
+        ("Режим дизайна", IconName::Palette, PaletteAction::Design)
+    } else {
+        ("Режим IDE", IconName::Code, PaletteAction::Editor)
+    };
     let actions = [
         ("Новая сессия", IconName::Edit, PaletteAction::NewSession),
         ("Новый workspace", IconName::Plus, PaletteAction::NewWorkspace),
         ("Знания", IconName::Lightbulb, PaletteAction::Vault),
         ("Студии", IconName::Palette, PaletteAction::Studios),
         ("Ревью изменений", IconName::ShieldCheck, PaletteAction::Review),
-        ("Режим дизайна", IconName::Palette, PaletteAction::Design),
+        mode_action,
         ("Режим чата", IconName::MessageSquare, PaletteAction::Chat),
         ("Настройки", IconName::Settings, PaletteAction::Settings),
         ("Инспектор: показать / скрыть", IconName::PanelRight, PaletteAction::Inspector),
@@ -1440,6 +1453,7 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 PaletteAction::Vault => it.vault_toggle = true,
                 PaletteAction::Studios => it.studio_page = Some(crate::studio_view::StudioPage::Hub),
                 PaletteAction::Review => it.studio_page = Some(crate::studio_view::StudioPage::Review),
+                PaletteAction::Editor => it.view_mode = Some(crate::app::ViewMode::Editor),
                 PaletteAction::Design => it.view_mode = Some(crate::app::ViewMode::Design),
                 PaletteAction::Chat => it.view_mode = Some(crate::app::ViewMode::Chat),
                 PaletteAction::Settings => it.open_settings = true,

@@ -212,6 +212,88 @@ fn onboarding_shows_when_no_driver() {
     );
 }
 
+#[test]
+fn ordinary_workspace_offers_ide_not_design() {
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), fixture_app());
+    harness.frame();
+    assert!(harness.find(Role::RadioButton, "Чат").is_some(), "chat stays everywhere");
+    assert!(harness.find(Role::RadioButton, "IDE").is_some(), "ordinary workspaces keep the code surface");
+    assert!(harness.find(Role::RadioButton, "Дизайн").is_none(), "design is not a universal workspace mode");
+}
+
+#[test]
+fn design_workspace_offers_design_not_ide() {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "Лендинг"),
+    )
+    .unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::RadioButton, "Чат").is_some(), "chat stays everywhere");
+    assert!(harness.find(Role::RadioButton, "Дизайн").is_some(), "design projects keep the design surface");
+    assert!(harness.find(Role::RadioButton, "IDE").is_none(), "the design studio does not offer the generic IDE mode");
+    harness.shortcut(cpui::Shortcut::command('k'));
+    harness.frame();
+    harness.frame();
+    let all = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
+    assert!(all.iter().any(|s| s == "Режим дизайна"), "design projects offer the design action: {all:?}");
+    assert!(!all.iter().any(|s| s == "Режим IDE"), "IDE does not leak into design projects: {all:?}");
+}
+
+#[test]
+fn non_design_studios_offer_ide_not_design() {
+    for kind in [
+        opaline_studio::project::ProjectKind::Game,
+        opaline_studio::project::ProjectKind::Video,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        opaline_studio::project::StudioProject::create(
+            dir.path(),
+            opaline_studio::project::ProjectManifest::new(kind, "Проект"),
+        )
+        .unwrap();
+        let mut app = fixture_app();
+        app.workspace_path = dir.path().to_path_buf();
+        let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+        harness.frame();
+        assert!(harness.find(Role::RadioButton, "IDE").is_some(), "{kind:?} workspaces keep the code surface");
+        assert!(harness.find(Role::RadioButton, "Дизайн").is_none(), "{kind:?} is not the design surface");
+    }
+}
+
+#[test]
+fn view_mode_normalizes_to_the_workspace_type() {
+    let ordinary = tempfile::tempdir().unwrap();
+    let design = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        design.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "d"),
+    )
+    .unwrap();
+    let mut app = fixture_app();
+
+    app.workspace_path = ordinary.path().to_path_buf();
+    app.view_mode = crate::app::ViewMode::Design;
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Chat, "design cannot ride into an ordinary workspace");
+
+    app.view_mode = crate::app::ViewMode::Editor;
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Editor, "IDE is valid in an ordinary workspace");
+
+    app.workspace_path = design.path().to_path_buf();
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Chat, "IDE cannot ride into a design project");
+
+    app.view_mode = crate::app::ViewMode::Design;
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Design, "design is valid in a design project");
+}
+
 /// Enter submits the composer, Shift+Enter keeps the newline. A multiline
 /// textarea never reports `submitted` — cpui's editor turns Enter into the
 /// newline itself — so the submit rides the widget-routed key. The
@@ -740,6 +822,8 @@ fn palette_filters_and_snapshot() {
     let all = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
     assert!(all.iter().any(|s| s == "opaline"), "workspaces listed: {all:?}");
     assert!(all.iter().any(|s| s == "Настройки"), "actions listed: {all:?}");
+    assert!(all.iter().any(|s| s == "Режим IDE"), "ordinary workspaces offer the IDE action: {all:?}");
+    assert!(!all.iter().any(|s| s == "Режим дизайна"), "design does not leak into ordinary workspaces: {all:?}");
     harness.type_text("fix");
     harness.frame();
     harness.frame();
@@ -1498,6 +1582,37 @@ fn annotation_submit_writes_the_annotated_shot() {
 const ONYX_TOKENS: &str = ":root { --bg: #0a0a0b; --fg: #f4f4f0; --accent: #d8ff3a; --accent-on: #0a0a0b; --font-display: \"Archivo Black\", sans-serif; --font-body: \"Archivo\", sans-serif; --text-sm: 0.75rem; --text-base: 1rem; --text-lg: 1.375rem; --text-xl: 3.5rem; --space-1: 4px; --space-2: 8px; --space-4: 16px; --space-8: 32px; --radius-md: 0px; --container-max: 1080px; --surface: #141416; --fg-2: #cfcfc8; --muted: #8b8b85; --border: #26262a; --success: #4ade80; --danger: #f87171; }
 ";
 
+/// IDE mode: tree, a highlighted file, the chat docked right.
+#[test]
+fn editor_mode_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A fixed folder name — the tree header shows it, snapshots must be stable.
+    let dir_path = tmp.path().join("fib");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("src/main.rs"),
+        "// Entry point\nuse std::io;\n\n/// Fibonacci, iteratively.\npub fn fib(n: u64) -> u64 {\n    let (mut a, mut b) = (0, 1);\n    for _ in 0..n {\n        (a, b) = (b, a + b);\n    }\n    a\n}\n\nfn main() {\n    println!(\"{}\", fib(10));\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir_path.join("Cargo.toml"), "[package]\nname = \"fib\"\nversion = \"0.1.0\"\n").unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Editor;
+    app.editor.ensure_root(&dir_path);
+    app.editor.expanded.insert("src".into());
+    app.editor.open("src/main.rs");
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    assert!(harness.find(Role::Button, "Править").is_some(), "edit action offered");
+    pin_snapshot(&mut harness, "editor_mode");
+    // Edit → save through the real buttons.
+    harness.click(Role::Button, "Править");
+    harness.frame();
+    assert!(harness.app.editor.tabs[0].editing);
+}
+
 #[test]
 fn studio_hub_snapshot() {
     let mut app = fixture_app();
@@ -1549,8 +1664,8 @@ fn review_page_snapshot() {
     harness.frame();
     assert!(harness.find(Role::Button, "src/db.rs:42").is_some(), "findings jump to their line");
     pin_snapshot(&mut harness, "review_page");
-    // The jump hands the file to the external editor at the line — the
-    // in-app editor is gone; the mode stays and the status line reports.
+    // The jump hands the file to the external editor at the exact line —
+    // the in-app IDE has no line jump yet; the status line reports either way.
     harness.click(Role::Button, "src/db.rs:42");
     harness.frame();
     assert!(harness.app.studio.is_none());

@@ -6,6 +6,8 @@ pub mod smart_select;
 pub mod app;
 pub mod bridge;
 pub mod design;
+pub mod editor;
+pub mod highlight;
 pub mod markdown;
 pub mod preview;
 pub mod settings;

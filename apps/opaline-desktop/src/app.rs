@@ -53,12 +53,24 @@ pub struct AttachmentRef {
 /// badges — so what the user sees IS what the agent receives.
 pub const SHOT_AREA_TAG: u32 = 77;
 
-/// The two ways to look at a workspace: the conversation, or the design
-/// workspace (preview, design system, checks — the conversation docked).
+/// The ways to look at a workspace. Chat exists everywhere; the second
+/// surface depends on what the workspace IS — code gets the IDE, a design
+/// studio project gets the design surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Chat,
+    Editor,
     Design,
+}
+
+impl ViewMode {
+    fn allowed(self, design_workspace: bool) -> bool {
+        match self {
+            ViewMode::Chat => true,
+            ViewMode::Editor => !design_workspace,
+            ViewMode::Design => design_workspace,
+        }
+    }
 }
 
 pub struct OpalineApp {
@@ -93,11 +105,15 @@ pub struct OpalineApp {
     /// OPALINE_FPS=1: frame timing shown in the top bar — the honest way
     /// to judge the renderer on this machine, in this build.
     pub(crate) fps_text: Option<String>,
-    /// Chat or design layout for the active workspace.
+    /// Chat, IDE, or design layout for the active workspace.
     pub view_mode: ViewMode,
     /// A studio page in the main column (hub or review); None = workspace.
     pub studio: Option<crate::studio_view::StudioPage>,
     pub studio_state: crate::studio_view::StudioState,
+    pub editor: crate::editor::EditorState,
+    /// The workspace's studio kind is immutable after project creation, so
+    /// the probe runs once per path — never as per-frame filesystem IO.
+    pub(crate) workspace_design_cache: Option<(PathBuf, bool)>,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -214,6 +230,8 @@ impl OpalineApp {
             view_mode: ViewMode::Chat,
             studio: None,
             studio_state: crate::studio_view::StudioState::default(),
+            editor: crate::editor::EditorState::default(),
+            workspace_design_cache: None,
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
@@ -277,6 +295,35 @@ impl OpalineApp {
     pub fn with_effort_setting(mut self, effort: &str) -> Self {
         self.effort = effort.to_string();
         self
+    }
+
+    /// Whether the active workspace is a design-studio project. The answer
+    /// is cached per path: project kind is immutable after creation, and
+    /// the top bar asks every frame.
+    pub(crate) fn active_workspace_is_design(&mut self) -> bool {
+        if let Some((root, design)) = &self.workspace_design_cache {
+            if root == &self.workspace_path {
+                return *design;
+            }
+        }
+        let design = opaline_studio::project::StudioProject::open(&self.workspace_path)
+            .map(|p| matches!(
+                p.manifest.kind,
+                opaline_studio::project::ProjectKind::DesignPrototype | opaline_studio::project::ProjectKind::DesignSystem
+            ))
+            .unwrap_or(false);
+        self.workspace_design_cache = Some((self.workspace_path.clone(), design));
+        design
+    }
+
+    /// Mode validity is workspace-shaped: IDE in a design project would
+    /// hide the studio surface, Design anywhere else is an empty promise.
+    /// Invalid states fall back to Chat rather than rendering a dead mode.
+    pub(crate) fn normalize_view_mode(&mut self) {
+        let design = self.active_workspace_is_design();
+        if !self.view_mode.allowed(design) {
+            self.view_mode = ViewMode::Chat;
+        }
     }
 
     /// Current session id — tests assert against persisted state.
@@ -1297,16 +1344,20 @@ impl App for OpalineApp {
             self.editors = Some(opaline_fleet::editor::detect_editors());
         }
 
+        self.normalize_view_mode();
+
         // Responsive shell: the inspector steps aside first, then the
         // sidebar folds to a rail; explicit choices win over the width.
         let (win_w, _) = ui.window_size();
         let design_mode = self.view_mode == ViewMode::Design && !self.vault_open && self.studio.is_none();
+        let editor_mode = self.view_mode == ViewMode::Editor && !self.vault_open && self.studio.is_none();
+        let docked_mode = design_mode || editor_mode;
         let inspector_open = self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN)
             && !self.vault_open
-            && !design_mode;
-        // The design view wants width, too: below 1500px it folds the
-        // sidebar to the rail on its own, unless the user chose otherwise.
-        let rail_threshold = if design_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
+            && !docked_mode;
+        // The docked work surfaces want width: below 1500px they fold the
+        // sidebar to the rail on their own, unless the user chose otherwise.
+        let rail_threshold = if docked_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
         let rail = !self.sidebar_pref.unwrap_or(win_w > rail_threshold);
         let empty_chat = self
             .items
@@ -1331,6 +1382,8 @@ impl App for OpalineApp {
                             it.vault = crate::vault_view::vault_ui(&mut self.vault, ui);
                         } else if let Some(page) = self.studio {
                             crate::studio_view::studio_page(ui, self, &mut it, page);
+                        } else if editor_mode {
+                            crate::editor::editor_view(ui, self, &mut it);
                         } else if design_mode {
                             crate::design::design_view(ui, self, &mut it);
                         } else if empty_chat {
