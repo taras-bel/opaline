@@ -416,6 +416,13 @@ pub fn register_scripts(game: &mut TickLoop) -> Result<(), String> {
 }
 "####;
 
+/// The dependency resolution, frozen. Without a lockfile the git deps
+/// re-resolve against upstream HEADs — measured: at least one transitive
+/// name (pulsar_boundary) no longer exists there, and resolution fails
+/// before a single crate compiles. The pinned lockfile is the difference
+/// between a project that compiles and one that cannot start.
+const LOCKFILE: &str = include_str!("../templates/Cargo.lock.template");
+
 const SCRIPT_CARGO: &str = r####"# User gameplay scripts for this Pulsar project.
 [package]
 name = "{GAME}_scripts"
@@ -457,6 +464,7 @@ pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<
         (root.join("src/plugins.rs"), render(PLUGINS_RS, game, engine_checkout)),
         (root.join("src/classes/mod.rs"), CLASSES_MOD.to_string()),
         (root.join(format!("scripts/{scripts}/Cargo.toml")), render(SCRIPT_CARGO, game, engine_checkout)),
+        (root.join("Cargo.lock"), LOCKFILE.replace("{GAME}", game)),
     ];
     for (path, content) in files {
         if let Some(parent) = path.parent() {
@@ -512,9 +520,14 @@ mod tests {
             "src/classes/mod.rs",
             "scripts/mygame_scripts/Cargo.toml",
             "scripts/mygame_scripts/src/lib.rs",
+            "Cargo.lock",
         ] {
             assert!(root.join(rel).is_file(), "{rel} written");
         }
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        assert!(lock.contains("pulsar_boundary"), "the transitive git dep stays pinned");
+        assert!(lock.contains("name = \"mygame\""), "lock carries the project name");
+        assert!(!lock.contains("name = \"blank\""), "no template residue");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(manifest.contains("D:/engines/pulsar-src/"), "engine paths in deps");
         assert!(!manifest.contains("D:/a/Pulsar-Native"), "no CI-runner paths survive");

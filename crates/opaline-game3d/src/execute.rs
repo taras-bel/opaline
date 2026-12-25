@@ -220,6 +220,40 @@ pub async fn execute_texture_paint(
     Ok(out_glb.to_path_buf())
 }
 
+/// Execute `asset.import`: painted GLB → native Pulsar mesh+material.
+/// Measured (2026-12-25): asset_import_source is asynchronous — it returns
+/// task ids, and the conversion completes in the background; the honest
+/// verification is the artifact appearing on disk, not the tool's reply.
+/// Companion `pulsar.shader.material_from_images` auto-builds the material
+/// from the embedded textures — the engine's own bridge, always on.
+pub async fn execute_asset_import(client: &crate::client::PulsarClient, project_root: &Path, glb: &Path) -> Result<Vec<PathBuf>> {
+    let rel = glb.strip_prefix(project_root).unwrap_or(glb).to_string_lossy().replace('\\', "/");
+    let started = client
+        .call_structured("asset_import_source", json!({ "path": rel }))
+        .await
+        .context("pulsar asset_import_source")?;
+    if started.get("task_ids").is_none() {
+        bail!("asset_import_source returned no task ids: {started}");
+    }
+
+    // The converted artifacts land next to the source: <name>.mesh plus the
+    // <name>.material/ directory. Poll the filesystem — the truthful channel.
+    let mesh = glb.with_extension("mesh");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        if mesh.is_file() {
+            let mut artifacts = vec![mesh.clone()];
+            let material_dir = glb.with_extension("material");
+            if material_dir.is_dir() {
+                artifacts.push(material_dir);
+            }
+            return Ok(artifacts);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    bail!("asset import of {} did not materialize {} within 120s", rel, mesh.display());
+}
+
 /// The staged-write helper for texture artifacts: copy verified files onto
 /// their final paths through the staging discipline. Returns final paths.
 pub fn stage_textures(files: &[PathBuf], final_dir: &Path) -> Result<Vec<PathBuf>> {

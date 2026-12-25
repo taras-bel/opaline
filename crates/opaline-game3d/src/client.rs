@@ -60,7 +60,7 @@ impl PulsarClient {
         Ok(result)
     }
 
-    async fn call_structured(&self, tool: &str, args: Value) -> Result<Value> {
+    pub(crate) async fn call_structured(&self, tool: &str, args: Value) -> Result<Value> {
         let result = self.call(tool, args).await?;
         if let Some(structured) = result.structured {
             return Ok(structured);
