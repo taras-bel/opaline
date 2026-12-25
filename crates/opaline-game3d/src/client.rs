@@ -168,10 +168,24 @@ impl PulsarClient {
     pub async fn set_camera(&self, eye: [f64; 3], yaw: f64, pitch: f64) -> Result<()> {
         self.call_structured(
             "level_editor_set_camera",
-            json!({ "eye": eye, "yaw": yaw, "pitch": pitch }),
+            json!({ "x": eye[0], "y": eye[1], "z": eye[2], "yaw": yaw, "pitch": pitch }),
         )
         .await?;
         Ok(())
+    }
+
+    /// The viewport camera's pose — position, yaw and pitch in radians, the
+    /// same convention `set_camera` accepts. The desktop uses it to project
+    /// scene objects into screenshot space for click-to-select.
+    pub async fn get_camera(&self) -> Result<CameraPose> {
+        let value = self.call_structured("level_editor_get_camera", json!({})).await?;
+        serde_json::from_value(value).context("parse camera pose")
+    }
+
+    /// Play-in-editor control: "play", "stop", "pause", "resume". Returns the
+    /// tool's JSON so the caller can surface `frames` and the resulting mode.
+    pub async fn play_control(&self, action: &str) -> Result<Value> {
+        self.call_structured("level_editor_play_control", json!({ "action": action })).await
     }
 
     /// Render the level viewport into a png/jpg file. `camera` selects the
@@ -303,5 +317,122 @@ mod tests {
         assert!(!status.build_running);
         assert_eq!(status.last_build.unwrap().outcome, "failed");
         assert_eq!(status.problems.len(), 1);
+    }
+}
+
+/// The viewport camera pose as `get_camera` reports it — metres plus
+/// yaw/pitch radians, matching the engine's `EditorCameraState`.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct CameraPose {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+}
+
+impl CameraPose {
+    /// The viewport's default vertical field of view — measured in the
+    /// engine's renderer (`drawn_fov_y` starts at FRAC_PI_4; a lens may
+    /// override it per frame, the plain editor view does not).
+    pub const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
+
+    /// The engine's view basis: yaw about +Y with zero looking down -Z,
+    /// pitch elevating. Mirrored from `fly_camera::basis` — kept local so
+    /// screen projection needs no glam dependency for three dots.
+    pub fn basis(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let yaw = self.yaw as f32;
+        let pitch = self.pitch as f32;
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let forward = [sy as f64 * cp as f64, sp as f64, -cy as f64 * cp as f64];
+        let right = [cy as f64, 0.0, sy as f64];
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+        let len = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+        let up = if len > 1e-9 { [up[0] / len, up[1] / len, up[2] / len] } else { up };
+        (forward, right, up)
+    }
+
+    /// Project a world point into normalized viewport coordinates (0..1,
+    /// origin top-left) or `None` when it sits behind the camera. Mirrors
+    /// the renderer's `build_pick_ray` inverted: same basis, same tan-fov.
+    pub fn project(&self, point: [f64; 3], aspect: f32) -> Option<(f32, f32)> {
+        let (forward, right, up) = self.basis();
+        let d = [point[0] - self.x, point[1] - self.y, point[2] - self.z];
+        let depth = d[0] * forward[0] + d[1] * forward[1] + d[2] * forward[2];
+        if depth <= 1e-6 {
+            return None;
+        }
+        let tan = (Self::FOV_Y * 0.5) as f64;
+        let x = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / depth / (tan * aspect as f64);
+        let y = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / depth / tan;
+        Some(((x as f32) * 0.5 + 0.5, 0.5 - (y as f32) * 0.5))
+    }
+
+    /// The object nearest `norm` (0..1 viewport coords) within `radius`,
+    /// measured in normalized screen space — click-to-select on a
+    /// screenshot without a ray-pick MCP tool.
+    pub fn pick<'a>(&self, norm: (f32, f32), aspect: f32, objects: &'a [SceneObject], radius: f32) -> Option<&'a SceneObject> {
+        objects
+            .iter()
+            .filter_map(|o| {
+                let (sx, sy) = self.project(o.position, aspect)?;
+                let dx = (sx - norm.0) * aspect;
+                let dy = sy - norm.1;
+                let dist = (dx * dx + dy * dy).sqrt();
+                (dist <= radius).then_some((dist, o))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, o)| o)
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    /// The camera basis must match the engine's fly_camera convention:
+    /// yaw=0,pitch=0 → forward = -Z, right = +X, up = +Y.
+    #[test]
+    fn basis_identity_is_orthonormal() {
+        let cam = CameraPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        let (f, r, u) = cam.basis();
+        assert!((f[0]).abs() < 1e-9 && (f[1]).abs() < 1e-9 && (f[2] + 1.0).abs() < 1e-9);
+        assert!((r[0] - 1.0).abs() < 1e-9 && r[1].abs() < 1e-9 && r[2].abs() < 1e-9);
+        assert!(u[0].abs() < 1e-6 && (u[1] - 1.0).abs() < 1e-6 && u[2].abs() < 1e-6);
+    }
+
+    /// A point dead ahead projects to screen centre; behind the camera
+    /// yields None; off-axis points land where the tan-fov says.
+    #[test]
+    fn project_centre_and_behind() {
+        let cam = CameraPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        let (nx, ny) = cam.project([0.0, 0.0, -10.0], 16.0 / 9.0).unwrap();
+        assert!((nx - 0.5).abs() < 1e-5 && (ny - 0.5).abs() < 1e-5);
+        assert!(cam.project([0.0, 0.0, 10.0], 16.0 / 9.0).is_none());
+        // +X point on a -Z-facing camera lands right of centre.
+        let (nx, _) = cam.project([5.0, 0.0, -10.0], 1.0).unwrap();
+        assert!(nx > 0.5);
+        // +Y lands up → ny < 0.5 (top-left origin).
+        let (_, ny) = cam.project([0.0, 5.0, -10.0], 1.0).unwrap();
+        assert!(ny < 0.5);
+    }
+
+    /// Pick returns the object nearest the click within radius.
+    #[test]
+    fn pick_nearest_within_radius() {
+        let cam = CameraPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 };
+        let mk = |id: &str, x: f64| SceneObject {
+            id: id.into(), name: id.into(), kind: "empty".into(),
+            position: [x, 0.0, -10.0], ..Default::default()
+        };
+        let objects = vec![mk("left", -2.0), mk("centre", 0.0), mk("right", 2.0)];
+        let hit = cam.pick((0.5, 0.5), 1.0, &objects, 0.1).unwrap();
+        assert_eq!(hit.id, "centre");
+        assert!(cam.pick((0.9, 0.9), 1.0, &objects, 0.05).is_none());
     }
 }
