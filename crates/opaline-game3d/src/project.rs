@@ -81,7 +81,7 @@ winit = "0.30.12"
 
 # Gameplay script crates (#653): user-authored Rust gameplay code,
 # compiled into this project's dylib automatically.
-test_scripts = { path = "scripts/{GAME}_scripts" }
+{GAME}_scripts = { path = "scripts/{GAME}_scripts" }
 
 [patch."crates-io"]
 parking_lot_core = { path = "{ENGINE}/crates/third-party/parking_lot_core" }
