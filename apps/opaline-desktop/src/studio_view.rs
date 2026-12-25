@@ -251,6 +251,70 @@ pub(crate) enum AutoShot {
     DevDown,
 }
 
+/// Resolve a chromium-class browser for width-honest design shots.
+/// obscura cannot do this job: its engine never rasterizes iframe content
+/// into screenshots (verified 2026-12-25 — same-origin and cross-origin
+/// frames capture as the frame page's solid background, byte-identical)
+/// and it exposes no viewport control, so the device frame was a
+/// guaranteed-blank capture at every width. Chromium headless owns the
+/// honest primitive: `--window-size` IS the layout viewport — media
+/// queries fire on it. Edge ships with Windows, chrome/chromium cover
+/// the rest; the env override is the honesty valve everywhere else.
+pub(crate) fn resolve_chromium() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OPALINE_CHROMIUM") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r#"C:\Program Files\Google\Chrome\Application\chrome.exe"#,
+        r#"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"#,
+        r#"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"#,
+        r#"C:\Program Files\Microsoft\Edge\Application\msedge.exe"#,
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ];
+    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+/// The chromium headless command for one width-honest shot. Pure string
+/// work — testable without a browser. `virtual-time-budget` is the
+/// settle primitive: deterministic, covers the dev server's first-hit
+/// compile because virtual time only advances when the page is idle.
+/// The user-data-dir is a dedicated throwaway profile — NEVER the user's
+/// real browser profile, which a parallel interactive chrome would also
+/// lock against us.
+pub(crate) fn chromium_shot_args(bin: &Path, url: &str, out_png: &Path, profile: &Path, width: u32, height: u32, budget_ms: u64) -> Vec<String> {
+    [
+        bin.display().to_string(),
+        "--headless=new".into(),
+        "--disable-gpu".into(),
+        "--no-first-run".into(),
+        "--disable-extensions".into(),
+        "--hide-scrollbars".into(),
+        format!("--user-data-dir={}", profile.display()),
+        format!("--window-size={width},{height}"),
+        format!("--virtual-time-budget={budget_ms}"),
+        format!("--screenshot={}", out_png.display()),
+        url.to_string(),
+    ]
+    .into_iter()
+    .collect()
+}
+
 /// Parse the hook's self-test answer out of a browser_eval stdout. The
 /// eval script prints either the JSON-serialized verdict object or the
 /// bare token "no-hook" — obscura may surround the payload with its own
@@ -518,12 +582,14 @@ impl OpalineApp {
                 }
             },
         };
-        let Some(server) = self.studio_state.preview.clone() else {
+        // The preview server must still exist — the SSE reload channel
+        // lives on it — but the shot itself no longer rides the frame:
+        // chromium constrains the viewport honestly on the raw target.
+        if self.studio_state.preview.is_none() {
             self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
             return;
-        };
-        let url = server.frame_url(&target, viewport);
-        self.shoot_url(url, root.to_path_buf(), stacked.is_some(), target);
+        }
+        self.shoot_url(target.clone(), root.to_path_buf(), stacked.is_some(), target, viewport);
     }
 
     /// The legacy prototype's shot (kept for the inspector panel).
@@ -533,7 +599,8 @@ impl OpalineApp {
             self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
             return;
         };
-        self.shoot_url(url.clone(), root, false, url);
+        let width = self.studio_state.design_viewport;
+        self.shoot_url(url.clone(), root, false, url, width);
     }
 
     /// One browser screenshot job, shared by both preview paths. The wait
@@ -541,7 +608,7 @@ impl OpalineApp {
     /// compiles the site. `probe_url` is the RAW target — never the device
     /// frame — because the hook lives in the inner page and the frame
     /// would measure its own chrome instead of the design.
-    fn shoot_url(&mut self, url: String, root: PathBuf, dev_server: bool, probe_url: String) {
+    fn shoot_url(&mut self, url: String, root: PathBuf, dev_server: bool, probe_url: String, width: u32) {
         let Some(wiring) = &self.wiring else { return };
         let Some(host) = self.hosts.get(&self.active_workspace) else { return };
         let store = host.store.clone();
@@ -557,17 +624,51 @@ impl OpalineApp {
                 turn_seq: 0,
                 evidence: opaline_storage::EvidenceStore::new(store),
             };
-            let wait = if dev_server { 4.0 } else { 1.2 };
-            let out = opaline_tools::browser::BrowserScreenshot
-                .execute(serde_json::json!({"url": url, "wait": wait, "return_image": true}), &mut ctx)
+            // Width-honest capture: chromium's --window-size IS the layout
+            // viewport, media queries fire on it. obscura stays the fallback
+            // — honestly degraded: natural 1280 at every switcher position,
+            // because its engine exposes no viewport control at all.
+            let chromium = resolve_chromium();
+            let r: Result<Vec<u8>, String> = if let Some(bin) = chromium {
+                let tmp = std::env::temp_dir().join("opaline-design-shots");
+                let _ = std::fs::create_dir_all(&tmp);
+                let png = tmp.join(format!("shot-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+                let profile = tmp.join("chrome-profile");
+                let budget: u64 = if dev_server { 8000 } else { 3000 };
+                let args = chromium_shot_args(&bin, &url, &png, &profile, width, 844, budget);
+                let program = args[0].clone();
+                let argv: Vec<String> = args[1..].to_vec();
+                let run = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new(program).args(&argv).output()
+                })
                 .await;
-            let r = match out {
-                Ok(o) if !o.images.is_empty() => {
-                    use base64::Engine;
-                    base64::engine::general_purpose::STANDARD.decode(&o.images[0].1).map_err(|e| e.to_string())
+                match run {
+                    Ok(Ok(o)) if png.exists() => {
+                        let bytes = std::fs::read(&png).map_err(|e| e.to_string());
+                        let _ = std::fs::remove_file(&png);
+                        if !o.status.success() && bytes.is_err() {
+                            Err(format!("chromium shot failed: {}", String::from_utf8_lossy(&o.stderr).chars().take(300).collect::<String>()))
+                        } else {
+                            bytes
+                        }
+                    }
+                    Ok(Ok(_)) => Err("chromium не написал снимок".into()),
+                    Ok(Err(e)) => Err(format!("chromium не запустился: {e}")),
+                    Err(e) => Err(format!("chromium задача: {e}")),
                 }
-                Ok(o) => Err(o.content.chars().take(300).collect()),
-                Err(e) => Err(format!("{e:#}")),
+            } else {
+                let wait = if dev_server { 4.0 } else { 1.2 };
+                let out = opaline_tools::browser::BrowserScreenshot
+                    .execute(serde_json::json!({"url": url, "wait": wait, "return_image": true}), &mut ctx)
+                    .await;
+                match out {
+                    Ok(o) if !o.images.is_empty() => {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.decode(&o.images[0].1).map_err(|e| e.to_string())
+                    }
+                    Ok(o) => Err(o.content.chars().take(300).collect()),
+                    Err(e) => Err(format!("{e:#}")),
+                }
             };
             // Browser probes ride a successful capture: the panel's
             // verdicts are about the page the shot proves exists. A failed
@@ -1615,6 +1716,55 @@ trailing"#);
         let alive = opaline_studio::verify::PixelStats { unique_colors_estimate: 400, mean_luma: 120.0, blank: false, monochrome: false };
         let v = pixel_probe_rows(&alive);
         assert!(v.iter().all(|(_, ok)| *ok), "alive passes every pixel row: {v:?}");
+    }
+
+    #[test]
+    fn chromium_args_carry_the_viewport_contract() {
+        let args = chromium_shot_args(
+            Path::new("chrome"),
+            "http://127.0.0.1:4103/",
+            Path::new("out.png"),
+            Path::new("prof"),
+            390,
+            844,
+            8000,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--window-size=390,844"), "the width IS the viewport: {joined}");
+        assert!(joined.contains("--virtual-time-budget=8000"), "deterministic settle: {joined}");
+        assert!(joined.contains("--user-data-dir"), "never the user's real profile: {joined}");
+        assert!(joined.contains("--headless"), "headless: {joined}");
+        assert!(joined.contains("http://127.0.0.1:4103/"), "the target rides: {joined}");
+        // No shell anywhere in the path — args are exec'd directly, so a
+        // url with spaces or metachars can never become command injection.
+        assert_eq!(args.last().unwrap(), "http://127.0.0.1:4103/");
+    }
+
+    #[test]
+    fn chromium_live_shot_is_width_honest() {
+        // Machine-dependent by nature — the honest skip: no chromium, no
+        // test. When present, the shot of anything must come back at the
+        // requested width because --window-size is the layout viewport.
+        let Some(bin) = resolve_chromium() else {
+            eprintln!("no chromium on this machine — skipping the live width proof");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("opaline-chrometest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let png = tmp.join("w.png");
+        // about:blank is enough — the PROOF is the pixel dimensions, and
+        // they must not depend on network or content.
+        let args = chromium_shot_args(&bin, "about:blank", &png, &tmp.join("prof"), 390, 844, 800);
+        let out = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .output()
+            .expect("chromium spawns");
+        assert!(png.exists(), "the capture lands on disk: {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>());
+        let bytes = std::fs::read(&png).unwrap();
+        let img = image::load_from_memory(&bytes).expect("valid png");
+        assert_eq!(img.width(), 390, "media queries fire on exactly this width");
+        assert_eq!(img.height(), 844);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
