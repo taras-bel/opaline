@@ -12,6 +12,7 @@ members = [
     "crates/opaline-design",
     "crates/opaline-game",
     "crates/opaline-video",
+    "crates/opaline-game3d",
     "apps/opaline-cli",
     "apps/opaline-desktop",
 ]

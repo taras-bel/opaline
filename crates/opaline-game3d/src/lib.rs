@@ -1,0 +1,11 @@
+//! Game3d studio: Pulsar-Native, the Craft tools and Rapier inside opaline.
+//!
+//! The design contract lives in `docs/GAME-STUDIO.md` — read it before
+//! changing this crate. Engines stay external processes controlled over
+//! MCP; this crate holds resolution, supervision and the typed clients.
+
+pub mod client;
+pub mod craft;
+pub mod endpoint;
+pub mod resolve;
+pub mod supervise;

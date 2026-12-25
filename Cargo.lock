@@ -3725,6 +3725,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -3820,6 +3821,18 @@ dependencies = [
  "boa_engine",
  "image",
  "opaline-studio",
+ "opaline-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "opaline-game3d"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "opaline-tools",
  "serde",
  "serde_json",
