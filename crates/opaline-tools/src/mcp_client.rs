@@ -64,6 +64,18 @@ pub struct McpToolInfo {
     pub destructive: bool,
 }
 
+/// One MCP tool result with every machine-readable channel preserved.
+/// The historical [`McpConnection::call_tool`] flattens content for the
+/// agent transcript; first-party callers such as the video editor need
+/// the server's structured JSON as well, not a re-parse of display text.
+#[derive(Debug, Clone)]
+pub struct McpToolResult {
+    pub text: String,
+    pub is_error: bool,
+    pub images: Vec<(String, String)>,
+    pub structured: Option<Value>,
+}
+
 /// The shared plumbing behind one server process: write half, the demux
 /// table, id counter. Exists before the connection so the handshake can
 /// ride the same machinery instead of a parallel one-off path.
@@ -476,20 +488,43 @@ impl McpConnection {
         }))
     }
 
-    /// Invoke one of the server's tools. The result shape per spec:
-    /// `{content: [{type: "text", text: ...} | {type: "image", data, mimeType} | ...], isError?}`.
+    /// Whether a stdio server process has already exited. Remote HTTP
+    /// connections have no child and therefore answer false. Pool owners use
+    /// this to distinguish a dead process — safe to respawn — from a live
+    /// server that merely returned an application-level error, where spawning
+    /// a second process could violate server-side single-writer locks.
+    pub async fn process_exited(&self) -> bool {
+        let Some(child) = &self.child else { return false };
+        child.lock().await.try_wait().map(|status| status.is_some()).unwrap_or(true)
+    }
+
+    /// Terminate a stdio server during owner shutdown even while another
+    /// operation still holds an Arc to this connection. Ordinary drops rely
+    /// on kill_on_drop; this explicit signal closes the process/pipe race at
+    /// application teardown, where waiting for every in-flight call would be
+    /// another shutdown hang of exactly the kind we are preventing.
+    pub fn kill_process_blocking(&self) {
+        if let Some(child) = &self.child {
+            let _ = child.blocking_lock().start_kill();
+        }
+    }
+
+    /// Invoke one of the server's tools, preserving structuredContent.
+    /// The result shape per spec:
+    /// `{content: [{type: "text", text: ...} | {type: "image", data, mimeType} | ...], isError?, structuredContent?}`.
     /// Text parts flatten because opaline's evidence discipline speaks
     /// plain text; IMAGE parts are the vision channel — the whole point
     /// of a browser server's screenshot tool — and ride out in the third
     /// tuple slot as (mime, base64) for the runtime to inject. Other
     /// non-text parts are described, never dropped silently.
-    pub async fn call_tool(&self, name: &str, args: Value) -> anyhow::Result<(String, bool, Vec<(String, String)>)> {
+    pub async fn call_tool_result(&self, name: &str, args: Value) -> anyhow::Result<McpToolResult> {
         let resp = self
             .plumbing
             .rpc("tools/call", json!({"name": name, "arguments": args}))
             .await?;
         let result = resp.get("result").cloned().unwrap_or(json!({}));
         let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let structured = result.get("structuredContent").cloned();
         let mut text = String::new();
         let mut images: Vec<(String, String)> = Vec::new();
         let mut nontext = 0usize;
@@ -526,7 +561,15 @@ impl McpConnection {
         if text.is_empty() {
             text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into());
         }
-        Ok((text, is_error, images))
+        Ok(McpToolResult { text, is_error, images, structured })
+    }
+
+    /// Invoke one of the server's tools in the historical flattened shape.
+    /// New first-party callers that need machine-readable results should use
+    /// [`Self::call_tool_result`] instead of reparsing transcript text.
+    pub async fn call_tool(&self, name: &str, args: Value) -> anyhow::Result<(String, bool, Vec<(String, String)>)> {
+        let result = self.call_tool_result(name, args).await?;
+        Ok((result.text, result.is_error, result.images))
     }
 }
 
