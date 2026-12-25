@@ -174,6 +174,15 @@ impl PulsarClient {
         Ok(())
     }
 
+    /// Switch the viewport's frame policy: `false` stops continuous
+    /// rendering — change-driven frames still draw on demand, so
+    /// screenshots and scene edits keep working while the hidden backend
+    /// stops burning GPU every frame.
+    pub async fn set_keep_rendering(&self, keep: bool) -> Result<()> {
+        self.call_structured("level_editor_set_keep_rendering", json!({ "keep": keep })).await?;
+        Ok(())
+    }
+
     /// The viewport camera's pose — position, yaw and pitch in radians, the
     /// same convention `set_camera` accepts. The desktop uses it to project
     /// scene objects into screenshot space for click-to-select.

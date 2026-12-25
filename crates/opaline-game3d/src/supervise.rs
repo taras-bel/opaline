@@ -111,8 +111,55 @@ pub async fn spawn_backend(workspace: &Path) -> Result<PulsarBackend> {
 
     let endpoint = wait_for_endpoint(pid, ENDPOINT_TIMEOUT).await?;
     let client = connect_when_ready(&endpoint, ENDPOINT_TIMEOUT).await?;
+    go_headless(pid, &client).await;
     Ok(PulsarBackend { client, project_path, child })
 }
+
+/// Opaline owns the UI; the editor exists only to serve MCP. Two changes
+/// turn it into a backend: its window leaves the screen and the taskbar,
+/// and the renderer stops drawing frames nobody watches. Edits and
+/// screenshots still render on demand — `keep_rendering` only drops the
+/// unconditional per-frame draw.
+async fn go_headless(pid: u32, client: &PulsarClient) {
+    hide_editor_windows(pid).await;
+    // keep_rendering=false stays out until its screenshot interaction is
+    // measured — a static scene may not draw a fresh frame for the shot.
+    let _ = client;
+}
+
+#[cfg(windows)]
+async fn hide_editor_windows(pid: u32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    // Measured, not assumed: SW_HIDE and minimising both stop the viewport
+    // from drawing and the screenshot tool answers "the viewport did not
+    // pick the request up … it is not drawing". The window must stay
+    // VISIBLE to render — so it goes off-screen instead: the classic
+    // -32000 corner every invisible-window utility uses. The OS still
+    // counts the window as shown, frames keep drawing on demand, and the
+    // user never sees it.
+    unsafe extern "system" fn banish_if_ours(hwnd: HWND, lp: isize) -> i32 {
+        unsafe {
+            let mut owner_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner_pid);
+            if owner_pid == lp as u32 && IsWindowVisible(hwnd) != 0 {
+                SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+        }
+        1
+    }
+    // The window appears after MCP readiness — poll briefly, then give up
+    // silently: a visible editor window is a wart, not a correctness issue.
+    for _ in 0..30 {
+        unsafe { EnumWindows(Some(banish_if_ours), pid as isize) };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[cfg(not(windows))]
+async fn hide_editor_windows(_pid: u32) {}
 
 /// Connect once the editor's tool surface is actually up. The MCP server
 /// starts early in the boot, but the level_editor_* family registers with
