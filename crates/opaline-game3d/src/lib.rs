@@ -15,4 +15,5 @@ pub mod pipeline;
 pub mod project;
 pub mod resolve;
 pub mod scene;
+pub mod studio;
 pub mod supervise;

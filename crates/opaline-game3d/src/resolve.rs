@@ -19,7 +19,9 @@ pub const ENV_PULSAR: &str = "OPALINE_PULSAR";
 /// artifacts. Users edit game code in the workspace-visible `src/` that the
 /// engine syncs, never inside `.pulsar/`.
 pub fn project_location(workspace: &Path) -> PathBuf {
-    workspace.join(".pulsar-project")
+    // One definition of the hidden tree — project.rs owns it; every other
+    // module defers here so the layout can never fork.
+    crate::project::hidden_project_dir(workspace)
 }
 
 /// Where `opaline game-tools-install` places the Windows release zip's
@@ -133,7 +135,7 @@ mod tests {
     #[test]
     fn hidden_project_layout_is_inside_the_workspace() {
         let root = Path::new("workspace");
-        assert_eq!(project_location(root), Path::new("workspace/.pulsar-project"));
+        assert_eq!(project_location(root), Path::new("workspace/.opaline/game3d/pulsar"));
     }
 
     #[test]

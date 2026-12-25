@@ -64,6 +64,14 @@ impl PulsarBackendPool {
     }
 }
 
+/// The process-wide pool: one editor per workspace across every consumer —
+/// studios, tests, agent tools share it or they would spawn competing
+/// editors on the same project files.
+pub fn shared_pool() -> PulsarBackendPool {
+    static POOL: std::sync::OnceLock<PulsarBackendPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(PulsarBackendPool::default).clone()
+}
+
 /// Spawn the editor for one workspace and connect its MCP client.
 pub async fn spawn_backend(workspace: &Path) -> Result<PulsarBackend> {
     let exe = resolve::resolve_pulsar().ok_or_else(|| {
