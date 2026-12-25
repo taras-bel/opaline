@@ -171,6 +171,13 @@ pub struct StudioState {
     /// invisible; drags bypass the throttle because continuity IS the
     /// gesture.
     pub browse_move_at: Option<std::time::Instant>,
+    /// Streaming observability: frames applied in the current second and
+    /// the fps of the last full second. Not decoration — the difference
+    /// between "the wire is slow" and "the render is slow" is exactly
+    /// this number, and guessing it wrong once already cost a session.
+    pub live_fps: u32,
+    pub live_fps_count: u32,
+    pub live_fps_at: Option<std::time::Instant>,
     /// The smart-select candidate under the pointer, in image pixels —
     /// a vector overlay in App::paint, never pixel-burned: it repaints
     /// at pointer rate.
@@ -233,6 +240,9 @@ impl Default for StudioState {
             live_starting: false,
             live_panel: (0, 0),
             browse_move_at: None,
+            live_fps: 0,
+            live_fps_count: 0,
+            live_fps_at: None,
             ann_drag: None,
             smart_hover: None,
             smart_candidates: Vec::new(),
@@ -1222,6 +1232,17 @@ impl OpalineApp {
                         self.studio_state.shot_generation += 1;
                         self.studio_state.shot = Some((root, bmp));
                         self.studio_state.shot_error = None;
+                        let st = &mut self.studio_state;
+                        st.live_fps_count += 1;
+                        match st.live_fps_at {
+                            Some(at) if at.elapsed().as_secs() >= 1 => {
+                                st.live_fps = st.live_fps_count;
+                                st.live_fps_count = 0;
+                                st.live_fps_at = Some(std::time::Instant::now());
+                            }
+                            None => st.live_fps_at = Some(std::time::Instant::now()),
+                            _ => {}
+                        }
                     }
                 }
                 StudioEvent::LiveNavigated(_root, url) => {

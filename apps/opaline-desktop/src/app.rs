@@ -1774,15 +1774,20 @@ impl App for OpalineApp {
             rect.w,
             rect.h,
         );
-        // The live fast path: no annotations and a 1:1 panel means the
-        // composite IS the frame — copying it into the cache and copying
-        // it back out is a megapixel memcpy per stream frame for zero
-        // value, and the Triangle resample it replaces is ten times
-        // worse. Stream frames arrive at scroll rate; the cache path
-        // below stays for everything that actually transforms pixels.
-        if anns.is_empty() && disp_w == img_w && disp_h == img_h {
+        // The streaming law, measured: a Triangle resample of one
+        // megapixel frame costs 442ms — two fps, the scroll lag the user
+        // measured. Stream frames are video-like content: exact match
+        // blits directly, any mismatch scales nearest through cpui (the
+        // optimized crate — memcpy-scale cost, single-digit ms). The
+        // Triangle path below survives ONLY for annotated pixels, which
+        // are rare and revision-cached — never per stream frame.
+        if anns.is_empty() {
             let clip = frame.bounds();
-            frame.pixels((rect.x, rect.y), img_w, img_h, bmp.rgba(), clip);
+            if disp_w == img_w && disp_h == img_h {
+                frame.pixels((rect.x, rect.y), img_w, img_h, bmp.rgba(), clip);
+            } else {
+                frame.pixels_scaled(rect, img_w, img_h, bmp.rgba(), clip);
+            }
         } else {
         let hit = self.studio_state.ann_composite.as_ref().map(|(r, _, _, _)| *r == rev).unwrap_or(false);
         if !hit {

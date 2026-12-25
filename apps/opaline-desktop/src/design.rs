@@ -567,6 +567,11 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                 }
             }
         }
+        // The honest speedometer: what the wire delivers vs what the user
+        // feels — the difference IS the render cost, finally visible.
+        if app.studio_state.live.is_some() && app.studio_state.live_fps > 0 {
+            ui.text(format!("{} fps", app.studio_state.live_fps)).text_size(11).text_color(tk.faint).mono();
+        }
         if want_detect {
             // Smart select is an annotate-mode feature — and this flip is
             // exactly when it is needed. Detection runs off-thread on the
