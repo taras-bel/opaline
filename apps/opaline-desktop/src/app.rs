@@ -1731,15 +1731,36 @@ impl App for OpalineApp {
         let sy = rect.h / img_h.max(1) as f32;
         let to_panel = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
         let accent = cpui::Color::hex(0xff7828);
-        if let Some(((x1, y1), (x2, y2))) = self.studio_state.ann_drag {
-            let (ax, ay) = to_panel(x1.min(x2), y1.min(y2));
-            let (bx, by) = to_panel(x1.max(x2), y1.max(y2));
-            let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
-            let t = 2.0;
-            frame.rect(cpui::Rect::new(ax, ay, w, t), accent);
-            frame.rect(cpui::Rect::new(ax, by - t, w, t), accent);
-            frame.rect(cpui::Rect::new(ax, ay, t, h), accent);
-            frame.rect(cpui::Rect::new(bx - t, ay, t, h), accent);
+        if let Some(drag) = self.studio_state.ann_drag {
+            // The stroke helper: one rectangle as four thin fills.
+            let stroke = |frame: &mut cpui::Frame<'_>, ax: f32, ay: f32, bx: f32, by: f32, t: f32, c: cpui::Color| {
+                let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
+                frame.rect(cpui::Rect::new(ax, ay, w, t), c);
+                frame.rect(cpui::Rect::new(ax, by - t, w, t), c);
+                frame.rect(cpui::Rect::new(ax, ay, t, h), c);
+                frame.rect(cpui::Rect::new(bx - t, ay, t, h), c);
+            };
+            match drag {
+                crate::annotate::AnnDrag::Region { start, cur } => {
+                    let (ax, ay) = to_panel(start.0.min(cur.0), start.1.min(cur.1));
+                    let (bx, by) = to_panel(start.0.max(cur.0), start.1.max(cur.1));
+                    stroke(frame, ax, ay, bx, by, 2.0, accent);
+                }
+                crate::annotate::AnnDrag::Move { rect, start, cur } => {
+                    // The explode preview: the ghost stays where the
+                    // element was (thin, half strength reads as dimmer),
+                    // the live copy rides the pointer displaced exactly
+                    // by the gesture.
+                    let dx = cur.0 - start.0;
+                    let dy = cur.1 - start.1;
+                    let (gx, gy) = to_panel(rect.0, rect.1);
+                    let (gx2, gy2) = to_panel(rect.2, rect.3);
+                    stroke(frame, gx, gy, gx2, gy2, 1.0, accent);
+                    let (ax, ay) = to_panel(rect.0 + dx, rect.1 + dy);
+                    let (bx, by) = to_panel(rect.2 + dx, rect.3 + dy);
+                    stroke(frame, ax, ay, bx, by, 2.0, accent);
+                }
+            }
         }
         // The smart-select hover: the candidate under the pointer,
         // outlined thicker — the precision the user is about to grab.

@@ -112,8 +112,9 @@ pub struct StudioState {
     /// IMAGE pixels. While any exist the auto-shot freezes — annotating
     /// a moving target would silently invalidate every coordinate.
     pub annotations: Vec<crate::annotate::Annotation>,
-    /// The in-progress gesture: (start, current) in image pixels.
-    pub ann_drag: Option<((f32, f32), (f32, f32))>,
+    /// The in-progress gesture: marquee or explode, positions in image
+    /// pixels. The press point decided the kind — no mode switch.
+    pub ann_drag: Option<crate::annotate::AnnDrag>,
     /// The smart-select candidate under the pointer, in image pixels —
     /// a vector overlay in App::paint, never pixel-burned: it repaints
     /// at pointer rate.

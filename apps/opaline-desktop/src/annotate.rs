@@ -18,6 +18,38 @@ pub enum AnnShape {
     Region(f32, f32, f32, f32),
     /// x, y — a pin for a word or an icon too small for a box.
     Point(f32, f32),
+    /// A moved element: the ORIGINAL bounds plus the displacement the
+    /// user dragged — never a target rectangle. The agent reads intent
+    /// ("this thing goes there"), not geometry to replicate: the layout
+    /// charter owns the translation into DOM structure.
+    Move {
+        rect: (f32, f32, f32, f32),
+        dx: f32,
+        dy: f32,
+    },
+}
+
+/// The in-progress gesture's kind. The grammar is the one design tools
+/// taught everyone: a drag starting on empty pixels is a marquee, a
+/// drag starting ON a detected element moves that element. There is no
+/// mode switch — the press point decides, exactly like Figma's canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnnDrag {
+    /// Freehand: start and current, image pixels.
+    Region { start: (f32, f32), cur: (f32, f32) },
+    /// Explode: the candidate's ORIGINAL rect plus start and current of
+    /// the pointer — the displacement is cur - start, applied to rect.
+    Move { rect: (f32, f32, f32, f32), start: (f32, f32), cur: (f32, f32) },
+}
+
+impl AnnDrag {
+    /// The pointer positions regardless of kind.
+    pub fn positions(&self) -> ((f32, f32), (f32, f32)) {
+        match *self {
+            AnnDrag::Region { start, cur } => (start, cur),
+            AnnDrag::Move { start, cur, .. } => (start, cur),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +116,10 @@ pub fn compile_feedback(annotations: &[Annotation], viewport: u32) -> String {
                 format!("регион [{x1:.0},{y1:.0} → {x2:.0},{y2:.0}]")
             }
             AnnShape::Point(x, y) => format!("точка [{x:.0},{y:.0}]"),
+            AnnShape::Move { rect, dx, dy } => format!(
+                "перемещение элемента [{:.0},{:.0} → {:.0},{:.0}] на смещение ({:+.0},{:+.0})",
+                rect.0, rect.1, rect.2, rect.3, dx, dy
+            ),
         };
         let note = if a.note.trim().is_empty() {
             "(без текста — смысл по контексту)".to_string()
@@ -112,9 +148,10 @@ pub fn composite_revision(
         for b in a.note.bytes() {
             rev = rev.wrapping_mul(31).wrapping_add(b as u64);
         }
-        let coords: [f32; 4] = match a.shape {
-            AnnShape::Region(x1, y1, x2, y2) => [x1, y1, x2, y2],
-            AnnShape::Point(x, y) => [x, y, 0.0, 0.0],
+        let coords: [f32; 6] = match a.shape {
+            AnnShape::Region(x1, y1, x2, y2) => [x1, y1, x2, y2, 0.0, 0.0],
+            AnnShape::Point(x, y) => [x, y, 0.0, 0.0, 0.0, 0.0],
+            AnnShape::Move { rect, dx, dy } => [rect.0, rect.1, rect.2, rect.3, dx, dy],
         };
         for v in coords {
             rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64);
@@ -196,6 +233,25 @@ fn stroke_rect(px: &mut [u8], w: usize, h: usize, x1: i64, y1: i64, x2: i64, y2:
     }
 }
 
+/// A dashed stroke — the grammar of "was here": every third pixel of
+/// the perimeter, one pixel thin.
+fn dashed_rect(px: &mut [u8], w: usize, h: usize, x1: i64, y1: i64, x2: i64, y2: i64, t: i64, c: (u8, u8, u8)) {
+    for i in 0..t {
+        for xx in x1..=x2 {
+            if (xx - x1) % 3 != 0 {
+                put(px, w, h, xx, y1 + i, c);
+                put(px, w, h, xx, y2 - i, c);
+            }
+        }
+        for yy in y1..=y2 {
+            if (yy - y1) % 3 != 0 {
+                put(px, w, h, x1 + i, yy, c);
+                put(px, w, h, x2 - i, yy, c);
+            }
+        }
+    }
+}
+
 /// One digit of a badge at scale s, origin at the digit's top-left.
 fn draw_digit(px: &mut [u8], w: usize, h: usize, d: usize, x: i64, y: i64, s: i64, c: (u8, u8, u8)) {
     let glyph = DIGITS[d % 10];
@@ -256,6 +312,20 @@ pub fn render_annotations(
                 }
                 draw_badge(&mut px, w, h, a.number, cx + 9, cy - 10);
             }
+            AnnShape::Move { rect, dx, dy } => {
+                let (x1, y1, x2, y2) = rect;
+                // Where it was — dashed and dim: the ghost of the old
+                // position. Where it goes — solid and bright, displaced
+                // exactly by the user's gesture.
+                dashed_rect(&mut px, w, h, x1 as i64, y1 as i64, x2 as i64, y2 as i64, 1, ACCENT);
+                stroke_rect(
+                    &mut px, w, h,
+                    (x1 + dx) as i64, (y1 + dy) as i64,
+                    (x2 + dx) as i64, (y2 + dy) as i64,
+                    2, ACCENT,
+                );
+                draw_badge(&mut px, w, h, a.number, (x1 + dx) as i64 + 2, (y1 + dy) as i64 - 22);
+            }
         }
     }
     px
@@ -304,6 +374,45 @@ mod tests {
         assert!(text.contains("1. регион [10,20 → 100,60]: оранжевая как наушники"), "region line: {text}");
         assert!(text.contains("2. точка [50,200]:"), "point line: {text}");
         assert!(text.contains("без текста"), "empty notes are explicit, not silent: {text}");
+    }
+
+    #[test]
+    fn move_feedback_carries_original_bounds_and_displacement() {
+        let anns = vec![Annotation {
+            number: 1,
+            shape: AnnShape::Move { rect: (10.0, 20.0, 100.0, 60.0), dx: 150.0, dy: 40.0 },
+            note: "кнопку сюда".into(),
+        }];
+        let text = compile_feedback(&anns, 390);
+        assert!(
+            text.contains("1. перемещение элемента [10,20 → 100,60] на смещение (+150,+40): кнопку сюда"),
+            "original bounds plus displacement, never a target rect: {text}"
+        );
+    }
+
+    #[test]
+    fn move_compositing_shows_both_positions() {
+        let w = 120usize;
+        let h = 60usize;
+        let base = vec![255u8; w * h * 4];
+        let anns = vec![Annotation {
+            number: 1,
+            shape: AnnShape::Move { rect: (10.0, 10.0, 30.0, 30.0), dx: 60.0, dy: 10.0 },
+            note: String::new(),
+        }];
+        let out = render_annotations(&base, w, h, &anns);
+        let at = |x: usize, y: usize| (out[(y * w + x) * 4], out[(y * w + x) * 4 + 1]);
+        // The original position's edge — dashed, so the perimeter is
+        // mostly but not entirely accent; probe a few pixels along it.
+        let mut hits = 0;
+        for x in 10..=30 {
+            if at(x, 10) == ACCENT_2 {
+                hits += 1;
+            }
+        }
+        assert!(hits > 5 && hits < 20, "the ghost is dashed: {hits} of 21");
+        // The displaced position's edge is solid accent at (70..90, 20).
+        assert_eq!(at(80, 20), ACCENT_2, "the target rect is burned");
     }
 
     #[test]

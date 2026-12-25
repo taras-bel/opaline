@@ -1337,6 +1337,78 @@ fn smart_select_hover_and_snap() {
 }
 
 #[test]
+fn explode_drag_moves_the_element() {
+    // The explode grammar end to end: a press ON the button dragged
+    // past the threshold records a Move — original bounds plus the
+    // displacement — while a jitter-press on the same button stays a
+    // click and snaps, and a drag on empty pixels stays a marquee.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"x","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Design;
+    let (w, h) = (390usize, 844usize);
+    let mut px = vec![255u8; w * h * 4];
+    // Only the button — no card — so empty space is truly structureless.
+    for y in 100..140 {
+        for x in 60..180 {
+            let i = (y * w + x) * 4;
+            px[i] = 40; px[i + 1] = 90; px[i + 2] = 220; px[i + 3] = 255;
+        }
+    }
+    let bmp = cpui::Bitmap::from_rgba(390, 844, px).unwrap();
+    app.studio_state.smart_candidates = crate::smart_select::detect_candidates(bmp.rgba(), w, h);
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    // Button image center (120,120) is panel about (826,203) — the
+    // mapping measured in the gesture test. Drag 100 panel px right and
+    // 40 down: image dx = 100/0.758 ≈ 132, dy ≈ 53.
+    harness.drag_at((826.0, 203.0), (926.0, 243.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 1, "the explode lands one annotation");
+    match anns[0].shape {
+        crate::annotate::AnnShape::Move { rect, dx, dy } => {
+            assert!((rect.0 - 60.0).abs() < 2.0 && (rect.2 - 180.0).abs() < 2.0, "original bounds, x: {rect:?}");
+            assert!((rect.1 - 100.0).abs() < 2.0 && (rect.3 - 140.0).abs() < 2.0, "original bounds, y: {rect:?}");
+            assert!(dx > 100.0, "the displacement is real: {dx}");
+            assert!(dy > 30.0, "vertical displacement rides: {dy}");
+        }
+        ref other => panic!("a drag on the element is a move, got {other:?}"),
+    }
+    // A jitter-click on the same button is NOT a move — it snaps.
+    harness.click_at((826.0, 203.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 2);
+    assert!(
+        matches!(anns[1].shape, crate::annotate::AnnShape::Region(..)),
+        "a click on the element stays a snap: {:?}", anns[1].shape
+    );
+    // A drag on empty pixels — image about (120,600), panel (826,567)
+    // downward — stays a freehand region.
+    harness.drag_at((826.0, 567.0), (900.0, 620.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 3);
+    assert!(
+        matches!(anns[2].shape, crate::annotate::AnnShape::Region(..)),
+        "empty pixels keep the marquee: {:?}", anns[2].shape
+    );
+    // The compiled feedback names the move with its displacement.
+    let text = crate::annotate::compile_feedback(anns, 390);
+    assert!(text.contains("1. перемещение элемента ["), "the move line rides: {text}");
+    assert!(text.contains("на смещение (+"), "signed displacement: {text}");
+}
+
+#[test]
 fn annotation_submit_writes_the_annotated_shot() {
     // The submit path without inference: the annotated PNG lands on disk
     // (the agent can re-read the file), the attachment is enqueued, the

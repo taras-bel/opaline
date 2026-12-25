@@ -282,29 +282,59 @@ pub(crate) fn handle_annotation_input(
 
     if pressed {
         // A drag owns the surface — the hover highlight would fight the
-        // draft rectangle visually.
+        // draft visually.
         st.smart_hover = None;
         match (st.ann_drag, pos) {
-            // The press edge: inside the surface starts a gesture.
+            // The press edge: inside the surface starts a gesture, and
+            // the press point decides its kind — on a detected element
+            // the drag is an explode, on empty pixels a marquee. No
+            // mode switch: the grammar design tools taught everyone.
             (None, Some(p)) => {
                 if let Some(start) = crate::annotate::panel_to_image(p, image_rect, image_size) {
-                    st.ann_drag = Some((start, start));
+                    let hit = crate::smart_select::hierarchy_at(&st.smart_candidates, start.0, start.1)
+                        .first()
+                        .map(|&i| st.smart_candidates[i].rect);
+                    st.ann_drag = Some(match hit {
+                        Some(rect) => crate::annotate::AnnDrag::Move { rect, start, cur: start },
+                        None => crate::annotate::AnnDrag::Region { start, cur: start },
+                    });
                 }
             }
             // Held: track, clamped — the gesture survives leaving the area.
-            (Some((start, _)), Some(p)) => {
-                st.ann_drag = Some((start, crate::annotate::panel_to_image_clamped(p, image_rect, image_size)));
+            (Some(drag), Some(p)) => {
+                let cur = crate::annotate::panel_to_image_clamped(p, image_rect, image_size);
+                st.ann_drag = Some(match drag {
+                    crate::annotate::AnnDrag::Region { start, .. } => crate::annotate::AnnDrag::Region { start, cur },
+                    crate::annotate::AnnDrag::Move { rect, start, .. } => crate::annotate::AnnDrag::Move { rect, start, cur },
+                });
             }
             _ => {}
         }
-    } else if let Some((start, end)) = st.ann_drag.take() {
+    } else if let Some(drag) = st.ann_drag.take() {
         // Released — anywhere. The gesture completes with what it has.
+        let (start, end) = drag.positions();
         let mut shape = crate::annotate::classify_gesture(start, end);
+        match drag {
+            crate::annotate::AnnDrag::Move { rect, .. } => {
+                // Sub-threshold jitter on an element was never a move —
+                // it is a click, and clicks snap. Past the threshold the
+                // displacement IS the annotation: original bounds plus
+                // the dragged delta, never a target rectangle.
+                let dx = end.0 - start.0;
+                let dy = end.1 - start.1;
+                if dx.hypot(dy) >= crate::annotate::CLICK_DRAG_THRESHOLD {
+                    shape = crate::annotate::AnnShape::Move { rect, dx, dy };
+                }
+                // else: fall through to the click classification below —
+                // the snap logic picks the same element's bounds.
+            }
+            crate::annotate::AnnDrag::Region { .. } => {}
+        }
         // The snap: a click landing on a detected element means THAT
         // element — its exact bounds replace the point, because the
         // user pointing at a button never means a pixel in its middle.
-        // Freehand drags and clicks on structure-less pixels are
-        // untouched — smart select is an assist, never a mode.
+        // Freehand drags, completed moves and clicks on structure-less
+        // pixels are untouched — smart select is an assist, never a mode.
         if matches!(shape, crate::annotate::AnnShape::Point(..)) && !st.smart_candidates.is_empty() {
             let inside = crate::smart_select::hierarchy_at(&st.smart_candidates, start.0, start.1);
             if let Some(&innermost) = inside.first() {
@@ -365,6 +395,7 @@ pub(crate) fn annotation_strip(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut I
             let kind = match app.studio_state.annotations[i].shape {
                 crate::annotate::AnnShape::Region(..) => "область",
                 crate::annotate::AnnShape::Point(..) => "точка",
+                crate::annotate::AnnShape::Move { .. } => "сдвиг",
             };
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 ui.text(format!("{number}")).text_size(11).font_semibold().text_color(tk.accent);
@@ -475,10 +506,18 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                                 crate::annotate::AnnShape::Point(x, y) => {
                                     for v in [x, y] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
                                 }
+                                crate::annotate::AnnShape::Move { rect, dx, dy } => {
+                                    for v in [rect.0, rect.1, rect.2, rect.3, dx, dy] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                                }
                             }
                         }
-                        if let Some((st, cur)) = app.studio_state.ann_drag {
-                            for v in [st.0, st.1, cur.0, cur.1] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                        if let Some(drag) = app.studio_state.ann_drag {
+                            let ((x1, y1), (x2, y2)) = drag.positions();
+                            let mut vals = vec![x1, y1, x2, y2];
+                            if let crate::annotate::AnnDrag::Move { rect, .. } = drag {
+                                vals.extend([rect.0, rect.1, rect.2, rect.3]);
+                            }
+                            for v in vals { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
                         }
                         // The hover is a vector overlay, but vector
                         // overlays still need the repaint — the revision
