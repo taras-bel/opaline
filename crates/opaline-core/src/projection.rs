@@ -154,12 +154,20 @@ fn prefixed_user(msg: &Message, prefix: &str) -> Message {
 /// tail that opens with an orphaned tool result or ends with an
 /// unanswered tool call is a wire-level 400 at strict providers.
 fn truncate_middle(projection: Vec<Message>, max_bytes: usize) -> Vec<Message> {
+    // Honest byte accounting: every part counts at its real content size.
+    // The blind version counted ToolResult and Image as a flat 64 — one
+    // screenshot (768KB base64) or one large file read silently blew the
+    // projection to 12x the budget, and every completion carried it at
+    // input-token prices. Reasoning is the sole exclusion: no provider
+    // accepts it echoed back, so it never hits the wire.
     let size = |m: &Message| {
         m.parts
             .iter()
             .map(|p| match p {
                 Part::Text { text } => text.len(),
                 Part::ToolCall { arguments, .. } => arguments.to_string().len(),
+                Part::ToolResult { content, .. } => content.len(),
+                Part::Image { data, .. } => data.len(),
                 _ => 64,
             })
             .sum::<usize>()
@@ -393,4 +401,46 @@ mod tests {
             }
         }
     }
+
+    /// The byte-estimator regression: a single large tool result must count
+    /// at its real size. The blind version counted it as 64 bytes — the
+    /// projection then sailed past the budget unnoticed, and every
+    /// completion carried the fat at input-token prices.
+    #[test]
+    fn oversized_tool_results_trigger_truncation() {
+        let big = "x".repeat(200_000);
+        // Partner speech after the fat result supplies the user-role
+        // boundary the truncator legitimately needs — pairing protection
+        // for strict wires. (A tail with no boundary at all is the
+        // documented give-up edge: better over-budget than wire-corrupt.)
+        let transcript = vec![
+            authored(Message::user("do the task"), "user"),
+            authored(assistant_call("read_file", serde_json::json!({"path": "big.rs"})), "a"),
+            authored(tool_result(&big), "a"),
+            authored(assistant_text("read it, now what"), "a"),
+            authored(assistant_text("partner says: checking your work now"), "b"),
+            authored(assistant_text("looks right to me, ship it"), "b"),
+        ];
+        let proj = project_for(&transcript, "a", "b", 10_000);
+        let total: usize = proj
+            .iter()
+            .map(|m| {
+                m.parts
+                    .iter()
+                    .map(|p| match p {
+                        Part::Text { text } => text.len(),
+                        Part::ToolResult { content, .. } => content.len(),
+                        _ => 64,
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        assert!(total < 10_000 + 4096, "truncation must engage against real content sizes, got {total}");
+        let marker = proj.iter().any(|m| {
+            m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("опущены")))
+        });
+        assert!(marker, "the honest omission marker rides the truncated projection");
+    }
+
 }
+

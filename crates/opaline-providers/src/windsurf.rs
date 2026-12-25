@@ -39,15 +39,22 @@ const DEFAULT_HOST: &str = "https://server.codeium.com";
 /// doesn't recognize with a misleading internal error — the ONE cosmetic
 /// field that is load-bearing.
 const WINDSURF_VERSION: &str = "2.0.0";
-/// JWTs outlive a single completion by far, but no published lifetime
-/// exists — re-mint at this age rather than trusting expiry math.
-const JWT_REFRESH_AGE: Duration = Duration::from_secs(30 * 60);
+/// Measured on a live mint 2026-12-25: the server signs user JWTs with a
+/// **15-minute** lifetime (`exp - now` at mint time). Caching longer than
+/// that is a death sentence for any session crossing minute 15 — both duo
+/// chairs used to die simultaneously with upfront rejections and never
+/// recover inside the cache window. Re-mint at two-thirds of lifetime, the
+/// standard margin, never at the wall.
+const JWT_REFRESH_AGE: Duration = Duration::from_secs(10 * 60);
 
 pub struct Windsurf {
     client: Client,
     host: String,
     api_key: String,
-    jwt_cache: Mutex<Option<(String, Instant)>>,
+    jwt_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    /// Copy of JWT_REFRESH_AGE as a field so tests can compress time;
+    /// production never overrides.
+    jwt_refresh_age: Duration,
     /// Per-instance cascade/session continuity: the cloud uses these for
     /// server-side prompt caching — fresh ids per call would zero the hit
     /// ratio, which is both slower and costlier for the user.
@@ -108,13 +115,87 @@ fn build_metadata(api_key: &str, user_jwt: Option<&str>, session_id: &str, reque
     parts.concat()
 }
 
+/// The unary mint, cacheless — the cache decision belongs to the caller:
+/// the method caches on a timer, the mid-stream rescue forces a fresh one.
+async fn mint_jwt(client: &Client, host: &str, api_key: &str, session_id: &str) -> anyhow::Result<String> {
+    let meta = build_metadata(api_key, None, session_id, 1, &uuid());
+    let resp = client
+        .post(format!("{host}/exa.auth_pb.AuthService/GetUserJwt"))
+        .header("content-type", "application/proto")
+        .header("connect-protocol-version", "1")
+        .body(encode_message(1, &meta))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("windsurf GetUserJwt failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&bytes);
+        let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
+            " — the cog_ token is rejected; check it in Devin Settings → API"
+        } else {
+            ""
+        };
+        anyhow::bail!("windsurf GetUserJwt {status}{hint}: {}", &text[..text.len().min(300)]);
+    }
+    for f in iter_fields(&bytes) {
+        if f.num == 1 && f.wire == 2 {
+            if let Some(s) = f.value.as_string() {
+                if s.starts_with("eyJ") {
+                    return Ok(s);
+                }
+            }
+        }
+    }
+    anyhow::bail!("windsurf GetUserJwt: no jwt field in the response — the account may lack chat entitlement")
+}
+
+async fn response_text_limited(resp: reqwest::Response) -> String {
+    let text = resp.text().await.unwrap_or_default();
+    text.chars().take(400).collect()
+}
+
+/// Everything a mid-stream auth rescue needs, cloned into the 'static
+/// stream — it cannot borrow the provider. The request is rebuilt from
+/// scratch with a freshly minted JWT, so every ingredient rides along.
+struct Rescue {
+    client: Client,
+    host: String,
+    api_key: String,
+    session_id: String,
+    cascade_id: String,
+    jwt_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    req: CompletionRequest,
+}
+
+/// The request encoder as a free function — the rescue path has no `self`.
+fn build_request(api_key: &str, session_id: &str, cascade_id: &str, req: &CompletionRequest, jwt: &str) -> Vec<u8> {
+    let metadata = build_metadata(api_key, Some(jwt), session_id, 1, &uuid());
+    let mut body = encode_message(1, &metadata);
+    for (msg, sys) in Windsurf::collapse_system(&req.messages, req.system.as_deref()) {
+        let encoded = Windsurf::encode_prompt_message(&msg, sys.as_deref());
+        body.extend(encode_message(3, &encoded));
+    }
+    body.extend(encode_varint_field(7, 5)); // request_type CASCADE
+    body.extend(encode_message(8, &Windsurf::encode_completion_configuration(req)));
+    for tool in &req.tools {
+        body.extend(encode_message(10, &Windsurf::encode_tool_spec(tool)));
+    }
+    body.extend(encode_string(16, cascade_id));
+    body.extend(encode_string(21, &req.model));
+    body.extend(encode_string(22, &uuid()));
+    body
+}
+
 impl Windsurf {
     pub fn new(api_key: impl Into<String>) -> Self {
         Windsurf {
             client: Client::builder().build().expect("reqwest client builds"),
             host: DEFAULT_HOST.into(),
             api_key: api_key.into(),
-            jwt_cache: Mutex::new(None),
+            jwt_cache: Arc::new(Mutex::new(None)),
+            jwt_refresh_age: JWT_REFRESH_AGE,
             session_id: uuid(),
             cascade_id: uuid(),
         }
@@ -125,50 +206,37 @@ impl Windsurf {
         self
     }
 
+    /// Test seam: compress the re-mint cadence so the proactive refresh
+    /// path is exercisable in milliseconds instead of minutes.
+    pub fn with_jwt_refresh_age(mut self, age: Duration) -> Self {
+        self.jwt_refresh_age = age;
+        self
+    }
+
+    /// Drop the cached JWT — the next completion re-mints. Called when a
+    /// completion dies before producing any content: the cloud's auth
+    /// rejection is deliberately misleading ("invalid_argument: an internal
+    /// error occurred"), so any pre-content failure is treated as possible
+    /// auth rot. The cost of a needless re-mint is one unary RPC; the cost
+    /// of a missed one is a dead session.
+    async fn invalidate_jwt(&self) {
+        *self.jwt_cache.lock().await = None;
+    }
+
     /// Mint or reuse the user JWT. GetUserJwt is a unary proto RPC: body is
     /// the metadata wrapper, response carries the jwt at field 1.
     async fn user_jwt(&self) -> anyhow::Result<String> {
         {
             let cache = self.jwt_cache.lock().await;
             if let Some((jwt, minted)) = cache.as_ref() {
-                if minted.elapsed() < JWT_REFRESH_AGE {
+                if minted.elapsed() < self.jwt_refresh_age {
                     return Ok(jwt.clone());
                 }
             }
         }
-        let meta = build_metadata(&self.api_key, None, &self.session_id, 1, &uuid());
-        let resp = self
-            .client
-            .post(format!("{}/exa.auth_pb.AuthService/GetUserJwt", self.host))
-            .header("content-type", "application/proto")
-            .header("connect-protocol-version", "1")
-            .body(encode_message(1, &meta))
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("windsurf GetUserJwt failed: {e}"))?;
-        let status = resp.status();
-        let bytes = resp.bytes().await?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes);
-            let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
-                " — the cog_ token is rejected; check it in Devin Settings → API"
-            } else {
-                ""
-            };
-            anyhow::bail!("windsurf GetUserJwt {status}{hint}: {}", &text[..text.len().min(300)]);
-        }
-        for f in iter_fields(&bytes) {
-            if f.num == 1 && f.wire == 2 {
-                if let Some(s) = f.value.as_string() {
-                    if s.starts_with("eyJ") {
-                        *self.jwt_cache.lock().await = Some((s.clone(), Instant::now()));
-                        return Ok(s);
-                    }
-                }
-            }
-        }
-        anyhow::bail!("windsurf GetUserJwt: no jwt field in the response — the account may lack chat entitlement")
+        let jwt = mint_jwt(&self.client, &self.host, &self.api_key, &self.session_id).await?;
+        *self.jwt_cache.lock().await = Some((jwt.clone(), Instant::now()));
+        Ok(jwt)
     }
 
     /// The per-account model catalog — what the picker should show, because
@@ -366,118 +434,192 @@ impl Windsurf {
         .concat()
     }
 
-    fn build_request(&self, req: &CompletionRequest, jwt: &str) -> Vec<u8> {
-        let metadata = build_metadata(&self.api_key, Some(jwt), &self.session_id, 1, &uuid());
-        let mut body = encode_message(1, &metadata);
-        for (msg, sys) in Self::collapse_system(&req.messages, req.system.as_deref()) {
-            let encoded = Self::encode_prompt_message(&msg, sys.as_deref());
-            body.extend(encode_message(3, &encoded));
-        }
-        body.extend(encode_varint_field(7, 5)); // request_type CASCADE
-        body.extend(encode_message(8, &Self::encode_completion_configuration(req)));
-        for tool in &req.tools {
-            body.extend(encode_message(10, &Self::encode_tool_spec(tool)));
-        }
-        body.extend(encode_string(16, &self.cascade_id));
-        body.extend(encode_string(21, &req.model));
-        body.extend(encode_string(22, &uuid()));
-        body
-    }
-
     pub async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>> {
-        let jwt = self.user_jwt().await?;
-        let proto = self.build_request(&req, &jwt);
-        let response = self
-            .client
-            .post(format!("{}/exa.api_server_pb.ApiServerService/GetChatMessage", self.host))
-            .header("content-type", "application/connect+proto")
-            .header("connect-protocol-version", "1")
-            .body(frame_connect(&proto))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("windsurf request failed: {e}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            let hint = if text.contains("no longer available") {
-                " — the catalog moves fast; refresh the model list in settings"
-            } else {
-                ""
-            };
-            anyhow::bail!("windsurf completion failed with {status}: {}{hint}", &text[..text.len().min(400)]);
+        // Every completion gets exactly one second chance on a freshly
+        // minted JWT. The 15-minute wall taught why: the cloud's auth
+        // rejection is deliberately misleading, arrives fast, and kills
+        // before the first token — indistinguishable from transport rot
+        // without a retry, and a needless retry costs one unary mint.
+        let url = format!("{}/exa.api_server_pb.ApiServerService/GetChatMessage", self.host);
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut response = None;
+        for attempt in 0..2 {
+            let jwt = self.user_jwt().await?;
+            let proto = build_request(&self.api_key, &self.session_id, &self.cascade_id, &req, &jwt);
+            let result = self
+                .client
+                .post(&url)
+                .header("content-type", "application/connect+proto")
+                .header("connect-protocol-version", "1")
+                .body(frame_connect(&proto))
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    response = Some(resp);
+                    break;
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = response_text_limited(resp).await;
+                    let hint = if text.contains("no longer available") {
+                        " — the catalog moves fast; refresh the model list in settings"
+                    } else {
+                        ""
+                    };
+                    last_err = Some(anyhow::anyhow!("windsurf completion failed with {status}: {text}{hint}"));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("windsurf request failed: {e}"));
+                }
+            }
+            if attempt == 0 {
+                self.invalidate_jwt().await;
+            }
         }
+        let Some(response) = response else {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("windsurf request failed before any response")));
+        };
 
+        // The stream carries clones of everything a mid-stream auth rescue
+        // needs — the returned stream is 'static and cannot borrow self.
+        let rescue = Rescue {
+            client: self.client.clone(),
+            host: self.host.clone(),
+            api_key: self.api_key.clone(),
+            session_id: self.session_id.clone(),
+            cascade_id: self.cascade_id.clone(),
+            jwt_cache: self.jwt_cache.clone(),
+            req: req.clone(),
+        };
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {
-            let mut frames = ConnectFrameParser::new();
-            let mut open_tool: Option<(usize, String)> = None; // (index, id)
-            let mut tool_count = 0usize;
-            let mut done_emitted = false;
-            // Usage is cumulative-snapshot on this wire and arrives more than
-            // once per completion (a zeroed sentinel first, real numbers
-            // last) — the runtime SUMS every Usage event it sees, so yielding
-            // them raw double-counts. Buffer and emit only the final snapshot.
-            let mut pending_usage: Option<crate::types::Usage> = None;
-            // One completion frame can carry several logical events — decode
-            // per proto frame, in field order.
-            'outer: while let Some(chunk) = byte_stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
-                        return;
-                    }
-                };
-                let parsed = match frames.feed(&chunk) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        yield ProviderEvent::Error { message: format!("connect frame corrupt: {e}"), retryable: false };
-                        return;
-                    }
-                };
-                for (flags, payload) in parsed {
-                    if flags & 0x02 != 0 {
-                        // End-of-stream trailer: JSON, empty on success or
-                        // {"error":{code,message}} when the cloud failed
-                        // mid-stream — including the retired-model refusal.
-                        let trailer = String::from_utf8_lossy(&payload);
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&trailer) {
-                            if let Some(err) = json.get("error") {
-                                let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown cloud error");
-                                let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
-                                let retryable = matches!(code, "unavailable" | "resource_exhausted" | "deadline_exceeded");
-                                yield ProviderEvent::Error { message: format!("{message} ({code})"), retryable };
-                                return;
-                            }
+            // Mid-stream auth rescue: a completion that dies BEFORE any
+            // content is possibly auth rot — the cloud reports expired JWTs
+            // as a deliberately misleading invalid_argument in the trailer,
+            // never as anything matchable. One restart on a fresh mint; a
+            // second failure surfaces honestly. Content already emitted
+            // makes restart impossible — partial output is the user's.
+            let mut content_emitted = false;
+            let mut attempt = 0u8;
+            'attempts: loop {
+                attempt += 1;
+                let mut frames = ConnectFrameParser::new();
+                let mut open_tool: Option<(usize, String)> = None; // (index, id)
+                let mut tool_count = 0usize;
+                let mut done_emitted = false;
+                // Usage is cumulative-snapshot on this wire and arrives more than
+                // once per completion (a zeroed sentinel first, real numbers
+                // last) — the runtime SUMS every Usage event it sees, so yielding
+                // them raw double-counts. Buffer and emit only the final snapshot.
+                let mut pending_usage: Option<crate::types::Usage> = None;
+                let mut rescueable_error: Option<String> = None;
+                // One completion frame can carry several logical events — decode
+                // per proto frame, in field order.
+                'outer: while let Some(chunk) = byte_stream.next().await {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(e) => {
+                            yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
+                            return;
                         }
-                        break 'outer;
-                    }
-                    for event in decode_chat_frame(&payload, &mut open_tool, &mut tool_count) {
-                        match event {
-                            ProviderEvent::Usage(u) => pending_usage = Some(u),
-                            ProviderEvent::Done { .. } => {
-                                done_emitted = true;
-                                if let Some(u) = pending_usage.take() {
-                                    yield ProviderEvent::Usage(u);
+                    };
+                    let parsed = match frames.feed(&chunk) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            yield ProviderEvent::Error { message: format!("connect frame corrupt: {e}"), retryable: false };
+                            return;
+                        }
+                    };
+                    for (flags, payload) in parsed {
+                        if flags & 0x02 != 0 {
+                            // End-of-stream trailer: JSON, empty on success or
+                            // {"error":{code,message}} when the cloud failed
+                            // mid-stream — including the retired-model refusal.
+                            let trailer = String::from_utf8_lossy(&payload);
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&trailer) {
+                                if let Some(err) = json.get("error") {
+                                    let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown cloud error");
+                                    let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                                    if !content_emitted && attempt == 1 {
+                                        rescueable_error = Some(format!("{message} ({code})"));
+                                    } else {
+                                        let retryable = matches!(code, "unavailable" | "resource_exhausted" | "deadline_exceeded");
+                                        yield ProviderEvent::Error { message: format!("{message} ({code})"), retryable };
+                                        return;
+                                    }
                                 }
-                                yield event;
                             }
-                            _ => yield event,
+                            break 'outer;
+                        }
+                        for event in decode_chat_frame(&payload, &mut open_tool, &mut tool_count) {
+                            match event {
+                                ProviderEvent::Usage(u) => pending_usage = Some(u),
+                                ProviderEvent::Done { .. } => {
+                                    done_emitted = true;
+                                    if let Some(u) = pending_usage.take() {
+                                        yield ProviderEvent::Usage(u);
+                                    }
+                                    yield event;
+                                }
+                                _ => {
+                                    content_emitted = true;
+                                    yield event;
+                                }
+                            }
                         }
                     }
                 }
-            }
-            // Stream end without a finish frame is abnormal but survivable
-            // — close whatever is open so the runtime sees a complete turn,
-            // and synthesize the Done the cloud never sent.
-            if let Some((index, _)) = open_tool.take() {
-                yield ProviderEvent::ToolCallEnd { index };
-            }
-            if let Some(u) = pending_usage.take() {
-                yield ProviderEvent::Usage(u);
-            }
-            if !done_emitted {
-                yield ProviderEvent::Done { stop_reason: "stop".to_string() };
+
+                if let Some(first_error) = rescueable_error {
+                    // The rescue: fresh mint, rebuilt request, one resend.
+                    // Failure at any step surfaces the ORIGINAL error — it
+                    // describes the user's wall better than mint plumbing.
+                    *rescue.jwt_cache.lock().await = None;
+                    let rescued = async {
+                        let jwt = mint_jwt(&rescue.client, &rescue.host, &rescue.api_key, &rescue.session_id).await?;
+                        *rescue.jwt_cache.lock().await = Some((jwt.clone(), Instant::now()));
+                        let proto = build_request(&rescue.api_key, &rescue.session_id, &rescue.cascade_id, &rescue.req, &jwt);
+                        let resp = rescue
+                            .client
+                            .post(format!("{}/exa.api_server_pb.ApiServerService/GetChatMessage", rescue.host))
+                            .header("content-type", "application/connect+proto")
+                            .header("connect-protocol-version", "1")
+                            .body(frame_connect(&proto))
+                            .send()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("windsurf rescue request failed: {e}"))?;
+                        if !resp.status().is_success() {
+                            anyhow::bail!("windsurf rescue HTTP {}", resp.status());
+                        }
+                        Ok::<_, anyhow::Error>(resp)
+                    }
+                    .await;
+                    match rescued {
+                        Ok(resp) => {
+                            byte_stream = resp.bytes_stream();
+                            continue 'attempts;
+                        }
+                        Err(_) => {
+                            yield ProviderEvent::Error { message: first_error, retryable: false };
+                            return;
+                        }
+                    }
+                }
+
+                // Stream end without a finish frame is abnormal but survivable
+                // — close whatever is open so the runtime sees a complete turn,
+                // and synthesize the Done the cloud never sent.
+                if let Some((index, _)) = open_tool.take() {
+                    yield ProviderEvent::ToolCallEnd { index };
+                }
+                if let Some(u) = pending_usage.take() {
+                    yield ProviderEvent::Usage(u);
+                }
+                if !done_emitted {
+                    yield ProviderEvent::Done { stop_reason: "stop".to_string() };
+                }
+                break 'attempts;
             }
         };
         Ok(Box::pin(stream))
