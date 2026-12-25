@@ -1262,6 +1262,81 @@ fn design_mode_annotated_snapshot() {
 }
 
 #[test]
+fn smart_select_hover_and_snap() {
+    // The assist end to end: the detector reads candidates off the
+    // shot's pixels, hovering the button lights it, and a CLICK on it
+    // snaps to the element's exact bounds instead of a bare point —
+    // while a click on structure-less pixels stays a point.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"x","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Design;
+    // 390x844 white; a light card at (30,30)-(350,300); a blue button
+    // at (60,100)-(180,140) inside it.
+    let (w, h) = (390usize, 844usize);
+    let mut px = vec![255u8; w * h * 4];
+    let fill = |px: &mut Vec<u8>, x1: usize, y1: usize, x2: usize, y2: usize, c: (u8, u8, u8)| {
+        for y in y1..y2 {
+            for x in x1..x2 {
+                let i = (y * w + x) * 4;
+                px[i] = c.0; px[i + 1] = c.1; px[i + 2] = c.2; px[i + 3] = 255;
+            }
+        }
+    };
+    fill(&mut px, 30, 30, 350, 300, (240, 240, 245));
+    fill(&mut px, 60, 100, 180, 140, (40, 90, 220));
+    let bmp = cpui::Bitmap::from_rgba(390, 844, px).unwrap();
+    // The detection rides the shot-arrival path; in a fixture the state
+    // is set by hand, so the candidates are computed the same way the
+    // runtime computes them — never a canned list.
+    app.studio_state.smart_candidates = crate::smart_select::detect_candidates(bmp.rgba(), w, h);
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    // The detector found the button and the card off flat pixels.
+    let cands = &harness.app.studio_state.smart_candidates;
+    assert!(cands.len() >= 2, "card and button detected: {cands:?}");
+    // Surface mapping measured in the gesture test: x_panel = 735.13 +
+    // x_img * 295.73/390, y_panel = 112 + y_img * 640/844. The button's
+    // image center (120,120) is panel about (826,203).
+    harness.move_to((826.0, 203.0));
+    harness.frame();
+    let hover = harness.app.studio_state.smart_hover;
+    assert!(hover.is_some(), "hovering the button lights a candidate");
+    let (x1, y1, x2, y2) = hover.unwrap();
+    assert!((x1 - 60.0).abs() < 2.0 && (y1 - 100.0).abs() < 2.0, "the INNERMOST element lights, not the card: {hover:?}");
+    // A click on the button snaps to its exact bounds.
+    harness.click_at((826.0, 203.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 1, "one annotation from the click");
+    match anns[0].shape {
+        crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
+            assert!((x1 - 60.0).abs() < 2.0 && (x2 - 180.0).abs() < 2.0, "snapped to the button, x: {x1}..{x2}");
+            assert!((y1 - 100.0).abs() < 2.0 && (y2 - 140.0).abs() < 2.0, "snapped to the button, y: {y1}..{y2}");
+        }
+        ref other => panic!("a click on an element snaps to a region, got {other:?}"),
+    }
+    // A click on bare pixels — white space below the card, image about
+    // (120,600), panel about (826,567) — stays a point.
+    harness.click_at((826.0, 567.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 2, "the second click lands");
+    assert!(
+        matches!(anns[1].shape, crate::annotate::AnnShape::Point(..)),
+        "structure-less pixels stay a point: {:?}", anns[1].shape
+    );
+}
+
+#[test]
 fn annotation_submit_writes_the_annotated_shot() {
     // The submit path without inference: the annotated PNG lands on disk
     // (the agent can re-read the file), the attachment is enqueued, the

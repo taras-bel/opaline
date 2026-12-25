@@ -281,6 +281,9 @@ pub(crate) fn handle_annotation_input(
     let pos = ui.pointer();
 
     if pressed {
+        // A drag owns the surface — the hover highlight would fight the
+        // draft rectangle visually.
+        st.smart_hover = None;
         match (st.ann_drag, pos) {
             // The press edge: inside the surface starts a gesture.
             (None, Some(p)) => {
@@ -296,9 +299,41 @@ pub(crate) fn handle_annotation_input(
         }
     } else if let Some((start, end)) = st.ann_drag.take() {
         // Released — anywhere. The gesture completes with what it has.
-        let shape = crate::annotate::classify_gesture(start, end);
+        let mut shape = crate::annotate::classify_gesture(start, end);
+        // The snap: a click landing on a detected element means THAT
+        // element — its exact bounds replace the point, because the
+        // user pointing at a button never means a pixel in its middle.
+        // Freehand drags and clicks on structure-less pixels are
+        // untouched — smart select is an assist, never a mode.
+        if matches!(shape, crate::annotate::AnnShape::Point(..)) && !st.smart_candidates.is_empty() {
+            let inside = crate::smart_select::hierarchy_at(&st.smart_candidates, start.0, start.1);
+            if let Some(&innermost) = inside.first() {
+                shape = crate::annotate::AnnShape::Region(
+                    st.smart_candidates[innermost].rect.0,
+                    st.smart_candidates[innermost].rect.1,
+                    st.smart_candidates[innermost].rect.2,
+                    st.smart_candidates[innermost].rect.3,
+                );
+            }
+        }
         let number = st.annotations.len() + 1;
         st.annotations.push(crate::annotate::Annotation { number, shape, note: String::new() });
+    } else {
+        // No gesture in flight: the hover highlight tracks the pointer.
+        // Innermost first — the most specific element is the most likely
+        // intent, and the nesting walk is the hierarchy's refinement.
+        st.smart_hover = match pos {
+            Some(p) if !st.smart_candidates.is_empty() => {
+                match crate::annotate::panel_to_image(p, image_rect, image_size) {
+                    Some((x, y)) => {
+                        let inside = crate::smart_select::hierarchy_at(&st.smart_candidates, x, y);
+                        inside.first().map(|&i| st.smart_candidates[i].rect)
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
     }
 }
 
@@ -392,6 +427,7 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
             // silently rescale every coordinate into a lie.
             st.annotations.clear();
             st.ann_drag = None;
+            st.smart_hover = None;
             it.design_shot = true;
         }
         if ui.button("Снимок").icon(IconName::Camera).small().outline().loading(app.studio_state.shot_busy).clicked() {
@@ -443,6 +479,13 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                         }
                         if let Some((st, cur)) = app.studio_state.ann_drag {
                             for v in [st.0, st.1, cur.0, cur.1] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                        }
+                        // The hover is a vector overlay, but vector
+                        // overlays still need the repaint — the revision
+                        // gates frames, not pixels, so it folds every
+                        // moving part while the pixel cache stays stable.
+                        if let Some(r) = app.studio_state.smart_hover {
+                            for v in [r.0, r.1, r.2, r.3] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
                         }
                         let resp = ui
                             .custom_area(crate::app::SHOT_AREA_TAG, disp_w.max(1.0), disp_h.max(1.0))

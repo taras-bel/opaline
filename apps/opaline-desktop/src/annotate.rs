@@ -103,7 +103,6 @@ pub fn compile_feedback(annotations: &[Annotation], viewport: u32) -> String {
 pub fn composite_revision(
     generation: u64,
     annotations: &[Annotation],
-    drag: Option<((f32, f32), (f32, f32))>,
     disp_w: f32,
     disp_h: f32,
 ) -> u64 {
@@ -118,11 +117,6 @@ pub fn composite_revision(
             AnnShape::Point(x, y) => [x, y, 0.0, 0.0],
         };
         for v in coords {
-            rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64);
-        }
-    }
-    if let Some((st, cur)) = drag {
-        for v in [st.0, st.1, cur.0, cur.1] {
             rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64);
         }
     }
@@ -229,15 +223,17 @@ fn draw_badge(px: &mut [u8], w: usize, h: usize, number: usize, x: i64, y: i64) 
     }
 }
 
-/// Render every annotation plus the in-progress gesture into a COPY of
-/// the shot's pixels. The base is never mutated — the composite is a
-/// derived artifact, rebuilt when annotations change.
+/// Render every annotation into a COPY of the shot's pixels. The base
+/// is never mutated — the composite is a derived artifact, rebuilt when
+/// annotations change. The in-progress gesture and the smart-select
+/// hover are NOT here on purpose: they repaint per mousemove, so they
+/// ride as vector overlays in App::paint instead of reburning a
+/// megapixel composite at pointer rate.
 pub fn render_annotations(
     base: &[u8],
     w: usize,
     h: usize,
     annotations: &[Annotation],
-    in_progress: Option<(f32, f32, f32, f32)>,
 ) -> Vec<u8> {
     let mut px = base.to_vec();
     for a in annotations {
@@ -261,9 +257,6 @@ pub fn render_annotations(
                 draw_badge(&mut px, w, h, a.number, cx + 9, cy - 10);
             }
         }
-    }
-    if let Some((x1, y1, x2, y2)) = in_progress {
-        stroke_rect(&mut px, w, h, x1 as i64, y1 as i64, x2 as i64, y2 as i64, 1, ACCENT);
     }
     px
 }
@@ -323,7 +316,7 @@ mod tests {
             Annotation { number: 1, shape: AnnShape::Region(5.0, 25.0, 20.0, 35.0), note: String::new() },
             Annotation { number: 2, shape: AnnShape::Point(30.0, 8.0), note: String::new() },
         ];
-        let out = render_annotations(&base, w, h, &anns, None);
+        let out = render_annotations(&base, w, h, &anns);
         let at = |x: usize, y: usize| (out[(y * w + x) * 4], out[(y * w + x) * 4 + 1]);
         // Region border is accent-orange on the top edge.
         assert_eq!(at(10, 25), ACCENT_2, "border burned");
@@ -339,16 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn in_progress_gesture_is_thinner() {
-        let w = 30usize;
-        let h = 30usize;
-        let base = vec![255u8; w * h * 4];
-        let out = render_annotations(&base, w, h, &[], Some((5.0, 5.0, 20.0, 20.0)));
-        let at = |x: usize, y: usize| out[(y * w + x) * 4];
-        assert_eq!(at(10, 5), ACCENT.0, "draft border visible");
-    }
-
-    #[test]
     fn clamped_mapping_holds_the_edge() {
         let rect = (0.0, 0.0, 195.0, 422.0);
         // Inside maps exactly like the strict version.
@@ -361,21 +344,19 @@ mod tests {
     #[test]
     fn revision_tracks_everything_it_draws() {
         let anns = vec![Annotation { number: 1, shape: AnnShape::Point(10.0, 10.0), note: "a".into() }];
-        let base = composite_revision(1, &anns, None, 300.0, 600.0);
+        let base = composite_revision(1, &anns, 300.0, 600.0);
         // A note edit rekeys — the badge itself does not change, but the
         // surface contract says the revision covers everything drawn,
         // and cheapness of including it beats cleverness of excluding.
         let mut edited = anns.clone();
         edited[0].note = "b".into();
-        assert_ne!(base, composite_revision(1, &edited, None, 300.0, 600.0));
-        // A drag in progress rekeys every move.
-        assert_ne!(base, composite_revision(1, &anns, Some(((0.0, 0.0), (5.0, 5.0))), 300.0, 600.0));
+        assert_ne!(base, composite_revision(1, &edited, 300.0, 600.0));
         // A new shot rekeys.
-        assert_ne!(base, composite_revision(2, &anns, None, 300.0, 600.0));
+        assert_ne!(base, composite_revision(2, &anns, 300.0, 600.0));
         // A resize rekeys — the cache stores display-sized pixels.
-        assert_ne!(base, composite_revision(1, &anns, None, 301.0, 600.0));
+        assert_ne!(base, composite_revision(1, &anns, 301.0, 600.0));
         // Stability: same inputs, same key.
-        assert_eq!(base, composite_revision(1, &anns, None, 300.0, 600.0));
+        assert_eq!(base, composite_revision(1, &anns, 300.0, 600.0));
     }
 
     // ACCENT as a tuple for the two-component comparisons above.

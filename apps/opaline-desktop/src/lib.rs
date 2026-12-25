@@ -2,6 +2,7 @@
 //! can drive the app through cpui-test harnesses.
 
 pub mod annotate;
+pub mod smart_select;
 pub mod app;
 pub mod bridge;
 pub mod design;

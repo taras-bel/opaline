@@ -47,8 +47,20 @@ pub struct ProjectRow {
     pub root: PathBuf,
 }
 
+/// What the shot worker posts back: pixels already decoded and the
+/// detector's candidates already computed — the UI thread's share of a
+/// new shot is wrapping an Arc, never a megapixel decode or a flood
+/// fill (measured ~80ms on a worst-case 1280x720 in a debug build —
+/// a visible hitch once per agent turn for zero architectural gain).
+pub struct ShotPayload {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub candidates: Vec<crate::smart_select::Candidate>,
+}
+
 pub enum StudioEvent {
-    Shot(PathBuf, Result<Vec<u8>, String>),
+    Shot(PathBuf, Result<ShotPayload, String>),
     /// The browser probes riding one shot: pixel analysis of the capture
     /// plus the studio hook's self-test verdicts, labeled for the panel.
     Probes(PathBuf, Vec<(String, bool)>),
@@ -102,6 +114,14 @@ pub struct StudioState {
     pub annotations: Vec<crate::annotate::Annotation>,
     /// The in-progress gesture: (start, current) in image pixels.
     pub ann_drag: Option<((f32, f32), (f32, f32))>,
+    /// The smart-select candidate under the pointer, in image pixels —
+    /// a vector overlay in App::paint, never pixel-burned: it repaints
+    /// at pointer rate.
+    pub smart_hover: Option<(f32, f32, f32, f32)>,
+    /// The detector's candidates for the CURRENT shot, rebuilt in the
+    /// same moment the generation bumps — the two can never disagree
+    /// about which image they describe.
+    pub smart_candidates: Vec<crate::smart_select::Candidate>,
     /// The shot generation — bumped on every new shot so the custom
     /// area's revision tracks the base image too, not just the markup.
     pub shot_generation: u64,
@@ -149,6 +169,8 @@ impl Default for StudioState {
             probes: None,
             annotations: Vec::new(),
             ann_drag: None,
+            smart_hover: None,
+            smart_candidates: Vec::new(),
             shot_generation: 0,
             ann_composite: None,
             timeline: None,
@@ -710,6 +732,17 @@ impl OpalineApp {
                     probe_rows.extend(parse_probe_eval(&o.content));
                 }
             }
+            // Decode + detect in the worker — the UI thread never pays
+            // a pointer-rate or turn-rate hitch for pixel work.
+            let r = r.map(|png| {
+                let decoded = image::load_from_memory(&png)
+                    .map_err(|e| format!("png decode: {e}"))?
+                    .to_rgba8();
+                let (width, height) = decoded.dimensions();
+                let rgba = decoded.into_raw();
+                let candidates = crate::smart_select::detect_candidates(&rgba, width as usize, height as usize);
+                Ok(ShotPayload { width, height, rgba, candidates })
+            }).and_then(|inner| inner);
             let _ = tx.send(StudioEvent::Shot(root.clone(), r));
             if !probe_rows.is_empty() {
                 let _ = tx.send(StudioEvent::Probes(root, probe_rows));
@@ -943,16 +976,18 @@ impl OpalineApp {
                 }
                 StudioEvent::Shot(root, r) => {
                     self.studio_state.shot_busy = false;
-                    match r.ok().and_then(|png| {
-                        let img = image::load_from_memory(&png).ok()?.to_rgba8();
-                        let (w, h) = img.dimensions();
-                        cpui::Bitmap::from_rgba(w, h, img.into_raw())
+                    match r.and_then(|p| {
+                        cpui::Bitmap::from_rgba(p.width, p.height, p.rgba)
+                            .map(|bmp| (bmp, p.candidates))
+                            .ok_or_else(|| "пиксели снимка повреждены".to_string())
                     }) {
-                        Some(bmp) => {
+                        Ok((bmp, candidates)) => {
                             self.studio_state.shot_generation += 1;
+                            self.studio_state.smart_candidates = candidates;
+                            self.studio_state.smart_hover = None;
                             self.studio_state.shot = Some((root, bmp));
                         }
-                        None => self.studio_state.shot_error = Some("снимок не получен — установлен ли браузер (opaline browser-install)?".into()),
+                        Err(_) => self.studio_state.shot_error = Some("снимок не получен — установлен ли браузер (opaline browser-install)?".into()),
                     }
                 }
                 StudioEvent::Probes(root, rows) => {

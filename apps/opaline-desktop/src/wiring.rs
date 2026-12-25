@@ -308,6 +308,7 @@ impl OpalineApp {
         // stamp foreign geometry onto another project's page.
         self.studio_state.annotations.clear();
         self.studio_state.ann_drag = None;
+        self.studio_state.smart_hover = None;
 
         // Sessions: resume the host's active session when it has one —
         // the driver and its transcript are exactly where the user left

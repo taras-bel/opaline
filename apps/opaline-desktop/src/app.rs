@@ -1696,22 +1696,17 @@ impl App for OpalineApp {
         let rev = crate::annotate::composite_revision(
             self.studio_state.shot_generation,
             &self.studio_state.annotations,
-            self.studio_state.ann_drag,
             rect.w,
             rect.h,
         );
         let hit = self.studio_state.ann_composite.as_ref().map(|(r, _, _, _)| *r == rev).unwrap_or(false);
         if !hit {
             let base = bmp.rgba();
-            let drag = self.studio_state.ann_drag.map(|((x1, y1), (x2, y2))| {
-                (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
-            });
             let composited = crate::annotate::render_annotations(
                 base,
                 img_w as usize,
                 img_h as usize,
                 &self.studio_state.annotations,
-                drag,
             );
             // Downscale with a real filter — pixels_scaled is unfiltered
             // nearest, which reads as noise on a halved screenshot. The
@@ -1728,6 +1723,36 @@ impl App for OpalineApp {
         if let Some((_, pixels, w, h)) = &self.studio_state.ann_composite {
             let clip = frame.bounds();
             frame.pixels((rect.x, rect.y), *w, *h, pixels, clip);
+        }
+        // Vector overlays — everything that moves at pointer rate. The
+        // pixel composite is stable across a drag; these strokes are
+        // the honest live feedback without a megapixel reburn per frame.
+        let sx = rect.w / img_w.max(1) as f32;
+        let sy = rect.h / img_h.max(1) as f32;
+        let to_panel = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
+        let accent = cpui::Color::hex(0xff7828);
+        if let Some(((x1, y1), (x2, y2))) = self.studio_state.ann_drag {
+            let (ax, ay) = to_panel(x1.min(x2), y1.min(y2));
+            let (bx, by) = to_panel(x1.max(x2), y1.max(y2));
+            let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
+            let t = 2.0;
+            frame.rect(cpui::Rect::new(ax, ay, w, t), accent);
+            frame.rect(cpui::Rect::new(ax, by - t, w, t), accent);
+            frame.rect(cpui::Rect::new(ax, ay, t, h), accent);
+            frame.rect(cpui::Rect::new(bx - t, ay, t, h), accent);
+        }
+        // The smart-select hover: the candidate under the pointer,
+        // outlined thicker — the precision the user is about to grab.
+        if let Some((x1, y1, x2, y2)) = self.studio_state.smart_hover {
+            let (ax, ay) = to_panel(x1, y1);
+            let (bx, by) = to_panel(x2, y2);
+            let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
+            let t = 3.0;
+            let hover = cpui::Color::hex(0x4da3ff);
+            frame.rect(cpui::Rect::new(ax, ay, w, t), hover);
+            frame.rect(cpui::Rect::new(ax, by - t, w, t), hover);
+            frame.rect(cpui::Rect::new(ax, ay, t, h), hover);
+            frame.rect(cpui::Rect::new(bx - t, ay, t, h), hover);
         }
     }
 }
@@ -1754,7 +1779,6 @@ impl OpalineApp {
             img_w as usize,
             img_h as usize,
             &self.studio_state.annotations,
-            None,
         );
         let dir = self.workspace_path.join(".opaline").join("shots");
         if let Err(e) = std::fs::create_dir_all(&dir) {
