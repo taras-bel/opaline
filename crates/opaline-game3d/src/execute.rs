@@ -177,6 +177,49 @@ pub async fn execute_material_build(
     Ok(MaterialBuildOutput { files })
 }
 
+/// Execute `texture.paint`: mesh + material package → painted GLB with
+/// embedded textures. Measured chain (2026-12-25): TextureCraft's
+/// material_load consumes MaterialCraft's .mcmat natively — the layer the
+/// material becomes is the engine's own representation, no format bridge
+/// needed. The mesh lands in the confinement root before the session
+/// because mesh_import reads relative paths.
+pub async fn execute_texture_paint(
+    workspace: &Path,
+    mesh_path: &Path,
+    mcmat_path: &Path,
+    out_glb: &Path,
+) -> Result<PathBuf> {
+    let client = CraftClient::spawn(CraftTool::Texture, workspace).await?;
+
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(workspace).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    };
+
+    // project_new with a template mesh, then mesh_import replaces it — the
+    // measured flow: import targets the project, not the other way round.
+    client
+        .call_structured("project_new", json!({ "mesh": "cube", "resolution": 1024 }))
+        .await
+        .context("texturecraft project_new")?;
+    client
+        .call_structured("mesh_import", json!({ "path": rel(mesh_path) }))
+        .await
+        .context("texturecraft mesh_import")?;
+    client
+        .call_structured("material_load", json!({ "path": rel(mcmat_path) }))
+        .await
+        .context("texturecraft material_load")?;
+    client
+        .call_structured("mesh_export", json!({ "path": rel(out_glb), "format": "glb" }))
+        .await
+        .context("texturecraft mesh_export")?;
+
+    if !out_glb.is_file() {
+        bail!("texturecraft claims success but {} is absent", out_glb.display());
+    }
+    Ok(out_glb.to_path_buf())
+}
+
 /// The staged-write helper for texture artifacts: copy verified files onto
 /// their final paths through the staging discipline. Returns final paths.
 pub fn stage_textures(files: &[PathBuf], final_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -228,5 +271,48 @@ mod tests {
         let staged = stage_textures(&out.files, &dir.path().join("final")).expect("stage");
         assert!(staged.iter().all(|p| p.is_file()));
         assert!(dir.path().join("final").read_dir().unwrap().count() >= 4);
+    }
+
+    /// The full asset chain through the crate: recipe → material → mcmat →
+    /// mesh painting → painted GLB. The proof the design document's transfer
+    /// map rests on. Skips when the tools are not installed.
+    #[tokio::test]
+    async fn live_full_chain_recipe_to_painted_glb() {
+        if crate::craft::resolve_craft(CraftTool::Material).is_none() || crate::craft::resolve_craft(CraftTool::Texture).is_none() {
+            eprintln!("craft tools not installed; live chain skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+
+        // 1. mesh
+        let mesh_path = ws.join("meshes/crate.glb");
+        crate::meshgen::write_glb(&crate::meshgen::box_mesh([1.0, 1.0, 1.0], "crate"), &mesh_path).unwrap();
+        assert!(mesh_path.is_file());
+
+        // 2. material → textures + mcmat
+        let recipe = MaterialRecipe::uniform_color("rusty", [0.6, 0.3, 0.15, 1.0]);
+        let built = execute_material_build(ws, &recipe, "rusty", &ws.join("texout")).await.expect("material build");
+        assert!(!built.files.is_empty());
+
+        // the mcmat package: exported through materialcraft's material_export —
+        // driven directly here since the executor focuses on textures
+        let client = CraftClient::spawn(CraftTool::Material, ws).await.unwrap();
+        client.call_structured("graph_new", json!({ "name": "rusty", "size": 256 })).await.unwrap();
+        let u = client.call_structured("node_add", json!({ "def": "uniform" })).await.unwrap();
+        let o = client.call_structured("node_add", json!({ "def": "output" })).await.unwrap();
+        client
+            .call_structured("node_connect", json!({ "from": u["id"], "to": o["id"] }))
+            .await
+            .unwrap();
+        client.call_structured("material_export", json!({ "path": "rusty.mcmat" })).await.unwrap();
+        let mcmat = ws.join("rusty.mcmat");
+        assert!(mcmat.is_file(), "mcmat package written");
+
+        // 3. paint
+        let out = execute_texture_paint(ws, &mesh_path, &mcmat, &ws.join("out/painted.glb")).await.expect("texture paint");
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..4], b"glTF", "the output is a real GLB");
+        assert!(bytes.len() > 10_000, "embedded textures make the file substantial, got {}", bytes.len());
     }
 }

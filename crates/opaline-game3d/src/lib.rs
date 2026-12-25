@@ -9,6 +9,7 @@ pub mod craft;
 pub mod endpoint;
 pub mod execute;
 pub mod install;
+pub mod meshgen;
 pub mod object;
 pub mod pipeline;
 pub mod project;
