@@ -641,6 +641,11 @@ fn build_mentor_from_detected(
         MentorSelection::Provider { provider, model } => {
             let entry = config.provider(provider)?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())?;
+            let p = if entry.text_tools {
+                opaline_providers::text_tools::TextToolsFallback::wrap(p)
+            } else {
+                p
+            };
             Some(Arc::new(Mentor {
                 backend: MentorBackend::Provider { provider: p, model: model.clone() },
                 label: format!("{provider}/{model}"),

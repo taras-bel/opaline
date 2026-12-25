@@ -1764,6 +1764,7 @@ impl App for OpalineApp {
                     free_models: Vec::new(),
                     paid_models: Vec::new(),
                     enabled: true,
+                    text_tools: false,
                 });
                 if self.config.default_provider.is_none() {
                     self.config.default_provider = Some(id.clone());
@@ -2032,6 +2033,7 @@ impl OpalineApp {
                 free_models: Vec::new(),
                 paid_models: Vec::new(),
                 enabled: true,
+                text_tools: false,
             });
         }
         let _ = self.config.save();
@@ -2106,6 +2108,7 @@ impl OpalineApp {
             free_models: Vec::new(),
             paid_models: Vec::new(),
             enabled: true,
+            text_tools: false,
         });
         if self.config.default_provider.is_none() {
             self.config.default_provider = Some(id.clone());

@@ -1291,9 +1291,14 @@ pub(crate) fn open_in_browser(url: &str) {
 /// Build the live provider for a config entry through the registry's wire
 /// names. Returns None when the entry lacks what its wire needs.
 pub(crate) fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
-    opaline_providers::registry::build(
+    let p = opaline_providers::registry::build(
         crate::settings::kind_wire_name(entry.kind),
         &entry.base_url,
         entry.api_key.as_deref(),
-    )
+    )?;
+    Some(if entry.text_tools {
+        opaline_providers::text_tools::TextToolsFallback::wrap(p)
+    } else {
+        p
+    })
 }

@@ -39,6 +39,7 @@ fn fixture_app() -> OpalineApp {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -1800,6 +1801,7 @@ fn model_cascade_filters_a_large_catalog() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     });
     app.selection = Some(("windsurf".into(), "filler-model-000".into()));
     // apply_selection refuses to run without an active session — it writes
@@ -1868,6 +1870,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     };
     big.models.push("zz-special".into());
     let mut open_router = opaline_core::config::ProviderEntry {
@@ -1879,6 +1882,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     };
     let _ = &mut open_router;
     let groups = vec![cascade_group(&big), cascade_group(&open_router)];
@@ -1950,6 +1954,7 @@ fn cascade_picker_big_submenu_renders_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     };
     let groups = vec![cascade_group(&big)];
     let app = PickApp { groups, picked: None };
@@ -2014,6 +2019,7 @@ fn cascade_keyboard_navigation_scrolls() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     };
     let app = PickApp { groups: vec![cascade_group(&big)], picked: None };
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
@@ -2073,6 +2079,7 @@ fn cascade_picker_filter_flattens_and_picks() {
             free_models: Vec::new(),
             paid_models: Vec::new(),
             enabled: true,
+            text_tools: false,
         };
         cascade_group(&entry)
     };

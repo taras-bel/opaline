@@ -73,6 +73,11 @@ enum Commands {
         /// Duo arrangement: chair B as `provider/model`.
         #[arg(long)]
         duo_b: Option<String>,
+        /// Text-mode tool fallback for servers that drop the structured
+        /// tools field (tensorhive and friends): schemas inject into the
+        /// system prompt, function markup parses out of content.
+        #[arg(long)]
+        text_tools: bool,
     },
     /// Smoke-check the provider connection: one streaming completion, no tools.
     Ping {
@@ -395,8 +400,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Eval { path, base_url, kind, model, api_key } => {
             eval::run_eval_path(&path, &base_url, &kind, &model, api_key).await
         }
-        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile, mentor_driver, mentor_ward, duo_a, duo_b } => {
-            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile, mentor_driver, mentor_ward, duo_a, duo_b).await
+        Commands::Run { message, workspace, model, base_url, kind, api_key, mode, session, profile, mentor_driver, mentor_ward, duo_a, duo_b, text_tools } => {
+            run(&message, &workspace, &model, &base_url, &kind, api_key, &parse_mode(&mode)?, session, &profile, mentor_driver, mentor_ward, duo_a, duo_b, text_tools).await
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
@@ -448,8 +453,17 @@ async fn main() -> anyhow::Result<()> {
 /// which hardwired the OpenAI wire shape into commands that had no
 /// business caring: anthropic/gemini were simply unreachable headless.
 fn cli_provider(kind: &str, base_url: &str, api_key: Option<String>) -> anyhow::Result<std::sync::Arc<dyn opaline_providers::Provider>> {
-    opaline_providers::registry::build(kind, base_url, api_key.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("provider kind '{kind}' is unknown or missing its API key (known: openai-compatible, anthropic, gemini)"))
+    cli_provider_text_tools(kind, base_url, api_key, false)
+}
+
+fn cli_provider_text_tools(kind: &str, base_url: &str, api_key: Option<String>, text_tools: bool) -> anyhow::Result<std::sync::Arc<dyn opaline_providers::Provider>> {
+    let p = opaline_providers::registry::build(kind, base_url, api_key.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("provider kind '{kind}' is unknown or missing its API key (known: openai-compatible, anthropic, gemini)"))?;
+    Ok(if text_tools {
+        opaline_providers::text_tools::TextToolsFallback::wrap(p)
+    } else {
+        p
+    })
 }
 
 async fn ping(base_url: &str, kind: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
@@ -939,6 +953,7 @@ async fn run(
     mentor_ward: Option<String>,
     duo_a: Option<String>,
     duo_b: Option<String>,
+    text_tools: bool,
 ) -> anyhow::Result<()> {
     let workspace = workspace
         .canonicalize()
@@ -956,7 +971,7 @@ async fn run(
     // for fresh ids; duplicate insert means the caller reused a session id —
     // that's the resume path and not an error worth crashing on.
 
-    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider_text_tools(kind, base_url, api_key, text_tools)?;
     // Plain-run memory: the workspace IS the project here — same vault
     // resolution, no fleet involved.
     let freehand = profile == "freehand";
@@ -1050,6 +1065,7 @@ async fn run(
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
+            let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
             Ok((p, pid.to_string(), m.to_string()))
         };
         let (mentor_p, _mentor_pid, mentor_m) = resolve(driver_ref)?;
@@ -1105,6 +1121,7 @@ async fn run(
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
+            let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
             Ok((p, m.to_string()))
         };
         let (provider_a, model_a) = resolve(a_ref)?;
@@ -1831,6 +1848,7 @@ fn seed_from_env(config: &mut opaline_core::config::OpalineConfig) {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     });
     if config.default_provider.is_none() {
         config.default_provider = Some("env-seed".into());

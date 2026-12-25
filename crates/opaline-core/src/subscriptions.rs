@@ -122,6 +122,7 @@ pub fn preset_entry(preset: &ProviderPreset, api_key: Option<String>) -> Option<
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
+        text_tools: false,
     })
 }
 

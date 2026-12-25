@@ -9,6 +9,7 @@ pub mod wire;
 pub mod failover;
 pub mod gemini;
 pub mod openai;
+pub mod text_tools;
 pub mod opencode;
 pub mod types;
 
