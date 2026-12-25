@@ -96,6 +96,18 @@ pub struct StudioState {
     /// Browser-side verdicts of the latest shot — keyed by root exactly
     /// like the shot, so a workspace switch never inherits foreign truth.
     pub probes: Option<(PathBuf, Vec<(String, bool)>)>,
+    /// The annotation layer: numbered regions/points on the shot, in
+    /// IMAGE pixels. While any exist the auto-shot freezes — annotating
+    /// a moving target would silently invalidate every coordinate.
+    pub annotations: Vec<crate::annotate::Annotation>,
+    /// The in-progress gesture: (start, current) in image pixels.
+    pub ann_drag: Option<((f32, f32), (f32, f32))>,
+    /// The shot generation — bumped on every new shot so the custom
+    /// area's revision tracks the base image too, not just the markup.
+    pub shot_generation: u64,
+    /// The display-sized composite cache: (revision, pixels, w, h).
+    /// Repaints hit it verbatim; only real change recomposites.
+    pub ann_composite: Option<(u64, Vec<u8>, u32, u32)>,
     pub timeline: Option<TimelineView>,
     pub render_busy: bool,
     pub render_result: Option<(PathBuf, Result<String, String>)>,
@@ -135,6 +147,10 @@ impl Default for StudioState {
             design_viewport: 1280,
             checks: None,
             probes: None,
+            annotations: Vec::new(),
+            ann_drag: None,
+            shot_generation: 0,
+            ann_composite: None,
             timeline: None,
             render_busy: false,
             render_result: None,
@@ -735,7 +751,10 @@ impl OpalineApp {
             self.studio_state.preview.is_some(),
             self.studio_state.shot_busy,
         );
-        if decision == AutoShot::Shoot {
+        // The freeze: annotating a moving target would silently invalidate
+        // every coordinate the user already placed. The poke still rides —
+        // browser previews are not the thing being annotated.
+        if decision == AutoShot::Shoot && self.studio_state.annotations.is_empty() {
             self.design_shot(&root);
         }
     }
@@ -929,7 +948,10 @@ impl OpalineApp {
                         let (w, h) = img.dimensions();
                         cpui::Bitmap::from_rgba(w, h, img.into_raw())
                     }) {
-                        Some(bmp) => self.studio_state.shot = Some((root, bmp)),
+                        Some(bmp) => {
+                            self.studio_state.shot_generation += 1;
+                            self.studio_state.shot = Some((root, bmp));
+                        }
                         None => self.studio_state.shot_error = Some("снимок не получен — установлен ли браузер (opaline browser-install)?".into()),
                     }
                 }

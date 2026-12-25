@@ -303,6 +303,11 @@ impl OpalineApp {
         }
         self.active_workspace = workspace_id.to_string();
         self.workspace_path = PathBuf::from(&workspace.path);
+        // The annotation layer dies at the border: its coordinates are
+        // the truth of one workspace's shot — carried across, they would
+        // stamp foreign geometry onto another project's page.
+        self.studio_state.annotations.clear();
+        self.studio_state.ann_drag = None;
 
         // Sessions: resume the host's active session when it has one —
         // the driver and its transcript are exactly where the user left

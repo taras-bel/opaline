@@ -61,6 +61,9 @@ pub struct Intents {
     pub scaffold_design: bool,
     pub design_shot: bool,
     pub quick_action: Option<String>,
+    /// The annotation strip's submit: compile the feedback, attach the
+    /// annotated shot, send — the whole visual-feedback round in one intent.
+    pub design_annotate_submit: bool,
     pub switch_system: Option<String>,
 }
 

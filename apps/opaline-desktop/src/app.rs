@@ -48,6 +48,11 @@ pub struct AttachmentRef {
     pub thumb: Option<cpui::Bitmap>,
 }
 
+/// The custom-area tag of the design studio's shot surface. Painted by
+/// [`App::paint`] with the composited pixels — shot plus annotation
+/// badges — so what the user sees IS what the agent receives.
+pub const SHOT_AREA_TAG: u32 = 77;
+
 /// The two ways to look at a workspace: the conversation, or the design
 /// workspace (preview, design system, checks — the conversation docked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +135,12 @@ pub struct OpalineApp {
     /// Fixture-only: render the real input card without a driver.
     pub force_ready: bool,
     pub(crate) attachments: Vec<PendingAttachment>,
+    /// A send waiting on its attachment: the text flies the moment every
+    /// chip leaves Processing. The annotation submit rides this — the
+    /// annotated shot is written to disk, attached, and the structured
+    /// feedback follows automatically instead of dying on the "still
+    /// processing" refusal.
+    pub(crate) deferred_send: Option<String>,
     pub(crate) preview_jobs: Vec<PreviewJob>,
     /// Worker binary for preview parsing. `None` = this very executable —
     /// production. Tests point it at the real built binary, because the
@@ -217,6 +228,7 @@ impl OpalineApp {
             startup_failed: false,
             force_ready: false,
             attachments: Vec::new(),
+            deferred_send: None,
             preview_jobs: Vec::new(),
             preview_exe: None,
             queued: Vec::new(),
@@ -1167,6 +1179,19 @@ impl App for OpalineApp {
         if self.poll_previews() {
             ui.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        // The deferred send fires when its attachments are ready — never
+        // while any chip is still Processing (send_input would refuse),
+        // never without a session to carry it.
+        if self.deferred_send.is_some()
+            && !self.attachments.iter().any(|a| matches!(a.status, AttachmentStatus::Processing))
+            && self.active_control().is_some()
+        {
+            let text = self.deferred_send.take().unwrap_or_default();
+            if !text.is_empty() {
+                self.input = text;
+                self.send_input(false);
+            }
+        }
         if let Some(paths) = ui.file_dialog_result("attach") {
             let paths: Vec<std::path::PathBuf> = paths.to_vec();
             self.attach_paths(paths);
@@ -1542,6 +1567,9 @@ impl App for OpalineApp {
                 self.send_input(false);
             }
         }
+        if it.design_annotate_submit {
+            self.submit_annotations();
+        }
         if let Some(id) = it.switch_system.take() {
             self.switch_design_system(&id);
         }
@@ -1649,9 +1677,121 @@ impl App for OpalineApp {
             }
         }
     }
+
+    /// The shot surface of the design studio: base pixels composited
+    /// with the annotation badges, resized for the panel once per
+    /// revision and cached — scrolling repaints must never recompress
+    /// a megapixel image per frame.
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag != SHOT_AREA_TAG {
+            return;
+        }
+        let Some((root, bmp)) = &self.studio_state.shot else { return };
+        if root != &self.workspace_path {
+            return;
+        }
+        let (img_w, img_h) = bmp.size();
+        let disp_w = rect.w.max(1.0).round() as u32;
+        let disp_h = rect.h.max(1.0).round() as u32;
+        let rev = crate::annotate::composite_revision(
+            self.studio_state.shot_generation,
+            &self.studio_state.annotations,
+            self.studio_state.ann_drag,
+            rect.w,
+            rect.h,
+        );
+        let hit = self.studio_state.ann_composite.as_ref().map(|(r, _, _, _)| *r == rev).unwrap_or(false);
+        if !hit {
+            let base = bmp.rgba();
+            let drag = self.studio_state.ann_drag.map(|((x1, y1), (x2, y2))| {
+                (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
+            });
+            let composited = crate::annotate::render_annotations(
+                base,
+                img_w as usize,
+                img_h as usize,
+                &self.studio_state.annotations,
+                drag,
+            );
+            // Downscale with a real filter — pixels_scaled is unfiltered
+            // nearest, which reads as noise on a halved screenshot. The
+            // resize cost is paid once per revision, not per frame.
+            let pixels = (|| {
+                let src = image::RgbaImage::from_raw(img_w, img_h, composited)?;
+                let dst = image::imageops::resize(&src, disp_w, disp_h, image::imageops::FilterType::Triangle);
+                Some(dst.into_raw())
+            })();
+            if let Some(pixels) = pixels {
+                self.studio_state.ann_composite = Some((rev, pixels, disp_w, disp_h));
+            }
+        }
+        if let Some((_, pixels, w, h)) = &self.studio_state.ann_composite {
+            let clip = frame.bounds();
+            frame.pixels((rect.x, rect.y), *w, *h, pixels, clip);
+        }
+    }
 }
 
 impl OpalineApp {
+    /// The annotation strip's submit: the annotated shot is written to
+    /// disk at IMAGE resolution (the agent can re-read the file, the
+    /// attachment carries the vision), the structured feedback rides as
+    /// text — deferred behind the attachment's worker so the send never
+    /// dies on the still-processing refusal. Annotations clear at submit:
+    /// they live in the message now, and the auto-shot freeze lifts for
+    /// the agent's next turn.
+    pub(crate) fn submit_annotations(&mut self) {
+        if self.studio_state.annotations.is_empty() {
+            return;
+        }
+        let Some((root, bmp)) = &self.studio_state.shot else { return };
+        if root != &self.workspace_path {
+            return;
+        }
+        let (img_w, img_h) = bmp.size();
+        let composited = crate::annotate::render_annotations(
+            bmp.rgba(),
+            img_w as usize,
+            img_h as usize,
+            &self.studio_state.annotations,
+            None,
+        );
+        let dir = self.workspace_path.join(".opaline").join("shots");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.items.push(DisplayItem::System { text: format!("разметка: каталог снимков не создан: {e}") });
+            self.scroll_needed = true;
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("annotated-{stamp}.png"));
+        let written = image::RgbaImage::from_raw(img_w, img_h, composited)
+            .map(|img| img.save(&path));
+        match written {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                self.items.push(DisplayItem::System { text: format!("разметка: снимок не записан: {e}") });
+                self.scroll_needed = true;
+                return;
+            }
+            None => {
+                self.items.push(DisplayItem::System { text: "разметка: пиксели снимка повреждены".into() });
+                self.scroll_needed = true;
+                return;
+            }
+        }
+        let viewport = self.studio_state.design_viewport;
+        let mut text = crate::annotate::compile_feedback(&self.studio_state.annotations, viewport);
+        text.push_str(&format!("
+Размеченный снимок: {} — приложен картинкой и лежит файлом, можно перечитать.", path.display()));
+        self.studio_state.annotations.clear();
+        self.studio_state.ann_drag = None;
+        self.attach_paths(vec![path]);
+        self.deferred_send = Some(text);
+    }
+
     /// Fill the ordinary add-provider form from a subscription preset.
     /// The write still belongs to `add_provider_from_form` — this action
     /// only saves the user the kind/base-url transcription, never creates

@@ -1146,6 +1146,162 @@ installStudioHook('onyx');
     pin_snapshot(&mut harness, "design_mode");
 }
 
+#[test]
+fn shot_annotation_gestures() {
+    // The design view with a real shot in state: a drag creates a region
+    // in IMAGE pixels (not panel pixels), a click creates a point.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"x","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Design;
+    // A 390x844 shot, plain white — the interaction never reads pixels.
+    let bmp = cpui::Bitmap::from_rgba(390, 844, vec![255u8; 390 * 844 * 4]).unwrap();
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    // Find the shot's on-screen rect: the image element is centered in
+    // the scroll area — measure by clicking dead center of the preview
+    // column. The center of the canvas column is stable at 1600x900.
+    // A drag across the middle of the image.
+    // Phased probe: press starts the gesture, the move tracks it, the
+    // release completes it. drag_at is these three steps — spelling them
+    // out pins WHICH phase breaks instead of a bare yes/no.
+    // Coordinates carry slack: the measured surface at 1600x900 spans
+    // x 735..1031, y 112..752 — the gestures aim inside its middle, not
+    // at its edges, so ordinary layout drift does not flakily miss it.
+    harness.press_at((850.0, 400.0));
+    assert!(
+        harness.app.studio_state.ann_drag.is_some(),
+        "a press inside the shot starts the gesture (hit-testing the surface at all)"
+    );
+    harness.move_to((950.0, 500.0));
+    harness.release_at((950.0, 500.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 1, "a drag on the shot must produce a region annotation");
+    // The coordinate truth: the panel maps into IMAGE pixels — measured
+    // surface x 735..1031 (296 wide for a 390px image), y 112..752
+    // (640 tall for 844). Panel (850,400)→(950,500) is image
+    // roughly (151,380)→(283,512); half-pixel wobble is the layout's.
+    match anns[0].shape {
+        crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
+            assert!((x1 - 151.5).abs() < 2.0, "x1 in image pixels: {x1}");
+            assert!((y1 - 379.8).abs() < 2.0, "y1 in image pixels: {y1}");
+            assert!((x2 - 283.4).abs() < 2.0, "x2 in image pixels: {x2}");
+            assert!((y2 - 511.7).abs() < 2.0, "y2 in image pixels: {y2}");
+        }
+        ref other => panic!("a drag is a region, got {other:?}"),
+    }
+    assert_eq!(anns[0].number, 1, "the first annotation is number 1");
+    // A simple click produces a point.
+    harness.click_at((880.0, 420.0));
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(anns.len(), 2, "click after drag yields a second annotation");
+    assert!(
+        matches!(anns[1].shape, crate::annotate::AnnShape::Point(..)),
+        "a click is a point, got {:?}", anns[1].shape
+    );
+    assert_eq!(anns[1].number, 2, "numbering is sequential");
+    // The compiled feedback carries both, numbered, in image pixels.
+    let text = crate::annotate::compile_feedback(anns, 390);
+    assert!(text.contains("1. регион ["), "region line rides: {text}");
+    assert!(text.contains("2. точка ["), "point line rides: {text}");
+}
+
+#[test]
+fn design_mode_annotated_snapshot() {
+    // The WYSIWYG contract pinned visually: the badges the user sees on
+    // the panel and the badges the agent receives are the same pixels,
+    // because both come from the one compositing path. The strip below
+    // the shot shows the numbered rows with their note inputs.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"x","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Design;
+    // A shot with structure: dark header band, light body — the orange
+    // badge strokes must read on both.
+    let mut px = vec![235u8; 390 * 844 * 4];
+    for i in 0..390 * 120 * 4 {
+        px[i] = 30;
+    }
+    for a in px.chunks_exact_mut(4) {
+        a[3] = 255;
+    }
+    let bmp = cpui::Bitmap::from_rgba(390, 844, px).unwrap();
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    app.studio_state.annotations = vec![
+        crate::annotate::Annotation {
+            number: 1,
+            shape: crate::annotate::AnnShape::Region(40.0, 60.0, 350.0, 110.0),
+            note: "эту полосу оранжевую как наушники".into(),
+        },
+        crate::annotate::Annotation {
+            number: 2,
+            shape: crate::annotate::AnnShape::Point(195.0, 400.0),
+            note: String::new(),
+        },
+    ];
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    pin_snapshot(&mut harness, "design_mode_annotated");
+}
+
+#[test]
+fn annotation_submit_writes_the_annotated_shot() {
+    // The submit path without inference: the annotated PNG lands on disk
+    // (the agent can re-read the file), the attachment is enqueued, the
+    // feedback text waits as the deferred send, and the markup clears —
+    // the auto-shot freeze lifts for the agent's next turn.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    let bmp = cpui::Bitmap::from_rgba(100, 100, vec![255u8; 100 * 100 * 4]).unwrap();
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    app.studio_state.annotations = vec![
+        crate::annotate::Annotation {
+            number: 1,
+            shape: crate::annotate::AnnShape::Region(10.0, 10.0, 50.0, 40.0),
+            note: "оранжевая".into(),
+        },
+    ];
+    app.submit_annotations();
+    // The markup cleared — it lives in the message now.
+    assert!(app.studio_state.annotations.is_empty(), "annotations clear at submit");
+    // The PNG on disk, annotated — decode and check a badge pixel burned.
+    let shots = dir_path.join(".opaline").join("shots");
+    let files: Vec<_> = std::fs::read_dir(&shots).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "exactly one annotated shot written: {files:?}");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!((img.width(), img.height()), (100, 100), "image resolution, never panel-scaled");
+    // The region border at (20, 10) is accent orange.
+    let p = img.get_pixel(20, 10);
+    assert_eq!((p[0], p[1]), (255, 120), "badge pixels burned into the file: {p:?}");
+    // The attachment is enqueued and the feedback waits on it.
+    assert!(!app.attachments.is_empty(), "the shot rides as an attachment");
+    let deferred = app.deferred_send.as_deref().unwrap_or("");
+    assert!(deferred.contains("1. регион [10,10 → 50,40]: оранжевая"), "the feedback text: {deferred}");
+    assert!(deferred.contains("не CSS"), "the pixel doctrine rides: {deferred}");
+    assert!(deferred.contains("annotated-"), "the file path is named for re-reading: {deferred}");
+}
+
 /// The token contract as a test constant — the fixture carries it verbatim
 /// so the tokens check passes against the real system values.
 const ONYX_TOKENS: &str = ":root { --bg: #0a0a0b; --fg: #f4f4f0; --accent: #d8ff3a; --accent-on: #0a0a0b; --font-display: \"Archivo Black\", sans-serif; --font-body: \"Archivo\", sans-serif; --text-sm: 0.75rem; --text-base: 1rem; --text-lg: 1.375rem; --text-xl: 3.5rem; --space-1: 4px; --space-2: 8px; --space-4: 16px; --space-8: 32px; --radius-md: 0px; --container-max: 1080px; --surface: #141416; --fg-2: #cfcfc8; --muted: #8b8b85; --border: #26262a; --success: #4ade80; --danger: #f87171; }

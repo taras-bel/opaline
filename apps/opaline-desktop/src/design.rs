@@ -254,6 +254,120 @@ const QUICK_ACTIONS: [(&str, &str); 5] = [
     ("3D-вставка", "Добавь секцию с 3D: procedural-сцена через three.js или модель из public/models/*.glb."),
 ];
 
+/// The gesture layer over the shot surface. A press inside the area
+/// begins a drag; while held, the current end tracks the pointer —
+/// clamped at the edges, so overshooting means the edge rather than a
+/// dead gesture. Release classifies: sub-threshold jitter is a point,
+/// anything larger a region. Numbers are sequential and renumber on
+/// deletion, so the badge on the pixels and the number in the compiled
+/// feedback can never disagree.
+pub(crate) fn handle_annotation_input(
+    ui: &mut Ui<'_>,
+    app: &mut OpalineApp,
+    resp: &cpui::Response,
+    img_w: u32,
+    img_h: u32,
+) {
+    let rect = resp.rect();
+    // First frame: no layout yet — gestures before a real rect would
+    // land in a zero-sized mapping and corrupt coordinates.
+    if rect.w <= 1.0 || rect.h <= 1.0 {
+        return;
+    }
+    let image_rect = (rect.x, rect.y, rect.w, rect.h);
+    let image_size = (img_w, img_h);
+    let st = &mut app.studio_state;
+    let pressed = resp.pressed();
+    let pos = ui.pointer();
+
+    if pressed {
+        match (st.ann_drag, pos) {
+            // The press edge: inside the surface starts a gesture.
+            (None, Some(p)) => {
+                if let Some(start) = crate::annotate::panel_to_image(p, image_rect, image_size) {
+                    st.ann_drag = Some((start, start));
+                }
+            }
+            // Held: track, clamped — the gesture survives leaving the area.
+            (Some((start, _)), Some(p)) => {
+                st.ann_drag = Some((start, crate::annotate::panel_to_image_clamped(p, image_rect, image_size)));
+            }
+            _ => {}
+        }
+    } else if let Some((start, end)) = st.ann_drag.take() {
+        // Released — anywhere. The gesture completes with what it has.
+        let shape = crate::annotate::classify_gesture(start, end);
+        let number = st.annotations.len() + 1;
+        st.annotations.push(crate::annotate::Annotation { number, shape, note: String::new() });
+    }
+}
+
+/// The strip under the shot: one row per annotation — its number restated
+/// (the badge lives on the pixels), the note input, a delete — then the
+/// submit row. The submit compiles the structured feedback and attaches
+/// the annotated shot; clearing is explicit, never implicit.
+pub(crate) fn annotation_strip(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
+    let tk = tokens(ui);
+    let count = app.studio_state.annotations.len();
+    if count == 0 {
+        return;
+    }
+    // Mutations collect into intents and apply AFTER the frame is built:
+    // removing a row mid-build would invalidate the indices the rest of
+    // the loop is still rendering against.
+    let mut clear = false;
+    let mut remove_idx: Option<usize> = None;
+    ui.column().w_fill().gap(6).pt(6).children(|ui| {
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(format!("разметка · {count}")).text_size(11).text_color(tk.faint);
+            ui.spacer();
+            if ui.button("Очистить").icon(IconName::Eraser).small().ghost().clicked() {
+                clear = true;
+            }
+        });
+        for i in 0..count {
+            let number = app.studio_state.annotations[i].number;
+            let kind = match app.studio_state.annotations[i].shape {
+                crate::annotate::AnnShape::Region(..) => "область",
+                crate::annotate::AnnShape::Point(..) => "точка",
+            };
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text(format!("{number}")).text_size(11).font_semibold().text_color(tk.accent);
+                ui.text(kind).text_size(10).text_color(tk.faint);
+                ui.text_input(&mut app.studio_state.annotations[i].note)
+                    .w_fill()
+                    .placeholder("что здесь не так / что должно быть");
+                if ui.button("удалить метку").icon(IconName::Close).icon_only().ghost().small()
+                    .tooltip("Удалить метку").clicked()
+                {
+                    remove_idx = Some(i);
+                }
+            });
+        }
+        let label = format!("Отправить агенту · {count}");
+        if ui.button(label).icon(IconName::Send).primary().w_fill().clicked() {
+            it.design_annotate_submit = true;
+        }
+        ui.text("Снимок с разметкой уйдёт картинкой, координаты и заметки — текстом. Автоснимок остановлен, пока есть метки.")
+            .text_size(10)
+            .text_color(tk.faint)
+            .line_height(15);
+    });
+    // Applied after the build. Renumber on removal: badges burn the
+    // number into pixels and the feedback text repeats it — a gap would
+    // read as a lost annotation on both sides of the channel.
+    if clear {
+        app.studio_state.annotations.clear();
+    } else if let Some(i) = remove_idx {
+        if i < app.studio_state.annotations.len() {
+            app.studio_state.annotations.remove(i);
+            for (n, a) in app.studio_state.annotations.iter_mut().enumerate() {
+                a.number = n + 1;
+            }
+        }
+    }
+}
+
 /// The center: the preview canvas — screenshot at the chosen viewport,
 /// device switcher, refresh, open-in-browser. What OpenDesign renders as
 /// a live iframe, cpui renders as the honest bitmap of a real browser.
@@ -273,6 +387,11 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
         });
         if changed {
             st.design_viewport = vp;
+            // The image resizes with the viewport and annotations live
+            // in image pixels — keeping them across a width change would
+            // silently rescale every coordinate into a lie.
+            st.annotations.clear();
+            st.ann_drag = None;
             it.design_shot = true;
         }
         if ui.button("Снимок").icon(IconName::Camera).small().outline().loading(app.studio_state.shot_busy).clicked() {
@@ -301,13 +420,43 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                     let max_w = ui.available_width() - 48.0;
                     let max_h = 640.0;
                     let scale = (max_w / w.max(1) as f32).min(max_h / h.max(1) as f32).min(1.0);
+                    let disp_w = w as f32 * scale;
+                    let disp_h = h as f32 * scale;
                     ui.column().items_center().gap(8).children(|ui| {
-                        ui.image(bmp).size(w as f32 * scale, h as f32 * scale).alt("превью проекта");
+                        // The annotation surface. The pixels — composited
+                        // with every badge — are drawn by App::paint; the
+                        // area itself owns the gesture tracking. Revision
+                        // folds everything the drawing depends on, so the
+                        // expensive composite only happens on real change.
+                        let mut rev = app.studio_state.shot_generation.wrapping_mul(0x100000001b3);
+                        for a in &app.studio_state.annotations {
+                            rev = rev.wrapping_mul(31).wrapping_add(a.number as u64);
+                            for b in a.note.bytes() { rev = rev.wrapping_mul(31).wrapping_add(b as u64); }
+                            match a.shape {
+                                crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
+                                    for v in [x1, y1, x2, y2] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                                }
+                                crate::annotate::AnnShape::Point(x, y) => {
+                                    for v in [x, y] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                                }
+                            }
+                        }
+                        if let Some((st, cur)) = app.studio_state.ann_drag {
+                            for v in [st.0, st.1, cur.0, cur.1] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+                        }
+                        let resp = ui
+                            .custom_area(crate::app::SHOT_AREA_TAG, disp_w.max(1.0), disp_h.max(1.0))
+                            .track_pointer()
+                            .revision(rev)
+                            .aria_label("снимок проекта — тяните для области, клик для точки")
+                            .response();
+                        crate::design::handle_annotation_input(ui, app, &resp, w, h);
                         if dev_down {
                             ui.text("dev-сервер остановлен — снимок показывает прошлое состояние, не текущее")
                                 .text_size(11)
                                 .text_color(tk.warning);
                         }
+                        crate::design::annotation_strip(ui, app, it);
                     });
                 }
                 _ if dev_down => {
