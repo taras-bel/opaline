@@ -35,7 +35,7 @@ async fn browser_spawns_streams_frames_and_clicks_through() {
         return;
     };
     let base = serve_two_pages().await;
-    let (browser, mut events) = spawn_live_browser(&chromium, 800, 600).expect("browser spawns");
+    let (browser, mut events) = spawn_live_browser(&chromium, 800, 600).await.expect("browser spawns");
     browser.cmd.send(LiveCommand::Navigate(base.clone())).unwrap();
 
     // Collect with a deadline: frames must flow, then the click must
@@ -98,7 +98,7 @@ async fn wheel_scrolls_the_page_for_real() {
         return;
     };
     let base = serve_two_pages().await;
-    let (browser, mut events) = spawn_live_browser(&chromium, 800, 600).expect("browser spawns");
+    let (browser, mut events) = spawn_live_browser(&chromium, 800, 600).await.expect("browser spawns");
     browser.cmd.send(LiveCommand::Navigate(base)).unwrap();
 
     // Scrolling is the user's core complaint — a live page has no fold.

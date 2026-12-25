@@ -116,11 +116,31 @@ static CMD_SEQ: AtomicU64 = AtomicU64::new(1);
 /// `spawn` does the process dance synchronously (fast — chromium prints
 /// the ws line within a second) and returns the handle plus the event
 /// receiver; navigation and everything after rides commands.
-pub fn spawn_live_browser(
+/// ASYNC by necessity, not style: the driver task must spawn inside a
+/// runtime context, and the caller in the desktop is a UI thread that
+/// has none — the original synchronous signature meant 
+/// fired outside any reactor and panicked the whole app dead the moment
+/// a dev server came alive (the crash on «Запустить dev»). The blocking
+/// chromium dance rides spawn_blocking; everything else is true async.
+pub async fn spawn_live_browser(
     chromium: &Path,
     width: u32,
     height: u32,
 ) -> Result<(LiveBrowser, mpsc::UnboundedReceiver<LiveEvent>), String> {
+    let chromium = chromium.to_path_buf();
+    let (child, ws_url, profile) = tokio::task::spawn_blocking(move || spawn_chromium_sync(&chromium, width, height))
+        .await
+        .map_err(|e| format!("спавн-задача: {e}"))??;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+    let browser = LiveBrowser { cmd: cmd_tx, child, _profile: profile };
+    tokio::spawn(drive(ws_url, cmd_rx, evt_tx, width, height));
+    Ok((browser, evt_rx))
+}
+
+/// The blocking half: process spawn plus the stderr-line wait. Never
+/// call this on a runtime worker thread directly — spawn_blocking only.
+fn spawn_chromium_sync(chromium: &Path, width: u32, height: u32) -> Result<(std::process::Child, String, PathBuf), String> {
     // Unique per INSTANCE — never per process: two live browsers in one
     // app (tests, workspaces) sharing a profile dir is a chromium lockout
     // where the second browser silently dies or wedges into the first.
@@ -168,12 +188,7 @@ pub fn spawn_live_browser(
     let ws_url = ws_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .map_err(|_| "chromium не напечатал DevTools-строку за 10с".to_string())?;
-
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
-    let browser = LiveBrowser { cmd: cmd_tx, child, _profile: profile };
-    tokio::spawn(drive(ws_url, cmd_rx, evt_tx, width, height));
-    Ok((browser, evt_rx))
+    Ok((child, ws_url, profile))
 }
 
 type WsSink = futures::stream::SplitSink<
