@@ -7,5 +7,9 @@
 pub mod client;
 pub mod craft;
 pub mod endpoint;
+pub mod execute;
+pub mod install;
+pub mod object;
+pub mod pipeline;
 pub mod resolve;
 pub mod supervise;
