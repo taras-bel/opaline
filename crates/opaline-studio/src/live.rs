@@ -67,6 +67,26 @@ pub struct LiveBrowser {
     _profile: PathBuf,
 }
 
+impl LiveBrowser {
+    /// A headless test stub: a real command channel that goes nowhere and
+    /// a child that exits immediately. Exists because layout and gesture
+    /// logic in the desktop keys on `live.is_some()` — without a stub the
+    /// harness can never exercise the live-mode surface, and bugs like
+    /// the annotation-eating viewport rematch reproduce only live.
+    #[doc(hidden)]
+    pub fn stub_for_testing() -> Self {
+        let (cmd, _rx) = mpsc::unbounded_channel();
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .spawn()
+            .expect("stub child");
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("true").spawn().expect("stub child");
+        Self { cmd, child, _profile: PathBuf::new() }
+    }
+}
+
 impl Drop for LiveBrowser {
     fn drop(&mut self) {
         // The browser is a throwaway renderer — no state worth a graceful
@@ -273,7 +293,12 @@ async fn drive(
         )
         .await
         .is_err()
-        || send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 2}))
+        // everyNthFrame MUST stay 1: a static page paints once, and a
+        // static throttle can drop that single paint — the panel then
+        // shows the pre-navigation page forever. Burst control belongs
+        // to the bridge's adaptive coalescing, which drops a frame only
+        // when a newer one already waits behind it.
+        || send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 1}))
             .await
             .is_err()
     {
@@ -292,7 +317,7 @@ async fn drive(
                         if frozen {
                             send_cmd(&mut sink, &session, "Page.stopScreencast", json!({})).await
                         } else {
-                            send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 2})).await
+                            send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 1})).await
                         }
                     }
                     LiveCommand::SetViewport { width, height } => {

@@ -801,7 +801,35 @@ impl OpalineApp {
             let bridge_wake = wake.clone();
             tokio::spawn(async move {
                 let mut events = events;
-                while let Some(ev) = events.recv().await {
+                let mut pending: Option<opaline_studio::live::LiveEvent> = None;
+                loop {
+                    // Frame coalescing — the scroll-lag fix. Wheeling
+                    // produces damage faster than a CPU rasterizer can
+                    // paint it, and the bridge used to decode every frame
+                    // the wire delivered: ten queued frames meant ten
+                    // jpeg decodes and ten repaints for nine frames
+                    // nobody would ever see. Only the newest pixels exist
+                    // — drain the burst, keep the tail. A non-frame event
+                    // interrupts the drain into a one-deep stash that the
+                    // loop head picks up FIRST, so wire order survives:
+                    // the frame burst collapses, nothing else reorders.
+                    let mut ev = match pending.take() {
+                        Some(stashed) => stashed,
+                        None => match events.recv().await {
+                            Some(e) => e,
+                            None => break,
+                        },
+                    };
+                    if matches!(ev, opaline_studio::live::LiveEvent::Frame { .. }) {
+                        while let Ok(newer) = events.try_recv() {
+                            if matches!(newer, opaline_studio::live::LiveEvent::Frame { .. }) {
+                                ev = newer;
+                            } else {
+                                pending = Some(newer);
+                                break;
+                            }
+                        }
+                    }
                     match ev {
                         opaline_studio::live::LiveEvent::Frame { jpeg } => {
                             let decoded = tokio::task::spawn_blocking(move || {

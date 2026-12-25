@@ -645,14 +645,16 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                 .revision(rev)
                 .aria_label("живая страница — в режиме «Листать» клики и колесо уходят в браузер")
                 .response();
-            // The viewport IS the panel — edge-triggered matching. Width
-            // tracks exactly (only the window drives it). Height tracks
-            // coarsely: the annotation strip appearing below must not
-            // resize the browser, or strip-appears → viewport-shrinks →
-            // annotations-clear → strip-disappears → a layout feedback
-            // loop. Under 150px of height shift the image just rescales
-            // — annotation geometry is proportional and stays honest.
-            // A real viewport change relayouts the page, and coordinates
+            // The viewport IS the panel — edge-triggered matching, WIDTH
+            // ONLY after the first measure. The strip-eats-height loop
+            // is not theoretical: two annotation rows cost 167px of panel
+            // height, the rematch fired, the clear ate the user's marks
+            // — «кликаю на другое, первая удаляется». Height matching at
+            // strip rate is the loop's fuel no matter the threshold, so
+            // height re-matches only alongside a width change (a real
+            // window resize). Vertical-only shifts rescale the image —
+            // annotation geometry is proportional and stays honest. A
+            // real viewport change relayouts the page, and coordinates
             // pinned to the old layout are lies — so they clear, the
             // same doctrine the device switcher runs.
             {
@@ -661,14 +663,12 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                 let pw = r.w.round().max(1.0) as u32;
                 let ph = r.h.round().max(1.0) as u32;
                 if pw > 8 && ph > 8 {
-                    let (ow, oh) = st.live_panel;
+                    let (ow, _) = st.live_panel;
                     let width_moved = ow != 0 && pw != ow;
-                    let height_jumped = (ph as i64 - oh as i64).abs() >= 150;
-                    if ow == 0 || width_moved || height_jumped {
-                        let h = if ow == 0 || height_jumped { ph } else { oh };
-                        st.live_panel = (pw, h);
+                    if ow == 0 || width_moved {
+                        st.live_panel = (pw, ph);
                         if let Some(live) = &st.live {
-                            let _ = live.cmd.send(opaline_studio::live::LiveCommand::SetViewport { width: pw, height: h });
+                            let _ = live.cmd.send(opaline_studio::live::LiveCommand::SetViewport { width: pw, height: ph });
                         }
                         if !st.annotations.is_empty() {
                             st.annotations.clear();

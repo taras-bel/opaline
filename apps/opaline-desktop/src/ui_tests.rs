@@ -1147,6 +1147,50 @@ installStudioHook('onyx');
 }
 
 #[test]
+fn live_mode_clicks_accumulate_annotations() {
+    // The user-measured bug: in live annotate mode only ONE annotation
+    // survives — clicking a second spot eats the first. The static path
+    // accumulates fine (shot_annotation_gestures), so the repro keys on
+    // what live mode adds: the fill layout, the viewport edge-matching,
+    // the freeze machinery. Two clicks at different spots must yield
+    // annotations 1 and 2 together.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_path = tmp.path().join("landing");
+    std::fs::create_dir_all(dir_path.join("src")).unwrap();
+    std::fs::write(
+        dir_path.join("studio.json"),
+        r#"{"format":"opaline-studio/v1","kind":"design-prototype","name":"landing","design_system":"onyx","domain":{"brief":"x","stack":{"frontend":"solid","backend":"none"}}}"#,
+    ).unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir_path.clone();
+    app.view_mode = crate::app::ViewMode::Design;
+    let bmp = cpui::Bitmap::from_rgba(1280, 844, vec![255u8; 1280 * 844 * 4]).unwrap();
+    app.studio_state.shot = Some((dir_path.clone(), bmp));
+    app.studio_state.live = Some(opaline_studio::live::LiveBrowser::stub_for_testing());
+    app.studio_state.browse_mode = false; // annotate mode — the user is marking
+    let mut harness = Harness::with(Setup::new().size(1600, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    harness.click_at((900.0, 400.0));
+    harness.frame();
+    harness.frame();
+    let after_one = harness.app.studio_state.annotations.len();
+    assert_eq!(after_one, 1, "the first click places annotation 1, got {after_one}");
+    harness.click_at((1000.0, 500.0));
+    harness.frame();
+    harness.frame();
+    let anns = &harness.app.studio_state.annotations;
+    assert_eq!(
+        anns.len(),
+        2,
+        "the second click must ADD annotation 2, not eat the first — got {} annotation(s)",
+        anns.len()
+    );
+    assert_eq!(anns[0].number, 1);
+    assert_eq!(anns[1].number, 2);
+}
+
+#[test]
 fn shot_annotation_gestures() {
     // The design view with a real shot in state: a drag creates a region
     // in IMAGE pixels (not panel pixels), a click creates a point.
