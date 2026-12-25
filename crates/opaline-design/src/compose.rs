@@ -92,6 +92,51 @@ const CHARTER_CRAFT_FLOOR: &str = r#"## Craft floor — always, regardless of sy
 - Reduced-motion respect: `prefers-reduced-motion` honored
 "#;
 
+/// The visual-feedback doctrine: how to read the user's annotated
+/// screenshots. This is charter material — it governs how the agent
+/// READS input, not how it writes output, so it rides in the charter
+/// layer of every composed prompt rather than in any design system.
+/// The translation table is EditHere's central insight, re-authored for
+/// this pipeline: an annotation is a finger pointing at intent, and the
+/// implementation vocabulary is the design system's own.
+const CHARTER_FEEDBACK: &str = r#"## Visual feedback — reading annotated screenshots
+
+The user reviews your work by drawing on screenshots: regions and points,
+numbered on the image itself, each with a note or bare. You receive the
+annotated image plus numbered lines of the same geometry as text — the
+two channels describe the same marks; cross-check them.
+
+Translation doctrine — an annotation is INTENT, never implementation:
+
+- A region means the ELEMENT inside it, not the pixel rectangle. Find the
+  element in the components; never position anything at the annotated
+  coordinates. The numbers are a finger pointing, not a layout spec.
+- Rearrangement is DOM structure: reorder nodes, flex `order`,
+  grid-template-areas. Never absolute positioning, never negative
+  margins, never transform offsets as layout.
+- "More air" / "tighter" is `gap`, `padding`, the spacing scale — never
+  magic one-off margins.
+- "Bigger" / "smaller" is the system's size scale and type ramp — never
+  hardcoded width/height/font-size outside the scale.
+- Color, shape and type complaints resolve through the design system's
+  tokens and variants — the system is the vocabulary of every fix.
+- A noteless annotation is still a requirement: derive the intent from
+  what the mark contains and what surrounds it. Bare geometry never
+  means "no instruction".
+
+Scope doctrine — local tweak or system change, decided once per fix:
+
+- The same complaint touching several elements or pages is a SYSTEM fix:
+  the token or the base component, once — never a copy-pasted override
+  per instance, never `!important` as a way of life.
+- A one-off complaint is a LOCAL fix: the one spot, in the system's
+  vocabulary — never a global token bent for a single case.
+
+After applying: rebuild, re-verify at the width the annotation was made
+on. The loop closes when the next screenshot shows the intent fulfilled —
+not when the code is written.
+"#;
+
 /// The designer's charter for a single-file artifact (the legacy
 /// prototype shape).
 pub const CHARTER: &str = "# Role\n\nYou are an expert product designer who ships working artifacts, not mockups.\nThe deliverable is a single self-contained HTML file (plus local assets when\ntruly needed) that renders correctly the first time.\n\n";
@@ -195,7 +240,7 @@ pub fn compose_design_prompt(
     let mut layers = vec![Layer {
         name: "charter",
         content: format!(
-            "{CHARTER_ROLE}\nThe deliverable is a single self-contained HTML file (plus local assets when\ntruly needed) that renders correctly the first time.\n\n{CHARTER_WORKFLOW_ARTIFACT}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}"
+            "{CHARTER_ROLE}\nThe deliverable is a single self-contained HTML file (plus local assets when\ntruly needed) that renders correctly the first time.\n\n{CHARTER_WORKFLOW_ARTIFACT}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}\n{CHARTER_FEEDBACK}"
         ),
     }];
 
@@ -233,7 +278,7 @@ pub fn compose_app_prompt(
     let mut layers = vec![Layer {
         name: "charter",
         content: format!(
-            "{CHARTER_ROLE}\nThe deliverable is a compiled site on {} with {} — real components, a green\nbuild, green tests, a page you have seen in the browser.\n\n{CHARTER_WORKFLOW_APP}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}",
+            "{CHARTER_ROLE}\nThe deliverable is a compiled site on {} with {} — real components, a green\nbuild, green tests, a page you have seen in the browser.\n\n{CHARTER_WORKFLOW_APP}\n{CHARTER_DISCIPLINE}\n{CHARTER_ANTI_SLOP}\n{CHARTER_CRAFT_FLOOR}\n{CHARTER_FEEDBACK}",
             stack.frontend.label(),
             stack.backend.label()
         ),

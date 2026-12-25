@@ -151,6 +151,21 @@ fn composer_layers_in_canonical_order() {
     assert!(prompt.contains("--accent: #60a5fa"), "the tokens ride inside the prompt");
     assert!(prompt.contains("anti-slop") || prompt.contains("Anti-slop"), "the charter leads");
     assert!(prompt.contains("__ostudio"), "the artifact contract closes the stack");
+    assert_feedback_doctrine(&prompt);
+}
+
+/// The visual-feedback doctrine rides in EVERY composed prompt, artifact
+/// or app — the translation table is charter material, not system
+/// material, because it governs how the agent READS input, not how it
+/// writes output.
+fn assert_feedback_doctrine(prompt: &str) {
+    assert!(prompt.contains("INTENT, never implementation"), "the core doctrine rides: intent over coordinates");
+    assert!(prompt.contains("reorder") && prompt.contains("grid-template-areas"), "rearrangement is DOM structure");
+    assert!(prompt.contains("ever absolute positioning"), "the absolute-positioning ban rides");
+    assert!(prompt.contains("noteless annotation is still a requirement"), "bare geometry is an instruction");
+    assert!(prompt.contains("SYSTEM fix"), "the scope doctrine rides: systemic once");
+    assert!(prompt.contains("LOCAL fix"), "the scope doctrine rides: one-off locally");
+    assert!(prompt.contains("re-verify at the width the annotation was made"), "re-verification at the annotated width closes the loop");
 }
 
 #[test]
@@ -288,6 +303,7 @@ fn app_prompt_carries_the_build_contract() {
     assert!(prompt.contains("public/models"), "3D embedding is contractual");
     assert!(prompt.contains("SolidJS"), "the stack is named in the charter");
     assert!(prompt.contains("How to apply the system in code"), "USAGE.md rides into app prompts");
+    assert_feedback_doctrine(&prompt);
 }
 
 #[test]

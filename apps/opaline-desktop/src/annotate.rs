@@ -70,12 +70,14 @@ pub fn panel_to_image(
     Some((x, y))
 }
 
-/// The structured text the agent receives. Coordinates travel as image
-/// pixels with the viewport named explicitly — the layout charter bans
-/// treating them as CSS pixels, and the annotated image (same numbers,
-/// burned in) rides as the attachment so vision and text cross-check.
+/// The structured text the agent receives. The geometric truth: headless
+/// chromium captures at device scale 1 (the width probe pins it — ask
+/// 390, receive exactly 390 pixels), so a screenshot pixel IS the
+/// document's CSS pixel at the stated viewport width, y measured from
+/// the page's top. The annotated image rides as the attachment with the
+/// same numbers burned in, so vision and text cross-check.
 pub fn compile_feedback(annotations: &[Annotation], viewport: u32) -> String {
-    let mut out = format!("[разметка снимка — viewport {viewport}px, координаты в пикселях изображения, не CSS]\n");
+    let mut out = format!("[разметка снимка — viewport {viewport}px; координаты в пикселях снимка, которые при масштабе захвата 1:1 совпадают с CSS-пикселями документа на этой ширине, отсчёт от верха страницы]\n");
     for a in annotations {
         let geom = match a.shape {
             AnnShape::Region(x1, y1, x2, y2) => {
@@ -305,7 +307,7 @@ mod tests {
         ];
         let text = compile_feedback(&anns, 390);
         assert!(text.contains("viewport 390px"), "the viewport is named: {text}");
-        assert!(text.contains("не CSS"), "the pixel doctrine rides: {text}");
+        assert!(text.contains("CSS-пикселями документа"), "the pixel doctrine rides: {text}");
         assert!(text.contains("1. регион [10,20 → 100,60]: оранжевая как наушники"), "region line: {text}");
         assert!(text.contains("2. точка [50,200]:"), "point line: {text}");
         assert!(text.contains("без текста"), "empty notes are explicit, not silent: {text}");

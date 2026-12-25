@@ -1298,7 +1298,7 @@ fn annotation_submit_writes_the_annotated_shot() {
     assert!(!app.attachments.is_empty(), "the shot rides as an attachment");
     let deferred = app.deferred_send.as_deref().unwrap_or("");
     assert!(deferred.contains("1. регион [10,10 → 50,40]: оранжевая"), "the feedback text: {deferred}");
-    assert!(deferred.contains("не CSS"), "the pixel doctrine rides: {deferred}");
+    assert!(deferred.contains("CSS-пикселями документа"), "the pixel doctrine rides: {deferred}");
     assert!(deferred.contains("annotated-"), "the file path is named for re-reading: {deferred}");
 }
 
