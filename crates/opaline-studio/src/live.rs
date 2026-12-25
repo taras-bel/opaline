@@ -273,7 +273,7 @@ async fn drive(
         )
         .await
         .is_err()
-        || send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 82, "everyNthFrame": 1}))
+        || send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 2}))
             .await
             .is_err()
     {
@@ -292,7 +292,7 @@ async fn drive(
                         if frozen {
                             send_cmd(&mut sink, &session, "Page.stopScreencast", json!({})).await
                         } else {
-                            send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 82, "everyNthFrame": 1})).await
+                            send_cmd(&mut sink, &session, "Page.startScreencast", json!({"format": "jpeg", "quality": 75, "everyNthFrame": 2})).await
                         }
                     }
                     LiveCommand::SetViewport { width, height } => {

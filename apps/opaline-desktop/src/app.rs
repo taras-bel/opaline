@@ -1756,12 +1756,34 @@ impl App for OpalineApp {
         let (img_w, img_h) = bmp.size();
         let disp_w = rect.w.max(1.0).round() as u32;
         let disp_h = rect.h.max(1.0).round() as u32;
+        // Browse mode shows the page, not the marks: annotations pin to
+        // image pixels, and a live page scrolls under them — burned-in
+        // badges over scrolled content are coordinates lying in plain
+        // sight. They come back in annotate mode, where the freeze
+        // doctrine keeps the page still under them. The slice feeds the
+        // hash too: hidden marks compose to the exact pixels of no marks,
+        // so the shared cache entry is pixel-truth, not a collision.
+        let anns: &[crate::annotate::Annotation] = if self.studio_state.browse_mode && self.studio_state.live.is_some() {
+            &[]
+        } else {
+            &self.studio_state.annotations
+        };
         let rev = crate::annotate::composite_revision(
             self.studio_state.shot_generation,
-            &self.studio_state.annotations,
+            anns,
             rect.w,
             rect.h,
         );
+        // The live fast path: no annotations and a 1:1 panel means the
+        // composite IS the frame — copying it into the cache and copying
+        // it back out is a megapixel memcpy per stream frame for zero
+        // value, and the Triangle resample it replaces is ten times
+        // worse. Stream frames arrive at scroll rate; the cache path
+        // below stays for everything that actually transforms pixels.
+        if anns.is_empty() && disp_w == img_w && disp_h == img_h {
+            let clip = frame.bounds();
+            frame.pixels((rect.x, rect.y), img_w, img_h, bmp.rgba(), clip);
+        } else {
         let hit = self.studio_state.ann_composite.as_ref().map(|(r, _, _, _)| *r == rev).unwrap_or(false);
         if !hit {
             let base = bmp.rgba();
@@ -1769,7 +1791,7 @@ impl App for OpalineApp {
                 base,
                 img_w as usize,
                 img_h as usize,
-                &self.studio_state.annotations,
+                anns,
             );
             // Downscale with a real filter — pixels_scaled is unfiltered
             // nearest, which reads as noise on a halved screenshot. The
@@ -1786,6 +1808,7 @@ impl App for OpalineApp {
         if let Some((_, pixels, w, h)) = &self.studio_state.ann_composite {
             let clip = frame.bounds();
             frame.pixels((rect.x, rect.y), *w, *h, pixels, clip);
+        }
         }
         // Vector overlays — everything that moves at pointer rate. The
         // pixel composite is stable across a drag; these strokes are

@@ -160,6 +160,17 @@ pub struct StudioState {
     /// can fire every frame edge in the gap — without this every click
     /// of «Запустить dev» stacked browsers on one profile.
     pub live_starting: bool,
+    /// The viewport size last pushed to the live browser — the edge
+    /// memory of panel matching. The browser viewport IS the panel in
+    /// live mode: 1:1 pixels, no scaling, no height cropping — the
+    /// original «the shot is cropped and narrow» complaint dies here.
+    pub live_panel: (u32, u32),
+    /// MouseMove throttle memory: forwarding at paint rate (60+/s) makes
+    /// every hover a damage frame, which makes a repaint, which makes a
+    /// move — the lag storm the user measured. 50ms hover granularity is
+    /// invisible; drags bypass the throttle because continuity IS the
+    /// gesture.
+    pub browse_move_at: Option<std::time::Instant>,
     /// The smart-select candidate under the pointer, in image pixels —
     /// a vector overlay in App::paint, never pixel-burned: it repaints
     /// at pointer rate.
@@ -220,6 +231,8 @@ impl Default for StudioState {
             browse_down: false,
             live_frozen: false,
             live_starting: false,
+            live_panel: (0, 0),
+            browse_move_at: None,
             ann_drag: None,
             smart_hover: None,
             smart_candidates: Vec::new(),
@@ -500,8 +513,17 @@ pub(crate) fn detect_candidates_async(app: &mut OpalineApp) {
 /// page under them — the live equivalent of the static path's auto-shot
 /// freeze. Steady state costs nothing: the command fires only on the
 /// empty↔non-empty transition.
+/// The freeze predicate, pure for the test seam: frozen only means
+/// annotate mode with marks on the page. Browse mode is never frozen —
+/// keying on annotation EXISTENCE was the stuck-mode bug: one mark
+/// stopped the stream forever, browse clicks navigated a page whose
+/// frames never came back, and the whole panel read as dead.
+pub(crate) fn live_freeze_wanted(has_annotations: bool, browse_mode: bool) -> bool {
+    has_annotations && !browse_mode
+}
+
 pub(crate) fn sync_live_freeze(st: &mut StudioState) {
-    let want_frozen = !st.annotations.is_empty();
+    let want_frozen = live_freeze_wanted(!st.annotations.is_empty(), st.browse_mode);
     if st.live_frozen == want_frozen {
         return;
     }
@@ -1931,6 +1953,19 @@ fn timeline_strip(ui: &mut Ui<'_>, tl: &opaline_video::timeline::Timeline) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_belongs_to_mode_not_marks() {
+        // The stuck-mode regression: keying freeze on annotation
+        // EXISTENCE meant one mark stopped the stream forever — browse
+        // clicks navigated a page whose frames never came back, and the
+        // panel read as dead no matter what the toggle said. Frozen is
+        // annotate-mode-with-marks, nothing else.
+        assert!(!live_freeze_wanted(true, true));   // browsing with marks — LIVE
+        assert!(live_freeze_wanted(true, false));   // annotating with marks — frozen
+        assert!(!live_freeze_wanted(false, false)); // annotating clean — live
+        assert!(!live_freeze_wanted(false, true));  // browsing clean — live
+    }
 
     #[test]
     fn auto_shot_decision_covers_every_skip() {

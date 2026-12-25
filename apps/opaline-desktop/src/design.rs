@@ -14,6 +14,43 @@ use cpui::{IconName, Ui};
 use opaline_design::stack::API_PORT;
 use opaline_studio::project::{ProjectKind, StudioProject};
 
+/// The composite revision — everything the painted surface depends on.
+/// Notes deliberately ride in neither hash (they never burn into pixels);
+/// the cost story lives in composite_revision. Pure for both preview
+/// paths: the static capped surface and the live fill surface gate their
+/// expensive composite on exactly this.
+pub(crate) fn shot_revision(st: &crate::studio_view::StudioState) -> u64 {
+    // The mode is composite-visible truth: browse mode hides the marks,
+    // and a repaint gated on everything-but-the-mode would never show it.
+    let mut rev = st.shot_generation.wrapping_mul(0x100000001b3).wrapping_add(st.browse_mode as u64);
+    for a in &st.annotations {
+        rev = rev.wrapping_mul(31).wrapping_add(a.number as u64);
+        match a.shape {
+            crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
+                for v in [x1, y1, x2, y2] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+            }
+            crate::annotate::AnnShape::Point(x, y) => {
+                for v in [x, y] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+            }
+            crate::annotate::AnnShape::Move { rect, dx, dy } => {
+                for v in [rect.0, rect.1, rect.2, rect.3, dx, dy] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+            }
+        }
+    }
+    if let Some(drag) = st.ann_drag {
+        let ((x1, y1), (x2, y2)) = drag.positions();
+        let mut vals = vec![x1, y1, x2, y2];
+        if let crate::annotate::AnnDrag::Move { rect, .. } = drag {
+            vals.extend([rect.0, rect.1, rect.2, rect.3]);
+        }
+        for v in vals { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+    }
+    if let Some(r) = st.smart_hover {
+        for v in [r.0, r.1, r.2, r.3] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
+    }
+    rev
+}
+
 /// The viewport widths the preview switcher offers — phone, tablet,
 /// desktop. 390 is the craft floor's contract; 1280 is the workbench.
 pub const VIEWPORTS: [u32; 3] = [390, 768, 1280];
@@ -302,11 +339,16 @@ pub(crate) fn handle_annotation_input(
             use opaline_studio::live::LiveCommand as Lc;
             if let Some(p) = pos {
                 if let Some((x, y)) = crate::annotate::panel_to_image(p, image_rect, image_size) {
-                    // Pointer position forwards at paint rate — CDP eats
-                    // it without complaint, and hover states are half the
-                    // point of a live page. (Movements coalesce naturally:
-                    // the wire is one ordered channel.)
-                    let _ = cmd.send(Lc::MouseMove { x: x as f64, y: y as f64 });
+                    // Hover granularity 50ms: paint-rate forwarding (60+/s)
+                    // makes every hover a damage frame which makes a repaint
+                    // which makes a move — a feedback lag storm on a CPU
+                    // rasterizer. Held drags bypass the throttle because
+                    // continuity IS the gesture (selections, drag-scrolls).
+                    let slow = st.browse_move_at.map_or(true, |t| t.elapsed().as_millis() >= 50);
+                    if st.browse_down || slow {
+                        st.browse_move_at = Some(std::time::Instant::now());
+                        let _ = cmd.send(Lc::MouseMove { x: x as f64, y: y as f64 });
+                    }
                     if pressed && !st.browse_down {
                         st.browse_down = true;
                         let _ = cmd.send(Lc::MouseDown { x: x as f64, y: y as f64 });
@@ -532,9 +574,14 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
             // round-trip at all.
             crate::studio_view::detect_candidates_async(app);
         }
+        // The device switcher belongs to the static path — in live mode
+        // the panel IS the device, and offering fixed widths would fight
+        // the edge-matching below. (Responsive testing in live mode is
+        // the honest kind: resize the window.)
+        let live_on = app.studio_state.live.is_some();
         let st = &mut app.studio_state;
         let mut vp = st.design_viewport;
-        let changed = ui.segmented(&mut vp).small().aria_label("Устройство").children(|g| {
+        let changed = !live_on && ui.segmented(&mut vp).small().aria_label("Устройство").children(|g| {
             g.item(VIEWPORTS[0], "390").icon(IconName::Smartphone);
             g.item(VIEWPORTS[1], "768").icon(IconName::Tablet);
             g.item(VIEWPORTS[2], "1280").icon(IconName::Monitor);
@@ -577,6 +624,69 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
         .map(|h| h.project_config.scripts.run.iter().any(|a| a.name == "dev"))
         .unwrap_or(false);
     let dev_down = stacked && !dev_alive;
+    // Live mode owns the panel wholesale. No scroll container: the page
+    // scrolls INSIDE itself — the wheel is forwarded, and an outer
+    // scroller double-scrolls every gesture. No height cap, no upscale
+    // ban: the browser viewport edge-matches the panel below, pixels
+    // converge to 1:1 and there is nothing left to crop — the width and
+    // height complaint dies at the root instead of in fit math.
+    let live_mode = app.studio_state.live.is_some();
+    let shot_here = matches!(&app.studio_state.shot, Some((r, _)) if r == &app.workspace_path);
+    if live_mode && shot_here {
+        ui.column().w_fill().h_fill().px(12).py(8).children(|ui| {
+            let (img_w, img_h) = match &app.studio_state.shot {
+                Some((_, bmp)) => bmp.size(),
+                None => (1, 1),
+            };
+            let rev = shot_revision(&app.studio_state);
+            let resp = ui
+                .custom_area(crate::app::SHOT_AREA_TAG, cpui::Sizing::FILL, cpui::Sizing::FILL)
+                .track_pointer()
+                .revision(rev)
+                .aria_label("живая страница — в режиме «Листать» клики и колесо уходят в браузер")
+                .response();
+            // The viewport IS the panel — edge-triggered matching. Width
+            // tracks exactly (only the window drives it). Height tracks
+            // coarsely: the annotation strip appearing below must not
+            // resize the browser, or strip-appears → viewport-shrinks →
+            // annotations-clear → strip-disappears → a layout feedback
+            // loop. Under 150px of height shift the image just rescales
+            // — annotation geometry is proportional and stays honest.
+            // A real viewport change relayouts the page, and coordinates
+            // pinned to the old layout are lies — so they clear, the
+            // same doctrine the device switcher runs.
+            {
+                let st = &mut app.studio_state;
+                let r = resp.rect();
+                let pw = r.w.round().max(1.0) as u32;
+                let ph = r.h.round().max(1.0) as u32;
+                if pw > 8 && ph > 8 {
+                    let (ow, oh) = st.live_panel;
+                    let width_moved = ow != 0 && pw != ow;
+                    let height_jumped = (ph as i64 - oh as i64).abs() >= 150;
+                    if ow == 0 || width_moved || height_jumped {
+                        let h = if ow == 0 || height_jumped { ph } else { oh };
+                        st.live_panel = (pw, h);
+                        if let Some(live) = &st.live {
+                            let _ = live.cmd.send(opaline_studio::live::LiveCommand::SetViewport { width: pw, height: h });
+                        }
+                        if !st.annotations.is_empty() {
+                            st.annotations.clear();
+                            st.ann_drag = None;
+                            st.smart_hover = None;
+                        }
+                    }
+                }
+            }
+            crate::design::handle_annotation_input(ui, app, &resp, img_w, img_h);
+            if dev_down {
+                ui.text("dev-сервер остановлен — страница показывает прошлое состояние, не текущее")
+                    .text_size(11)
+                    .text_color(tk.warning);
+            }
+            crate::design::annotation_strip(ui, app, it);
+        });
+    } else {
     ui.scroll().w_fill().h_fill().children(|ui| {
         ui.row().w_fill().justify_center().py(16).children(|ui| {
             match &app.studio_state.shot {
@@ -594,38 +704,7 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                         // area itself owns the gesture tracking. Revision
                         // folds everything the drawing depends on, so the
                         // expensive composite only happens on real change.
-                        let mut rev = app.studio_state.shot_generation.wrapping_mul(0x100000001b3);
-                        for a in &app.studio_state.annotations {
-                            rev = rev.wrapping_mul(31).wrapping_add(a.number as u64);
-                            // Notes deliberately ride in neither hash —
-                            // see composite_revision for the cost story.
-                            match a.shape {
-                                crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
-                                    for v in [x1, y1, x2, y2] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
-                                }
-                                crate::annotate::AnnShape::Point(x, y) => {
-                                    for v in [x, y] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
-                                }
-                                crate::annotate::AnnShape::Move { rect, dx, dy } => {
-                                    for v in [rect.0, rect.1, rect.2, rect.3, dx, dy] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
-                                }
-                            }
-                        }
-                        if let Some(drag) = app.studio_state.ann_drag {
-                            let ((x1, y1), (x2, y2)) = drag.positions();
-                            let mut vals = vec![x1, y1, x2, y2];
-                            if let crate::annotate::AnnDrag::Move { rect, .. } = drag {
-                                vals.extend([rect.0, rect.1, rect.2, rect.3]);
-                            }
-                            for v in vals { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
-                        }
-                        // The hover is a vector overlay, but vector
-                        // overlays still need the repaint — the revision
-                        // gates frames, not pixels, so it folds every
-                        // moving part while the pixel cache stays stable.
-                        if let Some(r) = app.studio_state.smart_hover {
-                            for v in [r.0, r.1, r.2, r.3] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }
-                        }
+                        let rev = shot_revision(&app.studio_state);
                         let resp = ui
                             .custom_area(crate::app::SHOT_AREA_TAG, disp_w.max(1.0), disp_h.max(1.0))
                             .track_pointer()
@@ -726,6 +805,7 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
             }
         });
     });
+    }
 
     ui.row().w_fill().px(12).pb(10).gap(8).items_center().children(|ui| {
         let port = app
