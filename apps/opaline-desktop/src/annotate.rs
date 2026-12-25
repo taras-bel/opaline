@@ -145,9 +145,10 @@ pub fn composite_revision(
     let mut rev = generation.wrapping_mul(0x100000001b3).wrapping_add(disp_w.to_bits() as u64).wrapping_add((disp_h.to_bits() as u64) << 1);
     for a in annotations {
         rev = rev.wrapping_mul(31).wrapping_add(a.number as u64);
-        for b in a.note.bytes() {
-            rev = rev.wrapping_mul(31).wrapping_add(b as u64);
-        }
+        // The note is NOT in this hash on purpose: badges burn only
+        // numbers, so the pixels cannot depend on the text — and a hash
+        // that includes it recomposites a megapixel image on every
+        // keystroke of the note input (the strip's lag, measured live).
         let coords: [f32; 6] = match a.shape {
             AnnShape::Region(x1, y1, x2, y2) => [x1, y1, x2, y2, 0.0, 0.0],
             AnnShape::Point(x, y) => [x, y, 0.0, 0.0, 0.0, 0.0],
@@ -454,12 +455,12 @@ mod tests {
     fn revision_tracks_everything_it_draws() {
         let anns = vec![Annotation { number: 1, shape: AnnShape::Point(10.0, 10.0), note: "a".into() }];
         let base = composite_revision(1, &anns, 300.0, 600.0);
-        // A note edit rekeys — the badge itself does not change, but the
-        // surface contract says the revision covers everything drawn,
-        // and cheapness of including it beats cleverness of excluding.
+        // A note edit does NOT rekey — the badge burns only the number,
+        // so the pixels are provably identical. The inverse caused the
+        // note-input lag: every keystroke recomposited the whole shot.
         let mut edited = anns.clone();
         edited[0].note = "b".into();
-        assert_ne!(base, composite_revision(1, &edited, 300.0, 600.0));
+        assert_eq!(base, composite_revision(1, &edited, 300.0, 600.0));
         // A new shot rekeys.
         assert_ne!(base, composite_revision(2, &anns, 300.0, 600.0));
         // A resize rekeys — the cache stores display-sized pixels.

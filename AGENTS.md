@@ -264,6 +264,8 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 
 ## Studios (design/game) operational facts
 
+- **Duo transcript lanes (2026-12-27, regression-locked in )**: concurrent voices append to their OWN open bubble wherever it sits — never to the last-position bubble. Strict lane alternation otherwise shatters each voice into one bubble per lane-switch (1-9 characters apiece — lossless yet unreadable; the user-facing corruption looked exactly like data loss, and lane-joining the fragments was the decisive experiment that proved integrity). A bubble closes only at its OWN lane's boundaries (its tool calls, its turn end) — foreign events never close it.  indices validate on every use (stale after wholesale rebuilds → the voice just opens fresh) and shift explicitly on the one mid-list removal ().  is memoized per session — the uncached SQLite read ran on every streaming delta.
+
 - **axum serves chunked transfer-encoding** — naive `split("
 
 ")` response parsing in tests fails because chunk frames interleave with the body. The preview tests carry an honest HTTP/1.1 parser handling both content-length and chunked framings; never reintroduce naive splitting.

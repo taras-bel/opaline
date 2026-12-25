@@ -498,7 +498,8 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
                         let mut rev = app.studio_state.shot_generation.wrapping_mul(0x100000001b3);
                         for a in &app.studio_state.annotations {
                             rev = rev.wrapping_mul(31).wrapping_add(a.number as u64);
-                            for b in a.note.bytes() { rev = rev.wrapping_mul(31).wrapping_add(b as u64); }
+                            // Notes deliberately ride in neither hash —
+                            // see composite_revision for the cost story.
                             match a.shape {
                                 crate::annotate::AnnShape::Region(x1, y1, x2, y2) => {
                                     for v in [x1, y1, x2, y2] { rev = rev.wrapping_mul(31).wrapping_add(v.to_bits() as u64); }

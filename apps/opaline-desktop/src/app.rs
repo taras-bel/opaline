@@ -105,6 +105,17 @@ pub struct OpalineApp {
     /// (outputs spilled, bytes kept out of context) for the current session.
     pub(crate) spill_stats: (u64, u64),
     pub(crate) items: Vec<DisplayItem>,
+    /// Per-author open streaming bubble: author cell ("a"/"b"/label or ""
+    /// for solo) → index into items. Concurrent voices append to their OWN
+    /// bubble wherever it sits — a foreign lane's items sliding in below
+    /// never shatter the monologue. The index is validated at every use
+    /// (items are only ever appended during streaming, so a valid index
+    /// stays exact; wholesale rebuilds invalidate it and the voice simply
+    /// opens a fresh bubble).
+    pub(crate) open_bubbles: std::collections::HashMap<String, usize>,
+    /// (session, author cell) → display label memo for duo attribution —
+    /// see duo_label_of for why this exists.
+    pub(crate) duo_labels: std::collections::HashMap<(String, String), String>,
     pub(crate) input: String,
     pub(crate) mode: PermissionMode,
     pub(crate) pending_permission: Option<Arc<crate::bridge::PermissionRequest>>,
@@ -208,6 +219,8 @@ impl OpalineApp {
             sessions: Vec::new(),
             spill_stats: (0, 0),
             items: Vec::new(),
+            open_bubbles: std::collections::HashMap::new(),
+            duo_labels: std::collections::HashMap::new(),
             input: String::new(),
             mode: PermissionMode::Ask,
             pending_permission: None,
@@ -527,6 +540,14 @@ impl OpalineApp {
         match (existing, items.is_empty()) {
             (Some(pos), true) => {
                 self.items.remove(pos);
+                // Removal shifts every later index — the per-author open
+                // bubbles ride positions, so they shift with it. (A bubble
+                // can never BE the removed row: Todos is not Assistant.)
+                for idx in self.open_bubbles.values_mut() {
+                    if *idx > pos {
+                        *idx -= 1;
+                    }
+                }
             }
             (Some(pos), false) => {
                 self.items[pos] = DisplayItem::Todos { items };
@@ -677,19 +698,37 @@ impl OpalineApp {
     /// Map a duo chair ("a"/"b") to the model label the transcript
     /// displays. Reads the session arrangement once per event — cheap
     /// enough at event rates, honest when the arrangement never changes.
-    fn duo_label_of(&self, author: &str) -> String {
-        let ws_id = self.active_workspace.clone();
-        let Some(host) = self.hosts.get(&ws_id) else { return author.to_string() };
-        let sessions = opaline_core::SessionStore::new(host.store.clone());
-        let cell = sessions.arrangement_cell(&self.session_id).ok().flatten().unwrap_or_default();
-        match (opaline_core::orchestra::Arrangement::from_column(&cell), author) {
-            (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model,
-            (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model,
-            _ => author.to_string(),
+    fn duo_label_of(&mut self, author: &str) -> String {
+        // Memoized per session: an arrangement never changes mid-session,
+        // and the uncached read cost a SQLite roundtrip on EVERY streaming
+        // delta — hundreds of point queries per second on the UI thread.
+        let key = self.session_id.clone();
+        if let Some(cached) = self.duo_labels.get(&(key.clone(), author.to_string())) {
+            return cached.clone();
         }
+        let resolved = {
+            let ws_id = self.active_workspace.clone();
+            let cell = self
+                .hosts
+                .get(&ws_id)
+                .and_then(|host| {
+                    opaline_core::SessionStore::new(host.store.clone())
+                        .arrangement_cell(&self.session_id)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default();
+            match (opaline_core::orchestra::Arrangement::from_column(&cell), author) {
+                (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model,
+                (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model,
+                _ => author.to_string(),
+            }
+        };
+        self.duo_labels.insert((key, author.to_string()), resolved.clone());
+        resolved
     }
 
-    fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+    pub(crate) fn apply_runtime_event(&mut self, event: RuntimeEvent) {
         // Duo streams arrive wrapped — peel the chair tag off and thread
         // it through as raw authorship. Solo events are bare; their
         // author is empty and every arm below behaves exactly as before.
@@ -701,21 +740,28 @@ impl OpalineApp {
         match event {
             RuntimeEvent::Authored(..) => unreachable!("peeled above"),
             RuntimeEvent::TextDelta(delta) => {
-                // Concurrent voices never share a bubble: the stream
-                // appends only to an OPEN bubble of the SAME author,
-                // otherwise a new bubble starts. Interleaving splits
-                // speech exactly the way the blackboard records it —
-                // the visual order stays honest about who said what when.
-                let appendable = matches!(
-                    self.items.last_mut(),
-                    Some(DisplayItem::Assistant { author: a, done: false, .. }) if *a == author
-                );
-                if appendable {
-                    if let Some(DisplayItem::Assistant { text, .. }) = self.items.last_mut() {
+                // Concurrent voices append to their OWN open bubble
+                // wherever it sits in the transcript — never to a bubble
+                // of another author, never a new bubble just because the
+                // partner's rows interleaved. Strict lane alternation used
+                // to shatter each voice into one bubble per lane-switch:
+                // 1-9 characters apiece, both lanes lossless yet completely
+                // unreadable (reproduced in duo_streaming_never_loses_a_delta).
+                // A bubble closes only at its OWN lane's boundaries —
+                // its tool calls, its turn end — never at foreign ones.
+                let open = self.open_bubbles.get(&author).copied().and_then(|idx| {
+                    match self.items.get(idx) {
+                        Some(DisplayItem::Assistant { author: a, done: false, .. }) if *a == author => Some(idx),
+                        _ => None,
+                    }
+                });
+                if let Some(idx) = open {
+                    if let Some(DisplayItem::Assistant { text, .. }) = self.items.get_mut(idx) {
                         text.push_str(&delta);
                     }
                 } else {
                     self.items.push(DisplayItem::Assistant { text: delta, done: false, author: author.clone() });
+                    self.open_bubbles.insert(author.clone(), self.items.len() - 1);
                 }
             }
             RuntimeEvent::ReasoningDelta(delta) => match self.items.last_mut() {
@@ -723,8 +769,18 @@ impl OpalineApp {
                 _ => self.items.push(DisplayItem::Reasoning { text: delta }),
             },
             RuntimeEvent::ToolCallStarted { name, args } => {
-                if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
-                    *done = true;
+                // A tool boundary closes the bubble of the lane that acts,
+                // not whatever bubble happens to sit last — the partner's
+                // monologue is not interrupted by this lane's hands.
+                if let Some(idx) = self.open_bubbles.remove(&author) {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.get_mut(idx) {
+                        *done = true;
+                    }
+                }
+                if author.is_empty() {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
+                        *done = true;
+                    }
                 }
                 let summary = crate::transcript::summarize_args(&args);
                 self.items.push(DisplayItem::Tool { name, summary, status: ToolStatus::Running, preview: String::new() });
@@ -776,8 +832,15 @@ impl OpalineApp {
                 self.usage.cache_read += usage.cache_read;
                 self.usage.cache_write += usage.cache_write;
                 self.status_line = format!("готов — {stop_reason}");
-                if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
-                    *done = true;
+                if let Some(idx) = self.open_bubbles.remove(&author) {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.get_mut(idx) {
+                        *done = true;
+                    }
+                }
+                if author.is_empty() {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
+                        *done = true;
+                    }
                 }
                 // The studio's live loop: browser previews reload and the
                 // design panel re-shoots in the agent's rhythm. No-op for

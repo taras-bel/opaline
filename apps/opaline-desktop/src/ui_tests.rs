@@ -2127,6 +2127,115 @@ fn delegation_block_renders_nested_ward_work() {
 }
 
 
+/// The integrity probe for interleaved duo streaming: rapid alternation
+/// splits bubbles per voice, but NO delta may ever vanish — the lane-
+/// joined text of each author must reconstruct exactly what that voice
+/// emitted, in order. Written against the corruption seen live: duo
+/// transcripts rendering as small mid-word-chopped fragments.
+#[test]
+fn duo_streaming_never_loses_a_delta() {
+    let mut app = fixture_app();
+    // Two voices alternating every few characters — the pathological
+    // interleaving shape. Each voice emits one continuous sentence.
+    let voice_a = "Сначала запишу основную часть, чтобы не дублироваться.";
+    let voice_b = "Проверяю форматирование, теряется ли хоть байт.";
+    // Interleave in small uneven chunks, strictly alternating — the
+    // worst case the demux can produce.
+    let chunk = |s: &str, from: usize, to: usize| s.chars().skip(from).take(to - from).collect::<String>();
+    let bounds_a = [(0usize, 5usize), (5, 9), (9, 17), (17, 25), (25, 30), (30, voice_a.chars().count())];
+    let bounds_b = [(0usize, 4usize), (4, 10), (10, 13), (13, 21), (21, voice_b.chars().count())];
+    let events = |app: &mut crate::app::OpalineApp, author: &str, text: &str| {
+        app.apply_runtime_event(opaline_core::RuntimeEvent::Authored(
+            author.to_string(),
+            Box::new(opaline_core::RuntimeEvent::TextDelta(text.to_string())),
+        ));
+    };
+    let rounds = bounds_a.len().max(bounds_b.len());
+    for i in 0..rounds {
+        if let Some(&(f, t)) = bounds_a.get(i) {
+            events(&mut app, "a", &chunk(voice_a, f, t));
+        }
+        if let Some(&(f, t)) = bounds_b.get(i) {
+            events(&mut app, "b", &chunk(voice_b, f, t));
+        }
+    }
+    // No arrangement configured in the fixture — duo_label_of passes the
+    // raw cell through, so authors stay "a"/"b". The integrity invariant
+    // is about CONTENT, not labels.
+    let joined = |author: &str, items: &[crate::transcript::DisplayItem]| -> String {
+        items
+            .iter()
+            .filter_map(|it| match it {
+                crate::transcript::DisplayItem::Assistant { text, author: a, .. } if a == author => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let a_text = joined("a", &app.items);
+    let b_text = joined("b", &app.items);
+    assert_eq!(a_text, voice_a, "voice A reconstructs byte-exact across split bubbles");
+    assert_eq!(b_text, voice_b, "voice B reconstructs byte-exact across split bubbles");
+    // Coherence, the texture the corruption lacked: a voice that never
+    // stopped for a tool is ONE bubble no matter how the lanes braided.
+    // Strict alternation used to shatter each voice into one bubble per
+    // lane-switch — 1-9 characters each, unreadable by construction.
+    let count = |author: &str, items: &[crate::transcript::DisplayItem]| {
+        items
+            .iter()
+            .filter(|it| matches!(it, crate::transcript::DisplayItem::Assistant { author: a, .. } if a == author))
+            .count()
+    };
+    assert_eq!(count("a", &app.items), 1, "voice A is one continuous bubble");
+    assert_eq!(count("b", &app.items), 1, "voice B is one continuous bubble");
+}
+
+/// The other lane's tools must not close this lane's speech: when chair A
+/// runs a tool mid-sentence of chair B, B keeps one bubble; only A's own
+/// action boundary splits A. Solo (empty author) keeps the historical
+/// shape: a tool closes the bubble exactly as before.
+#[test]
+fn duo_lanes_split_only_on_their_own_boundaries() {
+    let mut app = fixture_app();
+    let say = |app: &mut crate::app::OpalineApp, author: &str, text: &str| {
+        app.apply_runtime_event(opaline_core::RuntimeEvent::Authored(
+            author.to_string(),
+            Box::new(opaline_core::RuntimeEvent::TextDelta(text.to_string())),
+        ));
+    };
+    let tool = |app: &mut crate::app::OpalineApp, author: &str| {
+        app.apply_runtime_event(opaline_core::RuntimeEvent::Authored(
+            author.to_string(),
+            Box::new(opaline_core::RuntimeEvent::ToolCallStarted {
+                name: "read_file".to_string(),
+                args: serde_json::json!({"path": "x"}),
+            }),
+        ));
+    };
+    say(&mut app, "a", "А: начало. ");
+    say(&mut app, "b", "Б: начало. ");
+    tool(&mut app, "a");
+    // B never stopped — the delta lands in B's SAME bubble even though a
+    // tool row now sits below it.
+    say(&mut app, "b", "продолжение без перерыва.");
+    // A acted — its next speech is a new bubble by its own boundary.
+    say(&mut app, "a", "А: после инструмента.");
+    let b_bubbles: Vec<&str> = app
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            crate::transcript::DisplayItem::Assistant { text, author, .. } if author == "b" => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(b_bubbles, vec!["Б: начало. продолжение без перерыва."], "B is one coherent bubble across the foreign tool row");
+    let a_count = app
+        .items
+        .iter()
+        .filter(|it| matches!(it, crate::transcript::DisplayItem::Assistant { author, .. } if author == "a"))
+        .count();
+    assert_eq!(a_count, 2, "A split at its OWN tool boundary, nowhere else");
+}
+
 /// Duo attribution: concurrent voices carry their model labels above the
 /// bubbles — the transcript reads as a playbill, not a monologue. The
 /// visual pin covers the label rendering; the behavioral half (per-author
