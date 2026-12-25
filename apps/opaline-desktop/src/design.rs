@@ -277,6 +277,59 @@ pub(crate) fn handle_annotation_input(
     let image_rect = (rect.x, rect.y, rect.w, rect.h);
     let image_size = (img_w, img_h);
     let st = &mut app.studio_state;
+
+    // Browse mode: the surface is a browser window, not a canvas. Every
+    // gesture forwards to the live page in image pixels — which ARE css
+    // pixels at DSF 1, the same coordinate honesty the annotation layer
+    // runs on. The page does its own hit-testing, hovering, scrolling:
+    // clicks navigate, drags select, wheels scroll for real.
+    // The freeze doctrine, live edition: while any mark exists the page
+    // must not move under it. Edge-triggered inside — a steady state
+    // costs nothing on the wire.
+    crate::studio_view::sync_live_freeze(st);
+    // Browse means nothing without a browser — the static path's surface
+    // is annotation-only no matter what the toggle remembers.
+    if st.browse_mode && st.live.is_some() {
+        let pos = ui.pointer();
+        let pressed = resp.pressed();
+        let released = resp.released();
+        let hovered = resp.hovered();
+        let scroll = ui.input().scroll;
+        // One borrow past the gesturing: the command sender is a cheap
+        // clone, the state mutation is just the press-edge memory.
+        let cmd = st.live.as_ref().map(|l| l.cmd.clone());
+        if let Some(cmd) = cmd {
+            use opaline_studio::live::LiveCommand as Lc;
+            if let Some(p) = pos {
+                if let Some((x, y)) = crate::annotate::panel_to_image(p, image_rect, image_size) {
+                    // Pointer position forwards at paint rate — CDP eats
+                    // it without complaint, and hover states are half the
+                    // point of a live page. (Movements coalesce naturally:
+                    // the wire is one ordered channel.)
+                    let _ = cmd.send(Lc::MouseMove { x: x as f64, y: y as f64 });
+                    if pressed && !st.browse_down {
+                        st.browse_down = true;
+                        let _ = cmd.send(Lc::MouseDown { x: x as f64, y: y as f64 });
+                    }
+                    if scroll != 0.0 && hovered {
+                        // cpui scroll is logical pixels down-positive;
+                        // CDP mouseWheel is the same sign convention.
+                        let _ = cmd.send(Lc::Wheel { x: x as f64, y: y as f64, delta_x: 0.0, delta_y: scroll as f64 });
+                    }
+                }
+            }
+            if released || (!pressed && st.browse_down) {
+                st.browse_down = false;
+                if let Some(p) = pos {
+                    if let Some((x, y)) = crate::annotate::panel_to_image(p, image_rect, image_size) {
+                        let _ = cmd.send(Lc::MouseUp { x: x as f64, y: y as f64 });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let pressed = resp.pressed();
     let pos = ui.pointer();
 
@@ -444,6 +497,41 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
     ui.row().w_fill().px(12).py(8).gap(8).items_center().children(|ui| {
         ui.text("Превью").text_sm().font_semibold();
         ui.spacer();
+        // The input-routing toggle rides only with a live browser — in
+        // the static path every mode is annotate, because a dead capture
+        // cannot be browsed. The detect flip rides an intent-style flag
+        // instead of a direct call: the borrow of studio_state cannot
+        // reach back into app mid-layout.
+        let mut want_detect = false;
+        {
+            let st = &mut app.studio_state;
+            if st.live.is_some() {
+                let mut browse = st.browse_mode;
+                let flipped = ui
+                    .segmented(&mut browse)
+                    .small()
+                    .aria_label("Режим превью")
+                    .children(|g| {
+                        g.item(true, "Листать").icon(IconName::Globe);
+                        g.item(false, "Разметка").icon(IconName::Eraser);
+                    });
+                if flipped {
+                    st.browse_mode = browse;
+                    // Switching INTO annotate mode owns the page now — the
+                    // press-edge memory of the other grammar must not leak.
+                    st.browse_down = false;
+                    st.ann_drag = None;
+                    want_detect = !browse;
+                }
+            }
+        }
+        if want_detect {
+            // Smart select is an annotate-mode feature — and this flip is
+            // exactly when it is needed. Detection runs off-thread on the
+            // panel's own bitmap: the pixels are already here, no wire
+            // round-trip at all.
+            crate::studio_view::detect_candidates_async(app);
+        }
         let st = &mut app.studio_state;
         let mut vp = st.design_viewport;
         let changed = ui.segmented(&mut vp).small().aria_label("Устройство").children(|g| {
@@ -461,8 +549,19 @@ fn preview_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, projec
             st.smart_hover = None;
             it.design_shot = true;
         }
-        if ui.button("Снимок").icon(IconName::Camera).small().outline().loading(app.studio_state.shot_busy).clicked() {
-            it.design_shot = true;
+        // In live mode the camera button is a reload — the page already
+        // IS current; what a manual refresh means there is re-running the
+        // document, not re-capturing dead pixels.
+        let live_active = app.studio_state.live.is_some();
+        let label = if live_active { "Обновить" } else { "Снимок" };
+        if ui.button(label).icon(IconName::Camera).small().outline().loading(app.studio_state.shot_busy).clicked() {
+            if live_active {
+                if let Some(live) = &app.studio_state.live {
+                    let _ = live.cmd.send(opaline_studio::live::LiveCommand::Reload);
+                }
+            } else {
+                it.design_shot = true;
+            }
         }
     });
     ui.column().w_fill().h(1).bg(t.border).children(|_| {});

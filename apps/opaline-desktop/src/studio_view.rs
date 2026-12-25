@@ -61,6 +61,21 @@ pub struct ShotPayload {
 
 pub enum StudioEvent {
     Shot(PathBuf, Result<ShotPayload, String>),
+    /// Smart-select candidates detected off-thread from the panel's own
+    /// bitmap — the live path's on-demand detection, fired when the user
+    /// enters annotate mode (the only mode candidates can matter in).
+    CandidatesDetected(PathBuf, Vec<crate::smart_select::Candidate>),
+    /// One screencast frame of the live browser, decoded off-thread by
+    /// the bridge. Carries no candidates — detection is settle-based
+    /// because scroll-rate frames at 80ms/piece would starve the worker.
+    LiveFrame(PathBuf, ShotPayload),
+    /// The live page navigated (the user clicked through). Coordinates
+    /// of every annotation die with the document — they clear here,
+    /// the one honest invalidation.
+    LiveNavigated(PathBuf, String),
+    /// The browser or its wire died — the panel degrades to the static
+    /// path rather than freezing on the last frame forever.
+    LiveClosed(PathBuf, String),
     /// The browser probes riding one shot: pixel analysis of the capture
     /// plus the studio hook's self-test verdicts, labeled for the panel.
     Probes(PathBuf, Vec<(String, bool)>),
@@ -115,6 +130,25 @@ pub struct StudioState {
     /// The in-progress gesture: marquee or explode, positions in image
     /// pixels. The press point decided the kind — no mode switch.
     pub ann_drag: Option<crate::annotate::AnnDrag>,
+    /// The live browser driving the center panel — persistent headless
+    /// chromium on a CDP wire. None means the static-shot path (no
+    /// chromium resolved, or the browser died and we degraded honestly).
+    pub live: Option<opaline_studio::live::LiveBrowser>,
+    /// Input routing over the shot: true = clicks/scroll reach the page
+    /// (it IS a browser), false = gestures draw annotations. Annotate
+    /// mode freezes the page under the marks — coordinates cannot drift,
+    /// which is why the modes exist at all instead of one merged gesture
+    /// grammar.
+    pub browse_mode: bool,
+    /// The url the live browser currently shows — for the chrome strip
+    /// and for knowing navigation happened at all.
+    pub live_url: String,
+    /// Press-edge memory of the browse grammar: cpui reports held state,
+    /// CDP wants press/release edges — this boolean IS the edge detector.
+    pub browse_down: bool,
+    /// Whether the screencast is currently frozen by the annotation
+    /// doctrine — the edge memory of sync_live_freeze.
+    pub live_frozen: bool,
     /// The smart-select candidate under the pointer, in image pixels —
     /// a vector overlay in App::paint, never pixel-burned: it repaints
     /// at pointer rate.
@@ -169,6 +203,11 @@ impl Default for StudioState {
             checks: None,
             probes: None,
             annotations: Vec::new(),
+            live: None,
+            browse_mode: true,
+            live_url: String::new(),
+            browse_down: false,
+            live_frozen: false,
             ann_drag: None,
             smart_hover: None,
             smart_candidates: Vec::new(),
@@ -423,6 +462,45 @@ fn slugify(name: &str) -> String {
     if s.is_empty() { "project".into() } else { s }
 }
 
+/// Detect smart-select candidates off-thread from the bitmap the panel
+/// already holds. The pixels are public (), so the wire
+/// never round-trips — and running this on the annotate flip means the
+/// 80ms detection cost is paid once per intent, never per scroll frame.
+pub(crate) fn detect_candidates_async(app: &mut OpalineApp) {
+    let Some(wiring) = &app.wiring else { return };
+    let Some((root, bmp)) = &app.studio_state.shot else { return };
+    let root = root.clone();
+    let (w, h) = bmp.size();
+    let rgba = bmp.rgba().to_vec();
+    let tx = app.studio_state.tx.clone();
+    let wake = wiring.wake.clone();
+    wiring.tokio.spawn(async move {
+        let candidates = tokio::task::spawn_blocking(move || crate::smart_select::detect_candidates(&rgba, w as usize, h as usize))
+            .await
+            .unwrap_or_default();
+        let _ = tx.send(StudioEvent::CandidatesDetected(root, candidates));
+        wake();
+    });
+}
+
+/// The freeze doctrine, edge-triggered: annotations pin coordinates to
+/// the page, so while even one exists the live stream must not move the
+/// page under them — the live equivalent of the static path's auto-shot
+/// freeze. Steady state costs nothing: the command fires only on the
+/// empty↔non-empty transition.
+pub(crate) fn sync_live_freeze(st: &mut StudioState) {
+    let want_frozen = !st.annotations.is_empty();
+    if st.live_frozen == want_frozen {
+        return;
+    }
+    if let Some(live) = &st.live {
+        let _ = live.cmd.send(opaline_studio::live::LiveCommand::SetFrozen(want_frozen));
+        st.live_frozen = want_frozen;
+    } else {
+        st.live_frozen = false;
+    }
+}
+
 impl OpalineApp {
     /// Create a studio project as a real workspace and hand the brief to its
     /// agent as the first message.
@@ -624,6 +702,16 @@ impl OpalineApp {
             self.studio_state.shot_error = Some("сервер превью запускается — повторите через секунду".into());
             return;
         }
+        // The live browser owns the panel when chromium exists — one
+        // persistent page instead of a dead capture per decision. Static
+        // stays the fallback for browserless machines, honestly degraded.
+        if self.ensure_live(&target, viewport) {
+            // Viewport switching in live mode is a CDP call, not a respawn.
+            if let Some(live) = &self.studio_state.live {
+                let _ = live.cmd.send(opaline_studio::live::LiveCommand::SetViewport { width: viewport, height: 844 });
+            }
+            return;
+        }
         self.shoot_url(target.clone(), root.to_path_buf(), stacked.is_some(), target, viewport);
     }
 
@@ -636,6 +724,74 @@ impl OpalineApp {
         };
         let width = self.studio_state.design_viewport;
         self.shoot_url(url.clone(), root, false, url, width);
+    }
+
+    /// Spawn-or-reuse the live browser and point it at the design target.
+    /// The browser IS the shot pipeline once it exists: frames stream in
+    /// over CDP and replace the bitmap continuously — the static path
+    /// below stays as the honest degradation for machines without a
+    /// system chromium.
+    /// Returns true when the live path owns the panel.
+    pub(crate) fn ensure_live(&mut self, url: &str, width: u32) -> bool {
+        if self.studio_state.live.is_some() {
+            return true;
+        }
+        let Some(wiring) = &self.wiring else { return false };
+        let Some(chromium) = opaline_studio::live::resolve_chromium() else { return false };
+        let root = self.workspace_path.clone();
+        let height = 844u32; // matches the static path's frame height; the
+        // viewport is a browser window — the page scrolls inside it for
+        // real, so height is a preference, never a clip.
+        let spawned = opaline_studio::live::spawn_live_browser(&chromium, width, height);
+        let (browser, events) = match spawned {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.studio_state.shot_error = Some(format!("живой браузер: {e} — снимаю статикой"));
+                return false;
+            }
+        };
+        let _ = browser.cmd.send(opaline_studio::live::LiveCommand::Navigate(url.to_string()));
+        self.studio_state.live_url = url.to_string();
+        // The bridge: decode frames OFF the UI thread (jpeg decode at
+        // scroll rate is real work) and re-emit as studio events — the
+        // panel's bitmap path stays exactly the one the static shots
+        // built, annotations and compositing untouched.
+        let tx = self.studio_state.tx.clone();
+        let wake = wiring.wake.clone();
+        wiring.tokio.spawn(async move {
+            let mut events = events;
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    opaline_studio::live::LiveEvent::Frame { jpeg } => {
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            image::load_from_memory(&jpeg)
+                                .map(|img| {
+                                    let rgba = img.to_rgba8();
+                                    let (width, height) = rgba.dimensions();
+                                    ShotPayload { width, height, rgba: rgba.into_raw(), candidates: Vec::new() }
+                                })
+                                .ok()
+                        })
+                        .await;
+                        if let Ok(Some(payload)) = decoded {
+                            if tx.send(StudioEvent::LiveFrame(root.clone(), payload)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    opaline_studio::live::LiveEvent::Navigated(url) => {
+                        let _ = tx.send(StudioEvent::LiveNavigated(root.clone(), url));
+                    }
+                    opaline_studio::live::LiveEvent::Closed(why) => {
+                        let _ = tx.send(StudioEvent::LiveClosed(root.clone(), why));
+                        return;
+                    }
+                }
+                wake();
+            }
+        });
+        self.studio_state.live = Some(browser);
+        true
     }
 
     /// One browser screenshot job, shared by both preview paths. The wait
@@ -970,6 +1126,41 @@ impl OpalineApp {
                         }
                         Err(e) => self.studio_state.shot_error = Some(format!("сервер превью: {e}")),
                     }
+                }
+                StudioEvent::CandidatesDetected(root, candidates) => {
+                    // Only adopt if the bitmap has not moved on since —
+                    // a generation mismatch means the detection describes
+                    // a page the user no longer sees.
+                    let current = self.studio_state.shot.as_ref().map(|(r, _)| r == &root).unwrap_or(false);
+                    if current {
+                        self.studio_state.smart_candidates = candidates;
+                    }
+                }
+                StudioEvent::LiveFrame(root, payload) => {
+                    // The live path updates pixels only: candidates and
+                    // annotations describe settled truth, not scroll-rate
+                    // ephemera. Generation still bumps — the composite
+                    // cache keys on it.
+                    if let Some(bmp) = cpui::Bitmap::from_rgba(payload.width, payload.height, payload.rgba) {
+                        self.studio_state.shot_generation += 1;
+                        self.studio_state.shot = Some((root, bmp));
+                        self.studio_state.shot_error = None;
+                    }
+                }
+                StudioEvent::LiveNavigated(_root, url) => {
+                    self.studio_state.live_url = url;
+                    // The document is gone — every coordinate died with it.
+                    if !self.studio_state.annotations.is_empty() {
+                        self.studio_state.annotations.clear();
+                        self.studio_state.ann_drag = None;
+                    }
+                }
+                StudioEvent::LiveClosed(_root, why) => {
+                    // Drop the dead handle so the next decision respawns
+                    // or degrades to static. No retry storm: respawn is
+                    // edge-triggered exactly like the static auto-shot.
+                    self.studio_state.live = None;
+                    self.studio_state.shot_error = Some(format!("живой браузер умер: {why}"));
                 }
                 StudioEvent::Shot(root, r) => {
                     self.studio_state.shot_busy = false;

@@ -309,6 +309,13 @@ impl OpalineApp {
         self.studio_state.annotations.clear();
         self.studio_state.ann_drag = None;
         self.studio_state.smart_hover = None;
+        // The live browser dies at the border too — harder than the marks:
+        // it renders one workspace's server, and carried across it would
+        // show another project the previous project's page. The drop
+        // kills chromium; the next design_shot respawns on the new host.
+        self.studio_state.live = None;
+        self.studio_state.live_url = String::new();
+        self.studio_state.browse_down = false;
 
         // Sessions: resume the host's active session when it has one —
         // the driver and its transcript are exactly where the user left
