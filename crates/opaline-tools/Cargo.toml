@@ -27,3 +27,6 @@ base64 = "0.23.1"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_Foundation"] }

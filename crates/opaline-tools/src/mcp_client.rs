@@ -374,6 +374,11 @@ impl McpConnection {
         let mut child = command
             .spawn()
             .with_context(|| format!("mcp server '{server_name}' failed to start: {}", spec.command))?;
+        // MCP servers are long-lived infrastructure — exactly the shape
+        // that orphans otherwise. The kill job makes their tree ours.
+        if let Some(pid) = child.id() {
+            crate::process_tree::assign_to_kill_job(pid);
+        }
         let stdin = child.stdin.take().context("mcp stdin piped")?;
         let stdout = child.stdout.take().context("mcp stdout piped")?;
         let mut stderr = child.stderr.take().context("mcp stderr piped")?;

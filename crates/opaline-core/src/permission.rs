@@ -213,16 +213,34 @@ impl PermissionEngine {
             return Verdict::Allow;
         }
 
+        // A sandboxed shell asks with its isolation scope attached —
+        // "destructive" inside kern is a different decision than
+        // destructive on the host, and the human deciding deserves the
+        // difference spelled out rather than implied (O3-08).
+        let sandbox_note = if tool == "shell" && args.get("sandbox").and_then(serde_json::Value::as_bool) == Some(true) {
+            let ws_mode = if opaline_tools::shell_workspace_mount_ro_public(
+                args.get("command").and_then(serde_json::Value::as_str).unwrap_or(""),
+                args.get("sandbox_workspace").and_then(serde_json::Value::as_str),
+            ) {
+                "workspace read-only"
+            } else {
+                "workspace read-write — sandboxed writes still reach it"
+            };
+            format!(" [kern sandbox: {ws_mode}; host isolated]")
+        } else {
+            String::new()
+        };
+
         match (mode, risk) {
             (PermissionMode::Ask, RiskClass::Write) => {
-                Verdict::Ask(format!("{tool} wants to write: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to write: {args_summary}{sandbox_note}"))
             }
             (PermissionMode::Ask, RiskClass::Destructive) => {
-                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}{sandbox_note}"))
             }
             (PermissionMode::Auto, RiskClass::Write) => Verdict::Allow,
             (PermissionMode::Auto, RiskClass::Destructive) => {
-                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}{sandbox_note}"))
             }
             // FullAuto earns its name honestly: destructive actions proceed
             // without asking. This is the night-shift mode — it exists for
@@ -361,4 +379,30 @@ mod tests {
             Verdict::Deny(_)
         ));
     }
+
+    #[test]
+    fn sandboxed_shell_explains_isolation_scope() {
+        let engine = PermissionEngine::new(PermissionMode::Ask);
+        // destructive read-write sandbox: the note warns the workspace is reachable
+        let v = engine.check(
+            "shell",
+            &json!({"command": "rm -rf /ws", "sandbox": true}),
+            RiskClass::Destructive,
+        );
+        match v {
+            Verdict::Ask(e) => {
+                assert!(e.contains("kern sandbox"), "isolation note present: {e}");
+                assert!(e.contains("read-write"), "rw scope spelled out: {e}");
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+        // read-class sandbox commands auto-pass anyway; the note matters
+        // where the human decides. Non-sandboxed commands carry no note.
+        let v = engine.check("shell", &json!({"command": "rm -rf x"}), RiskClass::Destructive);
+        match v {
+            Verdict::Ask(e) => assert!(!e.contains("kern sandbox"), "host commands stay plain: {e}"),
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
 }

@@ -53,7 +53,11 @@ impl Tool for Shell {
                  in later calls. Set sandbox=true to run inside an isolated Linux \
                  container instead (kern): the workspace is mounted at /ws and the command is \
                  Linux sh inside the container — NOT the Windows toolchain, cargo/git/npm of the \
-                 host are not in there. Use the sandbox for untrusted or portable payloads \
+                 host are not in there. Isolation scope, honestly: kern isolates Linux processes \
+                 and egress-filtered network, but /ws is still your workspace — mounted READ-ONLY \
+                 for commands that only read, read-write otherwise, so a sandboxed write can \
+                 still reach workspace files, and commands on the Windows HOST are not isolated \
+                 at all. Use the sandbox for untrusted or portable payloads \
                  (scripts you wrote, downloaded code), the host for the machine's own builds. \
                  egress restricts outbound network to a comma-separated domain allowlist when \
                  sandboxed."
@@ -64,6 +68,7 @@ impl Tool for Shell {
                     "command": {"type": "string", "description": "The command line to execute"},
                     "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000},
                     "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
+                    "sandbox_workspace": {"type": "string", "enum": ["ro", "rw"], "description": "Sandbox only: workspace mount mode. Default ro for read-only commands, rw otherwise"},
                     "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Use python:3-slim etc. when the payload needs a runtime"},
                     "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound allowlist, e.g. \"pypi.org,files.pythonhosted.org\". Omit for unrestricted"}
                 },
@@ -123,6 +128,9 @@ impl Tool for Shell {
             Err(e) => return Ok(error_output(format!("failed to start command: {e}"))),
         };
         let pid = spawned.id().unwrap_or(0);
+        // Dying-with-us is the job object's contract, not the timeout
+        // path's: even an ungraceful opaline death takes this tree down.
+        crate::process_tree::assign_to_kill_job(pid);
         // Manual output collection — wait_with_output would consume the
         // child handle, and with it the ability to kill the process tree
         // while it is still a tree.
@@ -275,6 +283,17 @@ fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
 /// chain we control. The box is ephemeral by kern's own default (`kern
 /// box` keeps nothing), so there is no cleanup debt regardless of how
 /// the run ends.
+/// Pure mount-mode decision, separated for testing: the classifier picks
+/// read-only mounts for read-only commands, explicit override wins, and
+/// anything unrecognized keeps RW — the fail direction never WIDENS access.
+pub fn workspace_mount_ro(command: &str, mode_arg: Option<&str>) -> bool {
+    match mode_arg {
+        Some("ro") => true,
+        Some("rw") => false,
+        _ => classify_command(command) == RiskClass::Read,
+    }
+}
+
 fn sandbox_command(
     command: &str,
     args: &Value,
@@ -298,13 +317,24 @@ fn sandbox_command(
         .unwrap_or(0);
     let name = format!("opaline-sb-{}-{nanos}", std::process::id());
 
+    // Workspace mount mode. Read-classified commands get the workspace
+    // READ-ONLY (`:ro` in kern's volume syntax) — inside the box they can
+    // see everything and change nothing, which is the whole reason to
+    // sandbox a read. Anything else mounts RW, because a sandboxed write
+    // that cannot reach the workspace is theatre. The classifier is
+    // fail-closed toward HIGHER risk, so a misparse never widens access —
+    // it only ever keeps RW where RO would have done. `sandbox_workspace`
+    // overrides explicitly for the cases the classifier cannot know.
+    let ws_ro = workspace_mount_ro(command, args.get("sandbox_workspace").and_then(Value::as_str));
+    let mount = if ws_ro { format!("{ws}:/ws:ro") } else { format!("{ws}:/ws") };
+
     let mut argv = vec![
         "box".to_string(),
         name,
         "--image".to_string(),
         image.to_string(),
         "-v".to_string(),
-        format!("{ws}:/ws"),
+        mount,
         "-w".to_string(),
         "/ws".to_string(),
     ];
@@ -1318,6 +1348,26 @@ mod tests {
         assert_eq!(classify_command("remove-item -recurse -force x"), RiskClass::Destructive);
         assert_eq!(classify_command("ri -Recurse -Force x"), RiskClass::Destructive);
         assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
+    }
+
+
+    #[test]
+    fn workspace_mount_mode_follows_classification_and_override() {
+        // reads mount read-only — the sandbox actually isolates
+        assert!(workspace_mount_ro("cat src/main.rs", None));
+        assert!(workspace_mount_ro("ls -la", None));
+        assert!(workspace_mount_ro("git status", None));
+        // writes mount read-write — a sandboxed write that cannot reach
+        // the workspace is theatre
+        assert!(!workspace_mount_ro("cargo build", None));
+        assert!(!workspace_mount_ro("echo hi > out.txt", None));
+        assert!(!workspace_mount_ro("rm -rf /", None));
+        // explicit override beats the classifier both ways
+        assert!(workspace_mount_ro("cargo build", Some("ro")));
+        assert!(!workspace_mount_ro("cat x", Some("rw")));
+        // unrecognized override values fall through to the classifier —
+        // never an escalation vector
+        assert!(workspace_mount_ro("cat x", Some("garbage")));
     }
 
 }

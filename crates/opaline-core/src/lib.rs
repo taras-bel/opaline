@@ -13,6 +13,7 @@ pub mod projection;
 pub mod journal;
 pub mod mentions;
 pub mod permission;
+pub use opaline_tools::process_tree;
 pub mod prompt;
 pub mod review;
 pub mod session;

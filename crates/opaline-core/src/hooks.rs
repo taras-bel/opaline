@@ -247,6 +247,9 @@ async fn run_hook(entry: &HookEntry, payload: &serde_json::Value) -> Option<Hook
     // no special spawn-time arrangement.
     let mut child = cmd.spawn().ok()?;
     let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        crate::process_tree::assign_to_kill_job(pid);
+    }
 
     // stdin on its own task: the payload can exceed the pipe buffer, and
     // writing it inline would deadlock against a hook that never reads.
