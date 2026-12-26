@@ -39,7 +39,15 @@ impl Tool for Grep {
         };
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let glob_filter = args.get("glob").and_then(Value::as_str).map(str::to_string);
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(100) as usize;
+        // Result cardinality is user-visible output volume and scan work in
+        // one knob; the model cannot raise it without bound. 500 is generous
+        // for navigation while small enough to keep both memory and context
+        // bounded before the final presentation cap.
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(500) as usize;
 
         let regex = match regex::Regex::new(pattern) {
             Ok(r) => r,
@@ -125,7 +133,11 @@ impl Tool for Glob {
             return Ok(error_output("missing required argument: pattern"));
         };
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .min(500) as usize;
 
         let glob = match globset::GlobBuilder::new(pattern).literal_separator(false).build() {
             Ok(g) => g.compile_matcher(),

@@ -7,6 +7,7 @@
 use crate::framework::{cap_output, error_output, RiskClass, Tool, ToolContext, ToolOutput, READ_CAP, SEARCH_CAP};
 use opaline_providers::ToolSpec;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub struct ReadFile;
 
@@ -39,30 +40,53 @@ impl Tool for ReadFile {
             return Ok(error_output("missing required argument: path"));
         };
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(READ_CAP as u64) as usize;
+        // The window is seeked, but its size is still an allocation: clamp
+        // it so a hostile/absurd limit cannot turn a windowed read back
+        // into a whole-file buffer. 1MB pages via offset remain ample.
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(READ_CAP as u64)
+            .min(1024 * 1024) as usize;
         if ctx.escapes_workspace(path) {
             return Ok(error_output(format!(
                 "edit denied: '{path}' escapes the workspace — writes are confined to the workspace root"
             )));
         }
         let full = ctx.resolve(path);
-        let bytes = match tokio::fs::read(&full).await {
-            Ok(b) => b,
+        // Windowed reads must be windowed at the filesystem too, not merely
+        // at presentation: reading a multi-GB file whole just to return 16KB
+        // converts a harmless inspection into memory pressure. Metadata gives
+        // the total size; seek+read_exact reads only the requested window.
+        let meta = match tokio::fs::metadata(&full).await {
+            Ok(m) => m,
             Err(e) => return Ok(error_output(format!("cannot read {}: {e}", full.display()))),
         };
-        if offset >= bytes.len() {
+        let file_len = meta.len() as usize;
+        if offset >= file_len {
             return Ok(error_output(format!(
                 "offset {offset} is beyond end of file ({} bytes)",
-                bytes.len()
+                file_len
             )));
         }
-        let end = (offset + limit).min(bytes.len());
-        let slice = &bytes[offset..end];
+        let end = (offset + limit).min(file_len);
+        let mut file = match tokio::fs::File::open(&full).await {
+            Ok(f) => f,
+            Err(e) => return Ok(error_output(format!("cannot read {}: {e}", full.display()))),
+        };
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(offset as u64)).await {
+            return Ok(error_output(format!("cannot seek {}: {e}", full.display())));
+        }
+        let mut bytes = vec![0u8; end - offset];
+        if let Err(e) = file.read_exact(&mut bytes).await {
+            return Ok(error_output(format!("cannot read {}: {e}", full.display())));
+        }
+        let slice = &bytes[..];
         let text = String::from_utf8_lossy(slice);
-        let header = if end < bytes.len() {
-            format!("[{} — bytes {offset}..{end} of {} total]\n", full.display(), bytes.len())
+        let header = if end < file_len {
+            format!("[{} — bytes {offset}..{end} of {} total]\n", full.display(), file_len)
         } else {
-            format!("[{} — {} bytes]\n", full.display(), bytes.len())
+            format!("[{} — {} bytes]\n", full.display(), file_len)
         };
         Ok(cap_output(
             format!("{header}{text}"),
@@ -500,9 +524,22 @@ impl Tool for ListDir {
 /// matcher is a bypass, not a policy.
 fn targets_hooks_file(args: &Value) -> bool {
     let Some(path) = args.get("path").and_then(Value::as_str) else { return false };
-    let normalized = path.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches("./");
-    trimmed == ".opaline/hooks.json" || trimmed.ends_with("/.opaline/hooks.json")
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    // Collapse repeated slashes and lexical `.` segments before matching.
+    // Windows is case-insensitive and cmd accepts both slash directions, so a
+    // case-sensitive literal comparison is a policy bypass rather than a
+    // policy. `..` is deliberately NOT collapsed here: if it escapes .opaline
+    // the suffix match below simply will not fire, which is the safe outcome.
+    let mut comps: Vec<&str> = Vec::new();
+    for comp in normalized.split('/') {
+        match comp {
+            "" | "." => {}
+            other => comps.push(other),
+        }
+    }
+    comps.len() >= 2
+        && comps[comps.len() - 2] == ".opaline"
+        && comps[comps.len() - 1] == "hooks.json"
 }
 
 #[cfg(test)]
@@ -514,6 +551,24 @@ mod tests {
             .into_iter()
             .map(|(s, e)| text[s..e].to_string())
             .collect()
+    }
+
+
+    #[test]
+    fn hooks_file_classifier_normalizes_case_separators_and_dot_segments() {
+        for path in [
+            ".opaline/hooks.json",
+            ".OPALINE/HOOKS.JSON",
+            ".opaline//hooks.json",
+            ".opaline/./hooks.json",
+            r".opaline\hooks.json",
+            "subdir/../.opaline/hooks.json",
+        ] {
+            let args = serde_json::json!({"path": path});
+            assert!(targets_hooks_file(&args), "{path} must classify as hooks policy");
+        }
+        let benign = serde_json::json!({"path": ".opaline/other.json"});
+        assert!(!targets_hooks_file(&benign));
     }
 
     #[test]

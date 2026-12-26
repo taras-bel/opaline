@@ -19,3 +19,6 @@ sandbox/
 .zcode/
 target-live/
 target-live/
+
+# Engine binaries dropped into the repo root by local game3d supervision — machine state
+/pulsar.dll

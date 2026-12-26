@@ -17,6 +17,18 @@ pub struct Shell {
     pub default_timeout: Duration,
 }
 
+/// Hard capture floor for shell output collection, independent of the small
+/// model-visible cap. The final display cap is 8KB, but evidence keeps a
+/// useful diagnostic excerpt; it must still be finite. Without a floor the
+/// reader tasks collect the entire lifetime output of a noisy process into
+/// memory before cap_output ever gets a chance to truncate it — the audit's
+/// `yes` failure mode.
+const SHELL_CAPTURE_CAP: usize = 256 * 1024;
+/// Model-supplied timeouts are a resource-control surface too. Long builds
+/// legitimately need minutes, but no tool call needs an unbounded or
+/// multi-hour sleep that can pin a session forever.
+const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 impl Default for Shell {
     fn default() -> Self {
         Shell { default_timeout: Duration::from_secs(120) }
@@ -75,7 +87,8 @@ impl Tool for Shell {
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .map(Duration::from_millis)
-            .unwrap_or(self.default_timeout);
+            .unwrap_or(self.default_timeout)
+            .min(MAX_SHELL_TIMEOUT);
 
         // Shell selection: POSIX sh everywhere it exists — including Windows
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
@@ -116,16 +129,10 @@ impl Tool for Shell {
         let mut stdout_pipe = spawned.stdout.take().expect("stdout piped");
         let mut stderr_pipe = spawned.stderr.take().expect("stderr piped");
         let stdout_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
-            buf
+            read_limited(stdout_pipe, SHELL_CAPTURE_CAP).await
         });
         let stderr_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
+            read_limited(stderr_pipe, SHELL_CAPTURE_CAP).await
         });
 
         enum Outcome {
@@ -186,6 +193,35 @@ impl Tool for Shell {
         };
         Ok(output)
     }
+}
+
+/// Read a child pipe up to a finite capture floor; beyond the cap the
+/// bytes are drained and DISCARDed, never accumulated. Draining matters as
+/// much as bounding: stopping consumption leaves the child blocked on a
+/// full pipe until the timeout kills it, turning every legitimately
+/// chatty-but-finite command (a verbose build) into a spurious timeout.
+/// Memory stays capped at `cap`; the child never blocks on us.
+async fn read_limited<R>(mut pipe: R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(cap.min(8192));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                // else: drained and discarded — see the doc comment.
+            }
+            Err(_) => break,
+        }
+    }
+    buf
 }
 
 /// kern binary resolution, external-binary discipline: explicit env,
@@ -288,6 +324,29 @@ fn sandbox_command(
     Ok(cmd)
 }
 
+/// Viability probe for a POSIX shell candidate: run `exit 0` and require a
+/// success exit within a short deadline. Runs on a detached thread because
+/// std::process has no timed wait; a candidate that hangs the probe times
+/// out to `false` and the thread is simply abandoned (it dies with the
+/// process, and the candidate is never retried thanks to the OnceLock).
+fn probe_shell(candidate: &str) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cand = candidate.to_string();
+    std::thread::spawn(move || {
+        let ok = std::process::Command::new(&cand)
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+}
+
 fn shell_command(command: &str) -> tokio::process::Command {
     use std::sync::OnceLock;
     #[cfg(windows)]
@@ -295,7 +354,11 @@ fn shell_command(command: &str) -> tokio::process::Command {
         static SH: OnceLock<Option<String>> = OnceLock::new();
         let sh = SH.get_or_init(|| {
             for candidate in ["sh.exe", "bash.exe"] {
-                if which_exists(candidate) {
+                // Existence is not viability: a broken WSL relay shim named
+                // sh.exe can sit in PATH passing every file-exists probe
+                // while failing every actual exec. Probe by running the
+                // cheapest possible command once (cached for the process).
+                if which_exists(candidate) && probe_shell(candidate) {
                     return Some(candidate.to_string());
                 }
             }
@@ -366,15 +429,175 @@ fn which_exists(program: &str) -> bool {
 /// Split a command line into pipeline segments on `|`, `&&`, `||`, `;`
 /// outside quotes. Each segment is classified independently; the worst class
 /// wins.
+///
+/// Two pre-checks run BEFORE any segment analysis, because they defeat the
+/// segment model itself:
+///
+/// 1. Command substitution — `$(...)`, backticks, `<(...)`. The splitter
+///    does not see inside them, so `echo $(rm -rf /)` would classify as the
+///    first token (`echo` → Read) while the substitution executes with full
+///    shell power. ANY substitution outside single quotes therefore forces
+///    the floor to Write: substitution is execution, and execution of
+///    uninspectable content is never a read. (Inside single quotes the
+///    substitution does not expand in POSIX sh — cmd.exe never expands them
+///    at all, so they are literal text there too.)
+/// 2. Interpreter-escape shapes — `bash -c "..."`, `python -c`, `powershell
+///    -Command`, `cmd /c` — hand a STRING to a nested interpreter, and the
+///    classifier cannot see inside the string without reimplementing the
+///    nested parser. These are handled in classify_segment as their own
+///    shapes; destructive keywords inside the payload still surface because
+///    the payload tokens are scanned as part of the segment.
 pub fn classify_command(command: &str) -> RiskClass {
+    classify_command_depth(command, 0)
+}
+
+fn classify_command_depth(command: &str, depth: u8) -> RiskClass {
     let mut worst = RiskClass::Read;
+    if has_command_substitution(command) {
+        worst = RiskClass::Write;
+    }
     for segment in split_segments(command) {
-        let class = classify_segment(segment.trim());
+        let mut class = classify_segment(segment.trim());
+        if depth < 4 {
+            for payload in substitution_payloads(segment) {
+                let nested = classify_command_depth(&payload, depth + 1);
+                if nested > class {
+                    class = nested;
+                }
+            }
+        }
         if class > worst {
             worst = class;
         }
     }
     worst
+}
+
+/// Extract live substitution payloads as command lines so their contents are
+/// classified too. The alternative — treating substitution as opaque — is the
+/// `echo $(rm -rf /)` read-bypass: the outer command was harmless-looking
+/// while the nested command did the damage. Single quotes are literal in
+/// POSIX sh and are therefore ignored. Extraction is intentionally shallow:
+/// the nested string is passed back through the same classifier rather than
+/// interpreted here.
+fn substitution_payloads(segment: &str) -> Vec<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'`' if !in_single => {
+                if let Some(end) = find_matching_backtick(segment, i + 1) {
+                    out.push(segment[i + 1..end].to_string());
+                    i = end;
+                }
+            }
+            b'$' if !in_single => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    if let Some(end) = find_matching_paren(segment, i + 1) {
+                        out.push(segment[i + 2..end].to_string());
+                        i = end;
+                    }
+                }
+            }
+            b'<' | b'>' if !in_single && !in_double => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    if let Some(end) = find_matching_paren(segment, i + 1) {
+                        out.push(segment[i + 2..end].to_string());
+                        i = end;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_matching_backtick(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'`' if !in_single => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'(' if !in_single => depth += 1,
+            b')' if !in_single => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the command contains a live substitution construct — `$(...)`,
+/// backticks, or process substitution `<(...)`/`>(...)` — outside single
+/// quotes. Single-quoted text is literal in POSIX sh and cmd.exe does no
+/// substitution at all, so `'$(x)'` is harmless. The check is quote-aware
+/// rather than a blunt substring search because echoing a literal dollar
+/// sign in single quotes is a read and must stay one.
+fn has_command_substitution(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'`' if !in_single => return true,
+            b'$' if !in_single => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    return true;
+                }
+            }
+            b'<' | b'>' if !in_single && !in_double => {
+                // Process substitution <(...) / >(...) — POSIX-only, but the
+                // cost of a false positive is one permission prompt while the
+                // cost of a false negative is execution.
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn split_segments(command: &str) -> Vec<&str> {
@@ -411,6 +634,7 @@ fn classify_segment(segment: &str) -> RiskClass {
         return RiskClass::Read;
     };
     let prog_base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let prog_key = prog_base.to_ascii_lowercase();
     let args: Vec<&str> = tokens.iter().skip(1).copied().collect();
 
     match prog_base {
@@ -464,17 +688,109 @@ fn classify_segment(segment: &str) -> RiskClass {
                 RiskClass::Read
             }
         }
-        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "grep" | "rg" | "find" | "fd" | "which"
+        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "grep" | "rg" | "which"
         | "where" | "echo" | "pwd" | "cd" | "wc" | "sort" | "uniq" | "diff" | "file" | "stat"
         | "tree" | "env" | "printenv" | "uname" | "hostname" | "whoami" | "date" | "true" | "false" => {
             RiskClass::Read
         }
-        "cargo" | "npm" | "pip" | "python" | "python3" | "node" | "rustc" | "go" | "javac" | "java"
+        "cargo" | "npm" | "pip" | "rustc" | "go" | "javac" | "java"
         | "make" | "cmake" | "swift" | "dotnet" => {
             // Build tools mostly write build artifacts — reversible writes.
             RiskClass::Write
         }
         "kill" | "killall" | "pkill" | "taskkill" => RiskClass::Write,
+        _ if matches!(prog_key.as_str(), "remove-item" | "ri") => {
+            // PowerShell deletion is commonly invoked as a bare cmdlet rather
+            // than through `powershell -Command`; recursive/forced removal is
+            // mass deletion, while plain file removal remains a normal write.
+            let recursive = args.iter().any(|a| a.eq_ignore_ascii_case("-recurse") || a.eq_ignore_ascii_case("-r"));
+            let force = args.iter().any(|a| a.eq_ignore_ascii_case("-force") || a.eq_ignore_ascii_case("-f"));
+            if recursive && force {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        // Interpreter-escape shapes: the payload is a string the classifier
+        // cannot parse without reimplementing the nested interpreter. The
+        // conservative floor is Write (never Read — `bash -c "ls"` is the
+        // read-disguise the floor exists to catch), and destructive keywords
+        // anywhere in the visible payload escalate to Destructive. Tokens
+        // keep their quote characters here (split_whitespace, not shell
+        // word-splitting), which is fine for keyword detection and wrong in
+        // the safe direction everywhere else.
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell"
+        | "powershell.exe" | "pwsh.exe" | "cmd" | "cmd.exe" => {
+            let has_nested = match prog_base {
+                "cmd" | "cmd.exe" => args.iter().any(|a| {
+                    a.trim_start_matches('"').starts_with("/c") || a.trim_start_matches('"').starts_with("/k")
+                }),
+                "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+                    // No -c/-Command/encoded payload → interactive shell launch,
+                    // which is still not inspectable: Write floor regardless.
+                    true
+                }
+                _ => args.iter().any(|a| {
+                    let t = a.trim_start_matches('"');
+                    t == "-c" || t.starts_with("-c ") || t.starts_with("-lc")
+                }),
+            };
+            let upper = joined.to_uppercase();
+            let payload_destructive = [
+                "RM -RF", "REMOVE-ITEM", "FORMAT ", "MKFS", "SHRED", "DISKPART",
+                "DROP TABLE", "DROP DATABASE", "RESET --HARD", "PUSH --FORCE", "PUSH -F",
+                "CLEAN -FD", "DEL /S", "RD /S", "RMDIR /S",
+            ]
+            .iter()
+            .any(|needle| upper.contains(needle));
+            if payload_destructive {
+                RiskClass::Destructive
+            } else if has_nested {
+                RiskClass::Write
+            } else {
+                // Bare interpreter invocation (interactive shell / script path):
+                // not inspectable either, same floor.
+                RiskClass::Write
+            }
+        }
+        "python" | "python3" | "python.exe" | "node" | "node.exe" | "perl" | "ruby" | "php"
+        | "lua" | "deno" | "bun" => {
+            let has_eval = args.iter().any(|a| {
+                let t = a.trim_start_matches('"');
+                t == "-c" || t == "-e" || t.starts_with("--eval") || t.starts_with("--print")
+            });
+            let upper = joined.to_uppercase();
+            let payload_destructive = [
+                "RM -RF", "REMOVE-ITEM", "FORMAT ", "MKFS", "SHRED", "DISKPART",
+                "DROP TABLE", "DROP DATABASE", "RESET --HARD", "PUSH --FORCE", "PUSH -F",
+                "CLEAN -FD", "DEL /S", "RD /S", "RMDIR /S", "OS.SYSTEM",
+            ]
+            .iter()
+            .any(|needle| upper.contains(needle));
+            if payload_destructive && has_eval {
+                // An eval payload that visibly shells out or names destructive
+                // commands is not a generic script write — it is the same
+                // interpreter-escape bypass as bash -c, one language deeper.
+                RiskClass::Destructive
+            } else if has_eval {
+                RiskClass::Write
+            } else {
+                // Script-file execution — the project's own builds ride on
+                // these (cargo scripts, node tools), so the floor stays the
+                // legacy Write default either way; the branch exists so the
+                // -c/-e distinction is documented rather than lost.
+                RiskClass::Write
+            }
+        }
+        "find" | "fd" => {
+            if has("-delete") || has("-exec") || has("-execdir") {
+                // `find … -exec rm {} ;` is a mutation engine hidden behind a
+                // read-shaped program; -delete is the same in one flag.
+                RiskClass::Destructive
+            } else {
+                RiskClass::Read
+            }
+        }
         _ => RiskClass::Write,
     }
 }
@@ -587,4 +903,41 @@ mod tests {
         // The pipe inside quotes must not split; echo is Read.
         assert_eq!(classify_command("echo 'a|b'"), RiskClass::Read);
     }
+
+    #[test]
+    fn substitution_payload_is_scanned_for_destructive_commands() {
+        // A substitution is never invisible: even if the outer command is a
+        // read, the payload is itself a command line and is classified.
+        assert_eq!(classify_command("echo $(rm -rf /)"), RiskClass::Destructive);
+        assert_eq!(classify_command("echo `rm -rf /`"), RiskClass::Destructive);
+        assert_eq!(classify_command("cat <(rm -rf /)"), RiskClass::Destructive);
+        // Substitution without obvious destructive payload still cannot be a
+        // read — an unseen command executes.
+        assert_eq!(classify_command("echo $(date)"), RiskClass::Write);
+        // Single quotes are literal in POSIX sh: no substitution happens.
+        assert_eq!(classify_command("echo '$(rm -rf /)'"), RiskClass::Read);
+    }
+
+    #[test]
+    fn interpreter_payload_is_scanned_as_a_command_line() {
+        assert_eq!(classify_command("bash -c 'rm -rf /'"), RiskClass::Destructive);
+        assert_eq!(classify_command("sh -c \"rm -rf /\""), RiskClass::Destructive);
+        assert_eq!(classify_command("python -c \"import os; os.system('rm -rf /')\""), RiskClass::Destructive);
+        assert_eq!(classify_command("powershell -Command Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+    }
+
+    #[test]
+    fn find_delete_and_windows_remove_item_are_destructive() {
+        assert_eq!(classify_command("find . -name target -delete"), RiskClass::Destructive);
+        assert_eq!(classify_command("powershell -Command Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("pwsh -c Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        // Bare PowerShell removal commands are recognized case-insensitively,
+        // including the built-in `ri` alias. Recursive/forced mass removal is
+        // destructive; plain single-file removal is still a write.
+        assert_eq!(classify_command("Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("remove-item -recurse -force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("ri -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
+    }
+
 }

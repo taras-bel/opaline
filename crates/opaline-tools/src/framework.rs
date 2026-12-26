@@ -78,8 +78,10 @@ impl ToolContext {
     /// because the workspace is the unit of isolation and rollback.
     pub fn escapes_workspace(&self, path: &str) -> bool {
         let resolved = self.resolve(path);
-        // Lexical normalization: both paths are made absolute-ish here; the
-        // workspace root itself is canonicalized by the runtime at open.
+        // Lexical normalization catches plain `..` traversal before any
+        // filesystem access. It is necessary but not sufficient: a symlink
+        // inside the workspace can point outside it while remaining
+        // lexically inside, so existing paths are canonicalized below.
         let normalize = |p: &std::path::Path| {
             let mut out = std::path::PathBuf::new();
             for comp in p.components() {
@@ -94,7 +96,35 @@ impl ToolContext {
         };
         let target = normalize(&resolved);
         let root = normalize(&self.cwd);
-        !target.starts_with(&root)
+        if !target.starts_with(&root) {
+            return true;
+        }
+
+        // Canonicalize the workspace root once. If even the root cannot be
+        // canonicalized, fail closed for mutation: confinement cannot be
+        // proven against a path the filesystem itself cannot resolve.
+        let canonical_root = match std::fs::canonicalize(&self.cwd) {
+            Ok(p) => p,
+            Err(_) => return true,
+        };
+
+        // `canonicalize(target)` fails for not-yet-created files, which are
+        // the common write_file case. Walk up to the nearest existing ancestor
+        // and canonicalize THAT: this catches symlinked parent directories
+        // (link-out/file.txt where link-out already exists) without requiring
+        // the final file to exist. If no ancestor can be canonicalized, fail
+        // closed rather than trusting a lexical path the filesystem disputes.
+        let mut probe = target.clone();
+        loop {
+            match std::fs::canonicalize(&probe) {
+                Ok(canonical_target) => return !canonical_target.starts_with(&canonical_root),
+                Err(_) => {
+                    if !probe.pop() {
+                        return true;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -187,4 +217,53 @@ pub fn error_output(message: impl Into<String>) -> ToolOutput {
 /// carries on the wire.
 pub fn render(out: &ToolOutput) -> String {
     out.content.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(root: &std::path::Path) -> ToolContext {
+        let store = opaline_storage::Store::open_memory().expect("memory store");
+        ToolContext {
+            cwd: root.to_path_buf(),
+            session_id: "test".into(),
+            turn_seq: 0,
+            evidence: opaline_storage::EvidenceStore::new(store),
+        }
+    }
+
+    #[test]
+    fn lexical_escape_detection_catches_dotdot() {
+        let cwd = if cfg!(windows) { PathBuf::from(r"C:\ws") } else { PathBuf::from("/ws") };
+        let ctx_cwd = cwd.clone();
+        let resolved = ctx_cwd.join("../outside.txt");
+        let normalize = |p: &std::path::Path| {
+            let mut out = std::path::PathBuf::new();
+            for comp in p.components() {
+                match comp {
+                    std::path::Component::ParentDir => { out.pop(); }
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            out
+        };
+        assert!(!normalize(&resolved).starts_with(normalize(&cwd)));
+    }
+    #[test]
+    fn symlink_inside_workspace_pointing_outside_counts_as_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = root.join("link-out");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &link).expect("symlink dir");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink dir");
+        let ctx = test_ctx(&root);
+        assert!(ctx.escapes_workspace("link-out/file.txt"), "symlink escape must be detected");
+        assert!(!ctx.escapes_workspace("inside/file.txt"), "ordinary nested writes stay allowed");
+    }
 }

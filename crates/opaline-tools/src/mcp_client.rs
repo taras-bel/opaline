@@ -861,7 +861,7 @@ impl McpPool {
     /// serialized on one thread.
     pub async fn mount(&self, specs: Vec<(String, McpServerSpec)>) -> Arc<McpMount> {
         let key = specs_fingerprint(&specs);
-        if let Some(mount) = self.entries.lock().unwrap().get(&key) {
+        if let Some(mount) = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
             return mount.clone();
         }
         let mount: McpMount = spawn_all(specs).await;
@@ -871,7 +871,7 @@ impl McpPool {
             return Arc::new(mount);
         }
         let mount = Arc::new(mount);
-        self.entries.lock().unwrap().insert(key, mount.clone());
+        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, mount.clone());
         mount
     }
 }
