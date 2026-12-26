@@ -26,6 +26,36 @@ use std::pin::Pin;
 
 pub type EventStream = Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>;
 
+/// Build a reqwest client with the timeouts this layer considers
+/// non-negotiable. Streaming completions must not carry a total timeout —
+/// a long generation is legitimate traffic, and reqwest's `timeout()` caps
+/// the whole body-read — but CONNECT time is different: a dead or
+/// unreachable endpoint must fail in seconds, not when the OS gives up, or
+/// a hung connect hangs the agent turn with it. Catalog/ping-style callers
+/// should layer their own total timeout on top per request.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+}
+
+/// Byte-safe truncation for error-path excerpts. The naive `&text[..n]`
+/// panics when n lands inside a multibyte character — exactly the kind of
+/// content an upstream error body carries (localized messages, utf8 json),
+/// and exactly the wrong moment to panic: the original error is lost under
+/// the slicing panic. Walk back to a char boundary instead. Single shared
+/// copy so no provider re-introduces the naive slice as a "temporary".
+pub(crate) fn truncate_on_boundary(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// One provider family behind a uniform streaming interface. Cancellation is
 /// dropping the returned stream; providers must not spawn work that outlives
 /// it.

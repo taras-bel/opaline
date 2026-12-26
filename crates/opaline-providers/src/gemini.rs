@@ -25,7 +25,7 @@ pub struct Gemini {
 impl Gemini {
     pub fn new(api_key: impl Into<String>) -> Self {
         Gemini {
-            client: Client::builder().build().expect("reqwest client builds"),
+            client: crate::client_builder().build().expect("reqwest client builds"),
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             api_key: api_key.into(),
         }
@@ -88,7 +88,7 @@ impl Gemini {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("gemini completion failed with {status}: {}", &text[..text.len().min(500)]);
+            anyhow::bail!("gemini completion failed with {status}: {}", crate::truncate_on_boundary(&text, 500));
         }
 
         let mut byte_stream = response.bytes_stream();

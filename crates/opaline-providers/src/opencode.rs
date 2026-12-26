@@ -60,7 +60,10 @@ fn wire_of(model: &serde_json::Value) -> Option<Wire> {
 pub async fn fetch_catalog(api_key: &str, base: &str) -> anyhow::Result<Vec<(String, Wire)>> {
     let base = if base.is_empty() { DEFAULT_BASE } else { base.trim_end_matches('/') };
     let url = format!("{base}/openai/v1/models");
-    let response = reqwest::Client::new()
+    let response = crate::client_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client builds")
         .get(&url)
         .bearer_auth(api_key)
         .send()
@@ -69,7 +72,7 @@ pub async fn fetch_catalog(api_key: &str, base: &str) -> anyhow::Result<Vec<(Str
     let status = response.status();
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("opencode catalog failed with {status}: {}", &text[..text.len().min(300)]);
+        anyhow::bail!("opencode catalog failed with {status}: {}", crate::truncate_on_boundary(&text, 300));
     }
     let body: serde_json::Value = response.json().await?;
     parse_catalog(&body)
@@ -157,7 +160,7 @@ impl OpenCode {
 
     async fn wire_for(&self, model: &str) -> Wire {
         {
-            if let Some(map) = self.wires.lock().expect("wires mutex").as_ref() {
+            if let Some(map) = self.wires.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
                 return map.get(model).copied().unwrap_or(Wire::ChatCompletions);
             }
         }
@@ -167,7 +170,7 @@ impl OpenCode {
                 .find(|(id, _)| id == model)
                 .map(|(_, w)| *w)
                 .unwrap_or(Wire::ChatCompletions);
-            *self.wires.lock().expect("wires mutex") = Some(catalog.into_iter().collect());
+            *self.wires.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(catalog.into_iter().collect());
             return wire;
         }
         // Catalog unreachable: the dated static table beats a blind guess

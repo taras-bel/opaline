@@ -27,7 +27,7 @@ pub struct Anthropic {
 impl Anthropic {
     pub fn new(api_key: impl Into<String>) -> Self {
         Anthropic {
-            client: Client::builder().build().expect("reqwest client builds"),
+            client: crate::client_builder().build().expect("reqwest client builds"),
             base_url: "https://api.anthropic.com/v1".into(),
             api_key: api_key.into(),
             version: "2023-06-01".into(),
@@ -105,7 +105,7 @@ impl Anthropic {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("anthropic completion failed with {status}: {}", &text[..text.len().min(500)]);
+            anyhow::bail!("anthropic completion failed with {status}: {}", crate::truncate_on_boundary(&text, 500));
         }
 
         let mut byte_stream = response.bytes_stream();

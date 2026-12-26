@@ -23,7 +23,7 @@ pub struct OpenAiCompatible {
 
 impl OpenAiCompatible {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
-        let client = Client::builder().build().expect("reqwest client builds");
+        let client = crate::client_builder().build().expect("reqwest client builds");
         OpenAiCompatible {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),

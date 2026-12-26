@@ -137,7 +137,7 @@ async fn mint_jwt(client: &Client, host: &str, api_key: &str, session_id: &str) 
         } else {
             ""
         };
-        anyhow::bail!("windsurf GetUserJwt {status}{hint}: {}", &text[..text.len().min(300)]);
+        anyhow::bail!("windsurf GetUserJwt {status}{hint}: {}", crate::truncate_on_boundary(&text, 300));
     }
     for f in iter_fields(&bytes) {
         if f.num == 1 && f.wire == 2 {
@@ -191,7 +191,7 @@ fn build_request(api_key: &str, session_id: &str, cascade_id: &str, req: &Comple
 impl Windsurf {
     pub fn new(api_key: impl Into<String>) -> Self {
         Windsurf {
-            client: Client::builder().build().expect("reqwest client builds"),
+            client: crate::client_builder().build().expect("reqwest client builds"),
             host: DEFAULT_HOST.into(),
             api_key: api_key.into(),
             jwt_cache: Arc::new(Mutex::new(None)),
@@ -243,7 +243,7 @@ impl Windsurf {
     /// entitlement is per-tier and guessing uids probes retired models.
     /// Returns (uid, label, disabled) entries.
     pub async fn fetch_catalog(api_key: &str, host: &str) -> anyhow::Result<Vec<(String, String, bool)>> {
-        let client = Client::builder().build().expect("reqwest client builds");
+        let client = crate::client_builder().build().expect("reqwest client builds");
         let session = uuid();
         let meta = build_metadata(api_key, None, &session, 1, &uuid());
         let resp = client

@@ -89,7 +89,10 @@ pub async fn fetch_models_with_hint(
     api_key: Option<&str>,
 ) -> anyhow::Result<(Vec<String>, Option<&'static str>)> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
+    let client = crate::client_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client builds");
     let mut request = client.get(&url);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -124,6 +127,44 @@ pub async fn ping(base_url: &str, api_key: Option<&str>) -> anyhow::Result<()> {
 /// model ids by hand, which is the failure this function exists to prevent.
 pub async fn fetch_models_for_kind(kind: &str, base_url: &str, api_key: Option<&str>) -> anyhow::Result<Vec<String>> {
     match kind {
+        "anthropic" => {
+            // The anthropic wire authenticates with x-api-key (+ version
+            // header), NOT bearer — the generic /models fetch above sent
+            // bearer unconditionally, which strict anthropic-fronted
+            // gateways (z.ai) reject, leaving the model list silently
+            // empty while the key itself is valid. Kind-aware auth here,
+            // mirroring the chat path's headers exactly.
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("anthropic needs an api key"))?;
+            let base = if base_url.is_empty() { "https://api.anthropic.com/v1" } else { base_url.trim_end_matches('/') };
+            let url = format!("{base}/models");
+            let client = crate::client_builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("reqwest client builds");
+            let response = client
+                .get(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                anyhow::bail!("GET {url} — HTTP {status}: {}", crate::truncate_on_boundary(&text, 300));
+            }
+            let body: serde_json::Value = response.json().await?;
+            let mut ids: Vec<String> = body
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ids.sort();
+            Ok(ids)
+        }
         "windsurf" => {
             let key = api_key.ok_or_else(|| anyhow::anyhow!("windsurf needs the cog_ personal access token"))?;
             let host = if base_url.is_empty() { "https://server.codeium.com" } else { base_url };
