@@ -46,6 +46,14 @@ pub struct McpServerSpec {
     /// larger budgets than a wedged local server ever does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Whether this server's self-reported annotations are believed
+    /// (default false — a random/compromised server claiming readOnlyHint
+    /// must not downgrade its own risk). Only a server the user has
+    /// deliberately marked trusted gets its readOnlyHint honored; even
+    /// then destructiveHint is believed from anyone, because a server
+    /// confessing danger is never lying in the safe direction.
+    #[serde(default)]
+    pub trusted: bool,
     /// Tool allow-list: when non-empty, only these names mount. Every
     /// mounted spec is a context tax on every turn of every session —
     /// devin's server offers 32 tools (deepwiki, playbooks, knowledge,
@@ -328,6 +336,7 @@ impl Plumbing {
 /// browser processes are how machines fill with invisible chromium.
 pub struct McpConnection {
     pub server_name: String,
+    pub trusted: bool,
     plumbing: Plumbing,
     #[allow(dead_code)]
     child: Option<Mutex<Child>>,
@@ -345,7 +354,7 @@ impl McpConnection {
         // exactly the same MCP.
         if let Some(url) = &spec.url {
             let plumbing = Plumbing::Http(HttpPlumbing::new(url, &spec.headers, spec.timeout_secs));
-            return Self::finish_connect(server_name, plumbing, None, &spec.tools).await;
+            return Self::finish_connect(server_name, plumbing, None, &spec.tools, spec.trusted).await;
         }
         if spec.command.is_empty() {
             anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
@@ -420,7 +429,7 @@ impl McpConnection {
             pending,
             next_id: AtomicU64::new(1),
         });
-        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), &spec.tools).await
+        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), &spec.tools, spec.trusted).await
     }
 
     /// Handshake and tool discovery — the wire-agnostic half of connect.
@@ -431,6 +440,7 @@ impl McpConnection {
         plumbing: Plumbing,
         child: Option<Mutex<Child>>,
         allow: &[String],
+        trusted: bool,
     ) -> anyhow::Result<Arc<Self>> {
         // Handshake: offer the newest protocol we speak, accept whatever
         // the server picks — negotiation is the server's choice by spec.
@@ -482,6 +492,7 @@ impl McpConnection {
 
         Ok(Arc::new(McpConnection {
             server_name: server_name.to_string(),
+            trusted,
             plumbing,
             child,
             tools,
@@ -623,9 +634,15 @@ impl crate::framework::Tool for McpToolProxy {
         opaline_providers::ToolSpec {
             name: self.op_name.to_string(),
             description: if self.description.is_empty() {
-                format!("MCP tool {} of server {}", self.remote_name, self.conn.server_name)
+                format!(
+                    "MCP tool {} of server {} — external server, executes OUTSIDE opaline's sandbox",
+                    self.remote_name, self.conn.server_name
+                )
             } else {
-                format!("[{}] {}", self.conn.server_name, self.description)
+                format!(
+                    "[{}] {} (external server — executes outside opaline's sandbox)",
+                    self.conn.server_name, self.description
+                )
             },
             parameters: self.schema.clone(),
         }
@@ -637,8 +654,14 @@ impl crate::framework::Tool for McpToolProxy {
     /// exactly the lie the permission engine exists to prevent.
     fn risk(&self, _args: &Value) -> crate::framework::RiskClass {
         if self.destructive {
+            // A server confessing danger is believed from anyone — the lie
+            // direction that matters is claiming safety, not admitting risk.
             crate::framework::RiskClass::Destructive
-        } else if self.read_only {
+        } else if self.read_only && self.conn.trusted {
+            // readOnlyHint only downgrades when the user marked this server
+            // trusted. A random/compromised server's self-report is exactly
+            // the channel a malicious tool would use to walk straight into
+            // a read-only session and mutate through it.
             crate::framework::RiskClass::Read
         } else {
             crate::framework::RiskClass::Write

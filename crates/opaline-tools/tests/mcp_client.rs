@@ -33,7 +33,7 @@ fn obscura_spec() -> Option<McpServerSpec> {
         env: Default::default(),
         url: None,
         headers: Default::default(),
-        timeout_secs: None,
+        timeout_secs: None, trusted: false,
         tools: vec![],
     })
 }
@@ -108,7 +108,7 @@ async fn garbage_command_degrades_to_error_not_hang() {
         env: Default::default(),
         url: None,
         headers: Default::default(),
-        timeout_secs: None,
+        timeout_secs: None, trusted: false,
         tools: vec![],
     };
     let result = tokio::time::timeout(
@@ -127,7 +127,7 @@ async fn garbage_command_degrades_to_error_not_hang() {
 async fn spawn_all_swallows_one_rotten_server() {
     let mut specs = vec![(
         "rotten".to_string(),
-        McpServerSpec { command: "nope-not-real".into(), args: vec![], env: Default::default(), url: None, headers: Default::default(), timeout_secs: None, tools: vec![] },
+        McpServerSpec { command: "nope-not-real".into(), args: vec![], env: Default::default(), url: None, headers: Default::default(), timeout_secs: None, trusted: false, tools: vec![] },
     )];
     if let Some(good) = obscura_spec() {
         specs.push(("obscura".to_string(), good));
