@@ -365,7 +365,7 @@ mod tests {
 
         // 1. mesh
         let mesh_path = ws.join("meshes/crate.glb");
-        crate::meshgen::write_glb(&crate::meshgen::box_mesh([1.0, 1.0, 1.0], "crate"), &mesh_path).unwrap();
+        opaline_model3d::write_glb(&opaline_model3d::box_mesh([1.0, 1.0, 1.0], "crate"), &mesh_path).unwrap();
         assert!(mesh_path.is_file());
 
         // 2. material → textures + mcmat

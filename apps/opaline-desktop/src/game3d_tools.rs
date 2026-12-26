@@ -23,6 +23,7 @@ pub fn game3d_agent_prompt() -> String {
 - `.object.json` в objects/ — единый GameObject (модель, материалы, поверхность, физика, разрушение, звук, поведение). Формат `opaline-object/v1`. Читай и пиши его через game_object.
 - Скрытое дерево движка: `.opaline/game3d/pulsar/` — Pulsar-проект; игровой код — обычный Rust в `scripts/<game>_scripts/` (NativeActor/ActorCx API).
 - game_asset проводит объект через проверенную цепочку: меш → материал (MaterialCraft) → окраска (TextureCraft) → импорт → спавн в сцену. Журнал цепочки — в панели «Операции» редактора.
+- Форма объекта — рецепт `art/models/*.model.json` (`opaline-model/v1`): примитивы box/cylinder/sphere, трансформы, массивы, `{param}`-подстановки (`{height}*6`). Пиши рецепт, укажи его в `model` объекта — game_asset соберёт эту геометрию. Слоты материалов — по имени (body/trim/...).
 - game_preview показывает честный кадр: viewport — из живого редактора, vork — path-traced рендер ассета (если vork установлен).
 
 ВЕРИФИКАЦИЯ:
@@ -233,12 +234,22 @@ impl Tool for GameTool {
                     }
                     _ => [0.0, 2.0, -8.0],
                 };
+                // The object's own model recipe wins: game_object may have
+                // written objects/<name>.object.json with `model` pointing
+                // at an opaline-model/v1 recipe — the chain builds that
+                // geometry, not a default box.
+                let model_recipe = opaline_game3d::object::GameObject::load(
+                    root.join("objects").join(format!("{name}.object.json")).as_path(),
+                )
+                .ok()
+                .and_then(|o| o.model)
+                .map(|m| root.join(m));
                 let studio = opaline_game3d::studio::studio_for(&root).await;
                 let mut studio = studio.lock().await;
                 if let Some(checkout) = crate::game3d_client::engine_checkout() {
                     *studio = opaline_game3d::studio::GameStudio::new(&root).with_engine_checkout(&checkout);
                 }
-                match studio.build_and_place_crate_object(name, color, position).await {
+                match studio.build_and_place_object(name, color, position, model_recipe.as_deref()).await {
                     Ok(engine_id) => Ok(json_output(json!({"engine_id": engine_id, "name": name}), self.name(), ctx)),
                     Err(e) => Ok(error_output(format!("asset chain failed at: {e:#}"))),
                 }
@@ -397,11 +408,43 @@ mod tests {
         let inspect = by_name("game_inspect").execute(json!({}), &mut ctx).await.unwrap();
         assert!(!inspect.is_error, "{}", inspect.content);
 
+        // The §6 shape: a model recipe the agent wrote (a crate with four
+        // corner posts, parametric), the object referencing it — and the
+        // chain building THAT geometry, not a default box.
+        let recipe = json!({
+            "format": "opaline-model/v1",
+            "params": { "post_h": 0.4 },
+            "parts": [
+                { "name": "body", "primitive": "box", "size": [1.0, 0.6, 1.0],
+                  "translation": [0, 0.3, 0], "slot": "body" },
+                { "name": "post", "primitive": "cylinder", "radius": 0.07,
+                  "height": "{post_h}*3", "translation": [0.4, 0.9, 0.4],
+                  "array": { "count": 4, "offset": [-0.8, 0, -0.8] },
+                  "slot": "trim" }
+            ]
+        });
+        std::fs::create_dir_all(dir.path().join("art/models")).unwrap();
+        std::fs::write(dir.path().join("art/models/live_crate.model.json"), serde_json::to_vec(&recipe).unwrap()).unwrap();
+        let object_doc = json!({
+            "format": "opaline-object/v1",
+            "id": "live_crate",
+            "model": "art/models/live_crate.model.json"
+        });
+        let object_write = by_name("game_object")
+            .execute(json!({"name": "live_crate", "object": object_doc}), &mut ctx)
+            .await
+            .unwrap();
+        assert!(!object_write.is_error, "{}", object_write.content);
+
         let asset = by_name("game_asset")
             .execute(json!({"name": "live_crate", "color": [0.2, 0.7, 0.3, 1.0]}), &mut ctx)
             .await
             .unwrap();
         assert!(!asset.is_error, "{}", asset.content);
+        // The multi-part GLB materialized: a box + four posts is far more
+        // geometry than the 24-vertex default box.
+        let glb = std::fs::read(dir.path().join("build/meshes/live_crate.glb")).unwrap();
+        assert!(glb.len() > 6_000, "a 5-part GLB is substantial, got {}", glb.len());
 
         let preview = by_name("game_preview").execute(json!({"mode": "viewport"}), &mut ctx).await.unwrap();
         assert!(!preview.is_error, "{}", preview.content);

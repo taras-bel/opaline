@@ -206,7 +206,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let glb = dir.path().join("crate.glb");
-        crate::meshgen::write_glb(&crate::meshgen::box_mesh([1.0, 1.0, 1.0], "crate"), &glb).unwrap();
+        opaline_model3d::write_glb(&opaline_model3d::box_mesh([1.0, 1.0, 1.0], "crate"), &glb).unwrap();
         let out = dir.path().join("preview.png");
         let rendered = execute_vork_preview(dir.path(), &glb, &out)
             .await

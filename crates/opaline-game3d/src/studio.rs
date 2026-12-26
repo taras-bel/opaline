@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::client::PulsarClient;
 use crate::execute::{execute_material_build, execute_texture_paint, MaterialRecipe};
-use crate::meshgen::{box_mesh, write_glb};
+use opaline_model3d::{box_mesh, write_glb};
 use crate::object::GameObject;
 use crate::project::{cargo_check, scaffold};
 use crate::supervise::PulsarBackend;
@@ -89,15 +89,41 @@ impl GameStudio {
     /// spawn, save. Every step is an executor the graph will drive; this
     /// sequence is the smoke test of the studio itself.
     pub async fn build_and_place_crate_object(&mut self, name: &str, color: [f64; 4], position: [f64; 3]) -> Result<String> {
+        self.build_and_place_object(name, color, position, None).await
+    }
+
+    /// The chain with an optional model recipe: when `model_recipe` names a
+    /// `opaline-model/v1` file, its generated multi-part GLB replaces the
+    /// default box — the geometry the GameObject's `model` field points at
+    /// (the asset graph's §6 contract).
+    pub async fn build_and_place_object(
+        &mut self,
+        name: &str,
+        color: [f64; 4],
+        position: [f64; 3],
+        model_recipe: Option<&Path>,
+    ) -> Result<String> {
         // 1. GameObject source file — canonical, in the user-facing tree.
-        let object = GameObject::new(name);
+        let mut object = GameObject::new(name);
+        if let Some(recipe_path) = model_recipe {
+            object.model = Some(recipe_path.to_string_lossy().replace('\\', "/"));
+        }
         let obj_dir = self.workspace.join("objects");
         std::fs::create_dir_all(&obj_dir).ok();
         object.save(&obj_dir.join(format!("{name}.object.json")))?;
 
-        // 2. mesh — procedural for now, recipes come with the model aspect.
+        // 2. mesh — from the recipe when given, else the proof-of-life box.
         let mesh_glb = self.workspace.join("build/meshes").join(format!("{name}.glb"));
-        write_glb(&box_mesh([1.0, 1.0, 1.0], name), &mesh_glb).context("mesh build")?;
+        match model_recipe.map(opaline_model3d::ModelRecipe::load).transpose() {
+            Ok(Some(recipe)) => {
+                let parts = recipe.generate().context("model recipe generate")?;
+                opaline_model3d::write_glb_parts(&parts, &mesh_glb).context("mesh build from recipe")?;
+            }
+            Ok(None) => {
+                write_glb(&box_mesh([1.0, 1.0, 1.0], name), &mesh_glb).context("mesh build")?;
+            }
+            Err(e) => return Err(e).context("model recipe load"),
+        }
 
         // 3. material — uniform color recipe through MaterialCraft.
         let recipe = MaterialRecipe::uniform_color(name, color);

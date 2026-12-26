@@ -3850,6 +3850,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "opaline-model3d",
  "opaline-tools",
  "reqwest",
  "serde",
@@ -3859,6 +3860,16 @@ dependencies = [
  "tokio",
  "windows-sys 0.60.2",
  "zip",
+]
+
+[[package]]
+name = "opaline-model3d"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
