@@ -280,6 +280,13 @@ pub enum Emit {
     Text(String),
     Reasoning(String),
     Call { index: usize, name: String, args: serde_json::Value },
+    /// A completed markup block that failed to parse — the model clearly
+    /// meant to call a tool (nobody writes `<tool_call>...</tool_call>`
+    /// in prose) but produced malformed JSON or dropped the name. The
+    /// wrapper suppresses these from the event stream and uses them to
+    /// drive bounded repair retries; only when retries are exhausted
+    /// does the raw block reach the consumer as text.
+    CallParseError { block: String },
 }
 
 /// Streaming scanner over one completion's content. The invariant: never emit
@@ -338,9 +345,7 @@ impl Scanner {
                 self.capturing = None;
                 let parsed = parse_call_blocks(&block);
                 if parsed.is_empty() {
-                    // Unparseable markup is content, honestly — dropping it
-                    // would silently amputate whatever the model actually said.
-                    out.push(Emit::Text(block));
+                    out.push(Emit::CallParseError { block });
                 } else {
                     for (name, args) in parsed {
                         let index = self.calls;
@@ -435,6 +440,10 @@ pub fn emits_to_events(emits: Vec<Emit>, out: &mut Vec<ProviderEvent>) {
                 out.push(ProviderEvent::ToolCallArgsDelta { index, delta });
                 out.push(ProviderEvent::ToolCallEnd { index });
             }
+            // The wrapper partitions parse errors out before conversion —
+            // reaching this arm means a direct scan_all test path, where
+            // dropping is correct: the variant is a control signal, not text.
+            Emit::CallParseError { .. } => {}
         }
     }
 }
@@ -548,9 +557,12 @@ impl crate::Provider for TextToolsFallback {
             .map(|t| (t.name.clone(), t.parameters.clone()))
             .collect();
         transform_request(&mut req);
-        let mut inner = self.inner.stream_completion(req).await?;
+        let original_req = req.clone();
+        // The Arc is cloned into the stream so the retry loop never
+        // borrows self — the stream must be 'static for the EventStream box.
+        let inner_provider = self.inner.clone();
+        let first = inner_provider.stream_completion(req).await?;
         let stream = async_stream::stream! {
-            let mut scanner = Scanner::default();
             // Coerce string arguments against the captured schemas, in
             // place on the emit batch — the conversion function itself
             // stays schema-free and trivially testable.
@@ -569,25 +581,93 @@ impl crate::Provider for TextToolsFallback {
                     })
                     .collect()
             };
-            while let Some(event) = inner.next().await {
-                match event {
-                    ProviderEvent::TextDelta(text) => {
-                        let mut events = Vec::new();
-                        emits_to_events(coerce_batch(scanner.feed(&text)), &mut events);
-                        for e in events {
-                            yield e;
+            // Repair-retry loop (O4-01): a completed but unparseable
+            // `<tool_call>` is the model botching JSON, not saying prose —
+            // ending the turn there strands the task. The wrapper re-issues
+            // the completion with the botched output echoed back plus a
+            // repair instruction, bounded to MAX_REPAIRS. Two hard rules:
+            //   1. never retry an attempt that already emitted a successful
+            //      tool call — the agent loop will execute it, and a retry
+            //      producing the same call again would double-execute;
+            //   2. nothing is silently amputated — when retries exhaust,
+            //      the suppressed raw markup reaches the consumer as text.
+            // Prose already streamed before the parse error cannot be
+            // retracted; the repair instruction asks for ONLY the corrected
+            // block so the retried output carries almost no duplicated text.
+            const MAX_REPAIRS: usize = 2;
+            const REPAIR_INSTRUCTION: &str = "Your previous reply contained a <tool_call> block that is not valid JSON. Reply with ONLY the corrected <tool_call> block — no other text.";
+            let mut attempt = 0usize;
+            let mut current = first;
+            'attempts: loop {
+                let mut scanner = Scanner::default();
+                let mut parse_errors: Vec<String> = Vec::new();
+                let mut calls_emitted = 0usize;
+                let mut raw_text = String::new();
+                let mut done_reason: Option<String> = None;
+                while let Some(event) = current.next().await {
+                    match event {
+                        ProviderEvent::TextDelta(text) => {
+                            raw_text.push_str(&text);
+                            let mut events = Vec::new();
+                            for emit in coerce_batch(scanner.feed(&text)) {
+                                match emit {
+                                    Emit::CallParseError { block } => parse_errors.push(block),
+                                    other => emits_to_events(vec![other], &mut events),
+                                }
+                            }
+                            for e in events {
+                                if matches!(e, ProviderEvent::ToolCallStart { .. }) {
+                                    calls_emitted += 1;
+                                }
+                                yield e;
+                            }
                         }
-                    }
-                    ProviderEvent::Done { stop_reason } => {
-                        let mut events = Vec::new();
-                        emits_to_events(coerce_batch(scanner.finish()), &mut events);
-                        for e in events {
-                            yield e;
+                        ProviderEvent::Done { stop_reason } => {
+                            let mut events = Vec::new();
+                            for emit in coerce_batch(scanner.finish()) {
+                                match emit {
+                                    Emit::CallParseError { block } => parse_errors.push(block),
+                                    other => emits_to_events(vec![other], &mut events),
+                                }
+                            }
+                            for e in events {
+                                if matches!(e, ProviderEvent::ToolCallStart { .. }) {
+                                    calls_emitted += 1;
+                                }
+                                yield e;
+                            }
+                            done_reason = Some(stop_reason);
                         }
-                        yield ProviderEvent::Done { stop_reason };
+                        other => yield other,
                     }
-                    other => yield other,
                 }
+                let repairable = !parse_errors.is_empty() && calls_emitted == 0 && attempt < MAX_REPAIRS;
+                if repairable {
+                    attempt += 1;
+                    let mut retry_req = original_req.clone();
+                    retry_req.messages.push(crate::types::Message::assistant_text(raw_text.clone()));
+                    retry_req.messages.push(crate::types::Message::user(REPAIR_INSTRUCTION));
+                    match inner_provider.stream_completion(retry_req).await {
+                        Ok(next) => {
+                            current = next;
+                            continue 'attempts;
+                        }
+                        Err(e) => {
+                            yield ProviderEvent::Error { message: format!("repair retry failed to start: {e}"), retryable: true };
+                            break 'attempts;
+                        }
+                    }
+                }
+                // Clean finish or exhausted repairs: anything suppressed is
+                // owed to the consumer verbatim — silent amputation of what
+                // the model actually said is how injection holes are born.
+                for block in parse_errors {
+                    yield ProviderEvent::TextDelta(block);
+                }
+                if let Some(reason) = done_reason {
+                    yield ProviderEvent::Done { stop_reason: reason };
+                }
+                break 'attempts;
             }
         };
         Ok(Box::pin(stream))
