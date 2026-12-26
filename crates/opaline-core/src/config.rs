@@ -217,7 +217,11 @@ pub enum KeySource {
 const KEYCHAIN_SERVICE: &str = "opaline";
 
 fn keychain_entry(provider_id: &str) -> Option<keyring::Entry> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, provider_id).ok()
+    // OPALINE_KEYCHAIN_SERVICE namespaces the service away from real user
+    // credentials — integration tests use it so a test key can never
+    // clobber the developer's actual provider key under the same id.
+    let service = std::env::var("OPALINE_KEYCHAIN_SERVICE").unwrap_or_else(|_| KEYCHAIN_SERVICE.to_string());
+    keyring::Entry::new(&service, provider_id).ok()
 }
 
 impl OpalineConfig {

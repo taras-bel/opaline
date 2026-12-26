@@ -42,7 +42,9 @@ fn parse_http_date(raw: &str) -> Option<Duration> {
     let rest = raw[comma + 2..].trim();
     // "21 Oct 2015 07:28:00 GMT"
     let parts: Vec<&str> = rest.split(' ').collect();
-    if parts.len() != 4 {
+    // "21 Oct 2015 07:28:00 GMT" splits into five parts — the GMT literal
+    // is its own token, and the RFC shape requires it.
+    if parts.len() != 5 || parts[4] != "GMT" {
         return None;
     }
     let day: u64 = parts[0].parse().ok()?;
@@ -52,7 +54,7 @@ fn parse_http_date(raw: &str) -> Option<Duration> {
         _ => return None,
     };
     let year: u64 = parts[2].parse().ok()?;
-    let hms: Vec<&str> = parts[3].trim_end_matches(" GMT").split(':').collect();
+    let hms: Vec<&str> = parts[3].split(':').collect();
     if hms.len() != 3 {
         return None;
     }
