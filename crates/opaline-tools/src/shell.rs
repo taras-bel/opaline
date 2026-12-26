@@ -108,6 +108,14 @@ impl Tool for Shell {
         } else {
             shell_command(command)
         };
+        // O3-16: scrub credential-shaped variables BEFORE anything else —
+        // the command being approved is `npm test`, not the exfiltration,
+        // and a child printing `env` must find nothing worth stealing.
+        // The overrides below re-add their own non-secret variables after.
+        let scrubbed = crate::child_env::apply_scrubbed_env(&mut child);
+        if !scrubbed.is_empty() {
+            eprintln!("[shell] child env scrubbed of credential material: {}", scrubbed.join(", "));
+        }
         child
             .current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())

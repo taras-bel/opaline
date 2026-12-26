@@ -20,6 +20,7 @@ opaline-vault = { path = "../opaline-vault" }
 regex.workspace = true
 rusqlite.workspace = true
 sha2 = "0.10"
+fastrand = "2"
 
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
 

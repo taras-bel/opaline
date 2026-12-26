@@ -360,9 +360,16 @@ impl McpConnection {
             anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
         }
         let mut command = Command::new(&spec.command);
+        // O3-16: MCP servers get a whitelist, not the inherited environment —
+        // base system variables, whatever mcp.json declares for this server,
+        // and nothing else. An undeclared provider key exported for opaline
+        // itself must never ride into a third-party server process.
+        command.env_clear();
+        for (k, v) in crate::child_env::mcp_child_env(&spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()) {
+            command.env(k, v);
+        }
         command
             .args(&spec.args)
-            .envs(&spec.env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

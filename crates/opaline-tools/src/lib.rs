@@ -5,6 +5,7 @@
 //! closes the output-cap loop. Tools never decide permissions themselves —
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
+pub mod child_env;
 pub mod process_tree;
 
 /// The sandbox workspace-mount decision, exported for the permission

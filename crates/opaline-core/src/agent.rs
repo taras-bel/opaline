@@ -1333,6 +1333,13 @@ impl AgentRuntime {
             if !matches!(risk, RiskClass::Read) {
                 return false;
             }
+            // O5-07: read-classified is not the same as side-effect-free —
+            // `task` spawns a writing agent, `skill_use` rewrites shared
+            // state. The tool itself answers whether concurrent polling is
+            // safe; the risk class only gates permission below.
+            if !tool.parallel_safe(a) {
+                return false;
+            }
             if !matches!(self.permissions.check(name, a, risk), Verdict::Allow) {
                 return false;
             }

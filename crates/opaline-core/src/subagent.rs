@@ -60,6 +60,13 @@ pub struct SubagentTool {
     /// The parent provider entry's declared context budget — the child
     /// runs on the same provider/model, so it inherits the same window.
     context_window_bytes: Option<usize>,
+    /// Monotonic child counter — with turn_seq and the instance salt it
+    /// makes child session ids unique by construction, not by clock luck.
+    sub_counter: std::sync::atomic::AtomicUsize,
+    /// Random per-instance salt: two SubagentTool instances created for
+    /// the same parent session (rebuilds, clones) must still never mint
+    /// the same child id.
+    instance_salt: u64,
 }
 
 const ADDENDUM: &str = "\n\nYou are a SUBAGENT completing one delegated task inside a larger session. \
@@ -91,6 +98,8 @@ impl SubagentTool {
             system_prompt: format!("{system_prompt}{ADDENDUM}"),
             hooks,
             context_window_bytes: None,
+            sub_counter: std::sync::atomic::AtomicUsize::new(0),
+            instance_salt: fastrand::u64(..),
         }
     }
 
@@ -139,18 +148,35 @@ impl Tool for SubagentTool {
         RiskClass::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        // `Read` risk notwithstanding, a child agent runs Write/Destructive
+        // tools in the shared workspace through the shared engine — two of
+        // them in one FuturesUnordered poll edit the same tree and, before
+        // the counter-based id, collided on a millisecond-derived child
+        // session id, mixing two transcripts into one SQLite session row
+        // (INSERT OR IGNORE swallowed the collision silently). Delegation
+        // is never a side-effect-free read.
+        false
+    }
+
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
             return Ok(opaline_tools::error_output("missing required argument: prompt"));
         };
         let description = args.get("description").and_then(Value::as_str).unwrap_or("subtask");
 
-        // Child session: real row, inspectable transcript. The counter is
-        // time-based because ctx carries no per-session sequence for this.
+        // Child session: real row, inspectable transcript. Unique by
+        // construction — turn sequence plus a per-instance atomic counter,
+        // salted at creation with random bits so two SubagentTool instances
+        // (or two sessions sharing a prefix) cannot collide either. The
+        // millisecond-derived id this replaces put two parallel children
+        // into the same SQLite session row.
         let child_id = format!(
-            "{}-sub-{}",
+            "{}-sub-{}-{}-{:x}",
             ctx.session_id,
-            opaline_storage::evidence::now_millis() % 1_000_000
+            ctx.turn_seq,
+            self.sub_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            self.instance_salt
         );
         let sessions = SessionStore::new(self.store.clone());
         if let Err(e) = sessions.create_session(

@@ -280,6 +280,17 @@ pub trait Tool: Send + Sync {
     fn risk(&self, _args: &Value) -> RiskClass {
         RiskClass::Read
     }
+    /// Whether concurrent execution beside other calls of the same batch
+    /// is side-effect-safe (O5-07). Permission risk and parallel safety
+    /// are different questions: `task` is `Read`-classified because the
+    /// delegation itself performs no direct action, yet it spawns an
+    /// agent that writes — two of them in one poll both edit the
+    /// workspace AND can collide on a time-derived child session id.
+    /// Default preserves O1-11 behavior for honest reads; tools that
+    /// mutate shared state despite a `Read` risk class override to false.
+    fn parallel_safe(&self, args: &Value) -> bool {
+        self.risk(args) == RiskClass::Read
+    }
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput>;
 }
 

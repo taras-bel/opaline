@@ -55,6 +55,14 @@ impl Tool for SkillUse {
         RiskClass::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        // record_activation rewrites .opaline/active-skills.json — shared
+        // mutable bookkeeping state. Two concurrent activations racing on
+        // that file can interleave a read-modify-write into a lost update,
+        // so the skill contract record itself would lie about what fired.
+        false
+    }
+
     async fn execute(&self, args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(name) = args.get("name").and_then(Value::as_str) else {
             return Ok(error_output("missing required argument: name"));
