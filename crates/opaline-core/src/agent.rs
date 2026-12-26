@@ -1628,7 +1628,15 @@ impl AgentRuntime {
             for part in msg.parts.iter_mut() {
                 match part {
                     Part::ToolResult { content, .. } if content.len() > 512 => {
-                        *content = "[compacted — full output is in the evidence index; use evidence_search/evidence_fetch]".into();
+                        // Preserve BEFORE cutting: results in the 512B..cap
+                        // band never spilled at execution time, so a bare
+                        // "in the evidence index" tombstone was a lie — the
+                        // bytes existed nowhere. The id rides the tombstone
+                        // so retrieval is a fetch, not a search-and-pray.
+                        *content = match self.preserve_evidence(session_id, seq, "compaction-result", content) {
+                            Some(id) => format!("[compacted — full output is evidence #{id}; use evidence_fetch with id {id}]"),
+                            None => "[compacted — evidence preservation FAILED; this output is unrecoverable]".into(),
+                        };
                     }
                     Part::Text { text } if text.len() > 2048 && matches!(msg.role, opaline_providers::Role::Assistant) => {
                         // Byte caps must land on char boundaries: truncate()
@@ -1640,17 +1648,24 @@ impl AgentRuntime {
                         text.truncate(boundary);
                         text.push_str("\n[compacted]");
                     }
-                    Part::ToolCall { arguments, .. } if serde_json::to_string(arguments).map(|s| s.len() > 512).unwrap_or(false) => {
+                    Part::ToolCall { name, arguments, .. } if serde_json::to_string(arguments).map(|s| s.len() > 512).unwrap_or(false) => {
                         // Old write payloads are the quiet giant: a file
                         // body posted once rides every later request
                         // forever. A short preview keeps the shape of what
                         // was written; the evidence index holds the rest.
-                        let preview: String = serde_json::to_string(arguments)
-                            .unwrap_or_default()
-                            .chars()
-                            .take(400)
-                            .collect();
-                        *arguments = serde_json::json!({ "_compacted": preview });
+                        let full = serde_json::to_string(arguments).unwrap_or_default();
+                        let preview: String = full.chars().take(400).collect();
+                        // write_file/edit payloads are the irreplaceable
+                        // case: the file body exists ONLY here until the
+                        // write lands — cutting it without preservation
+                        // destroys user work product. Full bytes go to
+                        // evidence; the preview keeps shape, the id gives
+                        // retrieval.
+                        let source = format!("compaction-args-{name}");
+                        *arguments = match self.preserve_evidence(session_id, seq, &source, &full) {
+                            Some(id) => serde_json::json!({ "_compacted": preview, "_evidence_id": id }),
+                            None => serde_json::json!({ "_compacted": preview, "_evidence_lost": true }),
+                        };
                     }
                     _ => {}
                 }
@@ -1688,6 +1703,28 @@ impl AgentRuntime {
             }
             let summary = self.summarize_span(history, drop_split).await.unwrap_or_default();
             let dropped = drop_split - 1;
+            // The drop is destruction, not truncation: every tool output
+            // and call argument still intact in the span — including the
+            // small ones the tombstone pass never touched — goes to
+            // evidence BEFORE the drain, or the note below lies about the
+            // index holding them. Tombstoned parts are already preserved
+            // (their replacements carry the id); the tombstone markers
+            // themselves must not be re-stored as content.
+            for msg in history.iter().take(drop_split).skip(1) {
+                for part in msg.parts.iter() {
+                    match part {
+                        Part::ToolResult { content, .. } if !content.starts_with("[compacted") => {
+                            let _ = self.preserve_evidence(session_id, seq, "compaction-drop-result", content);
+                        }
+                        Part::ToolCall { name, arguments, .. } if arguments.get("_compacted").is_none() => {
+                            if let Ok(full) = serde_json::to_string(arguments) {
+                                let _ = self.preserve_evidence(session_id, seq, &format!("compaction-drop-args-{name}"), &full);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             history.drain(1..drop_split);
             let note = if summary.is_empty() {
                 format!("[{dropped} earlier messages were dropped because the context window filled; their outputs live in the evidence index — use evidence_search/evidence_fetch]")
@@ -1698,11 +1735,62 @@ impl AgentRuntime {
                 first.parts.push(Part::Text { text: note });
             }
         }
+        // Persist the compacted working transcript: the raw store is the
+        // append-only audit and never loses a row, but the RESTART view
+        // must be this compressed one — otherwise every resume resurrects
+        // the full history and the window overflows again before the first
+        // new token. The boundary is the newest persisted message id the
+        // snapshot covers; anything appended later loads raw behind it.
+        // Best-effort like every compaction side effect: a storage hiccup
+        // must never break the turn in flight.
+        {
+            let conn = self.store.lock();
+            let boundary: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                    rusqlite::params![session_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let snapshot: Vec<serde_json::Value> = history
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "role": serde_json::to_string(&m.role).unwrap_or_default().trim_matches('"'),
+                        "parts": m.parts,
+                    })
+                })
+                .collect();
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let _ = conn.execute(
+                    "INSERT INTO compaction_snapshots (session_id, up_to_message_id, messages_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(session_id) DO UPDATE SET up_to_message_id = ?2, messages_json = ?3, created_at = ?4",
+                    rusqlite::params![session_id, boundary, json, opaline_storage::evidence::now_millis()],
+                );
+            }
+        }
         let after = history.len();
         let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
-        let _ = (session_id, seq); // persistence of compaction boundary arrives with M1's compaction milestone
         Ok(())
     }
+
+    /// Spill one blob into the evidence index during compaction, returning
+    /// the id the tombstone can honestly cite. Best-effort by contract: a
+    /// storage hiccup must never break the turn — the caller decides what
+    /// the tombstone says when preservation failed (the honest failure
+    /// marker, never the pointing-at-nothing lie). Dedup in the store
+    /// makes repeated preservation of identical content free.
+    fn preserve_evidence(&self, session_id: &str, seq: i64, source: &str, content: &str) -> Option<i64> {
+        if content.is_empty() {
+            return None;
+        }
+        opaline_storage::EvidenceStore::new(self.store.clone())
+            .insert(session_id, seq, source, content)
+            .ok()
+            .map(|r| r.id)
+    }
+
 }
 
 /// Maximum consecutive retryable transport failures (truncated stream,
@@ -1797,9 +1885,63 @@ fn load_history_loudly(
     session_id: &str,
     events: &mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Vec<Message> {
+    // The restart view honors compaction: a snapshot means the session
+    // was compressed mid-life, and resurrecting the raw full history
+    // would re-overflow the window before the first new token. The splice
+    // is snapshot-prefix + raw-tail-past-the-boundary; the raw store
+    // stays the untouched audit either way. Snapshot or tail rows that
+    // fail to parse are corruption-shaped — dropped loudly, never
+    // silently trusted.
+    let snapshot: Option<(i64, Vec<Message>)> = {
+        let conn = sessions.store().lock();
+        conn.query_row(
+            "SELECT up_to_message_id, messages_json FROM compaction_snapshots WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+        .and_then(|(boundary, json)| {
+            let parsed = serde_json::from_str::<Vec<serde_json::Value>>(&json).ok().and_then(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        let role = serde_json::from_str::<opaline_providers::Role>(&format!("\"{}\"", row.get("role")?.as_str()?)).ok()?;
+                        let parts = serde_json::from_value::<Vec<opaline_providers::Part>>(row.get("parts")?.clone()).ok()?;
+                        Some(Message { role, parts })
+                    })
+                    .collect::<Option<Vec<Message>>>()
+            });
+            parsed.map(|msgs| (boundary, msgs))
+        })
+    };
     match sessions.load_messages_resilient(session_id) {
         Ok((rows, problems)) => {
             let mut messages: Vec<Message> = rows.into_iter().map(|(m, _)| m).collect();
+            if let Some((boundary, snapshot_messages)) = snapshot {
+                if problems.is_empty() {
+                    // No rows were dropped by the resilient loader, so the
+                    // surviving messages align 1:1 with the ordered ids —
+                    // positional splicing is exact.
+                    let ids: Vec<i64> = {
+                        let conn = sessions.store().lock();
+                        let mut stmt = conn.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id").unwrap();
+                        stmt.query_map(rusqlite::params![session_id], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect()
+                    };
+                    if ids.len() == messages.len() {
+                        let tail_start = ids.iter().position(|id| *id > boundary).unwrap_or(ids.len());
+                        let mut spliced = snapshot_messages;
+                        spliced.extend(messages.into_iter().skip(tail_start));
+                        messages = spliced;
+                    } else {
+                        messages = snapshot_messages;
+                    }
+                } else {
+                    // Corrupt rows shift positional alignment — the honest
+                    // answer is the snapshot alone rather than a graft at
+                    // a guessed position. The problems path below already
+                    // screams about the dropped rows.
+                    messages = snapshot_messages;
+                }
+            }
             if !problems.is_empty() {
                 let summary = format!(
                     "{} transcript row(s) of this session failed to load and were dropped",
@@ -2378,6 +2520,297 @@ mod compaction_tests {
         assert!(
             surviving_r4_results == 0 || surviving_r4_results == 3,
             "the straddled batch must survive whole or not at all, got {surviving_r4_results} results"
+        );
+    }
+
+    /// Evidence rows reference sessions(id) — a bare compact() test has
+    /// no driver to ensure the row, so inserts would silently fail the FK.
+    fn ensure_session_row(store: &opaline_storage::Store, id: &str) {
+        store
+            .lock()
+            .execute(
+                "INSERT OR IGNORE INTO sessions (id, workspace, model, provider, permission_mode, created_at, updated_at) VALUES (?1, 'w', 'm', 'p', 'auto', 1, 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_tombstones_carry_real_evidence_ids() {
+        // The 512B..8KB band never spilled at execution time, so the old
+        // "in the evidence index" tombstone pointed at nothing — the bytes
+        // existed nowhere. The tombstone must cite the id of the row the
+        // original was preserved into, and the fetch must return the exact
+        // original bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(16384);
+
+        let body = "q".repeat(2000); // above the tombstone floor, below the execution-time spill cap
+        let mut history = vec![Message::user("задача")];
+        for i in 0..8 {
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("marker-{i}:{body}"),
+                    is_error: false,
+                }],
+            });
+        }
+        ensure_session_row(&store, "sess-ev");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-ev", 1, &mut history, &events_tx, false).await.unwrap();
+
+        let evidence = opaline_storage::EvidenceStore::new(store.clone());
+        let mut verified = 0;
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolResult { content, .. } = part {
+                    if let Some(cap) = content.strip_prefix("[compacted — full output is evidence #") {
+                        let id: i64 = cap.split([';', ' ']).next().unwrap().parse().expect("tombstone carries a numeric id");
+                        let fetched = evidence.fetch(id, 0, 1 << 20).unwrap().expect("evidence row exists");
+                        assert!(fetched.starts_with("marker-"), "the original bytes are intact, got: {:.60}", fetched);
+                        assert!(fetched.len() > 2000, "the FULL output is preserved, not a preview: {} bytes", fetched.len());
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(verified >= 4, "the tombstoned middle rows all verify, got {verified}");
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_write_payload_arguments_byteperfect() {
+        // write_file payloads are the catastrophic case: the file body
+        // exists ONLY in the call arguments until the write lands — the
+        // old 400-char preview destroyed user work product beyond recovery.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(16384);
+
+        let file_body = "fn main() {}\n".repeat(220); // ~3KB of write payload
+        let original_args = serde_json::json!({"path": "src/main.rs", "content": file_body});
+        let original_json = serde_json::to_string(&original_args).unwrap();
+        let mut history = vec![Message::user("задача")];
+        for i in 0..8 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("w{i}"),
+                    name: "write_file".into(),
+                    arguments: original_args.clone(),
+                }],
+            });
+        }
+        ensure_session_row(&store, "sess-w");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-w", 1, &mut history, &events_tx, false).await.unwrap();
+
+        // Every tombstoned call carries a real evidence id, and the fetch
+        // returns the original arguments byte-for-byte.
+        let evidence = opaline_storage::EvidenceStore::new(store.clone());
+        let mut verified = 0;
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolCall { arguments, .. } = part {
+                    if let Some(id) = arguments.get("_evidence_id").and_then(|v| v.as_i64()) {
+                        let fetched = evidence.fetch(id, 0, 1 << 20).unwrap().expect("evidence row exists");
+                        assert_eq!(fetched, original_json, "write payload preserved byte-perfect");
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(verified >= 4, "the write payloads in the compacted span all verify, got {verified}");
+        assert!(
+            history.iter().flat_map(|m| m.parts.iter()).any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some())),
+            "the arguments were actually compacted — the test is exercising the tombstone path"
+        );
+    }
+
+    #[tokio::test]
+    async fn emergency_drop_preserves_even_small_tool_outputs() {
+        // The drop is destruction: outputs UNDER the tombstone floor were
+        // never truncated in place, so the drain erased them without a
+        // trace while the note claimed the evidence index held them.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // Big enough results in the tail to force the drop; SMALL unique
+        // results in the middle — the exact bytes the drain used to erase.
+        let big = "y".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for i in 0..12 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            let content = if i < 6 { format!("small-unique-{i}:{}", "s".repeat(200)) } else { format!("{i}:{big}") };
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult { call_id: format!("c{i}"), content, is_error: false }],
+            });
+        }
+        history.push(Message::user("продолжай"));
+
+        ensure_session_row(&store, "sess-drop");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-drop", 1, &mut history, &events_tx, true).await.unwrap();
+        assert!(history.len() < 26, "the drop actually happened");
+
+        // Every small unique output is retrievable from evidence — query
+        // the index for each exact byte sequence.
+        let conn = store.lock();
+        for i in 0..6 {
+            let expected = format!("small-unique-{i}:{}", "s".repeat(200));
+            let found: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM evidence WHERE session_id = 'sess-drop' AND content = ?1",
+                    rusqlite::params![expected],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            assert!(found, "small output {i} preserved byte-perfect in evidence");
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_survives_restart_as_compressed_context() {
+        // The DoD shape: a long session compacts, the driver is recreated
+        // (restart), and the reloaded working history is the COMPRESSED
+        // one — tombstones and the drop note, not the resurrected raw
+        // flood — while the append-only audit in the store keeps every
+        // original row untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let sessions = crate::session::SessionStore::new(store.clone());
+        sessions.create_session("sess-persist", "w", "m", "auto").unwrap();
+
+        // A long raw session, persisted row by row the way the runtime does.
+        let big = "z".repeat(900);
+        let mut raw = vec![Message::user("первая задача — полная формулировка")];
+        for i in 0..12 {
+            raw.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            raw.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{big}"),
+                    is_error: false,
+                }],
+            });
+        }
+        for m in &raw {
+            sessions.append_message("sess-persist", 1, m).unwrap();
+        }
+        let raw_count = raw.len();
+
+        // Load + compact as the live driver would.
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut history = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(history.len(), raw_count, "pre-compaction load is the full raw transcript");
+        rt.compact("sess-persist", 1, &mut history, &events_tx, true).await.unwrap();
+        let compacted_len = history.len();
+        assert!(compacted_len < raw_count, "compaction shrank the working copy");
+
+        // The restart: a fresh load must produce the compressed view, not
+        // the raw flood.
+        let reloaded = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(
+            reloaded.len(),
+            compacted_len,
+            "the restart keeps the compressed context: {} vs raw {}",
+            reloaded.len(),
+            raw_count
+        );
+        // Emergency compaction drops the tombstoned middle wholesale —
+        // the restart marker is the drop NOTE pressed into the first
+        // message (tombstone-shaped evidence ids are pinned by the
+        // non-emergency tests above).
+        let noted = reloaded
+            .first()
+            .map(|m| {
+                m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("dropped")))
+            })
+            .unwrap_or(false);
+        assert!(noted, "the compaction note survived the restart");
+        // The bulk content of the dropped middle must NOT be back.
+        let resurrected = reloaded
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .any(|p| matches!(p, Part::ToolResult { content, .. } if content.starts_with("3:")));
+        assert!(!resurrected, "the compacted-away middle stays compacted after restart");
+
+        // The audit is untouched: every raw row still in the store.
+        let count: i64 = store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = 'sess-persist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count as usize, raw_count, "the append-only audit lost nothing");
+
+        // New work after the compaction loads raw behind the snapshot.
+        sessions.append_message("sess-persist", 2, &Message::user("новое сообщение после компакции")).unwrap();
+        let reloaded2 = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(reloaded2.len(), compacted_len + 1, "the post-compaction tail appends behind the snapshot");
+        let last = reloaded2.last().unwrap();
+        assert!(
+            last.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("после компакции"))),
+            "the newest message is intact at the tail"
         );
     }
 

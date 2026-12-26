@@ -121,6 +121,21 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE messages ADD COLUMN author TEXT NOT NULL DEFAULT '';
     "#,
+    // v7 — compaction snapshots: the compacted working transcript as it
+    // stood at compaction time, keyed one-per-session and replaced on
+    // every later compaction. The raw messages table stays the append-only
+    // audit — the snapshot is the RESTART view, so a resumed session keeps
+    // its compressed context instead of resurrecting the full history and
+    // immediately overflowing again. up_to_message_id is the raw-store
+    // boundary the snapshot covers; anything newer loads raw behind it.
+    r#"
+    CREATE TABLE compaction_snapshots (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        up_to_message_id INTEGER NOT NULL,
+        messages_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
