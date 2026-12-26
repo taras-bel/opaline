@@ -238,7 +238,7 @@ async fn giant_tail_result_is_elided_on_real_inference() {
         .split("evidence_fetch id ")
         .nth(1)
         .and_then(|rest| rest.split(']').next())
-        .and_then(|n| n.trim_end_matches('\').trim_matches(|c: char| !c.is_ascii_digit()).parse().ok())
+        .and_then(|n| n.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok())
         .expect("a parseable evidence id in the marker");
     let evidence = opaline_storage::EvidenceStore::new(store.clone());
     let fetched = evidence

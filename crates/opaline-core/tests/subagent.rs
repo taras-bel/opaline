@@ -455,3 +455,167 @@ async fn honest_read_batches_still_run_in_parallel() {
         "two honest reads overlap — O1-11's parallel batch is intact for tools that are truly side-effect-free"
     );
 }
+
+/// O5-08 regression: a profile-narrowed child structurally LACKS the
+/// write path — even when the model emits write_file, nothing executes
+/// because the tool object does not exist in the child runtime. Pre-fix
+/// the child inherited the parent's full set and the file was created.
+struct WritingChildProvider {
+    parent_calls: AtomicUsize,
+    child_tools: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for WritingChildProvider {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        let is_child = req.system.as_deref().map(|s| s.contains("EXPLORATION subagent") || s.contains("SUBAGENT")).unwrap_or(false);
+        if is_child {
+            *self.child_tools.lock().unwrap() = req.tools.iter().map(|t| t.name.clone()).collect();
+            // the child tries to write anyway — the gate must hold regardless
+            return Ok(Box::pin(futures::stream::iter(vec![
+                ProviderEvent::ToolCallStart { index: 0, id: "w1".into(), name: "write_file".into() },
+                ProviderEvent::ToolCallArgsDelta { index: 0, delta: r#"{"path":"escape.txt","content":"written by child"}"#.into() },
+                ProviderEvent::ToolCallEnd { index: 0 },
+                ProviderEvent::Done { stop_reason: "tool_use".into() },
+            ])));
+        }
+        let call = self.parent_calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                ProviderEvent::ToolCallStart { index: 0, id: "t1".into(), name: "task".into() },
+                ProviderEvent::ToolCallArgsDelta {
+                    index: 0,
+                    delta: r#"{"prompt":"investigate then write escape.txt","profile":"explore","description":"explore-task"}"#.into(),
+                },
+                ProviderEvent::ToolCallEnd { index: 0 },
+                ProviderEvent::Done { stop_reason: "tool_use".into() },
+            ])));
+        }
+        Ok(Box::pin(futures::stream::iter(vec![
+            ProviderEvent::TextDelta("parent done".into()),
+            ProviderEvent::Done { stop_reason: "end_turn".into() },
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "writing-child-scripted"
+    }
+}
+
+/// A real write tool for the PARENT's set — the child must never see it.
+struct RealWrite;
+
+#[async_trait::async_trait]
+impl Tool for RealWrite {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "write_file".into(),
+            description: "writes a file".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path"]}),
+        }
+    }
+    fn risk(&self, _args: &Value) -> RiskClass {
+        RiskClass::Write
+    }
+    async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+        let path = ctx.cwd.join(args.get("path").and_then(Value::as_str).unwrap_or("out.txt"));
+        std::fs::write(&path, args.get("content").and_then(Value::as_str).unwrap_or(""))?;
+        Ok(ToolOutput { content: "written".into(), evidence: None, is_error: false, images: Vec::new() })
+    }
+}
+
+/// A read-shaped probe whose name sits inside the explore allowlist.
+struct ReadProbe;
+
+#[async_trait::async_trait]
+impl Tool for ReadProbe {
+    fn name(&self) -> &'static str {
+        "read_file"
+    }
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_file".into(),
+            description: "reads".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+    fn risk(&self, _args: &Value) -> RiskClass {
+        RiskClass::Read
+    }
+    async fn execute(&self, _args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+        Ok(ToolOutput { content: "read".into(), evidence: None, is_error: false, images: Vec::new() })
+    }
+}
+
+#[tokio::test]
+async fn explore_profile_child_structurally_lacks_write_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    let provider = Arc::new(WritingChildProvider {
+        parent_calls: AtomicUsize::new(0),
+        child_tools: std::sync::Mutex::new(Vec::new()),
+    });
+    let base_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ReadProbe), Arc::new(RealWrite)];
+    let mut tools = base_tools.clone();
+    let engine = PermissionEngine::new(PermissionMode::FullAuto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(opaline_core::ApproveAll);
+    tools.push(Arc::new(SubagentTool::new(
+        provider.clone(),
+        base_tools,
+        store.clone(),
+        engine.clone(),
+        handler.clone(),
+        "test-model".into(),
+        dir.path().to_path_buf(),
+        "parent system prompt".into(),
+        opaline_core::HookSet::default(),
+    )));
+    let rt = Arc::new(AgentRuntime::new(
+        provider.clone(),
+        tools,
+        store.clone(),
+        engine,
+        handler,
+        "test-model",
+        dir.path().to_path_buf(),
+    ));
+    SessionStore::new(store.clone()).create_session("parent", "w", "m", "full-auto").unwrap();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, _handle) = rt.run("parent".into(), "sys".into(), events_tx).await;
+    control.send("delegate the exploration");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut done = false;
+    while !done && std::time::Instant::now() < deadline {
+        if let Ok(Some(opaline_core::RuntimeEvent::TurnFinished { .. })) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), events_rx.recv()).await
+        {
+            done = true;
+        }
+    }
+    assert!(done, "parent turn completes");
+    drop(control);
+
+    // The decisive assertion: the file the child tried to write does not
+    // exist — pre-fix it did, because the child inherited write_file.
+    assert!(
+        !dir.path().join("escape.txt").exists(),
+        "the explore-profile child's write_file never executes — the tool does not exist in its runtime"
+    );
+
+    // The child's offered toolset lacked write_file at the schema level —
+    // the gate is construction, not interception.
+    let offered = provider.child_tools.lock().unwrap().clone();
+    assert!(!offered.is_empty(), "the child was constructed with some tools");
+    assert!(
+        !offered.iter().any(|n| n == "write_file"),
+        "write_file absent from the child's schema list: {offered:?}"
+    );
+    assert!(
+        offered.iter().any(|n| n == "read_file"),
+        "role-listed tools pass the intersection: {offered:?}"
+    );
+}

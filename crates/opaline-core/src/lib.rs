@@ -3,6 +3,7 @@
 //! capabilities, storage for persistence — and is driven by a CLI or GUI.
 
 pub mod agent;
+pub mod agent_profiles;
 pub mod config;
 pub mod hooks;
 pub mod delegate;
