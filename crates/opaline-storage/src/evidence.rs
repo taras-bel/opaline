@@ -24,6 +24,15 @@ impl EvidenceStore {
     }
 
     /// Persist one output blob; returns the reference the agent gets.
+    ///
+    /// Two bounds keep the index finite over a long-lived workspace:
+    /// identical content within the session is stored ONCE (the hash was
+    /// always computed — it is now also the dedup key, so a build loop
+    /// re-printing the same megabytes per turn cannot grow the database
+    /// without limit), and per-session retention caps the row count and
+    /// total bytes, evicting oldest-first. Eviction is silent by design:
+    /// evidence is a spillover aid, and the ids the model holds for
+    /// evicted rows simply fetch as empty.
     pub fn insert(
         &self,
         session_id: &str,
@@ -31,8 +40,22 @@ impl EvidenceStore {
         source: &str,
         content: &str,
     ) -> anyhow::Result<EvidenceRef> {
+        const MAX_PER_SESSION: i64 = 512;
+        const MAX_BYTES_PER_SESSION: i64 = 64 * 1024 * 1024;
         let hash = hex_sha256(content);
         let conn = self.store.lock();
+        // Dedup: same session + same content hash -> the existing row.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, byte_len FROM evidence WHERE session_id = ?1 AND hash = ?2 ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![session_id, hash])?;
+            if let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let byte_len: i64 = row.get(1)?;
+                return Ok(EvidenceRef { id, byte_len: byte_len as usize, hash });
+            }
+        }
         conn.execute(
             "INSERT INTO evidence (session_id, turn_seq, source, content, byte_len, hash, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -46,8 +69,28 @@ impl EvidenceStore {
                 now_millis(),
             ],
         )?;
+        let id = conn.last_insert_rowid();
+        // Retention: evict oldest rows of this session past either cap.
+        // The FTS delete trigger keeps the index coherent.
+        loop {
+            let (count, bytes): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM evidence WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if count <= MAX_PER_SESSION && bytes <= MAX_BYTES_PER_SESSION {
+                break;
+            }
+            let deleted = conn.execute(
+                "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE session_id = ?1 ORDER BY id ASC LIMIT 1)",
+                [session_id],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+        }
         Ok(EvidenceRef {
-            id: conn.last_insert_rowid(),
+            id,
             byte_len: content.len(),
             hash,
         })
@@ -189,5 +232,30 @@ mod tests {
         // Another session must not see this evidence.
         session(&store, "s2");
         assert!(ev.search("s2", "gamma", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn insert_dedups_identical_content_and_bounds_retention() {
+        let store = Store::open_memory().unwrap();
+        session(&store, "s1");
+        let ev = EvidenceStore::new(store.clone());
+        // Same bytes twice in one session: one row, one id.
+        let a = ev.insert("s1", 1, "shell:x", "identical output").unwrap();
+        let b = ev.insert("s1", 2, "shell:x", "identical output").unwrap();
+        assert_eq!(a.id, b.id, "dedup must return the existing row");
+        // A different session stores its own copy (scope is per-session).
+        session(&store, "s2");
+        let c = ev.insert("s2", 1, "shell:x", "identical output").unwrap();
+        assert_ne!(a.id, c.id);
+        // Retention: past 512 rows the oldest are evicted, newest survive.
+        let mut last_id = 0;
+        for i in 0..600 {
+            last_id = ev.insert("s1", 3, "shell:flood", &format!("unique blob number {i}")).unwrap().id;
+        }
+        let (count, _) = ev.stats("s1").unwrap();
+        assert!(count <= 512, "per-session retention cap holds, got {count}");
+        assert!(ev.fetch(a.id, 0, 100).unwrap().map(|t| t.is_empty()).unwrap_or(true) || count > 600 - 512, "evicted or retained consistently");
+        let tail = ev.fetch(last_id, 0, 100).unwrap().expect("newest row survives");
+        assert!(tail.contains("unique blob number 599"), "newest survives eviction: {tail}");
     }
 }

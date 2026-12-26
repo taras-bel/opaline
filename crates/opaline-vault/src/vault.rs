@@ -93,7 +93,7 @@ impl Vault {
         if file.exists() {
             std::fs::remove_file(&file)?;
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute("DELETE FROM notes WHERE path = ?1", [rel.as_str()])?;
         conn.execute("DELETE FROM links WHERE source = ?1", [rel.as_str()])?;
         Ok(())
@@ -126,7 +126,7 @@ impl Vault {
             }
         }
         let fts_query = fts_terms.join(" ");
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Pure filters with no FTS text: a type/tag listing, not a search.
         if fts_query.is_empty() {
@@ -268,7 +268,7 @@ impl Vault {
     /// Notes linking TO the target — the backlinks half of the Obsidian
     /// graph (§3.1). Target is the wiki-link spelling (no extension).
     pub fn backlinks(&self, target: &str) -> anyhow::Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare("SELECT DISTINCT source FROM links WHERE target = ?1 ORDER BY source")?;
         let rows = stmt.query_map([target], |row| row.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
@@ -277,7 +277,7 @@ impl Vault {
     /// Notes this one links to — outgoing references.
     pub fn outgoing(&self, path: &str) -> anyhow::Result<Vec<String>> {
         let rel = if path.ends_with(".md") { path.to_string() } else { format!("{path}.md") };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare("SELECT target FROM links WHERE source = ?1 ORDER BY target")?;
         let rows = stmt.query_map([rel.as_str()], |row| row.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
@@ -285,7 +285,7 @@ impl Vault {
 
     /// Every note in the vault, freshest first — the tree view's data.
     pub fn list(&self) -> anyhow::Result<Vec<SearchHit>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(
             "SELECT path, note_type, title, 0.0, '' FROM notes ORDER BY updated DESC",
         )?;
@@ -332,7 +332,7 @@ impl Vault {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             let indexed: Option<i64> = {
-                let conn = self.conn.lock().unwrap();
+                let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 conn.query_row("SELECT mtime FROM notes WHERE path = ?1", [rel.as_str()], |r| r.get(0))
                     .ok()
             };
@@ -348,13 +348,13 @@ impl Vault {
         // Vanished files leave the index — the cache must not remember
         // what the truth forgot.
         let indexed_paths: Vec<String> = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut stmt = conn.prepare("SELECT path FROM notes")?;
             stmt.query_map([], |r| r.get::<_, String>(0))?.flatten().collect()
         };
         for path in indexed_paths {
             if !self.root.join(&path).exists() {
-                let conn = self.conn.lock().unwrap();
+                let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 conn.execute("DELETE FROM notes WHERE path = ?1", [path.as_str()])?;
                 conn.execute("DELETE FROM links WHERE source = ?1", [path.as_str()])?;
                 conn.execute("DELETE FROM note_embeddings WHERE path = ?1", [path.as_str()])?;
@@ -377,7 +377,7 @@ impl Vault {
         }
         // Notes needing (re)embedding: hash mismatch or no vector row.
         let pending: Vec<(String, String, i64)> = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut stmt = conn.prepare(
                 "SELECT n.path, n.title, n.body,
                         (SELECT e.content_hash FROM note_embeddings e WHERE e.path = n.path)
@@ -410,7 +410,7 @@ impl Vault {
         let Some(vectors) = crate::embeddings::embed_passages(&texts) else {
             return Ok(0);
         };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for ((path, text), vector) in needs.iter().zip(vectors.iter()) {
             conn.execute(
                 "INSERT INTO note_embeddings (path, content_hash, vector) VALUES (?1, ?2, ?3)
@@ -462,7 +462,7 @@ impl Vault {
         }
         let tags_json = serde_json::to_string(&all_tags)?;
         let body_preview: String = note.body.chars().take(8000).collect();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
             "INSERT INTO notes (path, note_type, title, tags, body, updated, mtime)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
