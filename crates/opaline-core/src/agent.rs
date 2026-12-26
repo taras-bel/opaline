@@ -1672,9 +1672,23 @@ impl AgentRuntime {
             .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
             .sum();
         if emergency && split > 1 && size_after + self.tools_bytes() >= self.context_window * 3 / 4 {
-            let summary = self.summarize_span(history, split).await.unwrap_or_default();
-            let dropped = split - 1;
-            history.drain(1..split);
+            // Align the cut to whole tool rounds: the arithmetic split can
+            // land inside a batch of tool results, and then the kept tail
+            // would open with results whose calls were just drained away —
+            // orphans the strict wire grammars reject outright (the second
+            // overflow retry would 400 for a NEW reason). Walk the boundary
+            // forward past the result group; the summary note still covers
+            // what the round contained, and a smaller valid transcript
+            // beats a larger invalid one. Tombstoning above deliberately
+            // uses the arithmetic split: it never removes messages, so it
+            // cannot orphan anything.
+            let mut drop_split = split;
+            while drop_split < history.len() && matches!(history[drop_split].role, opaline_providers::Role::Tool) {
+                drop_split += 1;
+            }
+            let summary = self.summarize_span(history, drop_split).await.unwrap_or_default();
+            let dropped = drop_split - 1;
+            history.drain(1..drop_split);
             let note = if summary.is_empty() {
                 format!("[{dropped} earlier messages were dropped because the context window filled; their outputs live in the evidence index — use evidence_search/evidence_fetch]")
             } else {
@@ -2213,6 +2227,158 @@ mod compaction_tests {
             saw
         };
         assert!(saw_compacted, "Compacted event emitted");
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_never_orphans_tool_results_at_the_cut() {
+        // The arithmetic split (len - max(len/3, 4)) lands INSIDE a tool
+        // round for most transcript shapes: drain(1..split) would keep a
+        // tail opening with results whose calls were just dropped — the
+        // strict wire grammars reject that outright and the overflow retry
+        // 400s for a brand-new reason. The cut must walk forward past the
+        // result group instead.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // 1 user + 12 rounds of (assistant call + one result) + trailing
+        // user = 26 messages; keep_tail = max(26/3, 4) = 8, arithmetic
+        // split = 18 — the RESULT of the call at 17, dead mid-round.
+        let chunk = "y".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for i in 0..12 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{chunk}"),
+                    is_error: false,
+                }],
+            });
+        }
+        history.push(Message::user("продолжай"));
+        assert_eq!(history.len(), 26, "fixture arithmetic changed — recheck the split position");
+        assert!(
+            matches!(history[18].role, opaline_providers::Role::Tool),
+            "arithmetic split must land on a result message — the bug position"
+        );
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        let violations = opaline_providers::validate_wire_grammar(&history);
+        assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
+        assert!(
+            !matches!(history.get(1).map(|m| &m.role), Some(opaline_providers::Role::Tool)),
+            "the kept tail must not open with an orphaned result"
+        );
+        // The cut walked FORWARD: the call at arithmetic-17 and its result
+        // at 18 dropped together — verify no surviving result lacks its
+        // call anywhere in the transcript (the grammar validator checks the
+        // opening; this sweeps the whole tail).
+        let call_ids: std::collections::HashSet<String> = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                Part::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolResult { call_id, .. } = part {
+                    assert!(call_ids.contains(call_id), "orphaned result {call_id} survived the cut");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_swallows_a_straddled_parallel_batch_whole() {
+        // Parallel batches are the O1 shape: one assistant message with
+        // several calls, then a contiguous group of results. A split
+        // landing on the MIDDLE result must drop the whole group — the
+        // calls and every sibling result — not just the prefix.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // Rounds of one assistant with THREE parallel calls + three
+        // results (4 messages per round). len = 1 + 6*4 + 1 = 26,
+        // keep_tail = 8, arithmetic split = 18. Round r occupies
+        // 1+4(r-1) .. 4+4(r-1): round 5 = 17(call) 18,19,20(results) —
+        // split 18 is the FIRST result of the straddled batch.
+        let chunk = "z".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for r in 0..6 {
+            let calls: Vec<Part> = (0..3)
+                .map(|k| Part::ToolCall {
+                    id: format!("r{r}c{k}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "f"}),
+                })
+                .collect();
+            history.push(Message { role: opaline_providers::Role::Assistant, parts: calls });
+            for k in 0..3 {
+                history.push(Message {
+                    role: opaline_providers::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call_id: format!("r{r}c{k}"),
+                        content: format!("{r}.{k}:{chunk}"),
+                        is_error: false,
+                    }],
+                });
+            }
+        }
+        history.push(Message::user("продолжай"));
+        assert_eq!(history.len(), 26, "fixture arithmetic changed — recheck the split position");
+        assert!(
+            matches!(history[18].role, opaline_providers::Role::Tool),
+            "arithmetic split must land inside the parallel batch"
+        );
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        let violations = opaline_providers::validate_wire_grammar(&history);
+        assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
+        // No partial survival: either the batch round is whole in the tail
+        // or absent — a count of surviving r4-prefixed ids must be 0 or 3+3.
+        let surviving_r4_results = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter(|p| matches!(p, Part::ToolResult { call_id, .. } if call_id.starts_with("r4")))
+            .count();
+        assert!(
+            surviving_r4_results == 0 || surviving_r4_results == 3,
+            "the straddled batch must survive whole or not at all, got {surviving_r4_results} results"
+        );
     }
 
     #[test]
