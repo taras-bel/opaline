@@ -954,26 +954,72 @@ impl AgentRuntime {
                     // rejection is the authoritative 100% signal, and a dead
                     // turn helps no one.
                     if self.auto_compact && is_context_overflow(&e.to_string()) {
-                        self.compact(session_id, seq, history, events, true).await?;
-                        // The request must be REBUILT from the compacted
-                        // history: retrying with the original req sends the
-                        // same oversized transcript straight back — the
-                        // provider rejects it identically, so the emergency
-                        // path used to be a guaranteed double-failure that
-                        // only LOOKED like a retry in the logs.
-                        let retry_req = CompletionRequest {
-                            messages: opaline_providers::normalize_for_wire(history),
-                            ..req
-                        };
-                        match self.provider.stream_completion(retry_req).await {
-                            Ok(s) => s,
-                            Err(e2) if is_context_overflow(&e2.to_string()) => {
-                                return Err(anyhow::anyhow!(
-                                    "context exhausted even after emergency compaction ({} messages remain): {e2:#}",
+                        // O4-08: bounded retreat, not a single compaction
+                        // hail-mary. Compaction alone is blind to the case
+                        // the provider actually rejects on — a giant fresh
+                        // tool result in the protected tail — so each round
+                        // compacts AND elides the tail's oversized results
+                        // into evidence, with a tightening threshold. The
+                        // progress invariant is machine-checked: every round
+                        // must strictly shrink the serialized request or cut
+                        // at least one new block; a round that changes
+                        // nothing ends the retreat honestly instead of
+                        // looping the same rejection.
+                        let mut last_size = usize::MAX;
+                        let mut stream = None;
+                        let mut final_err = None;
+                        for round in 0..3usize {
+                            let threshold = [4000usize, 1500, 600][round];
+                            let (elided, saved) =
+                                self.compact_with_elision(session_id, seq, history, events, true, threshold).await?;
+                            let size: usize = history
+                                .iter()
+                                .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+                                .sum();
+                            if elided > 0 {
+                                let _ = events.send(RuntimeEvent::Error(format!(
+                                    "overflow retreat round {}: elided {elided} oversized tool outputs into evidence ({saved} bytes saved)",
+                                    round + 1
+                                )));
+                            }
+                            if size >= last_size && elided == 0 {
+                                final_err = Some(anyhow::anyhow!(
+                                    "context exhausted: retreat round {} made no progress ({size} bytes, {} messages) — refusing to loop the same rejection",
+                                    round + 1,
                                     history.len()
                                 ));
+                                break;
                             }
-                            Err(e2) => return Err(e2),
+                            last_size = size;
+                            // The request must be REBUILT from the compacted
+                            // history: retrying with the original req sends
+                            // the same oversized transcript straight back.
+                            let retry_req = CompletionRequest {
+                                messages: opaline_providers::normalize_for_wire(history),
+                                ..req.clone()
+                            };
+                            match self.provider.stream_completion(retry_req).await {
+                                Ok(s) => {
+                                    stream = Some(s);
+                                    break;
+                                }
+                                Err(e2) if is_context_overflow(&e2.to_string()) => {
+                                    final_err = Some(anyhow::anyhow!(
+                                        "context exhausted after {} retreat rounds ({size} bytes, {} messages remain): {e2:#}",
+                                        round + 1,
+                                        history.len()
+                                    ));
+                                    continue;
+                                }
+                                Err(e2) => {
+                                    final_err = Some(e2);
+                                    break;
+                                }
+                            }
+                        }
+                        match stream {
+                            Some(s) => s,
+                            None => return Err(final_err.unwrap_or_else(|| anyhow::anyhow!("context exhausted"))),
                         }
                     } else if let Some((status, retry_after)) = opaline_providers::retry::status_details(&e) {
                         // Rate-limit and 5xx at establishment: nothing was
@@ -1720,7 +1766,7 @@ impl AgentRuntime {
             return Ok(true);
         }
 
-        let budget = self.context_window * 3 / 4;
+        let budget = self.context_window.saturating_mul(3) / 4;
         let emergency = size + overhead >= self.context_window
             || (window_tokens > 0 && last_input_tokens >= (window_tokens * 7 / 8) as u64);
         if size + overhead < budget && !emergency {
@@ -1753,6 +1799,22 @@ impl AgentRuntime {
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         emergency: bool,
     ) -> anyhow::Result<()> {
+        // Default tail-elision floor for the scheduled/emergency paths
+        // driven by estimates. The provider-rejection retreat passes its
+        // own tightening floor per round.
+        self.compact_with_elision(session_id, seq, history, events, emergency, 4000).await?;
+        Ok(())
+    }
+
+    async fn compact_with_elision(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        emergency: bool,
+        elide_floor: usize,
+    ) -> anyhow::Result<(usize, usize)> {
         let before = history.len();
         // Keep: the first user message (the task) and the newest third of
         // history. Everything in between gets its bulky parts replaced with
@@ -1821,7 +1883,7 @@ impl AgentRuntime {
             .iter()
             .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
             .sum();
-        if emergency && split > 1 && size_after + self.tools_bytes() >= self.context_window * 3 / 4 {
+        if emergency && split > 1 && size_after + self.tools_bytes() >= self.context_window.saturating_mul(3) / 4 {
             // Align the cut to whole tool rounds: the arithmetic split can
             // land inside a batch of tool results, and then the kept tail
             // would open with results whose calls were just drained away —
@@ -1870,6 +1932,17 @@ impl AgentRuntime {
                 first.parts.push(Part::Text { text: note });
             }
         }
+        // O4-08 tail elision BEFORE the snapshot write: the persisted
+        // restart view must carry the elision or the next resume
+        // resurrects the giant result and re-overflows identically.
+        // Emergency-only by design — routine compaction keeps fresh
+        // outputs the model is actively building on; the provider's own
+        // rejection is the authoritative signal that they do not fit.
+        let elision = if emergency {
+            self.elide_tail_tool_results(session_id, seq, history, elide_floor)
+        } else {
+            (0, 0)
+        };
         // Persist the compacted working transcript: the raw store is the
         // append-only audit and never loses a row, but the RESTART view
         // must be this compressed one — otherwise every resume resurrects
@@ -1907,7 +1980,7 @@ impl AgentRuntime {
         }
         let after = history.len();
         let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
-        Ok(())
+        Ok(elision)
     }
 
     /// Spill one blob into the evidence index during compaction, returning
@@ -1916,6 +1989,60 @@ impl AgentRuntime {
     /// the tombstone says when preservation failed (the honest failure
     /// marker, never the pointing-at-nothing lie). Dedup in the store
     /// makes repeated preservation of identical content free.
+    /// O4-08: elide oversized tool_result bodies ANYWHERE in the working
+    /// transcript — including the protected newest tail compaction never
+    /// tombstones. Compaction's arithmetic keeps the newest third intact,
+    /// which is correct for continuity but blind to the case the provider
+    /// actually rejects on: one giant fresh grep/read in that tail. The
+    /// elision preserves full bytes in evidence first (pinned, fetchable),
+    /// replaces the body in place — never removes the part, so tool_use
+    /// ↔ tool_result parity is structurally untouchable — and leaves a
+    /// head+tail preview so the model keeps the shape of what it saw.
+    /// Returns (elided count, bytes saved).
+    fn elide_tail_tool_results(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        min_size: usize,
+    ) -> (usize, usize) {
+        const HEAD: usize = 200;
+        const TAIL: usize = 200;
+        let mut elided = 0usize;
+        let mut saved = 0usize;
+        for msg in history.iter_mut() {
+            for part in msg.parts.iter_mut() {
+                if let Part::ToolResult { content, .. } = part {
+                    // Already-elided markers and already-compacted
+                    // tombstones are never re-processed: re-preserving a
+                    // marker would store the marker, not the output.
+                    if content.len() < min_size
+                        || content.starts_with("[compacted")
+                        || content.contains("evidence_fetch")
+                    {
+                        continue;
+                    }
+                    let original_len = content.len();
+                    let head: String = content.chars().take(HEAD).collect();
+                    let tail: String = content.chars().skip(content.chars().count().saturating_sub(TAIL)).collect();
+                    let replacement = match self.preserve_evidence(session_id, seq, "overflow-elision", content) {
+                        Some(id) => format!(
+                            "[output elided — {original_len} chars total; full text: evidence_fetch id {id}]
+{head}
+…[{original_len} chars total]…
+{tail}"
+                        ),
+                        None => "[output elided — evidence preservation FAILED; this output is unrecoverable]".into(),
+                    };
+                    saved += original_len.saturating_sub(replacement.len());
+                    *content = replacement;
+                    elided += 1;
+                }
+            }
+        }
+        (elided, saved)
+    }
+
     fn preserve_evidence(&self, session_id: &str, seq: i64, source: &str, content: &str) -> Option<i64> {
         if content.is_empty() {
             return None;
