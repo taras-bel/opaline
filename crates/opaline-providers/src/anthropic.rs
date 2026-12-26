@@ -99,7 +99,30 @@ impl Anthropic {
         if !tools.is_empty() {
             body["tools"] = tools.into();
         }
-        if let Some(temp) = req.temperature {
+        // Effort → extended-thinking budget (O4-02). The mapping numbers
+        // are judgment calls pinned in one place: Anthropic's floor is
+        // 1024 budget tokens, and max_tokens must EXCEED the budget or
+        // the API rejects the request outright — so the floor moves with
+        // the budget, never silently below it.
+        let thinking_budget = req.effort.as_deref().map(|e| match e {
+            "low" => 2048u32,
+            "high" => 32_000,
+            // medium and every unknown spelling land here — an effort the
+            // user set must do something, never silently nothing.
+            _ => 10_000,
+        });
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            let floor = budget + 1024;
+            let current = body["max_tokens"].as_u64().unwrap_or(0) as u32;
+            if current < floor {
+                body["max_tokens"] = json!(floor);
+            }
+            // Extended thinking is incompatible with temperature on this
+            // wire — the API hard-errors when both ride, and thinking is
+            // the setting the user explicitly asked for.
+            body.as_object_mut().map(|o| o.remove("temperature"));
+        } else if let Some(temp) = req.temperature {
             body["temperature"] = temp.into();
         }
         body
@@ -345,6 +368,13 @@ fn serialize_message(m: &Message) -> Option<Value> {
                     "source": {"type": "base64", "media_type": mime, "data": data},
                 }));
             }
+            // Reasoning never re-enters the wire: extended-thinking blocks
+            // are signature-bearing, and opaline's canonical history does
+            // not preserve signatures — re-sending stripped or modified
+            // thinking is exactly what Anthropic rejects. Dropping them is
+            // the documented honest degradation (O4-02): thinking still
+            // happens server-side per turn, it simply does not round-trip,
+            // which is legal outside strict tool-loop verification.
             Part::Reasoning { .. } => {}
         }
     }
@@ -408,4 +438,56 @@ mod tests {
         assert!(body["max_tokens"].as_u64().unwrap() > 0);
         assert_eq!(body["stream"], true);
     }
+
+    fn body_req() -> CompletionRequest {
+        CompletionRequest {
+            model: "claude-test".into(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn effort_becomes_thinking_budget_with_max_tokens_floor() {
+        let low = Anthropic::body(&CompletionRequest { effort: Some("low".into()), ..body_req() });
+        assert_eq!(low["thinking"]["type"], "enabled");
+        assert_eq!(low["thinking"]["budget_tokens"], 2048);
+        assert!(low["max_tokens"].as_u64().unwrap() >= 2048 + 1024, "floor clears the budget");
+
+        let high = Anthropic::body(&CompletionRequest { effort: Some("high".into()), ..body_req() });
+        assert_eq!(high["thinking"]["budget_tokens"], 32_000);
+        assert!(high["max_tokens"].as_u64().unwrap() >= 33_024, "the default 8192 widened past the budget");
+
+        // unrecognized effort still does something — never silent nothing
+        let odd = Anthropic::body(&CompletionRequest { effort: Some("xmedium".into()), ..body_req() });
+        assert_eq!(odd["thinking"]["budget_tokens"], 10_000);
+
+        // explicit max_tokens wins when it already clears the budget
+        let explicit = Anthropic::body(&CompletionRequest {
+            effort: Some("low".into()),
+            max_tokens: Some(20_000),
+            ..body_req()
+        });
+        assert_eq!(explicit["max_tokens"], 20_000);
+    }
+
+    #[test]
+    fn temperature_drops_when_thinking_enabled() {
+        let body = Anthropic::body(&CompletionRequest {
+            effort: Some("low".into()),
+            temperature: Some(0.7),
+            ..body_req()
+        });
+        assert!(body.get("temperature").is_none(), "thinking+temperature 400s on this wire");
+
+        // without effort temperature rides normally
+        let plain = Anthropic::body(&CompletionRequest { temperature: Some(0.7), ..body_req() });
+        assert!((plain["temperature"].as_f64().unwrap() - 0.7).abs() < 0.001);
+        assert!(plain.get("thinking").is_none(), "no bogus thinking default");
+    }
+
 }
