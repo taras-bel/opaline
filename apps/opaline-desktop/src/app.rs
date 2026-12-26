@@ -836,7 +836,7 @@ impl OpalineApp {
                 Some(DisplayItem::Reasoning { text }) => text.push_str(&delta),
                 _ => self.items.push(DisplayItem::Reasoning { text: delta }),
             },
-            RuntimeEvent::ToolCallStarted { name, args } => {
+            RuntimeEvent::ToolCallStarted { id, name, args } => {
                 // A tool boundary closes the bubble of the lane that acts,
                 // not whatever bubble happens to sit last — the partner's
                 // monologue is not interrupted by this lane's hands.
@@ -851,14 +851,17 @@ impl OpalineApp {
                     }
                 }
                 let summary = crate::transcript::summarize_args(&args);
-                self.items.push(DisplayItem::Tool { name, summary, status: ToolStatus::Running, preview: String::new() });
+                self.items.push(DisplayItem::Tool { call_id: id, name, summary, status: ToolStatus::Running, preview: String::new() });
             }
-            RuntimeEvent::ToolCompleted { name, preview, is_error, millis } => {
-                // Concurrent sides interleave tool rows — the completion
-                // belongs to the most recent RUNNING row of the same tool,
-                // which is not necessarily the last item anymore.
+            RuntimeEvent::ToolCompleted { id, name, preview, is_error, millis } => {
+                // Pairing is by the provider's tool-call id, not position
+                // or name: parallel read batches and duo lanes interleave
+                // same-name completions in any order, and only the id
+                // survives the shuffle. The name-match fallback covers
+                // rows rebuilt from history, which never run anyway.
                 let row = self.items.iter_mut().rev().find(|it| {
-                    matches!(it, DisplayItem::Tool { name: n, status: ToolStatus::Running, .. } if *n == name)
+                    matches!(it, DisplayItem::Tool { call_id: c, status: ToolStatus::Running, .. } if *c == id)
+                    || matches!(it, DisplayItem::Tool { call_id: c, name: n, status: ToolStatus::Running, .. } if c.is_empty() && *n == name)
                 });
                 if let Some(DisplayItem::Tool { status, preview: p, .. }) = row {
                     *status = if is_error { ToolStatus::Errored } else { ToolStatus::Done };
@@ -881,8 +884,22 @@ impl OpalineApp {
                     }
                 }
             }
-            RuntimeEvent::ToolDenied { name, reason } => {
-                self.items.push(DisplayItem::Tool { name, summary: String::new(), status: ToolStatus::Denied, preview: reason });
+            RuntimeEvent::ToolDenied { id, name, reason } => {
+                // A denial resolves the Running row the Started event
+                // already opened (execute_one announces the call before
+                // adjudication) — without this the row spun forever and a
+                // second row duplicated it. Only when no such row exists
+                // (events replayed, or a denial without a start) does the
+                // denial stand alone.
+                let row = self.items.iter_mut().rev().find(|it| {
+                    matches!(it, DisplayItem::Tool { call_id: c, status: ToolStatus::Running, .. } if *c == id)
+                });
+                if let Some(DisplayItem::Tool { status, preview, .. }) = row {
+                    *status = ToolStatus::Denied;
+                    *preview = reason;
+                } else {
+                    self.items.push(DisplayItem::Tool { call_id: id, name, summary: String::new(), status: ToolStatus::Denied, preview: reason });
+                }
             }
             RuntimeEvent::ToolPermissionAsked { .. } => {}
             RuntimeEvent::TurnStarted { seq } => {

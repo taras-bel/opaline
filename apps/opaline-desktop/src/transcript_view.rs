@@ -64,7 +64,7 @@ pub fn render_item(ui: &mut Ui<'_>, item: &DisplayItem) {
                 });
             });
         }
-        DisplayItem::Tool { name, summary, status, preview } => tool_row(ui, name, summary, *status, preview),
+        DisplayItem::Tool { name, summary, status, preview, .. } => tool_row(ui, name, summary, *status, preview),
         DisplayItem::Delegation { instruction, status, nested, .. } => delegation_block(ui, instruction, *status, nested),
         DisplayItem::System { text } => {
             // A divider with the note in the middle: session boundaries and

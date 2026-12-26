@@ -114,12 +114,14 @@ fn fixture_app() -> OpalineApp {
             author: String::new(),
         },
         DisplayItem::Tool {
+            call_id: "test-call".to_string(),
             name: "write_file".into(),
             summary: "fib.py".into(),
             status: ToolStatus::Done,
             preview: "wrote 12 lines (342ms)".into(),
         },
         DisplayItem::Tool {
+            call_id: "test-call".to_string(),
             name: "shell".into(),
             summary: "python fib.py".into(),
             status: ToolStatus::Errored,
@@ -1275,8 +1277,10 @@ fn rich_app(dir: &std::path::Path) -> OpalineApp {
             done: true,
             author: String::new(),
         },
-        DisplayItem::Tool { name: "write_file".into(), summary: "fib.py".into(), status: ToolStatus::Done, preview: "wrote 6 lines (12ms)".into() },
-        DisplayItem::Tool { name: "shell".into(), summary: "pytest -q".into(), status: ToolStatus::Running, preview: String::new() },
+        DisplayItem::Tool {
+            call_id: "test-call".to_string(), name: "write_file".into(), summary: "fib.py".into(), status: ToolStatus::Done, preview: "wrote 6 lines (12ms)".into() },
+        DisplayItem::Tool {
+            call_id: "test-call".to_string(), name: "shell".into(), summary: "pytest -q".into(), status: ToolStatus::Running, preview: String::new() },
     ];
     app
 }
@@ -1666,7 +1670,8 @@ fn heavy_app() -> OpalineApp {
             done: true,
             author: String::new(),
         });
-        items.push(DisplayItem::Tool { name: "shell".into(), summary: "cargo test".into(), status: ToolStatus::Done, preview: "test result: ok. 12 passed".into() });
+        items.push(DisplayItem::Tool {
+            call_id: "test-call".to_string(), name: "shell".into(), summary: "cargo test".into(), status: ToolStatus::Done, preview: "test result: ok. 12 passed".into() });
     }
     app.items = items;
     app
@@ -2782,6 +2787,7 @@ fn delegation_block_renders_nested_ward_work() {
         status: crate::transcript::ToolStatus::Done,
         nested: vec![
             crate::transcript::DisplayItem::Tool {
+            call_id: "test-call".to_string(),
                 name: "write_file".into(),
                 summary: "hello.txt".into(),
                 status: crate::transcript::ToolStatus::Done,
@@ -2900,6 +2906,7 @@ fn duo_lanes_split_only_on_their_own_boundaries() {
         app.apply_runtime_event(opaline_core::RuntimeEvent::Authored(
             author.to_string(),
             Box::new(opaline_core::RuntimeEvent::ToolCallStarted {
+                id: "tc-1".to_string(),
                 name: "read_file".to_string(),
                 args: serde_json::json!({"path": "x"}),
             }),
@@ -2944,6 +2951,7 @@ fn duo_transcript_attributes_voices() {
         author: "swe-2-1".into(),
     });
     app.items.push(crate::transcript::DisplayItem::Tool {
+            call_id: "test-call".to_string(),
         name: "write_file".into(),
         summary: "duo-proof.txt".into(),
         status: crate::transcript::ToolStatus::Done,

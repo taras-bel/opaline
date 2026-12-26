@@ -1556,18 +1556,18 @@ async fn run(
                     use std::io::Write;
                     let _ = std::io::stdout().flush();
                 }
-                RuntimeEvent::ToolCallStarted { name, args } => {
+                RuntimeEvent::ToolCallStarted { name, args, .. } => {
                     if in_reasoning {
                         print!("\x1b[0m");
                         in_reasoning = false;
                     }
                     println!("\n[tool → {name}] {}", brief(&args));
                 }
-                RuntimeEvent::ToolCompleted { name, preview, is_error, millis } => {
+                RuntimeEvent::ToolCompleted { name, preview, is_error, millis, .. } => {
                     let mark = if is_error { "✗" } else { "✓" };
                     println!("[tool {mark} {name} {millis}ms] {}", preview.lines().next().unwrap_or(""));
                 }
-                RuntimeEvent::ToolDenied { name, reason } => {
+                RuntimeEvent::ToolDenied { name, reason, .. } => {
                     println!("[tool ⊘ {name}] denied: {reason}");
                 }
                 RuntimeEvent::ToolPermissionAsked { name, granted, .. } => {
@@ -2084,7 +2084,7 @@ async fn run_headless_impl(
                         let _ = std::io::stdout().flush();
                     }
                 }
-                RuntimeEvent::ToolCallStarted { name, args } => {
+                RuntimeEvent::ToolCallStarted { name, args, .. } => {
                     if !quiet {
                         println!("
 [tool → {name}] {}", brief(&args));

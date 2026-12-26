@@ -18,7 +18,7 @@ pub enum DisplayItem {
     /// is the solo default and renders exactly as before.
     Assistant { text: String, done: bool, author: String },
     Reasoning { text: String },
-    Tool { name: String, summary: String, status: ToolStatus, preview: String },
+    Tool { call_id: String, name: String, summary: String, status: ToolStatus, preview: String },
     System { text: String },
     /// The agent's working task list — one updatable item per transcript,
     /// not a log: the list IS the state. (content, status) pairs straight
@@ -91,8 +91,9 @@ pub fn append_historical_authored(items: &mut Vec<DisplayItem>, message: &opalin
                 items.push(DisplayItem::Assistant { text, done: true, author: author.to_string() });
             }
             for part in &message.parts {
-                if let Part::ToolCall { name, arguments, .. } = part {
+                if let Part::ToolCall { id, name, arguments } = part {
                     items.push(DisplayItem::Tool {
+                        call_id: id.clone(),
                         name: name.clone(),
                         summary: summarize_args(arguments),
                         status: ToolStatus::Done,

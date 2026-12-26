@@ -137,7 +137,7 @@ pub async fn run_eval(
     while let Some(ev) = rx.recv().await {
         match ev {
             RuntimeEvent::TextDelta(t) => record.final_text.push_str(&t),
-            RuntimeEvent::ToolCallStarted { name, args } => {
+            RuntimeEvent::ToolCallStarted { name, args, .. } => {
                 record.tool_calls += 1;
                 record.tools_used.push(name.clone());
                 if name == "shell" {
