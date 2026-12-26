@@ -2122,6 +2122,13 @@ fn is_context_overflow(error: &str) -> bool {
         "too many input tokens",
         "payload too large",
         "request too large",
+        // llama.cpp verbatim: "request (N tokens) exceeds the available
+        // context size (M tokens)" — plus its structured type
+        // exceed_context_size_error when the JSON body rides the error
+        // chain. The LOCAL inference engine's wording is the one the
+        // emergency path cannot afford to miss.
+        "context size",
+        "context_size",
     ]
     .iter()
     .any(|signature| e.contains(signature))
@@ -2736,7 +2743,7 @@ mod compaction_tests {
         )
         .with_context_window(16384);
 
-        let file_body = "fn main() {}\n".repeat(220); // ~3KB of write payload
+        let file_body = "fn main() {}\n".repeat(1600); // ~22KB — the DoD size class
         let original_args = serde_json::json!({"path": "src/main.rs", "content": file_body});
         let original_json = serde_json::to_string(&original_args).unwrap();
         let mut history = vec![Message::user("задача")];
@@ -3092,6 +3099,7 @@ mod compaction_tests {
             "invalid_request_error: context_length_exceeded",
             "400 prompt is too long: 250000 tokens > 200000 maximum",
             "The input token count (130000) exceeds the maximum number of tokens allowed (128000).",
+            "request (15014 tokens) exceeds the available context size (8192 tokens), try increasing it",
             "413 Payload Too Large",
         ] {
             assert!(is_context_overflow(sample), "must match: {sample}");

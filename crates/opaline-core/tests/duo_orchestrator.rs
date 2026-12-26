@@ -356,14 +356,26 @@ async fn budget_stops_endless_work() {
     .await;
     assert!(budget_note, "the budget never closed the cycle");
 
-    let total = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
-    // Moves are counted per completed turn; completions per turn vary.
-    // The honest bound: far fewer than infinity, at least the budget.
-    assert!(total >= 2, "barely any work happened: {total}");
-    assert!(total < 200, "the budget failed to contain the burn: {total}");
+    // The burn count AT the moment the budget fires is not the property:
+    // the 250ms poll cadence means fast machines burn more inside the
+    // grace window than slow ones — any absolute bound is a machine-speed
+    // lottery (macOS CI hit 213 against a <200 bound written on a faster
+    // box). The honest containment property is what happens AFTER: the
+    // note is out, the interrupt propagates, and the burn must STOP —
+    // bounded only by the wind-down of in-flight turns, which scripted
+    // instant providers complete in single digits.
+    let at_note = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
 
     drop(control);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
+    assert!(finished.is_ok(), "without containment the discussion never ends — the run would hang forever");
+
+    let total = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
+    assert!(total >= 2, "barely any work happened: {total}");
+    assert!(
+        total - at_note <= 20,
+        "the burn continued past the budget note: {at_note} at note, {total} at end — the interrupt is not propagating"
+    );
 }
 
 /// No self-answering: a side whose partner never speaks does not keep
