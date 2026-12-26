@@ -184,28 +184,50 @@ impl OpalineConfig {
     }
 
     pub fn load_from(path: &PathBuf) -> Self {
+        let bak = path.with_extension("json.bak");
+        // Recovery ladder, best to worst (O3-10): the live config; then the
+        // last-known-good backup every save maintains; only then defaults.
+        // A corrupt original is always preserved as .corrupt for hand
+        // salvage before anything degrades — the keys inside are usually
+        // still recoverable.
         let mut config: Self = match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(parsed) => parsed,
                 Err(e) => {
-                    // A corrupt config must NEVER silently evaporate every
-                    // provider and key the user ever entered — the original
-                    // unwrap_or_default did exactly that, and the first the
-                    // user heard of it was an empty provider list. Preserve
-                    // the evidence next to the original before degrading:
-                    // the keys inside are usually still recoverable by hand.
-                    let backup = path.with_extension("json.corrupt");
-                    let _ = std::fs::copy(path, &backup);
-                    eprintln!(
-                        "opaline: config at {} is not valid JSON ({e}) — starting from defaults; \
-                         the corrupt original was preserved at {}",
-                        path.display(),
-                        backup.display()
-                    );
-                    Self::default()
+                    let corrupt = path.with_extension("json.corrupt");
+                    let _ = std::fs::copy(path, &corrupt);
+                    match std::fs::read_to_string(&bak).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+                        Some(restored) => {
+                            eprintln!(
+                                "opaline: config at {} is not valid JSON ({e}) — RESTORED the last-known-good                                  backup {}; the corrupt original was preserved at {}",
+                                path.display(), bak.display(), corrupt.display()
+                            );
+                            restored
+                        }
+                        None => {
+                            eprintln!(
+                                "opaline: config at {} is not valid JSON ({e}) and no backup exists — starting                                  from defaults; the corrupt original was preserved at {}",
+                                path.display(), corrupt.display()
+                            );
+                            Self::default()
+                        }
+                    }
                 }
             },
-            Err(_) => Self::default(),
+            Err(_) => {
+                // Missing entirely — the remove+rename gap used to produce
+                // exactly this state mid-crash. The backup closes it.
+                match std::fs::read_to_string(&bak).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+                    Some(restored) => {
+                        eprintln!(
+                            "opaline: config at {} is missing — restored the last-known-good backup {}",
+                            path.display(), bak.display()
+                        );
+                        restored
+                    }
+                    None => Self::default(),
+                }
+            }
         };
         config.config_path = Some(path.clone());
         config
@@ -220,20 +242,40 @@ impl OpalineConfig {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        // Atomic replace: write-temp-then-rename. The plain truncate+write
-        // meant a crash mid-save left a HALF-WRITTEN config, which the load
-        // path then "recovered" by silently resetting everything to factory
-        // — a power flicker at the wrong millisecond used to cost the user
-        // every provider key. On Windows rename over an existing file needs
-        // the target gone first, and the small race that opens is still a
-        // full-file-not-corrupt-file story: worst case the NEXT save
-        // re-creates it.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
+        // Atomic replace without the gap (O3-10). The old remove+rename
+        // sequence left a window where the config simply did not exist —
+        // a crash inside it cost every provider key, the exact failure the
+        // tmp-file dance was invented to prevent. Order of operations:
+        //   1. the current VALID config is copied to .json.bak — the
+        //      last-known-good the recovery path restores from;
+        //   2. the new content lands in a tmp file and is fsynced — a
+        //      power-cut must not hand rename a zero-filled shell;
+        //   3. the replace is atomic-per-platform: MoveFileExW with
+        //      REPLACE_EXISTING|WRITE_THROUGH on Windows, plain rename
+        //      on unix (posix rename over an existing file IS atomic).
         if path.exists() {
-            std::fs::remove_file(path)?;
+            if let Ok(existing) = std::fs::read_to_string(path) {
+                if serde_json::from_str::<serde_json::Value>(&existing).is_ok() {
+                    let _ = std::fs::copy(path, path.with_extension("json.bak"));
+                }
+            }
         }
-        std::fs::rename(&tmp, path)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
+        replace_file(&tmp, path)?;
+        // The file carries key material (until the keychain migration
+        // completes) — user-only read/write on unix, the same contract
+        // ssh enforces on its own keys.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -296,6 +338,32 @@ mod tests {
             text_tools: false,
             context_window_tokens: None,
         }
+    }
+
+    /// O3-10 regression: kill-during-save must never cost the config.
+    /// The .bak written before each save restores providers when the live
+    /// file is corrupt or missing entirely.
+    #[test]
+    fn corrupt_or_missing_config_recovers_from_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = OpalineConfig::default();
+        config.providers.push(entry("kimi", &["k3"]));
+        // save twice: the second save backs up the first known-good state
+        config.save_to(&path).unwrap();
+        config.save_to(&path).unwrap();
+        assert!(path.with_extension("json.bak").exists(), "the backup exists after save");
+
+        // Case 1: main file corrupted mid-write — load restores the backup.
+        std::fs::write(&path, "{ not json").unwrap();
+        let recovered = OpalineConfig::load_from(&path);
+        assert_eq!(recovered.providers.len(), 1, "corrupt main recovers from .bak");
+        assert!(path.with_extension("json.corrupt").exists(), "evidence preserved");
+
+        // Case 2: main file gone entirely (the old remove+rename gap).
+        std::fs::remove_file(&path).unwrap();
+        let recovered = OpalineConfig::load_from(&path);
+        assert_eq!(recovered.providers.len(), 1, "missing main recovers from .bak");
     }
 
     #[test]
@@ -382,4 +450,46 @@ mod tests {
         let loaded: MentorSelection = serde_json::from_str(&text).unwrap();
         assert_eq!(loaded, selection);
     }
+}
+
+/// Atomic target replacement per platform. Windows std rename refuses to
+/// overwrite — the reason the old code deleted the target first and opened
+/// the gap; MoveFileExW with REPLACE_EXISTING is the atomic primitive the
+/// OS actually offers. WRITE_THROUGH pushes the metadata to disk with the
+/// rename, so a power-cut cannot leave the directory entry pointing at
+/// never-flushed data.
+#[cfg(windows)]
+fn replace_file(tmp: &PathBuf, path: &PathBuf) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(p: &std::path::Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let from = wide(tmp);
+    let to = wide(path);
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        anyhow::bail!("MoveFileExW failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &PathBuf, path: &PathBuf) -> anyhow::Result<()> {
+    // posix rename over an existing file is atomic by specification.
+    std::fs::rename(tmp, path)?;
+    // fsync the directory so the rename itself is durable, not merely
+    // issued — the same power-cut logic as the file-data fsync above.
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
