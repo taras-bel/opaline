@@ -1,6 +1,20 @@
-//! Subscription intelligence: built-in provider presets and the detection
-//! of installed harnesses riding their own subscription sign-ins. Data-only
-//! pure functions — no runtime machinery lives here.
+//! Detection of installed agent CLI harnesses and the subscription
+//! surfaces they unlock — the honest name for what this module is. What
+//! detection actually means, stated once and never exaggerated downstream:
+//!
+//! - PRESENCE means the executable was found on PATH (or a fixed install
+//!   location) by the mentor scan. Nothing more.
+//! - AUTHENTICATED means a credential file the harness is documented to
+//!   write at sign-in exists at its well-known path. Presence is a
+//!   heuristic — expiry and validity are NOT verified, and some harnesses
+//!   store credentials in the OS keychain instead of any file, which a
+//!   file probe can never see. `Unknown` therefore means exactly what it
+//!   says: sign-in status unknown, never "not signed in".
+//! - No harness is ever probed by INVOKING it: half of them treat a bare
+//!   launch as an interactive login prompt, and a hanging child is worse
+//!   than an honest unknown.
+//!
+//! Data-only pure functions — no runtime machinery lives here.
 
 use crate::config::{ProviderEntry, ProviderKind};
 use crate::mentor::CliMentor;
@@ -127,6 +141,70 @@ pub fn preset_entry(preset: &ProviderPreset, api_key: Option<String>) -> Option<
     })
 }
 
+/// Sign-in evidence for one harness, as honestly graded as a file probe
+/// allows. There is deliberately no `NotAuthenticated` variant: absence
+/// of a file proves nothing (keychain-backed harnesses, env-var keys),
+/// so the probe's negative is Unknown, never an accusation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStatus {
+    /// The credential file the harness writes at sign-in exists. Expiry
+    /// unverified — this is "signed in at some point", not "works now".
+    Authenticated,
+    /// No credential evidence at the paths we know, or no probe exists
+    /// for this harness at all. The user may still be fully signed in.
+    Unknown,
+}
+
+impl AuthStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthStatus::Authenticated => "sign-in: credential file present",
+            AuthStatus::Unknown => "sign-in: unknown",
+        }
+    }
+}
+
+/// Well-known credential files per harness, relative to the user's home.
+/// Every entry is a path the vendor's own documentation or install layout
+/// evidences — qwen's is verified live on the development machine. Gaps
+/// are deliberate: inventing probe paths would manufacture false Unknowns.
+fn credential_probe_paths(cli_id: &str) -> &'static [&'static str] {
+    match cli_id {
+        // qwen-code is a gemini-cli fork sharing the oauth layout;
+        // verified present on a machine with a working qwen sign-in.
+        "qwen" => &[".qwen/oauth_creds.json"],
+        "gemini" => &[".gemini/oauth_creds.json"],
+        // codex writes auth.json on `codex login` with ChatGPT sign-in.
+        // API-key users have no file — correctly Unknown, not a false negative accusation.
+        "codex" => &[".codex/auth.json"],
+        // claude code writes .credentials.json on Linux/macOS sign-in;
+        // Windows sign-ins live in Credential Manager — file absent there
+        // means Unknown either way, which is the honest answer.
+        "claude" => &[".claude/.credentials.json"],
+        // opencode documents its auth store under the XDG data home layout.
+        "opencode" => &[".local/share/opencode/auth.json"],
+        _ => &[],
+    }
+}
+
+/// The probe itself, testable: home in, status out. Any one present
+/// candidate suffices — the layouts are alternatives, not a checklist.
+pub fn probe_auth_in(cli_id: &str, home: &std::path::Path) -> AuthStatus {
+    for rel in credential_probe_paths(cli_id) {
+        if home.join(rel).is_file() {
+            return AuthStatus::Authenticated;
+        }
+    }
+    AuthStatus::Unknown
+}
+
+fn probe_auth(cli_id: &str) -> AuthStatus {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return AuthStatus::Unknown;
+    };
+    probe_auth_in(cli_id, std::path::Path::new(&home))
+}
+
 /// One detected harness and every subscription surface it unlocks. The
 /// detection itself is the mentor scan — presence is the configuration —
 /// and this struct is the report-shaped view over it: the same data the
@@ -151,6 +229,8 @@ pub struct HarnessSurfaces {
     /// The harness's model catalog from detection, owned — advisory data,
     /// empty where selection is fixed or free-form.
     pub models: Vec<String>,
+    /// Sign-in evidence — see the enum for exactly what each grade means.
+    pub auth: AuthStatus,
 }
 
 /// Scan the real machine: PATH harnesses plus the fixed-install-location
@@ -180,6 +260,7 @@ fn surfaces_from_mentors(mentors: &[CliMentor]) -> Vec<HarnessSurfaces> {
             contractor: false,
             provider_preset: preset_for_harness(&m.id),
             models: m.models.iter().map(|s| s.to_string()).collect(),
+            auth: probe_auth(&m.id),
         })
         .collect()
 }
@@ -229,6 +310,32 @@ mod tests {
     }
 
     #[test]
+
+    #[test]
+    fn credential_probe_grades_exactly_what_the_files_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        // nothing on disk — never an accusation, just unknown
+        assert_eq!(probe_auth_in("qwen", home), AuthStatus::Unknown);
+        // the documented file flips exactly the probed harness
+        let qwen_dir = home.join(".qwen");
+        std::fs::create_dir_all(&qwen_dir).unwrap();
+        std::fs::write(qwen_dir.join("oauth_creds.json"), "{}").unwrap();
+        assert_eq!(probe_auth_in("qwen", home), AuthStatus::Authenticated);
+        // another harness's file does not leak across ids
+        assert_eq!(probe_auth_in("gemini", home), AuthStatus::Unknown);
+        // probe-less harnesses are unknown even with a full home —
+        // inventing probe paths would manufacture false assurance
+        assert_eq!(probe_auth_in("aider", home), AuthStatus::Unknown);
+    }
+
+    #[test]
+    fn unknown_is_never_spelled_not_authenticated() {
+        // the enum's honesty contract: no negative variant exists at all,
+        // so no consumer can accuse a keychain-signed-in user of being logged out
+        assert_eq!(AuthStatus::Unknown.label(), "sign-in: unknown");
+    }
+
     fn every_preset_kind_is_a_known_provider_kind() {
         for preset in provider_presets() {
             assert!(

@@ -2364,6 +2364,7 @@ fn subscriptions_report() -> anyhow::Result<()> {
             if s.mentor { "✓" } else { "—" },
             if s.contractor { "✓" } else { "—" },
         );
+        println!("  {}", s.auth.label());
         if s.models.is_empty() {
             println!("  catalog:   (none — selection is harness-managed or free-form)");
         } else {

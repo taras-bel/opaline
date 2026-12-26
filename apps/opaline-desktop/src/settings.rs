@@ -353,6 +353,17 @@ fn render_subscription_row(
                 if harness.mentor {
                     crate::widgets::icon_chip(ui, cpui::IconName::Check, "ментор", Some(tk.success));
                 }
+                // Honest sign-in grading (O4-05): "credential file present"
+                // is evidence, "unknown" is never an accusation — keychain
+                // and env-var sign-ins are invisible to a file probe.
+                match harness.auth {
+                    opaline_core::subscriptions::AuthStatus::Authenticated => {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Check, "вход выполнен", Some(tk.success));
+                    }
+                    opaline_core::subscriptions::AuthStatus::Unknown => {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Info, "вход неизвестен", None);
+                    }
+                }
             });
             if let Some(preset) = harness.provider_preset {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
