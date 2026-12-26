@@ -1440,6 +1440,11 @@ async fn run(
     // plane nor disarm the memory.
     let mut system_prompt = if freehand { opaline_core::prompt::freehand_prompt().to_string() } else { format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra) };
     let engine = PermissionEngine::new(*mode);
+    // Plan mode's mechanical distinction: exactly one writable file — the
+    // session's plan document. Everything else stays read-only hard.
+    if matches!(mode, opaline_core::PermissionMode::Plan) {
+        engine.set_plan_file(Some(format!(".opaline/plan-{session_id}.md")));
+    }
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let hooks = opaline_core::HookSet::load(&workspace);
     if let Some((driver_ref, ward_ref)) = &mentor_refs {

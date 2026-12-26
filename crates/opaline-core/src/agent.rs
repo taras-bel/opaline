@@ -1304,7 +1304,7 @@ impl AgentRuntime {
             if !matches!(risk, RiskClass::Read) {
                 return false;
             }
-            if !matches!(self.permissions.check(name, &summarize_args(a), risk), Verdict::Allow) {
+            if !matches!(self.permissions.check(name, a, risk), Verdict::Allow) {
                 return false;
             }
             executable += 1;
@@ -1495,7 +1495,7 @@ impl AgentRuntime {
 
         let summary = summarize_args(args);
         let risk = tool.risk(args);
-        match self.permissions.check(name, &summary, risk) {
+        match self.permissions.check(name, args, risk) {
             Verdict::Deny(reason) => {
                 let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
                 return opaline_tools::error_output(format!("permission denied: {reason}"));
