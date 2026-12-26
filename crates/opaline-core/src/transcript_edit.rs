@@ -230,10 +230,6 @@ pub fn load_edited_with_meta(path: &Path) -> Option<(Vec<Message>, Option<i64>)>
     if messages.is_empty() { None } else { Some((messages, watermark)) }
 }
 
-fn render(messages: &[Message]) -> String {
-    render_with_watermark(messages, None)
-}
-
 fn render_with_watermark(messages: &[Message], watermark: Option<i64>) -> String {
     // The watermark is the store's MAX(message id) at projection time —
     // rows beyond it were written to the append-only audit AFTER this
