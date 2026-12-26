@@ -23,13 +23,59 @@ pub const MODEL_FORMAT: &str = "opaline-model/v1";
 /// disk with a ten-thousand-leg table.
 pub const MAX_PARTS: usize = 512;
 
+/// One named parameter. The bare-number form is the original v1 wire
+/// shape; the ranged form carries the slider domain Open Maker's schema
+/// proved out: a parameter without min/max/step is a number no inspector
+/// can honestly offer a slider for — the domain would be invented per
+/// panel. Untagged serde keeps legacy files byte-stable: a Number writes
+/// back as a bare number, a Ranged as the object.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Param {
+    Number(f64),
+    Ranged {
+        value: f64,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        step: Option<f64>,
+    },
+}
+
+impl Param {
+    pub fn value(self) -> f64 {
+        match self {
+            Param::Number(v) => v,
+            Param::Ranged { value, .. } => value,
+        }
+    }
+
+    /// The slider domain when the parameter declares one. `None` means
+    /// the inspector falls back to a derived span — never a pretend truth.
+    pub fn range(self) -> Option<(f64, f64, Option<f64>)> {
+        match self {
+            Param::Number(_) => None,
+            Param::Ranged { min, max, step, .. } => Some((min, max, step)),
+        }
+    }
+
+    /// `value` re-set, preserving the domain — the slider's write path:
+    /// dragging a ranged parameter must not strip its range off the file.
+    pub fn with_value(self, value: f64) -> Param {
+        match self {
+            Param::Number(_) => Param::Number(value),
+            Param::Ranged { min, max, step, .. } => Param::Ranged { value, min, max, step },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRecipe {
     pub format: String,
     /// Named numbers the parts reference as `{name}`. Deterministic
     /// ordering (BTreeMap) keeps generated models stable across saves.
     #[serde(default)]
-    pub params: BTreeMap<String, f64>,
+    pub params: BTreeMap<String, Param>,
     #[serde(default)]
     pub parts: Vec<RecipePart>,
 }
@@ -205,10 +251,11 @@ impl ModelRecipe {
         };
         let name = &rest[..close];
         let tail = &rest[close + 1..];
-        let base = *self
+        let base = self
             .params
             .get(name)
-            .ok_or_else(|| anyhow::anyhow!("'{text}' references undefined param '{name}'"))?;
+            .ok_or_else(|| anyhow::anyhow!("'{text}' references undefined param '{name}'"))?
+            .value();
         let Some(op) = tail.chars().next() else {
             return Ok(base);
         };
@@ -298,6 +345,53 @@ mod tests {
     }
 
     /// The recipe's shape is the agent-facing contract: roundtrip keeps
+    #[test]
+    fn ranged_params_roundtrip_and_legacy_numbers_stay_bare() {
+        // The wire evolution: a legacy bare number reads AND WRITES as a
+        // bare number (byte-stable v1), a ranged param keeps its domain.
+        let text = r#"{
+            "format": "opaline-model/v1",
+            "params": {
+                "height": 0.9,
+                "width": { "value": 0.4, "min": 0.2, "max": 1.2, "step": 0.05 }
+            },
+            "parts": []
+        }"#;
+        let recipe: ModelRecipe = serde_json::from_str(text).unwrap();
+        assert_eq!(recipe.params["height"].value(), 0.9);
+        assert_eq!(recipe.params["height"].range(), None, "a bare number declares no domain");
+        assert_eq!(recipe.params["width"].value(), 0.4);
+        assert_eq!(recipe.params["width"].range(), Some((0.2, 1.2, Some(0.05))));
+
+        let written = serde_json::to_string(&recipe).unwrap();
+        let raw: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(raw["params"]["height"], serde_json::json!(0.9), "legacy stays bare on write");
+        assert_eq!(raw["params"]["width"]["min"], serde_json::json!(0.2), "ranged keeps the domain");
+
+        // The slider's write path: re-setting the value preserves the range.
+        let moved = recipe.params["width"].with_value(0.7);
+        assert_eq!(moved.range(), Some((0.2, 1.2, Some(0.05))));
+        assert_eq!(moved.value(), 0.7);
+        // ...and a bare number stays bare after a drag (no invented domain).
+        assert!(matches!(recipe.params["height"].with_value(1.1), Param::Number(_)));
+    }
+
+    #[test]
+    fn ranged_params_drive_generation_the_same_as_bare_numbers() {
+        let recipe: ModelRecipe = serde_json::from_str(r#"{
+            "format": "opaline-model/v1",
+            "params": { "leg": { "value": 0.5, "min": 0.2, "max": 1.0 } },
+            "parts": [{
+                "name": "leg", "primitive": "box",
+                "size": ["{leg}", "{leg}*2", "{leg}"],
+                "translation": [0, "{leg}+1", 0]
+            }]
+        }"#).unwrap();
+        let parts = recipe.generate().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!((parts[0].translation[1] - 1.5).abs() < 1e-5, "the ranged value substitutes like a bare one");
+    }
+
     /// params and parts byte-stable.
     #[test]
     fn recipe_roundtrips_through_json() {
@@ -305,7 +399,7 @@ mod tests {
         let text = serde_json::to_string(&recipe).unwrap();
         let back: ModelRecipe = serde_json::from_str(&text).unwrap();
         assert_eq!(back.format, MODEL_FORMAT);
-        assert_eq!(back.params["leg_count"], 4.0);
+        assert_eq!(back.params["leg_count"].value(), 4.0);
         assert_eq!(back.parts.len(), 2);
     }
 }

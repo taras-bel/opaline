@@ -31,6 +31,7 @@ image = "0.25.10"
 pdf-extract = "0.12.1"
 base64 = "0.23.1"
 ureq = { version = "3", features = ["json"] }
+opaline-model3d = { version = "0.1.0", path = "../../crates/opaline-model3d" }
 
 [features]
 # Forward the physics lab (rapier) to the game3d crate.

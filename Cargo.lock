@@ -3920,6 +3920,7 @@ dependencies = [
  "opaline-design",
  "opaline-fleet",
  "opaline-game3d",
+ "opaline-model3d",
  "opaline-providers",
  "opaline-storage",
  "opaline-studio",

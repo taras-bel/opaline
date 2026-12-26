@@ -37,7 +37,7 @@ impl PermissionRequest {
     }
 
     pub fn answer(&self, granted: bool) {
-        if let Some(tx) = self.responder.lock().unwrap().take() {
+        if let Some(tx) = self.responder.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
             let _ = tx.send(granted);
         }
     }

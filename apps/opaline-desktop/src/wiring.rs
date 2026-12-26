@@ -456,6 +456,7 @@ impl OpalineApp {
         // Build the driver. Channels are tagged; the old control dropping
         // closes the old driver's inbox and it winds down on its own.
         let provider_entry = self.config.provider(&provider_id).cloned();
+        let solo_ctx = provider_entry.as_ref().and_then(|e| e.context_window_bytes());
         let mut control = None;
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry) {
@@ -541,6 +542,7 @@ impl OpalineApp {
                     if is_game3d_project {
                         let bridge = crate::game3d_tools::GameToolBridge::new(
                             PathBuf::from(&workspace_path),
+                            self.game3d.tx.clone(),
                             wiring.wake.clone(),
                         );
                         tools.extend(crate::game3d_tools::game_tools(bridge));
@@ -585,6 +587,7 @@ impl OpalineApp {
                     let hooks = opaline_core::HookSet::load(&workspace_path);
                     let mut driver_provider = provider.clone();
                     let mut driver_model = model.clone();
+                    let mut driver_ctx = solo_ctx;
                     if duo_arrangement.is_some() {
                         // Duo assembles per-side inside its own fork below —
                         // neither the mentor's read-only shell nor the solo
@@ -599,7 +602,7 @@ impl OpalineApp {
                         // the session unopenable.
                         let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e)))
                             .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e))));
-                        if let Some(((mentor_p, _), (ward_p, _ward_entry))) = pair {
+                        if let Some(((mentor_p, mentor_entry), (ward_p, ward_entry))) = pair {
                             let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
                                 &tools,
                                 ward_p,
@@ -611,11 +614,13 @@ impl OpalineApp {
                                 workspace_path.clone(),
                                 &full_prompt,
                                 hooks.clone(),
+                                ward_entry.context_window_bytes(),
                             );
                             tools = mentor_tools;
                             full_prompt = mentor_prompt;
                             driver_provider = mentor_p;
                             driver_model = driver_ref.model.clone();
+                            driver_ctx = mentor_entry.context_window_bytes();
                         }
                     } else {
                         let child_tools = tools.clone();
@@ -629,7 +634,7 @@ impl OpalineApp {
                             workspace_path.clone(),
                             full_prompt.clone(),
                             hooks.clone(),
-                        )));
+                        ).with_context_window_opt(solo_ctx)));
                     }
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(
@@ -651,11 +656,15 @@ impl OpalineApp {
                     // a provider removed from config must never brick the
                     // session, it degrades to the topology that works.
                     let duo_build = duo_arrangement.and_then(|(a_ref, b_ref)| {
-                        let pa = self.config.provider(&a_ref.provider).cloned().and_then(|e| build_provider(&e));
-                        let pb = self.config.provider(&b_ref.provider).cloned().and_then(|e| build_provider(&e));
-                        pa.zip(pb).map(|pair| (a_ref, b_ref, pair))
+                        let ea = self.config.provider(&a_ref.provider).cloned();
+                        let eb = self.config.provider(&b_ref.provider).cloned();
+                        let pa = ea.as_ref().and_then(|e| build_provider(e));
+                        let pb = eb.as_ref().and_then(|e| build_provider(e));
+                        let ctx_a = ea.and_then(|e| e.context_window_bytes());
+                        let ctx_b = eb.and_then(|e| e.context_window_bytes());
+                        pa.zip(pb).map(|pair| (a_ref, b_ref, pair, ctx_a, ctx_b))
                     });
-                    let (ctrl, driver_handle) = if let Some((a_ref, b_ref, (provider_a, provider_b))) = duo_build {
+                    let (ctrl, driver_handle) = if let Some((a_ref, b_ref, (provider_a, provider_b), ctx_a, ctx_b)) = duo_build {
                         // Per-side assembly: the base toolset cloned for
                         // each, plus propose_done — the consensus flare is
                         // the only duo-specific instrument. Both runtimes
@@ -669,7 +678,8 @@ impl OpalineApp {
                         let prompt_b = format!("{full_prompt}{duo_section_b}");
                         let mk_side = |provider: Arc<dyn opaline_providers::Provider>,
                                        model: &str,
-                                       author: &'static str| {
+                                       author: &'static str,
+                                       context_bytes: Option<usize>| {
                             let mut side_tools = tools.clone();
                             side_tools.push(Arc::new(opaline_core::duo::ProposeDoneTool));
                             let runtime = AgentRuntime::new(
@@ -684,11 +694,12 @@ impl OpalineApp {
                             .with_author(author)
                             .with_auto_compact(false)
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
-                            .with_hooks(hooks.clone());
+                            .with_hooks(hooks.clone())
+                            .with_context_window_opt(context_bytes);
                             opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
                         };
-                        let side_a = mk_side(provider_a, &a_ref.model, "a");
-                        let side_b = mk_side(provider_b, &b_ref.model, "b");
+                        let side_a = mk_side(provider_a, &a_ref.model, "a", ctx_a);
+                        let side_b = mk_side(provider_b, &b_ref.model, "b", ctx_b);
                         let max_moves = 60usize; // concurrent: both sides spend from one purse
                         let orchestrator = opaline_core::duo::DuoOrchestrator::new(side_a, side_b, host.store.clone(), max_moves);
                         let sess = session_for_driver.clone();
@@ -706,7 +717,8 @@ impl OpalineApp {
                                 workspace_path.clone(),
                             )
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
-                            .with_hooks(hooks),
+                            .with_hooks(hooks)
+                            .with_context_window_opt(driver_ctx),
                         );
                         wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })
                     };
@@ -922,7 +934,17 @@ impl OpalineApp {
             WorkspaceKind::Chat | WorkspaceKind::Local => {
                 let root = wiring.workspaces_root.clone();
                 let scratch = if kind == WorkspaceKind::Chat {
-                    let dir = root.join("chat").join(name.trim().replace(' ', "-"));
+                    // Same slug discipline as worktree paths (fleet
+                    // lifecycle): a name is path DATA, not a path — any
+                    // separator or dot in user input collapses to '-'
+                    // so `../../x` can never walk out of the chat root.
+                    let safe: String = name
+                        .trim()
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                        .collect();
+                    let safe = if safe.trim_matches('-').is_empty() { "chat".to_string() } else { safe };
+                    let dir = root.join("chat").join(safe);
                     let _ = std::fs::create_dir_all(&dir);
                     dir
                 } else {

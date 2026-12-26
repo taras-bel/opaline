@@ -267,6 +267,88 @@ impl GameStudio {
     }
 
     /// Replay a recipe graph in one MaterialCraft session and export the
+    /// The param-slider's rebuild path (the inspector's «Модель» section):
+    /// the recipe on disk is already edited — this regenerates the mesh,
+    /// repaints against the CACHED material package and overwrites the
+    /// staged GLB inside the engine project. The engine's link-mode import
+    /// then reimports the asset in place — no respawn, no component surgery:
+    /// `asset_import_source` documents "link keeps the source and reimports
+    /// when it changes". What changes GEOMETRY leaves everything else —
+    /// transform, components, class slots, hierarchy — untouched.
+    ///
+    /// The destruction aspect's fragment set is recut for the new extent,
+    /// or fragments would shatter at the pre-drag size.
+    ///
+    /// Cost honesty: the repaint walks a TextureCraft process — seconds,
+    /// not frames. Callers fire this on slider RELEASE, never per drag tick
+    /// (Open Maker's rough/fine lesson, adapted: our coarse tier is the
+    /// numeric readout, the fine tier is the rebuild).
+    pub async fn rebuild_model_assets(&mut self, name: &str) -> Result<[f64; 3]> {
+        let obj_path = self.workspace.join("objects").join(format!("{name}.object.json"));
+        let object = GameObject::load(&obj_path).with_context(|| format!("load {name} for rebuild"))?;
+        let model = object.model.clone().ok_or_else(|| anyhow::anyhow!("{name}: no model aspect — nothing to rebuild"))?;
+        let recipe_path = self.workspace.join(&model);
+        let recipe = opaline_model3d::ModelRecipe::load(&recipe_path).with_context(|| format!("load recipe {}", recipe_path.display()))?;
+        let parts = recipe.generate().context("model recipe generate")?;
+
+        // mesh + extent, mirroring the placement chain's measurement.
+        let mesh_glb = self.workspace.join("build/meshes").join(format!("{name}.glb"));
+        let mut extent = [0.2f64; 3];
+        for part in &parts {
+            for v in &part.mesh.positions {
+                for a in 0..3 {
+                    extent[a] = extent[a].max((v[a] as f64 * part.scale[a] as f64).abs() * 2.0);
+                }
+            }
+        }
+        opaline_model3d::write_glb_parts(&parts, &mesh_glb).context("mesh rebuild")?;
+
+        // repaint against the cached package when there is one — a rebuild
+        // must not invent materials, so a missing .mcmat falls back to the
+        // bare mesh with the log carrying why.
+        let painted = self.workspace.join("build/painted").join(format!("{name}.glb"));
+        let mcmat = self.workspace.join("build").join(format!("{name}.mcmat"));
+        let staged_source = if mcmat.is_file() {
+            execute_texture_paint(&self.workspace, &mesh_glb, &mcmat, &painted).await.context("texture repaint")?;
+            painted
+        } else {
+            mesh_glb
+        };
+
+        let project = crate::project::hidden_project_dir(&self.workspace);
+        let asset_glb = project.join("assets").join(format!("{name}.glb"));
+        std::fs::create_dir_all(asset_glb.parent().unwrap()).ok();
+        std::fs::copy(&staged_source, &asset_glb).context("restage into project assets")?;
+
+        // the fragment set follows the new extent, same overwrite channel.
+        if let Some(destruction) = &object.destruction {
+            let preset = match destruction.preset.as_str() {
+                "wood" => opaline_model3d::Preset::Planks,
+                "glass" => opaline_model3d::Preset::Glass,
+                _ => opaline_model3d::Preset::Rubble,
+            };
+            let fragments = opaline_model3d::fracture_box(extent, destruction.pieces as usize, seed_for(name), preset);
+            let frag_path = self.workspace.join("build/meshes").join(format!("{name}_fragments.glb"));
+            let frag_parts: Vec<opaline_model3d::Part> = fragments
+                .into_iter()
+                .map(|mesh| opaline_model3d::Part {
+                    mesh,
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_slot: slot_of_preset(&destruction.preset),
+                })
+                .collect();
+            opaline_model3d::write_glb_parts(&frag_parts, &frag_path).context("fragment recut")?;
+            let staged = project.join("assets").join(frag_path.file_name().context("fragment file name")?);
+            std::fs::copy(&frag_path, &staged).context("restage fragments")?;
+        }
+        // The extent rides back so the log line can say what the model
+        // MEASURES now — Open Maker's size feedback: a number the user
+        // reads against intent, not a silent success.
+        Ok(extent)
+    }
+
     /// .mcmat package — the bridge artifact TextureCraft consumes natively.
     async fn build_mcmat(&self, recipe: &MaterialRecipe, name: &str) -> Result<PathBuf> {
         use crate::craft::{CraftClient, CraftTool};

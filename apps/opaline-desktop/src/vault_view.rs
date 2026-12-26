@@ -136,7 +136,14 @@ fn meta_line(note: &Note) -> String {
     }
     if !note.frontmatter.provenance.session.is_empty() {
         let session = &note.frontmatter.provenance.session;
-        parts.push(format!("сессия {}", &session[..session.len().min(8)]));
+        parts.push(format!("сессия {}", {
+            let end = session.len().min(8);
+            let mut end = end;
+            while !session.is_char_boundary(end) && end > 0 {
+                end -= 1;
+            }
+            &session[..end]
+        }));
     }
     if !note.frontmatter.superseded_by.is_empty() {
         parts.push(format!("⚠ замещена → {}", note.frontmatter.superseded_by));

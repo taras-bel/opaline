@@ -98,7 +98,6 @@ processes, never in the UI process.
 |---|---|
 | `apps/opaline-desktop` | The native GUI — control tower, transcript, composer, studios |
 | `apps/opaline-cli` | Headless runtime driver: `run`, `verify`, `eval`, `serve`, `review`, … |
-| `apps/opaline-gui` | Legacy egui shell (superseded by opaline-desktop) |
 | `crates/opaline-core` | Agent runtime: driver loop, tools surface, permissions, mentor mode |
 | `crates/opaline-providers` | Provider abstraction + streaming wire codecs |
 | `crates/opaline-tools` | Tool implementations: shell, files, browser, MCP client, containers |

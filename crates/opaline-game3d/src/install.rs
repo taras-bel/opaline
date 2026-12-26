@@ -20,6 +20,11 @@ pub struct InstallSpec {
     pub name: &'static str,
     pub url: String,
     pub exe: &'static str,
+    /// Expected SHA256 of the downloaded zip, lowercase hex — a retargeted
+    /// release tag or a compromised asset must fail HERE, not at first
+    /// execution of whatever landed in the managed bin. None only where
+    /// the release publishes its own SHA256SUMS (vork, verified there).
+    pub sha256: Option<&'static str>,
 }
 
 pub fn pulsar_spec() -> InstallSpec {
@@ -27,6 +32,8 @@ pub fn pulsar_spec() -> InstallSpec {
         name: "pulsar",
         url: "https://github.com/Far-Beyond-Pulsar/Pulsar-Native/releases/download/v0.3.3/pulsar_engine-windows-x86_64.zip".into(),
         exe: if cfg!(windows) { "pulsar_engine.exe" } else { "pulsar_engine" },
+        // Measured 2026-12-25 from the downloaded asset (D:\g3d-dl\pulsar.zip).
+        sha256: Some("3a55aa56575eed733e2ebf3200458c292d5897cd1ade684bdca6347f48444ce4"),
     }
 }
 
@@ -39,14 +46,15 @@ pub fn craft_spec(tool: CraftTool) -> InstallSpec {
         CraftTool::Sound => ("soundcraft", "soundcraft-cli.exe"),
         CraftTool::Effect => ("effectcraft", "effectcraft-cli.exe"),
     };
-    // Urls are format-stable per the storytold release discipline.
-    let url = match tool {
-        CraftTool::Texture => "https://github.com/storytold/texturecraft/releases/download/v0.7.4/texturecraft-0.7.4-windows-x64-portable.zip",
-        CraftTool::Material => "https://github.com/storytold/materialcraft/releases/download/v0.5.0/materialcraft-0.5.0-windows-x64-portable.zip",
-        CraftTool::Sound => "https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-windows-x64-portable.zip",
-        CraftTool::Effect => "https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-0.27.0-windows-x64-portable.zip",
+    // Urls are format-stable per the storytold release discipline; hashes
+    // measured 2026-12-25 from the downloaded assets (D:\g3d-dl\*.zip).
+    let (url, sha256) = match tool {
+        CraftTool::Texture => ("https://github.com/storytold/texturecraft/releases/download/v0.7.4/texturecraft-0.7.4-windows-x64-portable.zip", "f46c6180e237eaad0a5b07ee509c1ea6f55fcbb837f74f527076e3fdee3b64d5"),
+        CraftTool::Material => ("https://github.com/storytold/materialcraft/releases/download/v0.5.0/materialcraft-0.5.0-windows-x64-portable.zip", "57731c74da871ee9909d0fb6f05f9333884ce11ef4c42d69cf750d0f4439f167"),
+        CraftTool::Sound => ("https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-windows-x64-portable.zip", "52d35b6977e48404110b3a70f5b817191543d51906da609e12940d0abd89ae90"),
+        CraftTool::Effect => ("https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-0.27.0-windows-x64-portable.zip", "304bb6a717a4776baaa6aeb8356d669fae64ba3e029f831bec70584c08bcb23"),
     };
-    InstallSpec { name, url: url.to_owned(), exe }
+    InstallSpec { name, url: url.to_owned(), exe, sha256: Some(sha256) }
 }
 
 pub struct InstallReport {
@@ -88,6 +96,9 @@ pub fn vork_spec(tag: &str) -> InstallSpec {
         name: "vork",
         url: format!("https://github.com/voyager-so/vork/releases/download/v{tag}/vork-{tag}-windows-x64.zip"),
         exe: if cfg!(windows) { "vork.exe" } else { "vork" },
+        // Verified against the release's own SHA256SUMS in
+        // install_vork_inner — the strongest check, already in place.
+        sha256: None,
     }
 }
 
@@ -221,6 +232,14 @@ async fn install_one_inner(spec: &InstallSpec, dir: Option<PathBuf>, progress: &
     let target = dir.ok_or_else(|| anyhow::anyhow!("no managed install dir on this platform"))?;
     progress(&format!("{}: скачивание…", spec.name));
     let bytes = download(&spec.url, progress, spec.name).await?;
+    if let Some(expected) = spec.sha256 {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != expected {
+            bail!("sha256 mismatch для {}: ожидалось {expected}, получено {actual}", spec.name);
+        }
+        progress(&format!("{}: sha256 верен", spec.name));
+    }
     progress(&format!("{}: распаковка…", spec.name));
     std::fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
     extract_zip(&bytes, &target).with_context(|| format!("extract {}", spec.name))?;

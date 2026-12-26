@@ -412,9 +412,15 @@ impl NativeActor for Spinner {
 }
 
 pub mod destructible;
+pub mod probe;
 
 pub fn register_scripts(game: &mut TickLoop) -> Result<(), String> {
     game.register_native_actor::<Spinner>(Spinner { degrees_per_second: 45.0 });
+    // The verification probe (opaline's game_probe tool writes its scenario
+    // to this file every run — the registration never changes).
+    game.register_native_actor::<probe::OpalineProbe>(probe::OpalineProbe::new(
+        "{PROBE_PATH}",
+    ));
     // Destructible objects: one line per object, parameters from the
     // object file's destruction aspect (see destructible.rs docs):
     // game.register_native_actor::<destructible::Destructible>(
@@ -643,6 +649,270 @@ impl NativeActor for Destructible {
 }
 "####;
 
+
+const PROBE_RS: &str = r####"//! OpalineProbe — the in-game verification probe (GAME-STUDIO.md §10,
+//! level 5): reads a scenario file at Play, observes the world for the
+//! scenario's duration, then writes one verdict line into the engine log:
+//!
+//! `PULSAR_PROBE_REPORT {"passed": ..., "checks": [...]}`
+///
+/// The opaline verification loop greps that line out of `logs_query` —
+/// this is the native twin of the web studio's `window.__ogame`.
+/// The scenario file (`opaline-probe.json`, registered by path below) is
+/// written by the `game_probe` tool every run, so the checked-in
+/// registration never changes:
+///
+// ```ignore
+// game.register_native_actor::<OpalineProbe>(OpalineProbe::new(
+//     "C:/…/<workspace>/.opaline/game3d/pulsar/Pulsar/opaline-probe.json",
+// ));
+// ```
+//
+// Scenario shape (checks run once, after `duration` seconds of Play):
+//
+// ```json
+// { "duration": 3.0,
+//   "checks": [
+//     { "type": "exists", "name": "live_crate" },
+//     { "type": "within", "name": "live_crate",
+//       "min": [-5, -1, -5], "max": [5, 3, 5] },
+//     { "type": "near", "a": "a", "b": "b", "distance": 3.0 } ] }
+// ```
+
+use pulsar_game::lifecycle::{ActorCx, NativeActor};
+use pulsar_game::scene::{Name, Transform};
+use pulsar_game::{Entity, World};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Scenario {
+    #[serde(default = "default_duration")]
+    duration: f32,
+    #[serde(default)]
+    checks: Vec<Check>,
+}
+
+fn default_duration() -> f32 {
+    3.0
+}
+
+#[derive(Deserialize)]
+struct Check {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    a: String,
+    #[serde(default)]
+    b: String,
+    #[serde(default)]
+    distance: f64,
+    #[serde(default)]
+    min: Option<[f64; 3]>,
+    #[serde(default)]
+    max: Option<[f64; 3]>,
+}
+
+#[derive(serde::Serialize)]
+struct CheckResult {
+    check: String,
+    passed: bool,
+    detail: String,
+}
+
+pub struct OpalineProbe {
+    scenario_path: String,
+    scenario: Option<Scenario>,
+    scenario_error: Option<String>,
+    elapsed: f32,
+    logged_samples: u32,
+    reported: bool,
+}
+
+impl OpalineProbe {
+    pub fn new(scenario_path: &str) -> Self {
+        Self {
+            scenario_path: scenario_path.to_owned(),
+            scenario: None,
+            scenario_error: None,
+            elapsed: 0.0,
+            logged_samples: 0,
+            reported: false,
+        }
+    }
+
+    fn find_entity(world: &World, name: &str) -> Option<Entity> {
+        for (entity, (found,)) in world.query::<(&Name,)>() {
+            if found.0 == name {
+                return Some(entity);
+            }
+        }
+        None
+    }
+
+    fn evaluate(&self, world: &World) -> Vec<CheckResult> {
+        let mut results = Vec::new();
+        let empty: Vec<Check> = Vec::new();
+        let checks = match &self.scenario {
+            Some(scenario) => &scenario.checks,
+            None => &empty,
+        };
+        for check in checks {
+            let result = match check.kind.as_str() {
+                "exists" => {
+                    let found = Self::find_entity(world, &check.name).is_some();
+                    CheckResult {
+                        check: format!("exists {}", check.name),
+                        passed: found,
+                        detail: if found { "found".into() } else { "no object with this name".into() },
+                    }
+                }
+                "within" => match Self::find_entity(world, &check.name) {
+                    Some(entity) => match world.get::<Transform>(entity) {
+                        Some(transform) => {
+                            let p = transform.position;
+                            let inside = match (&check.min, &check.max) {
+                                (Some(min), Some(max)) => {
+                                    p[0] >= min[0] && p[1] >= min[1] && p[2] >= min[2]
+                                        && p[0] <= max[0] && p[1] <= max[1] && p[2] <= max[2]
+                                }
+                                (Some(min), None) => p[0] >= min[0] && p[1] >= min[1] && p[2] >= min[2],
+                                (None, Some(max)) => p[0] <= max[0] && p[1] <= max[1] && p[2] <= max[2],
+                                (None, None) => true,
+                            };
+                            CheckResult {
+                                check: format!("within {}", check.name),
+                                passed: inside,
+                                detail: format!("position = ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]),
+                            }
+                        }
+                        None => CheckResult {
+                            check: format!("within {}", check.name),
+                            passed: false,
+                            detail: "no Transform on the object".into(),
+                        },
+                    },
+                    None => CheckResult {
+                        check: format!("within {}", check.name),
+                        passed: false,
+                        detail: "no object with this name".into(),
+                    },
+                },
+                "near" => match (
+                    Self::find_entity(world, &check.a).map(|e| world.get::<Transform>(e)),
+                    Self::find_entity(world, &check.b).map(|e| world.get::<Transform>(e)),
+                ) {
+                    (Some(Some(a)), Some(Some(b))) => {
+                        let d = [
+                            a.position[0] - b.position[0],
+                            a.position[1] - b.position[1],
+                            a.position[2] - b.position[2],
+                        ];
+                        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        CheckResult {
+                            check: format!("near {} → {}", check.a, check.b),
+                            passed: distance <= check.distance,
+                            detail: format!("distance = {:.2} (max {:.2})", distance, check.distance),
+                        }
+                    }
+                    _ => CheckResult {
+                        check: format!("near {} → {}", check.a, check.b),
+                        passed: false,
+                        detail: "one of the objects is missing".into(),
+                    },
+                },
+                other => CheckResult {
+                    check: other.to_owned(),
+                    passed: false,
+                    detail: "unknown check type (exists | within | near)".into(),
+                },
+            };
+            results.push(result);
+        }
+        results
+    }
+
+    fn write_report(&mut self, world: &World) {
+        self.reported = true;
+        let report = match (&self.scenario, &self.scenario_error) {
+            (Some(scenario), _) => {
+                let checks = self.evaluate(world);
+                let passed = checks.iter().all(|c| c.passed);
+                serde_json::json!({
+                    "passed": passed && !checks.is_empty(),
+                    "checks": checks,
+                    "duration": self.elapsed,
+                })
+            }
+            (None, Some(error)) => serde_json::json!({
+                "passed": false,
+                "error": error,
+            }),
+            (None, None) => serde_json::json!({
+                "passed": false,
+                "error": "the probe never loaded a scenario",
+            }),
+        };
+        tracing::info!("PULSAR_PROBE_REPORT {}", report);
+    }
+}
+
+impl NativeActor for OpalineProbe {
+    fn begin_play(&mut self, _entity: Entity, _world: &mut World, _cx: &mut ActorCx<'_>) {
+        match std::fs::read_to_string(&self.scenario_path) {
+            Ok(text) => match serde_json::from_str::<Scenario>(&text) {
+                Ok(scenario) => {
+                    tracing::info!(
+                        "PULSAR_PROBE scenario loaded: {} checks over {:.1}s",
+                        scenario.checks.len(),
+                        scenario.duration
+                    );
+                    self.scenario = Some(scenario);
+                }
+                Err(error) => self.scenario_error = Some(format!("scenario parse: {error}")),
+            },
+            Err(error) => {
+                self.scenario_error = Some(format!("scenario file {}: {error}", self.scenario_path))
+            }
+        }
+    }
+
+    fn tick(&mut self, _entity: Entity, world: &mut World, _cx: &mut ActorCx<'_>, delta_seconds: f32) {
+        if self.reported {
+            return;
+        }
+        let Some(scenario) = &self.scenario else {
+            // A broken scenario still reports, once: fail honestly after a
+            // short grace period so the verification loop sees the reason.
+            self.elapsed += delta_seconds;
+            if self.elapsed > 2.0 {
+                self.write_report(world);
+            }
+            return;
+        };
+        self.elapsed += delta_seconds;
+        // One world sample per second of play — the debugging trail.
+        if (self.elapsed - self.logged_samples as f32) >= 1.0 {
+            self.logged_samples += 1;
+            let named: Vec<String> = world
+                .query::<(&Name, &Transform)>()
+                .map(|(_, (name, transform))| {
+                    format!(
+                        "{}=({:.2},{:.2},{:.2})",
+                        name.0, transform.position[0], transform.position[1], transform.position[2]
+                    )
+                })
+                .collect();
+            tracing::info!("PULSAR_PROBE_SAMPLE t={:.1} {}", self.elapsed, named.join(" "));
+        }
+        if self.elapsed >= scenario.duration {
+            self.write_report(world);
+        }
+    }
+}
+"####;
+
 /// The dependency resolution, frozen. Without a lockfile the git deps
 /// re-resolve against upstream HEADs — measured: at least one transitive
 /// name (pulsar_boundary) no longer exists there, and resolution fails
@@ -664,7 +934,9 @@ pulsar_game = { path = "{ENGINE}/crates/core/pulsar_game" }
 # The Destructible actor's event subscription and component dispatch:
 pulsar_events = { path = "{ENGINE}/crates/core/pulsar_events" }
 pulsar_world_registry = { path = "{ENGINE}/crates/core/pulsar_world_registry" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
 "####;
 
 /// Where the hidden engine tree lives inside the workspace. The user-facing
@@ -685,9 +957,18 @@ fn render(template: &str, game: &str, engine: &Path) -> String {
 /// existing project leaves it alone.
 pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<PathBuf> {
     let root = hidden_project_dir(workspace);
+    // The hidden tree's package name is NOT the caller's game name: the
+    // engine regenerates the project on every boot and derives the package
+    // name from the FOLDER ("pulsar" — hidden_project_dir's tail), clobbering
+    // anything else (measured: our "livegame" manifest was replaced at
+    // boot, PIE then built the engine's own "pulsar" package). Scaffolding
+    // with the engine's own convention makes the regeneration idempotent:
+    // the engine rewrites the manifests to the same shape and keeps our
+    // user-owned files (scripts lib.rs is never overwritten by it).
+    let game = "pulsar";
     let scripts = format!("{game}_scripts");
     let script_lib = root.join(format!("scripts/{scripts}/src/lib.rs"));
-    let files: Vec<(PathBuf, String)> = vec![
+    let mut files: Vec<(PathBuf, String)> = vec![
         (root.join("Pulsar.toml"), render(PULSAR_TOML, game, engine_checkout)),
         (root.join("Cargo.toml"), render(CARGO_TOML, game, engine_checkout)),
         (root.join("src/lib.rs"), render(LIB_RS, game, engine_checkout)),
@@ -696,9 +977,35 @@ pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<
         (root.join("src/classes/mod.rs"), CLASSES_MOD.to_string()),
         (root.join(format!("scripts/{scripts}/Cargo.toml")), render(SCRIPT_CARGO, game, engine_checkout)),
         (root.join(format!("scripts/{scripts}/src/destructible.rs")), DESTRUCTIBLE_RS.to_string()),
+        (root.join(format!("scripts/{scripts}/src/probe.rs")), PROBE_RS.to_string()),
         (root.join("Cargo.lock"), LOCKFILE.replace("{GAME}", game)),
     ];
+    // The game builds with the ENGINE's pinned toolchain: the PIE loads the
+    // game dylib in the editor process, whose import table names the
+    // toolchain's dynamic std (`-C prefer-dynamic`) — a game built by a
+    // different toolchain imports a std dll that is not beside the editor
+    // and the load fails with MOD_NOT_FOUND (measured). The checkout pins
+    // its toolchain; the game inherits the same pin.
+    let toolchain_channel = std::fs::read_to_string(engine_checkout.join("rust-toolchain.toml"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with("channel"))
+                .and_then(|line| line.split('"').nth(1).map(str::to_owned))
+        });
+    if let Some(channel) = &toolchain_channel {
+        files.push((
+            root.join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel = \"{channel}\"\n"),
+        ));
+    }
+    let probe_path = root
+        .join("Pulsar")
+        .join("opaline-probe.json")
+        .to_string_lossy()
+        .replace('\\', "/");
     for (path, content) in files {
+        let content = content.replace("{PROBE_PATH}", &probe_path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
@@ -708,7 +1015,12 @@ pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<
         if let Some(parent) = script_lib.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        std::fs::write(&script_lib, SCRIPT_STUB).with_context(|| format!("write {}", script_lib.display()))?;
+        // The stub carries the same {PROBE_PATH} placeholder as the vector
+        // files — write it raw and the probe registers with a literal
+        // "{PROBE_PATH}" filename it can never find, silently no-oping every
+        // verification run. Same substitution, no exceptions.
+        let stub = SCRIPT_STUB.replace("{PROBE_PATH}", &probe_path);
+        std::fs::write(&script_lib, stub).with_context(|| format!("write {}", script_lib.display()))?;
     }
     Ok(root)
 }
@@ -743,6 +1055,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Path::new("D:/engines/pulsar-src");
         let root = scaffold(dir.path(), "mygame", engine).expect("scaffold");
+        // The engine's own convention: the package is named after the FOLDER
+        // ("pulsar"), the scripts crate after the package — the engine
+        // regenerates the manifests at every boot and anything else is
+        // clobbered (measured).
         for rel in [
             "Pulsar.toml",
             "Cargo.toml",
@@ -750,23 +1066,24 @@ mod tests {
             "src/engine_main.rs",
             "src/plugins.rs",
             "src/classes/mod.rs",
-            "scripts/mygame_scripts/Cargo.toml",
-            "scripts/mygame_scripts/src/lib.rs",
-            "scripts/mygame_scripts/src/destructible.rs",
+            "scripts/pulsar_scripts/Cargo.toml",
+            "scripts/pulsar_scripts/src/lib.rs",
+            "scripts/pulsar_scripts/src/destructible.rs",
+            "scripts/pulsar_scripts/src/probe.rs",
             "Cargo.lock",
         ] {
             assert!(root.join(rel).is_file(), "{rel} written");
         }
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
         assert!(lock.contains("pulsar_boundary"), "the transitive git dep stays pinned");
-        assert!(lock.contains("name = \"mygame\""), "lock carries the project name");
+        assert!(lock.contains("name = \"pulsar\""), "lock carries the package name");
         assert!(!lock.contains("name = \"blank\""), "no template residue");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(manifest.contains("D:/engines/pulsar-src/"), "engine paths in deps");
         assert!(!manifest.contains("D:/a/Pulsar-Native"), "no CI-runner paths survive");
         assert!(!manifest.contains("redst"), "no developer-machine paths survive");
-        assert!(manifest.contains("mygame_scripts"));
-        let stub = std::fs::read_to_string(root.join("scripts/mygame_scripts/src/lib.rs")).unwrap();
+        assert!(manifest.contains("pulsar_scripts"));
+        let stub = std::fs::read_to_string(root.join("scripts/pulsar_scripts/src/lib.rs")).unwrap();
         assert!(stub.contains("ActorCx"), "the stub is the current API, not the stale template one");
         assert!(
             manifest.contains("scenedb_api = { path = \"D:/engines/pulsar-src/crates/external/scenedb"),
@@ -780,7 +1097,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Path::new("D:/engines/pulsar-src");
         let root = scaffold(dir.path(), "game", engine).expect("first scaffold");
-        let stub_path = root.join("scripts/game_scripts/src/lib.rs");
+        let stub_path = root.join("scripts/pulsar_scripts/src/lib.rs");
         std::fs::write(&stub_path, "// user gameplay code").unwrap();
         scaffold(dir.path(), "game", engine).expect("re-scaffold");
         let content = std::fs::read_to_string(&stub_path).unwrap();

@@ -136,6 +136,14 @@ pub async fn spawn_backend(workspace: &Path) -> Result<PulsarBackend> {
         .arg("--headless")
         .env("PULSAR_MCP", "1")
         .env("PULSAR_HEADLESS", "1")
+        // A clean cargo env for the editor's own builds: opaline's test and
+        // dev invocations carry CARGO_TARGET_DIR (often a RELATIVE path),
+        // which the editor inherits and cargo resolves against the GAME
+        // workspace — the PIE build then "succeeds" into a directory the
+        // loader never checks (measured: pulsar.dll built into
+        // <project>/target-live/release while PIE waited at target/release).
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
         // Measured: with the default port already taken by another editor,
         // the second server's documented free-port fallback does not happen
         // in v0.3.3 — no endpoint is ever published. The patch fixes the
@@ -413,7 +421,7 @@ mod tests {
         let info = backend.client.screenshot(&shot, 640, 360).await.expect("screenshot");
         assert!(info.bytes > 0 && shot.is_file(), "screenshot materialized");
 
-        backend.client.delete_objects(&[id]).await.expect("delete object");
+        backend.client.delete_objects(&[&id]).await.expect("delete object");
 
         // No orphans: the pool outlives the test as a process global, and
         // kill_on_drop cannot run once the test runtime is gone (measured:

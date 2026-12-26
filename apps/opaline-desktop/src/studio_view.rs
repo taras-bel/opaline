@@ -1152,6 +1152,7 @@ impl OpalineApp {
             self.studio_state.review = Some(Err("провайдер не собран — проверьте ключ в настройках".into()));
             return;
         };
+        let review_ctx = entry.context_window_bytes();
         let Some(host) = self.hosts.get(&self.active_workspace) else { return };
         let workspace = self.workspace_path.clone();
         let base = if self.studio_state.review_base.trim().is_empty() {
@@ -1184,7 +1185,8 @@ impl OpalineApp {
                     Arc::new(opaline_core::ApproveAll),
                     model,
                     workspace.clone(),
-                ));
+                )
+                .with_context_window_opt(review_ctx));
                 let outcome = opaline_core::run_panel(runtime, None, &diff, truncated).await;
                 let dir = workspace.join(".opaline").join("reviews");
                 let _ = std::fs::create_dir_all(&dir);

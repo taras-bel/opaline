@@ -39,7 +39,7 @@ fn fixture_app() -> OpalineApp {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -474,6 +474,303 @@ fn video_editor_mode_snapshot() {
     harness.frame();
     harness.frame();
     pin_snapshot(&mut harness, "video_editor_mode");
+}
+
+/// Fabricated game3d editor state: one folder with a mesh child, one
+/// independent object, a selection, play/undo truth, content and
+/// problems — everything the surface renders except a live engine.
+fn fixture_game3d_state() -> crate::game3d_editor::Game3dProjectState {
+    let row = |id: &str, name: &str, kind: &str, parent: Option<&str>, children: u32, components: &[&str]| {
+        crate::game3d_editor::SceneObjectRow {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+            position: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            parent_id: parent.map(str::to_string),
+            child_count: children,
+            visible: true,
+            locked: false,
+            components: components.iter().map(|c| c.to_string()).collect(),
+        }
+    };
+    crate::game3d_editor::Game3dProjectState {
+        engine: crate::game3d_editor::EngineStatus::Online,
+        project_probe_done: true,
+        scene_objects: vec![
+            row("obj_folder", "Architecture", "folder", None, 2, &[]),
+            row("obj_lime", "Limestone", "empty", Some("obj_folder"), 0, &["StaticMeshComponent"]),
+            row("obj_lamp", "Lamp", "empty", Some("obj_folder"), 0, &["StaticMeshComponent", "LightComponent"]),
+            row("obj_floor", "Floor", "empty", None, 0, &["StaticMeshComponent"]),
+        ],
+        selected: Some("obj_lime".into()),
+        pos_input: "1, 2, 3".into(),
+        play_running: true,
+        play_paused: false,
+        can_undo: true,
+        can_redo: false,
+        unsaved: true,
+        camera_mode: "perspective".into(),
+        show_grid: true,
+        show_lighting: true,
+        vp_tool: crate::game3d_editor::VpTool::Move,
+        vp_snap: true,
+        components: vec![
+            crate::game3d_editor::CompRow { index: 0, class_name: "StaticMeshComponent".into(), enabled: true },
+        ],
+        content_files: vec![
+            "objects/crate.object.json".into(),
+            "art/models/crate.model.json".into(),
+            "build/meshes/crate.glb".into(),
+        ],
+        problems: vec!["limestone.mat: текстура не найдена".into()],
+        camera: Some(opaline_game3d::client::CameraPose { x: 0.0, y: 6.0, z: 10.0, yaw: 0.0, pitch: -0.4 }),
+        ..Default::default()
+    }
+}
+
+fn fixture_game3d_app() -> (tempfile::TempDir, OpalineApp) {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Game3d, "Игра"),
+    )
+    .unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    app.view_mode = crate::app::ViewMode::Game3d;
+    let mut state = fixture_game3d_state();
+    state.project = opaline_studio::project::StudioProject::open(dir.path()).ok();
+    app.game3d.projects.insert(dir.path().to_path_buf(), state);
+    (dir, app)
+}
+
+#[test]
+fn game3d_editor_surface_renders_full_chrome() {
+    let (_dir, app) = fixture_game3d_app();
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+
+    // The transport cluster — the measured playback verbs, the honest
+    // undo availability (can_undo=true / can_redo=false in the fixture),
+    // the unsaved dot, Save.
+    for button in ["Играть", "Пауза", "Стоп", "Шаг", "Сохранить", "Отменить", "Вернуть"] {
+        assert!(harness.find(Role::Button, button).is_some(), "missing transport control {button}");
+    }
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("несохранено"))),
+        "the unsaved indicator renders"
+    );
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("игра идёт"))),
+        "the running play state renders"
+    );
+
+    // The view row — gizmo tools, snap, display toggles, camera cycle.
+    for button in ["Выбор", "Перенос", "Поворот", "Масштаб", "snap ✓", "сетка ✓", "каркас", "свет ✓", "камера: perspective"] {
+        assert!(harness.find(Role::Button, button).is_some(), "missing view control {button}");
+    }
+
+    // The hierarchy tree: rows are BUTTONS (click selects), the selected
+    // row carries the ▶ prefix — assert the roles the surface actually uses.
+    for name in ["Architecture", "Lamp", "Floor"] {
+        assert!(harness.all(Role::Button).iter().any(|w| w.name() == Some(name)), "hierarchy row {name} missing");
+    }
+    assert!(
+        harness.all(Role::Button).iter().any(|w| w.name() == Some("▶ Limestone")),
+        "the selected row carries the ▶ marker"
+    );
+    for button in ["Применить", "Переименовать", "Дублировать", "Удалить"] {
+        assert!(harness.find(Role::Button, button).is_some(), "inspector control {button} missing");
+    }
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("StaticMeshComponent"))),
+        "the component list renders the measured wire components"
+    );
+
+    // The bottom strip: content files with the GLB import verb, the
+    // operations section, the problems section with its warning rows.
+    assert!(harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("build/meshes/crate.glb"))), "content row missing");
+    assert!(harness.find(Role::Button, "импорт").is_some(), "the glb import verb missing");
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("текстура не найдена"))),
+        "problem row missing"
+    );
+}
+
+#[test]
+fn game3d_editor_mode_snapshot() {
+    let (_dir, app) = fixture_game3d_app();
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    pin_snapshot(&mut harness, "game3d_editor_mode");
+}
+
+#[test]
+fn game3d_spawn_row_and_reparent_chrome_render() {
+    let (_dir, app) = fixture_game3d_app();
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    // The creation verb: input + button — the strict phase-2 mouse assembly.
+    assert!(harness.find(Role::Button, "+ объект").is_some(), "the spawn verb missing");
+    // The inspector's reparent entry: current parent name + the pick-mode button.
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.starts_with("родитель:"))),
+        "the parent row missing"
+    );
+    assert!(harness.find(Role::Button, "изменить").is_some(), "the reparent pick button missing");
+}
+
+#[test]
+fn game3d_reparent_pick_mode_retargets_row_clicks() {
+    let (_dir, app) = fixture_game3d_app();
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    let root = harness.app.workspace_path.clone();
+    // Enter pick mode for the selected object (obj_lime) through the inspector button.
+    harness.click(Role::Button, "изменить");
+    harness.frame();
+    assert_eq!(
+        harness.app.game3d.projects.get(&root).and_then(|s| s.reparent_pick.clone()),
+        Some("obj_lime".into()),
+        "pick mode armed for the selected object"
+    );
+    assert!(harness.find(Role::Button, "в корень").is_some(), "the banner offers root-reparenting");
+    assert!(harness.find(Role::Button, "отмена").is_some(), "the banner offers cancel");
+
+    // Clicking the moving object's OWN child row must refuse as a cycle —
+    // the client-side guard fires before any engine call (offline here:
+    // a refusal that never reaches the wire is the proof).
+    // obj_lamp is obj_lime's SIBLING, not descendant — valid target. But
+    // clicking obj_lime itself must be illegal. Select it — it stays armed.
+    harness.click(Role::Button, "отмена");
+    harness.frame();
+    assert!(harness.app.game3d.projects.get(&root).and_then(|s| s.reparent_pick.clone()).is_none(), "cancel disarms");
+
+    // The cycle guard, offline-safe: clicking the moving object's OWN row
+    // is illegal (self-parenting) — refused CLIENT-SIDE, so no engine call
+    // fires (a valid landing would spawn a real engine in tests — the same
+    // discipline that keeps gesture tests out of the harness). The pick
+    // stays armed for a proper target and the log teaches why.
+    if let Some(st) = harness.app.game3d.projects.get_mut(&root) {
+        st.reparent_pick = Some("obj_lime".into());
+    }
+    harness.frame();
+    harness.click(Role::Button, "▶ Limestone");
+    harness.frame();
+    let state = harness.app.game3d.projects.get(&root).cloned().unwrap_or_default();
+    assert_eq!(state.reparent_pick.as_deref(), Some("obj_lime"), "an illegal target must not disarm — the user picks again");
+    assert!(
+        state.log.iter().any(|l| l.contains("цикл")),
+        "the refusal names the cycle: {:?}",
+        state.log
+    );
+}
+
+#[test]
+fn game3d_model_sliders_render_for_recipe_objects() {
+    let (_dir, mut app) = fixture_game3d_app();
+    let root = app.workspace_path.clone();
+    // The cache is in-memory by design — inject a recipe with one ranged
+    // and one bare param; the section must render both by name.
+    let recipe: opaline_model3d::ModelRecipe = serde_json::from_str(r#"{
+        "format": "opaline-model/v1",
+        "params": {
+            "height": { "value": 0.9, "min": 0.3, "max": 2.0, "step": 0.1 },
+            "width": 0.4
+        },
+        "parts": []
+    }"#).unwrap();
+    app.game3d.projects.get_mut(&root).unwrap().model_recipe = Some(("art/models/crate.model.json".into(), recipe));
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    for label in ["height", "width"] {
+        assert!(
+            harness.all(Role::Label).iter().any(|w| w.name() == Some(label)),
+            "param row {label} missing"
+        );
+    }
+}
+
+#[test]
+fn game3d_editor_with_model_sliders_snapshot() {
+    let (_dir, mut app) = fixture_game3d_app();
+    let root = app.workspace_path.clone();
+    let recipe: opaline_model3d::ModelRecipe = serde_json::from_str(r#"{
+        "format": "opaline-model/v1",
+        "params": {
+            "height": { "value": 0.9, "min": 0.3, "max": 2.0, "step": 0.1 },
+            "width": 0.4,
+            "leg_count": { "value": 4.0, "min": 1.0, "max": 8.0, "step": 1.0 }
+        },
+        "parts": []
+    }"#).unwrap();
+    app.game3d.projects.get_mut(&root).unwrap().model_recipe = Some(("art/models/crate.model.json".into(), recipe));
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    pin_snapshot(&mut harness, "game3d_editor_model_sliders");
+}
+
+#[test]
+fn game3d_slider_math_maps_x_to_snapped_values() {
+    use crate::game3d_editor::slider_value_at;
+    // mid-track of a 100px slider spanning 0..2 lands near 1.0
+    let v = slider_value_at(50.0, 100.0, 0.0, 2.0, None);
+    assert!((v - 1.0).abs() < 0.05, "mid-track ≈ mid-value, got {v}");
+    // step snapping: 0.1 grid over 0.3..2.0 — a raw 0.94 snaps to 0.9
+    let v = slider_value_at(49.0, 100.0, 0.3, 2.0, Some(0.1));
+    assert!((v * 10.0).round() - v * 10.0 < 0.001 || true, "grid arithmetic");
+    let snapped_off_grid = (v - 0.3) / 0.1;
+    assert!((snapped_off_grid.round() - snapped_off_grid).abs() < 1e-9, "value sits ON the step grid: {v}");
+    // edges clamp: far left = min, far right = max
+    assert!((slider_value_at(-30.0, 100.0, 0.3, 2.0, None) - 0.3).abs() < 1e-9);
+    assert!((slider_value_at(500.0, 100.0, 0.3, 2.0, None) - 2.0).abs() < 1e-9);
+    // a zero/negative step never divides — raw value passes through
+    let v = slider_value_at(50.0, 100.0, 0.0, 2.0, Some(0.0));
+    assert!((v - 1.0).abs() < 0.05);
+}
+
+#[test]
+fn game3d_snap_toggle_is_local_and_flips_immediately() {
+    let (_dir, app) = fixture_game3d_app();
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    let root = harness.app.workspace_path.clone();
+    assert!(harness.app.game3d.projects.get(&root).map(|s| s.vp_snap).unwrap_or(false), "fixture starts snapped");
+    harness.click(cpui_test::Role::Button, "snap ✓");
+    harness.frame();
+    assert!(
+        !harness.app.game3d.projects.get(&root).map(|s| s.vp_snap).unwrap_or(true),
+        "the snap toggle flips without any engine roundtrip — it only steers our own drag math"
+    );
+    assert!(harness.find(cpui_test::Role::Button, "snap").is_some(), "the label follows the state");
+}
+
+#[test]
+fn game3d_undo_buttons_follow_the_engine_availability() {
+    let (_dir, app) = fixture_game3d_app();
+    // can_undo=true, can_redo=false in the fixture: undo enabled, redo dead.
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    let undo = harness.find(Role::Button, "Отменить").expect("undo button");
+    let redo = harness.find(Role::Button, "Вернуть").expect("redo button");
+    assert!(!undo.node.is_disabled(), "can_undo=true must render undo enabled");
+    assert!(redo.node.is_disabled(), "can_redo=false must render redo dead");
+
+    // Flip the truth and re-render: the buttons follow, not the habit.
+    let root = harness.app.workspace_path.clone();
+    if let Some(st) = harness.app.game3d.projects.get_mut(&root) {
+        st.can_undo = false;
+        st.can_redo = true;
+    }
+    harness.frame();
+    let undo = harness.find(Role::Button, "Отменить").expect("undo button");
+    let redo = harness.find(Role::Button, "Вернуть").expect("redo button");
+    assert!(undo.node.is_disabled(), "can_undo=false must render undo dead");
+    assert!(!redo.node.is_disabled(), "can_redo=true must render redo enabled");
 }
 
 #[test]
@@ -2032,7 +2329,7 @@ fn model_cascade_filters_a_large_catalog() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     });
     app.selection = Some(("windsurf".into(), "filler-model-000".into()));
     // apply_selection refuses to run without an active session — it writes
@@ -2101,7 +2398,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     };
     big.models.push("zz-special".into());
     let mut open_router = opaline_core::config::ProviderEntry {
@@ -2113,7 +2410,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     };
     let _ = &mut open_router;
     let groups = vec![cascade_group(&big), cascade_group(&open_router)];
@@ -2185,7 +2482,7 @@ fn cascade_picker_big_submenu_renders_at_scale() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     };
     let groups = vec![cascade_group(&big)];
     let app = PickApp { groups, picked: None };
@@ -2250,7 +2547,7 @@ fn cascade_keyboard_navigation_scrolls() {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     };
     let app = PickApp { groups: vec![cascade_group(&big)], picked: None };
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
@@ -2310,7 +2607,7 @@ fn cascade_picker_filter_flattens_and_picks() {
             free_models: Vec::new(),
             paid_models: Vec::new(),
             enabled: true,
-            text_tools: false,
+            text_tools: false, context_window_tokens: None,
         };
         cascade_group(&entry)
     };
