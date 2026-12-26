@@ -48,14 +48,17 @@ impl Tool for ReadFile {
             .and_then(Value::as_u64)
             .unwrap_or(READ_CAP as u64)
             .min(1024 * 1024) as usize;
-        // Check-and-open must be ONE path: resolve_confined returns the
-        // canonical target it verified, and the filesystem operations below
-        // open exactly that — opening the original string instead would make
-        // the check decorative against symlink-shaped paths (O3-05).
-        let full = match ctx.resolve_confined(path) {
-            Ok(p) => p,
-            Err(e) => return Ok(error_output(format!("write denied: {e}"))),
-        };
+        // Reads are deliberately wider than writes (O3-06): the workspace
+        // confines mutation, but inspection legitimately ranges over
+        // registries, system files and reference checkouts. The one hard
+        // boundary is credential material — once read it enters the
+        // transcript, and the transcript goes to the model provider.
+        let full = ctx.resolve(path);
+        if crate::framework::is_secret_path(&full) {
+            return Ok(error_output(format!(
+                "read denied: '{path}' is credential material — secret paths never enter the transcript"
+            )));
+        }
         // Windowed reads must be windowed at the filesystem too, not merely
         // at presentation: reading a multi-GB file whole just to return 16KB
         // converts a harmless inspection into memory pressure. Metadata gives
@@ -493,6 +496,11 @@ impl Tool for ListDir {
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let full = ctx.resolve(path);
+        if crate::framework::is_secret_path(&full) {
+            return Ok(error_output(format!(
+                "list denied: '{path}' is credential material — secret paths never enter the transcript"
+            )));
+        }
         let mut entries = match tokio::fs::read_dir(&full).await {
             Ok(rd) => rd,
             Err(e) => return Ok(error_output(format!("cannot list {}: {e}", full.display()))),

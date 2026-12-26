@@ -60,6 +60,57 @@ pub struct ToolContext {
     pub evidence: EvidenceStore,
 }
 
+/// Explicit-secret path filter — the one restriction on otherwise-open
+/// reads. Reading outside the workspace is legitimate development work
+/// (registries, system files, reference checkouts), but credential material
+/// is different: once read it enters the transcript, and the transcript
+/// goes to the model provider. The list is deliberately narrow and
+/// conservative — false positives cost a tool error, false negatives cost
+/// a key.
+///
+/// Covered: ssh/gnupg/cloud-cli credential directories, `.env` files
+/// anywhere, key material filenames, netrc/git-credentials, and opaline's
+/// own config while keys may still sit in it plaintext (pre-O3-10).
+pub fn is_secret_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    // Credential directories, matched by path component so both home-rooted
+    // and nested forms are caught.
+    const SECRET_DIRS: &[&str] = &[
+        "/.ssh/", "/.gnupg/", "/.aws/", "/.azure/", "/.kube/",
+        "/.docker/", "/.config/gh/", "/.opaline/",
+    ];
+    for dir in SECRET_DIRS {
+        if lower.contains(dir) {
+            // .opaline holds session transcripts (already provider-bound)
+            // alongside the config — only the config carries key material.
+            if *dir == "/.opaline/" && !lower.ends_with("config.json") && !lower.contains("/.opaline/config") {
+                continue;
+            }
+            if *dir == "/.docker/" && !lower.ends_with("config.json") {
+                continue;
+            }
+            return true;
+        }
+    }
+
+    // Secret-bearing files wherever they live.
+    if name == ".env" || name.starts_with(".env.") {
+        return true;
+    }
+    if matches!(name.as_str(), ".netrc" | ".git-credentials" | "credentials" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    false
+}
+
 impl ToolContext {
     /// Resolve a possibly-relative path against the workspace root.
     pub fn resolve(&self, path: &str) -> PathBuf {
@@ -431,6 +482,27 @@ mod tests {
         let ctx = test_ctx(&root);
         let res = ctx.resolve_confined("new/dir/file.txt");
         assert!(res.is_ok(), "fresh tails must pass: {:?}", res.err());
+    }
+
+    #[test]
+    fn secret_paths_are_flagged_and_ordinary_reads_are_not() {
+        use std::path::Path;
+        // credential material
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.ssh/id_rsa")));
+        assert!(crate::framework::is_secret_path(Path::new("C:/Users/u/.ssh/config")));
+        assert!(crate::framework::is_secret_path(Path::new("/proj/.env")));
+        assert!(crate::framework::is_secret_path(Path::new("/proj/.env.local")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.aws/credentials")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.netrc")));
+        assert!(crate::framework::is_secret_path(Path::new("/x/id_ed25519")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.opaline/config.json")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.docker/config.json")));
+        // ordinary development reads must not trip the filter — noise here
+        // trains users to dismiss the boundary entirely
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/src/main.rs")));
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/.opaline/transcript-s1.json")));
+        assert!(!crate::framework::is_secret_path(Path::new("/etc/passwd")));
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/environment.txt")));
     }
 
     #[test]
