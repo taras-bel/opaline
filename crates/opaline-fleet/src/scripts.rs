@@ -85,7 +85,12 @@ pub struct RunProcess {
     pub action_command: String,
     child: std::process::Child,
     output: std::sync::Arc<std::sync::Mutex<String>>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    /// One reader thread PER PIPE (stdout, stderr). A single thread
+    /// alternating blocking reads deadlocks exactly when it matters: a
+    /// child flooding stderr while silent on stdout fills the stderr
+    /// pipe and blocks, while the reader blocks waiting for stdout data
+    /// that will never come — each side waiting for the other forever.
+    readers: Vec<std::thread::JoinHandle<()>>,
     stop_command: String,
     workspace_path: PathBuf,
     env: HashMap<String, String>,
@@ -159,7 +164,7 @@ pub fn run_script_lines(
 /// is generous for 24 lines and finite for memory — the trade is explicit.
 fn push_capped(output: &std::sync::Arc<std::sync::Mutex<String>>, bytes: &[u8]) {
     const CAP: usize = 64 * 1024;
-    let mut guard = output.lock().unwrap();
+    let mut guard = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.push_str(&String::from_utf8_lossy(bytes));
     if guard.len() > CAP {
         let cut = guard.len() - CAP;
@@ -169,6 +174,34 @@ fn push_capped(output: &std::sync::Arc<std::sync::Mutex<String>>, bytes: &[u8]) 
             idx += 1;
         }
         guard.drain(..idx);
+    }
+}
+
+/// Kill a script process AND everything it spawned. The direct-child
+/// kill this replaces leaked grandchildren on every stop: the shell
+/// (cmd/sh) died, its dev-server child kept the port, the pipes, and the
+/// workspace's illusion of cleanliness. Windows gets taskkill's tree;
+/// unix gets the process group the shell was made leader of at spawn.
+fn kill_child_tree(child: &std::process::Child) {
+    let pid = child.id();
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -193,59 +226,54 @@ fn spawn_command(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.stdin(std::process::Stdio::null());
+    // The shell leads its own process group on unix so stop() can signal
+    // the whole tree, not just the shell — dev servers spawn children
+    // that would otherwise outlive every stop and every workspace switch.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("spawn '{command}': {e}"))?;
 
     let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let out_clone = output.clone();
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        // Interleaving stdout/stderr exactly is impossible through separate
-        // pipes; reading both in one thread round-robin is close enough for
-        // a terminal view and cannot deadlock.
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut progressed = false;
-            if let Some(s) = stdout.as_mut() {
-                match s.read(&mut buf) {
-                    Ok(0) => {
-                        stdout = None;
-                    }
-                    Ok(n) => {
-                        push_capped(&out_clone, &buf[..n]);
-                        progressed = true;
-                    }
-                    Err(_) => stdout = None,
+    // One drain thread per pipe — see the `readers` field for the
+    // deadlock this avoids. Interleaving order between the streams is
+    // approximate either way; a terminal view does not need better.
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let out = output.clone();
+        readers.push(std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => push_capped(&out, &buf[..n]),
                 }
             }
-            if let Some(s) = stderr.as_mut() {
-                match s.read(&mut buf) {
-                    Ok(0) => {
-                        stderr = None;
-                    }
-                    Ok(n) => {
-                        push_capped(&out_clone, &buf[..n]);
-                        progressed = true;
-                    }
-                    Err(_) => stderr = None,
+        }));
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let out = output.clone();
+        readers.push(std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => push_capped(&out, &buf[..n]),
                 }
             }
-            if stdout.is_none() && stderr.is_none() {
-                break;
-            }
-            if !progressed {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
-    });
+        }));
+    }
 
     Ok(RunProcess {
         name: name.to_string(),
         action_command: command.to_string(),
         child,
         output,
-        reader: Some(reader),
+        readers,
         stop_command,
         workspace_path: workspace_path.to_path_buf(),
         env: env.clone(),
@@ -256,7 +284,7 @@ impl RunProcess {
     /// Everything the process has printed so far — the terminal view's
     /// data source. Append-only; the view tracks its own offset.
     pub fn output(&self) -> String {
-        self.output.lock().unwrap().clone()
+        self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -276,6 +304,7 @@ impl RunProcess {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        kill_child_tree(&self.child);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -301,9 +330,10 @@ impl Drop for RunProcess {
     fn drop(&mut self) {
         // Dropping the handle without killing would leak dev servers every
         // time a workspace switches — the glow in the sidebar would be a lie.
+        kill_child_tree(&self.child);
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(r) = self.reader.take() {
+        for r in self.readers.drain(..) {
             let _ = r.join();
         }
     }

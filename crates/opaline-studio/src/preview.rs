@@ -106,7 +106,7 @@ impl PreviewServer {
         async fn state_json(
             axum::extract::State(state): axum::extract::State<PreviewState>,
         ) -> axum::Json<serde_json::Value> {
-            let mounts = state.mounts.lock().unwrap();
+            let mounts = state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let ids: Vec<&String> = mounts.keys().collect();
             axum::Json(serde_json::json!({ "projects": ids, "service": "opaline-studio-preview" }))
         }
@@ -183,12 +183,12 @@ impl PreviewServer {
         if !root.is_dir() {
             anyhow::bail!("mount root {} is not a directory", root.display());
         }
-        self.state.mounts.lock().unwrap().insert(id.to_string(), Mount { root });
+        self.state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string(), Mount { root });
         Ok(())
     }
 
     pub fn unmount(&self, id: &str) {
-        self.state.mounts.lock().unwrap().remove(id);
+        self.state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     }
 
     pub fn project_url(&self, id: &str) -> String {
@@ -224,7 +224,7 @@ impl Drop for PreviewServer {
 async fn serve_file(state: &PreviewState, id: &str, path: &str) -> axum::response::Response {
     use axum::response::IntoResponse;
     let root = {
-        let mounts = state.mounts.lock().unwrap();
+        let mounts = state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         mounts.get(id).map(|m| m.root.clone())
     };
     let Some(root) = root else {
