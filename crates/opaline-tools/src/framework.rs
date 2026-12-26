@@ -76,6 +76,99 @@ impl ToolContext {
     /// elsewhere both count as escapes. Reads are unrestricted — the agent
     /// legitimately reads registries and system files; writes are not,
     /// because the workspace is the unit of isolation and rollback.
+    /// Component-wise path resolution through the real filesystem — the fix
+    /// for the `link/../pwn` escape. Lexical `..`-cancellation is only valid
+    /// when the popped component is a REAL directory: where `link` is a
+    /// symlink to /outside/child, the kernel resolves `link/../pwn` to
+    /// /outside/pwn while lexical math calls it ws/pwn. This resolver
+    /// canonicalizes every existing prefix before applying `..`, verifies
+    /// the FINAL canonical target against the workspace root, and fails
+    /// closed on anything it cannot prove:
+    ///
+    /// - `..` after a nonexistent component is rejected (ambiguous — the
+    ///   missing directory could BE a symlink by open-time);
+    /// - any component that exists per symlink_metadata but cannot be
+    ///   canonicalized (dangling symlink) is rejected — a write through it
+    ///   lands wherever the dead link points;
+    /// - an unresolvable workspace root rejects everything.
+    ///
+    /// The caller MUST open the returned path, never the original string —
+    /// checking one path and opening another is the classic TOCTOU shape
+    /// even before symlinks enter the picture. Residual risk documented:
+    /// a hostile local process racing symlink swaps between check and open
+    /// is outside the threat model (the adversary here is model-generated
+    /// paths, not a local attacker).
+    pub fn resolve_confined(&self, path: &str) -> Result<PathBuf, String> {
+        use std::path::Component;
+        let canonical_root = std::fs::canonicalize(&self.cwd)
+            .map_err(|e| format!("workspace root cannot be canonicalized: {e}"))?;
+        let input = self.resolve(path);
+
+        let mut resolved = PathBuf::new();
+        let mut nonexistent_tail = false;
+        for comp in input.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    resolved.push(comp.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if nonexistent_tail {
+                        return Err(
+                            "'..' after a nonexistent component is ambiguous traversal".into()
+                        );
+                    }
+                    // Canonicalize BEFORE popping: the parent of a symlink is
+                    // the parent of its target, not of the link name — the
+                    // exact arithmetic the lexical check got wrong.
+                    if resolved.symlink_metadata().is_ok() {
+                        resolved = std::fs::canonicalize(&resolved)
+                            .map_err(|e| format!("cannot canonicalize {}: {e}", resolved.display()))?;
+                    }
+                    if !resolved.pop() {
+                        return Err("traversal above the filesystem root".into());
+                    }
+                }
+                Component::Normal(name) => {
+                    resolved.push(name);
+                    if nonexistent_tail {
+                        continue;
+                    }
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => resolved = canon,
+                        Err(_) => {
+                            if resolved.symlink_metadata().is_ok() {
+                                // Exists but won't canonicalize — a dangling
+                                // symlink. Writes through it land wherever the
+                                // dead target points, and that destination is
+                                // unverifiable by construction.
+                                return Err(format!(
+                                    "'{}' is a dangling or unresolvable link — target cannot be verified",
+                                    resolved.display()
+                                ));
+                            }
+                            // Genuine first nonexistent component: everything
+                            // past here is purely lexical, and no symlinks can
+                            // hide in names that do not exist yet.
+                            nonexistent_tail = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final boundary verdict. The existing prefix of `resolved` is fully
+        // canonical by construction and the tail is nonexistent-name lexical
+        // appends, so starts_with is honest in both cases.
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "'{}' escapes the workspace — confined to the workspace root",
+                path
+            ));
+        }
+        Ok(resolved)
+    }
+
     pub fn escapes_workspace(&self, path: &str) -> bool {
         let resolved = self.resolve(path);
         // Lexical normalization catches plain `..` traversal before any
@@ -265,5 +358,88 @@ mod tests {
         let ctx = test_ctx(&root);
         assert!(ctx.escapes_workspace("link-out/file.txt"), "symlink escape must be detected");
         assert!(!ctx.escapes_workspace("inside/file.txt"), "ordinary nested writes stay allowed");
+    }
+
+    fn link_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        // ws/link -> outside/child — the shape behind the `link/../pwn`
+        // escape: the kernel resolves `..` against the TARGET's parent,
+        // lexical math resolves it against the link's parent.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("child")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.join("child"), root.join("link")).expect("symlink dir");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(outside.join("child"), root.join("link")).expect("symlink dir");
+        (tmp, root, outside)
+    }
+
+    #[test]
+    fn link_dotdot_traversal_is_denied() {
+        // THE headline O3-05 case: `link/../pwn` lexically cancels to
+        // ws/pwn while the kernel writes outside/pwn.
+        let (_tmp, root, _outside) = link_fixture();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("link/../pwn");
+        assert!(res.is_err(), "link/../pwn must be denied, got {:?}", res.map(|p| p.display().to_string()));
+    }
+
+    #[test]
+    fn real_dir_dotdot_stays_allowed() {
+        // `subdir/../file` through a REAL directory is honest arithmetic —
+        // the fix must not regress ordinary writes into noise.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("subdir/../file.txt");
+        assert!(res.is_ok(), "real-dir .. must stay allowed: {:?}", res.err());
+    }
+
+    #[test]
+    fn dangling_symlink_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(root.join("no-such-target"), root.join("dead")).expect("symlink");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("dead")).expect("symlink");
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("dead").is_err(), "dangling symlink targets are unverifiable");
+        assert!(ctx.resolve_confined("dead/file.txt").is_err());
+    }
+
+    #[test]
+    fn dotdot_after_nonexistent_component_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("nosuch/../file.txt").is_err());
+    }
+
+    #[test]
+    fn fresh_nonexistent_tail_is_allowed() {
+        // write_file's common case: creating new/dir/file where nothing of
+        // the tail exists yet. Nonexistent names cannot be symlinks.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("new/dir/file.txt");
+        assert!(res.is_ok(), "fresh tails must pass: {:?}", res.err());
+    }
+
+    #[test]
+    fn plain_escape_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("../outside.txt").is_err());
+        assert!(ctx.resolve_confined("sub/../../outside.txt").is_err());
     }
 }
