@@ -34,7 +34,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
-            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libdbus-1-dev
       # cargo build compiles bins/libs only — a broken TEST literal (the
       # classic missing-field struct literal after a config evolution) sails
       # through it and fails CI minutes later, or worse, sails through a
