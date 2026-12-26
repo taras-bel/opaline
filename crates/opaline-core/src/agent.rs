@@ -803,6 +803,12 @@ impl AgentRuntime {
         // being stuck. When a mentor rides the toolset, the meter nudges
         // the executor toward it exactly when ignorance is visible.
         let mut error_streak = 0usize;
+        // O4-09: consecutive SCHEMA refusals per tool. Distinct from the
+        // error streak deliberately: a runtime error is the world's answer
+        // worth adapting to, a schema refusal is the model ignoring the
+        /// contract it can read — unbounded forgiveness there is a token
+        // furnace with a deterministic end.
+        let mut schema_strikes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let has_mentor = self.tools.iter().any(|t| t.name() == crate::mentor::CONSULT_TOOL_NAME);
         // Consecutive retryable transport failures (truncated stream, idle
         // socket). The budget resets on the first clean completion — only
@@ -1209,9 +1215,18 @@ impl AgentRuntime {
             // Serializing those taxes exactly the workloads this runtime
             // is built for.
             if self.is_read_parallel_batch(&parsed_calls) {
-                self.execute_read_batch_parallel(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak).await?;
+                self.execute_read_batch_parallel(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak, &mut schema_strikes).await?;
             } else {
-                self.execute_batch_sequential(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak).await?;
+                self.execute_batch_sequential(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak, &mut schema_strikes).await?;
+            }
+            // O4-09 hard stop: three consecutive schema refusals of the
+            // same tool means the model is ignoring a contract it can
+            // read — the turn ends deterministically instead of burning
+            // iterations on a loop that has never once recovered.
+            if let Some((tool, _)) = schema_strikes.iter().find(|(_, n)| **n >= 3) {
+                return Err(anyhow::anyhow!(
+                    "tool-schema-retry-exhausted: {tool} — 3 consecutive schema rejections without a valid call; the turn stops here rather than looping. The schema violations above name the exact fields to fix."
+                ));
             }
 
 
@@ -1337,21 +1352,30 @@ impl AgentRuntime {
     /// Instant-disposition analysis shared by both batch shapes: parse and
     /// schema outcomes decided before anything executes, so neither shape
     /// can accidentally run a call that was meant to be refused.
-    /// Returns the refusal note for calls that must not execute.
-    fn pre_execution_refusal(&self, name: &str, args: &Result<Value, String>) -> Option<String> {
+    /// Returns the refusal note for calls that must not execute, plus
+    /// whether the refusal is a SCHEMA validation failure — the class
+    /// the per-tool retry budget counts. Malformed JSON is the parser's
+    /// problem (O4-01), not the schema's.
+    fn pre_execution_refusal(&self, name: &str, args: &Result<Value, String>) -> Option<(String, bool)> {
         let args = match args {
             Ok(a) => a,
             Err(parse_err) => {
-                return Some(format!(
-                    "[opaline] malformed tool arguments from the provider — the call was NOT executed. The arguments fragment is not valid JSON ({parse_err}). Resend the same call with valid JSON arguments."
+                return Some((
+                    format!(
+                        "[opaline] malformed tool arguments from the provider — the call was NOT executed. The arguments fragment is not valid JSON ({parse_err}). Resend the same call with valid JSON arguments."
+                    ),
+                    false,
                 ));
             }
         };
         if let Some(tool) = self.tools.iter().find(|t| t.name() == name) {
             let schema = tool.spec().parameters;
             if let Err(problem) = validate_tool_args(&schema, args) {
-                return Some(format!(
-                    "[opaline] tool '{name}' arguments rejected before execution: {problem}. Nothing ran — resend with arguments that satisfy the schema."
+                return Some((
+                    format!(
+                        "[opaline] tool '{name}' arguments rejected before execution: {problem}. Nothing ran — resend with arguments that satisfy the schema."
+                    ),
+                    true,
                 ));
             }
         }
@@ -1411,6 +1435,7 @@ impl AgentRuntime {
         sessions: &SessionStore,
         history: &mut Vec<Message>,
         error_streak: &mut usize,
+        schema_strikes: &mut std::collections::HashMap<String, usize>,
     ) -> anyhow::Result<()> {
         let mut interrupted_mid_batch = false;
         for (id, name, args) in parsed_calls {
@@ -1423,7 +1448,10 @@ impl AgentRuntime {
                 )?;
                 continue;
             }
-            if let Some(note) = self.pre_execution_refusal(name, args) {
+            if let Some((note, is_schema)) = self.pre_execution_refusal(name, args) {
+                if is_schema {
+                    *schema_strikes.entry(name.clone()).or_insert(0) += 1;
+                }
                 self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note, true)?;
                 continue;
             }
@@ -1438,7 +1466,14 @@ impl AgentRuntime {
             let output = self.execute_one(session_id, seq, id, name, args, events, interrupt).await;
             let uncertain = interrupt.load(Ordering::SeqCst)
                 && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
+            let succeeded = !output.is_error;
             self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, uncertain)?;
+            if succeeded {
+                // a successful call of THIS tool proves the model can
+                // satisfy its schema — the strike count resets per-tool,
+                // never by a neighbor's success
+                schema_strikes.remove(name);
+            }
         }
         Ok(())
     }
@@ -1464,6 +1499,7 @@ impl AgentRuntime {
         sessions: &SessionStore,
         history: &mut Vec<Message>,
         error_streak: &mut usize,
+        schema_strikes: &mut std::collections::HashMap<String, usize>,
     ) -> anyhow::Result<()> {
         const MAX_FANOUT: usize = 8;
         use futures::stream::FuturesUnordered;
@@ -1482,7 +1518,10 @@ impl AgentRuntime {
         // Seed slots with instant dispositions; collect executable positions.
         let mut executable_positions: Vec<usize> = Vec::new();
         for (pos, (_, name, args)) in parsed_calls.iter().enumerate() {
-            if let Some(note) = self.pre_execution_refusal(name, args) {
+            if let Some((note, is_schema)) = self.pre_execution_refusal(name, args) {
+                if is_schema {
+                    *schema_strikes.entry(name.clone()).or_insert(0) += 1;
+                }
                 slots.push(Slot::Refused(note));
             } else {
                 slots.push(Slot::Executing);
@@ -1542,7 +1581,11 @@ impl AgentRuntime {
                 Slot::Done(output) => {
                     // Reads never mutate — no uncertainty window exists,
                     // even when the interrupt fired during the batch.
+                    let succeeded = !output.is_error;
                     self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, false)?;
+                    if succeeded {
+                        schema_strikes.remove(name);
+                    }
                 }
                 Slot::Executing | Slot::Interrupted => {
                     let note = if interrupted {
@@ -2398,60 +2441,148 @@ fn summarize_args(args: &Value) -> String {
 /// to run on every call, BEFORE anything executes. Compound types
 /// (oneOf/anyOf, arrays of types) pass — false acceptance is the design
 /// direction here, false rejection would break legitimate calls.
-fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
+/// O4-09: deep recursive validation against the supported JSON-Schema
+/// subset. The flat validator this replaces checked only top-level
+/// `required` and primitive `type` — a malformed nested argument went
+/// into execution and failed deep inside the tool with an error the
+/// model could not map back to its mistake. Violations are collected
+/// with their dotted/indexed paths and reported as a short structured
+/// list (capped — the feedback exists to guide the repair, not to dump
+/// the schema into context). A broken or absent schema degrades to
+/// permissive: schemas are authored by us, and a bug in one must not
+/// freeze the tool it describes.
+pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err(format!("arguments must be a JSON object, got {}", json_kind(args)));
     }
-    let obj = args.as_object().expect("checked is_object");
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for key in required.iter().filter_map(Value::as_str) {
-            if !obj.contains_key(key) {
-                return Err(format!("missing required field '{key}'"));
-            }
-        }
+    if !schema.is_object() {
+        return Ok(());
     }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        for (key, value) in obj {
-            let Some(prop_schema) = properties.get(key) else { continue };
-            check_declared_type(key, prop_schema, value)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_declared_type(key: &str, prop_schema: &Value, value: &Value) -> Result<(), String> {
-    let matches_one = |declared: &str| -> bool {
-        match declared {
-            "string" => value.is_string(),
-            "integer" => {
-                value.is_i64()
-                    || value.is_u64()
-                    // An integral float (5.0) is the shape number-typing
-                    // models actually emit for integer fields; rejecting it
-                    // would false-positive constantly for zero gain.
-                    || value.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite())
-            }
-            "number" => value.is_number(),
-            "boolean" => value.is_boolean(),
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "null" => value.is_null(),
-            _ => true,
-        }
-    };
-    let ok = match prop_schema.get("type") {
-        Some(Value::String(declared)) => matches_one(declared),
-        Some(Value::Array(declared)) => declared.iter().filter_map(Value::as_str).any(matches_one),
-        _ => true,
-    };
-    if ok {
+    let mut violations = Vec::new();
+    validate_value(schema, args, "", &mut violations, 0);
+    if violations.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "field '{key}' must be {}, got {}",
-            prop_schema.get("type").map(|t| t.to_string()).unwrap_or_else(|| "typed".into()),
-            json_kind(value)
-        ))
+        let shown: Vec<String> = violations.iter().take(5).cloned().collect();
+        let more = violations.len().saturating_sub(5);
+        let suffix = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        Err(format!("{}{suffix}", shown.join("; ")))
+    }
+}
+
+fn validate_value(schema: &Value, value: &Value, path: &str, violations: &mut Vec<String>, depth: usize) {
+    // Pathological nesting is a model-emitted denial-of-service shape;
+    // beyond this depth the structure is wrong regardless of content.
+    if depth > 24 {
+        violations.push(format!("{path}: nesting deeper than 24 levels"));
+        return;
+    }
+    let here = if path.is_empty() { "<root>".to_string() } else { path.to_string() };
+
+    // enum first: membership is the tightest constraint and its failure
+    // message is the most actionable one.
+    if let Some(variants) = schema.get("enum").and_then(Value::as_array) {
+        if !variants.iter().any(|v| v == value) {
+            let readable: Vec<String> = variants.iter().take(6).map(|v| v.to_string()).collect();
+            violations.push(format!("{here}: expected one of [{}], got {}", readable.join(", "), json_kind(value)));
+            return;
+        }
+    }
+
+    // type — single string or union list, integral-float counts as integer
+    if let Some(type_spec) = schema.get("type") {
+        let matches_one = |declared: &str| -> bool {
+            match declared {
+                "string" => value.is_string(),
+                "integer" => {
+                    value.is_i64()
+                        || value.is_u64()
+                        || value.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite())
+                }
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "null" => value.is_null(),
+                _ => true,
+            }
+        };
+        let ok = match type_spec {
+            Value::String(declared) => matches_one(declared),
+            Value::Array(declared) => declared.iter().filter_map(Value::as_str).any(matches_one),
+            _ => true,
+        };
+        if !ok {
+            let want = match type_spec {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|"),
+                _ => "typed".into(),
+            };
+            violations.push(format!("{here}: expected {want}, got {}", json_kind(value)));
+            return; // type mismatch makes deeper checks noise
+        }
+    }
+
+    // numeric bounds
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
+            if n < min {
+                violations.push(format!("{here}: {n} below minimum {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
+            if n > max {
+                violations.push(format!("{here}: {n} above maximum {max}"));
+            }
+        }
+    }
+
+    // string bounds
+    if let Some(s) = value.as_str() {
+        if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) < min {
+                violations.push(format!("{here}: shorter than minLength {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) > max {
+                violations.push(format!("{here}: longer than maxLength {max}"));
+            }
+        }
+    }
+
+    // object recursion
+    if let Some(obj) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(key) {
+                    violations.push(format!("{here}: missing required field '{key}'"));
+                }
+            }
+        }
+        for (key, v) in obj {
+            let child_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+            match properties.and_then(|p| p.get(key)) {
+                Some(prop_schema) => validate_value(prop_schema, v, &child_path, violations, depth + 1),
+                None => {
+                    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                        violations.push(format!("{child_path}: not in schema (additionalProperties is false)"));
+                    }
+                }
+            }
+        }
+    }
+
+    // array recursion
+    if let Some(arr) = value.as_array() {
+        if let Some(item_schema) = schema.get("items") {
+            if item_schema.is_object() {
+                for (i, item) in arr.iter().enumerate() {
+                    validate_value(item_schema, item, &format!("{here}[{i}]"), violations, depth + 1);
+                }
+            }
+        }
     }
 }
 
