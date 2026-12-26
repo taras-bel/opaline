@@ -99,8 +99,20 @@ pub struct CompletionRequest {
 }
 
 /// Token usage of one completion, in the provider's own counting.
+///
+/// CANONICAL CONTRACT (O4-07): `input` is ONLY the uncached input — the
+/// three fields `input` + `cache_read` + `cache_write` are additive and
+/// never overlap. Providers whose wire reports input inclusive of cache
+/// (OpenAI `prompt_tokens` includes `cached_tokens`; Gemini likewise)
+/// subtract at the codec boundary: `input = prompt - cached`,
+/// `cache_read = cached`. Providers reporting them apart (Anthropic)
+/// pass through unchanged. Anything serializing usage back onto an
+/// external wire must re-ADD the cache fields — the external convention
+/// is inclusive, ours is additive, and confusing the two either
+/// double-counts the cache or zeroes real cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Uncached input tokens ONLY — never includes cache_read/cache_write.
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,

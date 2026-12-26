@@ -23,12 +23,11 @@ impl Pricing {
         Pricing { input, output, cache_read, cache_write }
     }
 
-    /// Cost of one usage report in USD. `cache_read` tokens are billed at
-    /// the cache rate and subtracted from full-price input — providers
-    /// report them as a subset of input.
+    /// Cost of one usage report in USD. The additive Usage contract
+    /// (types.rs) makes this a plain weighted sum — `input` is already
+    /// the uncached portion, nothing to subtract, nothing to saturate.
     pub fn cost(&self, usage: &Usage) -> f64 {
-        let full_price_input = usage.input.saturating_sub(usage.cache_read) as f64;
-        (full_price_input * self.input
+        (usage.input as f64 * self.input
             + usage.output as f64 * self.output
             + usage.cache_read as f64 * self.cache_read
             + usage.cache_write as f64 * self.cache_write)
@@ -139,7 +138,9 @@ mod tests {
     #[test]
     fn kimi_k3_cost_math() {
         let pricing = pricing_for("kimi-k3").unwrap();
-        let usage = Usage { input: 1_000_000, output: 100_000, cache_read: 800_000, cache_write: 0 };
+        // additive contract: input IS the uncached portion — the same
+        // real usage the old inclusive fixture expressed as 1M/800k
+        let usage = Usage { input: 200_000, output: 100_000, cache_read: 800_000, cache_write: 0 };
         // 200k full-price input at $3 + 100k output at $15 + 800k cache at $0.30
         let cost = pricing.cost(&usage);
         let expected = 200_000.0 * 3.0 / 1e6 + 100_000.0 * 15.0 / 1e6 + 800_000.0 * 0.30 / 1e6;
@@ -192,10 +193,11 @@ mod tests {
 
     #[test]
     fn cache_read_never_exceeds_input() {
-        // Defensive: a provider reporting more cache than input must not
-        // produce negative cost.
+        // Contract pin: cost is a plain weighted sum — no saturation, no
+        // subtraction; unusual provider data prices at face value.
         let pricing = pricing_for("kimi-k3").unwrap();
         let usage = Usage { input: 100, output: 0, cache_read: 500, cache_write: 0 };
-        assert!(pricing.cost(&usage) >= 0.0);
+        let expected = (100.0 * 3.0 + 500.0 * 0.30) / 1e6;
+        assert!((pricing.cost(&usage) - expected).abs() < 1e-12);
     }
 }

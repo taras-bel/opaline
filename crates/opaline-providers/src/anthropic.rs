@@ -132,38 +132,50 @@ impl Anthropic {
 
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {
+            // Strict Anthropic SSE codec (O4-07). Frame parsing is
+            // line-oriented: lines end at \n with an optional \r stripped,
+            // a blank line terminates the frame, multiple `data:` lines
+            // concatenate with \n per the SSE spec, and `:`-prefixed
+            // comment lines (keep-alive pings) are ignored. The previous
+            // windows(2) `\n\n` splitter silently died on CRLF servers
+            // and overwrote multi-line data.
             let mut buf: Vec<u8> = Vec::new();
-            // Anthropic streaming state: blocks indexed, input usage arrives
-            // first, output usage at the end.
-            let mut block_index = 0usize;
+            let mut frame_lines: Vec<String> = Vec::new();
+            // Block bookkeeping: which indexes are tool_use — ToolCallEnd
+            // fires only for them (text/thinking blocks get none).
+            let mut tool_blocks: std::collections::HashSet<usize> = std::collections::HashSet::new();
             let mut input_usage = 0u64;
             let mut cache_read = 0u64;
             let mut cache_write = 0u64;
-            while let Some(chunk) = byte_stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
-                        return;
-                    }
-                };
-                buf.extend_from_slice(&chunk);
-                while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-                    let event_bytes: Vec<u8> = buf.drain(..pos + 2).collect();
-                    let event_text = String::from_utf8_lossy(&event_bytes);
+            let mut output_usage = 0u64;
+            let mut usage_emitted = false;
+            let mut saw_message_stop = false;
+            // The stop_reason arrives on message_delta, the completion end
+            // on message_stop — keep the reason for the Done that the spec
+            // pairs with it.
+            let mut stop_reason: Option<String> = None;
+
+            macro_rules! handle_frame {
+                ($lines:expr) => {{
                     let mut event_type = "";
-                    let mut data = "";
-                    for line in event_text.lines() {
+                    let mut data_parts: Vec<&str> = Vec::new();
+                    for line in $lines.iter() {
+                        if line.starts_with(':') {
+                            continue; // comment / keep-alive ping
+                        }
                         if let Some(t) = line.strip_prefix("event:") {
                             event_type = t.trim();
                         } else if let Some(d) = line.strip_prefix("data:") {
-                            data = d.trim();
+                            // strip exactly one leading space per SSE spec,
+                            // not arbitrary whitespace
+                            data_parts.push(d.strip_prefix(' ').unwrap_or(d));
                         }
                     }
-                    if data.is_empty() {
+                    if data_parts.is_empty() {
                         continue;
                     }
-                    let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+                    let data = data_parts.join("\n");
+                    let Ok(value) = serde_json::from_str::<Value>(&data) else { continue };
                     match event_type {
                         "message_start" => {
                             if let Some(u) = value.pointer("/message/usage") {
@@ -174,11 +186,12 @@ impl Anthropic {
                         }
                         "content_block_start" => {
                             if let Some(block) = value.get("content_block") {
-                                block_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                    tool_blocks.insert(index);
                                     let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                     let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                    yield ProviderEvent::ToolCallStart { index: block_index, id, name };
+                                    yield ProviderEvent::ToolCallStart { index, id, name };
                                 }
                             }
                         }
@@ -209,31 +222,93 @@ impl Anthropic {
                         }
                         "content_block_stop" => {
                             let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            yield ProviderEvent::ToolCallEnd { index };
+                            // Only tool blocks produce ToolCallEnd — text and
+                            // thinking blocks have no tool lifecycle to close,
+                            // and emitting one plants a phantom call in the
+                            // assembler downstream.
+                            if tool_blocks.remove(&index) {
+                                yield ProviderEvent::ToolCallEnd { index };
+                            }
                         }
                         "message_delta" => {
-                            let output = value.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            yield ProviderEvent::Usage(Usage {
-                                input: input_usage,
-                                output,
-                                cache_read,
-                                cache_write,
-                            });
-                            if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                                yield ProviderEvent::Done { stop_reason: reason.to_string() };
+                            // output_tokens accumulate across deltas — the
+                            // last value is the total, never a sum of parts.
+                            if let Some(o) = value.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                                output_usage = o;
                             }
+                            if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                                stop_reason = Some(reason.to_string());
+                            }
+                        }
+                        "message_stop" => {
+                            saw_message_stop = true;
+                            if !usage_emitted {
+                                usage_emitted = true;
+                                // Anthropic's input_tokens EXCLUDES cache
+                                // reads/writes — already the additive
+                                // contract, pass through unchanged.
+                                yield ProviderEvent::Usage(Usage {
+                                    input: input_usage,
+                                    output: output_usage,
+                                    cache_read,
+                                    cache_write,
+                                });
+                            }
+                            yield ProviderEvent::Done {
+                                stop_reason: stop_reason.clone().unwrap_or_else(|| "end_turn".into()),
+                            };
                         }
                         "error" => {
                             let msg = value.pointer("/error/message").and_then(Value::as_str).unwrap_or("anthropic stream error");
-                            // 529/overloaded and 5xx are retryable; the wire
-                            // carries the type in error.type.
                             let etype = value.pointer("/error/type").and_then(Value::as_str).unwrap_or("");
                             let retryable = matches!(etype, "overloaded_error" | "api_error");
                             yield ProviderEvent::Error { message: msg.to_string(), retryable };
                         }
                         _ => {}
                     }
+                }};
+            }
+
+            let mut stream_broken = false;
+            'pump: while let Some(chunk) = byte_stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
+                        stream_broken = true;
+                        break 'pump;
+                    }
+                };
+                buf.extend_from_slice(&chunk);
+                // Drain complete lines; a line is complete at \n. UTF-8
+                // safety: multi-byte characters never contain a \n byte,
+                // so splitting on raw bytes and validating per line is
+                // correct even when a chunk cuts a character in half.
+                while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let line = line.trim_end_matches('\n').trim_end_matches('\r').to_string();
+                    if line.is_empty() {
+                        // frame boundary
+                        if !frame_lines.is_empty() {
+                            let lines = std::mem::take(&mut frame_lines);
+                            handle_frame!(lines);
+                        }
+                    } else {
+                        frame_lines.push(line);
+                    }
                 }
+            }
+
+            // Stream end honesty (O4-07): message_stop is the only valid
+            // finish. EOF after it is clean; EOF WITHOUT it — tcp cut,
+            // proxy timeout, server crash — is an error, never a silent
+            // success. A mid-frame corpse in the buffer is the same cut.
+            if !stream_broken && !saw_message_stop {
+                yield ProviderEvent::Error {
+                    message: "stream ended before message_stop".into(),
+                    retryable: true,
+                };
             }
         };
         Ok(Box::pin(stream))

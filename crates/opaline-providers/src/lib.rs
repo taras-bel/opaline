@@ -12,6 +12,7 @@ pub mod openai;
 pub mod text_tools;
 pub mod normalize;
 pub mod opencode;
+pub mod retry;
 pub mod types;
 
 pub use anthropic::Anthropic;

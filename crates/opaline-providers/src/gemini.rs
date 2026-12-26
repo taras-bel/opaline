@@ -118,11 +118,16 @@ impl Gemini {
                             continue;
                         }
                         if let Some(usage) = value.get("usageMetadata") {
+                            // promptTokenCount includes the cached portion
+                            // on this wire too — subtract for the additive
+                            // contract (types.rs).
+                            let prompt = usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+                            let cached = usage.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
                             yield ProviderEvent::Usage(Usage {
-                                input: usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0),
+                                input: prompt.saturating_sub(cached),
                                 output: usage.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0)
                                     + usage.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0),
-                                cache_read: usage.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0),
+                                cache_read: cached,
                                 cache_write: 0,
                             });
                         }

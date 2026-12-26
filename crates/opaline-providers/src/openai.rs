@@ -344,13 +344,16 @@ fn serialize_message(m: &Message, out: &mut Vec<Value>) {
 fn parse_usage(value: &Value) -> Usage {
     let get = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
     let details = value.get("prompt_tokens_details");
+    let cached = details
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // The wire's prompt_tokens INCLUDES cached_tokens; the canonical
+    // contract is additive — subtract at the boundary (types.rs).
     Usage {
-        input: get("prompt_tokens"),
+        input: get("prompt_tokens").saturating_sub(cached),
         output: get("completion_tokens"),
-        cache_read: details
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        cache_read: cached,
         cache_write: 0,
     }
 }
@@ -444,8 +447,11 @@ mod tests {
             "completion_tokens": 20,
             "prompt_tokens_details": {"cached_tokens": 40}
         }));
-        assert_eq!(usage.input, 100);
+        // additive contract: the wire's inclusive 100 becomes 60 uncached
+        // input + 40 cache_read — the pair sums back to the wire number
+        assert_eq!(usage.input, 60);
         assert_eq!(usage.output, 20);
         assert_eq!(usage.cache_read, 40);
+        assert_eq!(usage.input + usage.cache_read, 100, "the wire total is preserved additively");
     }
 }
