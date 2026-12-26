@@ -36,10 +36,10 @@ pub enum RuntimeEvent {
     TurnStarted { seq: i64 },
     TextDelta(String),
     ReasoningDelta(String),
-    ToolCallStarted { name: String, args: Value },
+    ToolCallStarted { id: String, name: String, args: Value },
     ToolPermissionAsked { name: String, explanation: String, granted: bool },
-    ToolCompleted { name: String, preview: String, is_error: bool, millis: u128 },
-    ToolDenied { name: String, reason: String },
+    ToolCompleted { id: String, name: String, preview: String, is_error: bool, millis: u128 },
+    ToolDenied { id: String, name: String, reason: String },
     TurnFinished { seq: i64, usage: Usage, stop_reason: String },
     Interrupted,
     SteeringInjected { text: String },
@@ -118,6 +118,10 @@ pub struct AgentRuntime {
     auto_compact: bool,
     /// See `with_author` — stamped on every persisted message.
     author: String,
+    /// Idle-stream budget override — None reads OPALINE_STREAM_IDLE_SECS
+    /// or the 120s default. Runtime-configurable because env mutation in
+    /// tests is a race; the knob is genuinely per-session.
+    stream_idle: Option<std::time::Duration>,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -205,6 +209,7 @@ impl AgentRuntime {
             auto_compact: true,
             hooks: HookSet::default(),
             author: String::new(),
+            stream_idle: None,
         }
     }
 
@@ -229,6 +234,14 @@ impl AgentRuntime {
 
     pub fn with_max_tool_iterations(mut self, n: usize) -> Self {
         self.max_tool_iterations = n;
+        self
+    }
+
+    /// Per-runtime idle-stream budget: how long a completion may go
+    /// completely silent before the connection is declared dead. Overrides
+    /// the env/default chain — the test-clean configuration path.
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle = Some(timeout);
         self
     }
 
@@ -350,7 +363,7 @@ impl AgentRuntime {
         // A driver starting means nothing from before is actually running —
         // sweep the corpses before the transcript rebuild reads them.
         let _ = sessions.interrupt_stale_turns(&session_id);
-        let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
+        let mut history: Vec<Message> = load_history_loudly(&sessions, &session_id, &events);
         // Transcript self-editing: the projection lives for the driver's
         // whole lifetime — created once, shared across every turn. Per-turn
         // creation would re-baseline the file and clobber edits in flight.
@@ -463,7 +476,7 @@ impl AgentRuntime {
 
             match result {
                 Ok((usage, stop)) => {
-                    sessions.close_turn(&session_id, seq, "done", usage)?;
+                    sessions.close_turn(&session_id, seq, honest_turn_status(&stop), usage)?;
                     let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
                     if !self.hooks.is_empty() {
                         let payload = serde_json::json!({
@@ -492,12 +505,14 @@ impl AgentRuntime {
                             let _ = events.send(RuntimeEvent::Error(
                                 "quality gate still failing after two repair rounds — stopping the loop here; this needs a human decision".into()
                             ));
-                        } else {
+                        } else if !failures.is_empty() {
+                            // The leash counts REPAIR ROUNDS, not failing
+                            // hooks: two gates red on the same turn are one
+                            // round — their tasks merge into a single repair
+                            // turn at the drain above, so charging two
+                            // against the budget would halve it silently.
+                            quality_chain += 1;
                             for (command, output) in failures {
-                                if quality_chain >= 2 {
-                                    break;
-                                }
-                                quality_chain += 1;
                                 let task = format!(
                                     "[opaline quality gate] `{command}` failed after your turn — fix the root cause, then it re-verifies automatically:
 ```
@@ -519,7 +534,7 @@ impl AgentRuntime {
                          Acknowledge briefly and continue the task."
                     ));
                     let _ = sessions.append_message(&session_id, seq, &note);
-                    history = sessions.load_messages(&session_id).unwrap_or_default();
+                    history = load_history_loudly(&sessions, &session_id, &events);
                 }
             }
 
@@ -568,46 +583,105 @@ impl AgentRuntime {
         // and its own mistakes across delegations, and a one-shot child
         // simply finds nothing. Goldfish delegation would make the ward
         // topology pointless.
-        let mut history: Vec<Message> = sessions.load_messages(session_id).unwrap_or_default();
-        let seq = sessions.next_turn_seq(session_id)?;
-        sessions.open_turn(session_id, seq)?;
-        let user_msg = Message::user(prompt);
-        sessions.append_message(session_id, seq, &user_msg)?;
-        history.push(user_msg);
-
         let (_void_tx, mut void_inbox) = mpsc::unbounded_channel();
         drop(_void_tx);
         let interrupt = Arc::new(AtomicBool::new(false));
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let mut held = Vec::new();
 
-        let result = self
-            .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
-            .await;
+        let mut history: Vec<Message> = load_history_loudly(&sessions, session_id, &events_tx);
 
-        match result {
-            Ok((usage, _stop)) => {
-                sessions.close_turn(session_id, seq, "done", usage)?;
-                // The report is the last assistant text in the persisted
-                // transcript — the store is the truth, never the stream.
-                let messages = sessions.load_messages(session_id).unwrap_or_default();
-                let report = messages
-                    .iter()
-                    .rev()
-                    .filter(|m| matches!(m.role, opaline_providers::Role::Assistant))
-                    .flat_map(|m| m.parts.iter())
-                    .find_map(|p| match p {
-                        Part::Text { text } if !text.trim().is_empty() => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
-                Ok((report, usage))
-            }
-            Err(e) => {
-                sessions.close_turn(session_id, seq, "error", Usage::default())?;
-                Err(e)
+        // Quality gates ride delegation too: a silently gate-failing
+        // subagent is the same unfinished work as in interactive drive,
+        // just better hidden. The leash is the same two repair rounds —
+        // a delegated agent arguing with a linter past that is a budget
+        // fire, not diligence. Aborted turns (interrupted, leash-limited)
+        // skip the gates exactly as in drive: gates judge finished work.
+        let mut total_usage = Usage::default();
+        let mut repair_rounds = 0usize;
+        let mut pending_input = prompt.to_string();
+        let mut turn_error: Option<anyhow::Error> = None;
+
+        loop {
+            let seq = sessions.next_turn_seq(session_id)?;
+            sessions.open_turn(session_id, seq)?;
+            let user_msg = Message::user(&pending_input);
+            sessions.append_message(session_id, seq, &user_msg)?;
+            history.push(user_msg);
+
+            let result = self
+                .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
+                .await;
+
+            match result {
+                Ok((usage, stop)) => {
+                    total_usage.input += usage.input;
+                    total_usage.output += usage.output;
+                    total_usage.cache_read += usage.cache_read;
+                    total_usage.cache_write += usage.cache_write;
+                    sessions.close_turn(session_id, seq, honest_turn_status(&stop), usage)?;
+                    if self.hooks.is_empty() || matches!(stop.as_str(), "interrupted" | "leash-limit") {
+                        break;
+                    }
+                    let payload = serde_json::json!({
+                        "event": "turn-complete",
+                        "turn_seq": seq,
+                        "stop_reason": stop,
+                        "session_id": session_id,
+                        "workspace": self.workspace,
+                    });
+                    self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
+                    let failures = self.hooks.injections(&payload);
+                    if failures.is_empty() {
+                        break;
+                    }
+                    if repair_rounds >= 2 {
+                        // Out of rounds — the failure is part of the honest
+                        // record either way: it stays visible in the
+                        // transcript and the parent's report extraction
+                        // reads what the agent actually wrote last.
+                        break;
+                    }
+                    repair_rounds += 1;
+                    pending_input = failures
+                        .iter()
+                        .map(|(command, output)| format!(
+                            "[opaline quality gate] `{command}` failed after your turn — fix the root cause, then it re-verifies automatically:
+```
+{output}
+```"
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("
+
+");
+                }
+                Err(e) => {
+                    sessions.close_turn(session_id, seq, "error", Usage::default())?;
+                    turn_error = Some(e);
+                    break;
+                }
             }
         }
+
+        if let Some(e) = turn_error {
+            return Err(e);
+        }
+        // The report is the last assistant text in the persisted
+        // transcript — the store is the truth, never the stream.
+        let (rows, _) = sessions.load_messages_resilient(session_id).unwrap_or_default();
+        let messages: Vec<Message> = rows.into_iter().map(|(m, _)| m).collect();
+        let report = messages
+            .iter()
+            .rev()
+            .filter(|m| matches!(m.role, opaline_providers::Role::Assistant))
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                Part::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
+        Ok((report, total_usage))
     }
 
     /// Every message the runtime speaks in a turn persists through here —
@@ -663,7 +737,7 @@ impl AgentRuntime {
         // exactly one Finished, on success and failure alike.
         match result {
             Ok((usage, stop)) => {
-                sessions.close_turn(session_id, seq, "done", usage)?;
+                sessions.close_turn(session_id, seq, honest_turn_status(&stop), usage)?;
                 let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
                 Ok((usage, stop))
             }
@@ -700,6 +774,10 @@ impl AgentRuntime {
         // the executor toward it exactly when ignorance is visible.
         let mut error_streak = 0usize;
         let has_mentor = self.tools.iter().any(|t| t.name() == crate::mentor::CONSULT_TOOL_NAME);
+        // Consecutive retryable transport failures (truncated stream, idle
+        // socket). The budget resets on the first clean completion — only
+        // an endpoint that NEVER answers whole exhausts it.
+        let mut stream_retries = 0usize;
 
         loop {
             iterations += 1;
@@ -753,16 +831,52 @@ impl AgentRuntime {
                 let _ = proj.write(history);
             }
 
+            // The wire-grammar gate: canonical history may legally carry
+            // harness notes interleaved inside a tool batch (vision image
+            // messages land after THEIR result, mid-batch), but neither
+            // strict wire family accepts that ordering. Normalization is
+            // the single point where the transcript is reordered for the
+            // wire — content never changes, only placement. In-memory
+            // history keeps its canonical shape for the journal.
+            let normalized = opaline_providers::normalize_for_wire(history);
+            // The test-time tripwire, always on in debug builds: a
+            // normalized transcript that still violates the wire grammar
+            // means the NORMALIZER itself is buggy — no producer error can
+            // reach this point. Every runtime test in the workspace (vision,
+            // duo, compaction, freehand, review) exercises this assertion
+            // for free, which is the fleet-wide wire-strict coverage the
+            // hardening plan calls for, at the single point that cannot be
+            // bypassed. Release builds skip the scan entirely.
+            #[cfg(debug_assertions)]
+            {
+                let violations = opaline_providers::validate_wire_grammar(&normalized);
+                assert!(
+                    violations.is_empty(),
+                    "wire-grammar violation AFTER normalization — the normalizer is buggy, fix it rather than weakening this assertion: {}",
+                    violations.join("; ")
+                );
+            }
             let req = CompletionRequest {
                 model: self.model.clone(),
                 system: Some(system_prompt.to_string()),
-                messages: history.clone(),
+                messages: normalized,
                 tools: self.tools.iter().map(|t| t.spec()).collect(),
                 effort: self.effort.clone(),
                 max_tokens: None,
                 temperature: None,
             };
-            let mut stream = match self.provider.stream_completion(req.clone()).await {
+            // The connect is interruptible: a dead endpoint that never
+            // answers must not pin the turn after the human pressed Stop.
+            // No timeout here by design — prompt preprocessing on a slow
+            // local server legitimately takes tens of seconds before the
+            // first header byte, and only the human knows when to give up.
+            let connect_result = tokio::select! {
+                res = self.provider.stream_completion(req.clone()) => res,
+                _ = wait_for_interrupt(interrupt) => {
+                    return Ok((total_usage, "interrupted".into()));
+                }
+            };
+            let mut stream = match connect_result {
                 Ok(s) => s,
                 Err(e) => {
                     // The API as backstop validator: a rejected EDIT is not
@@ -796,7 +910,17 @@ impl AgentRuntime {
                     // turn helps no one.
                     if self.auto_compact && is_context_overflow(&e.to_string()) {
                         self.compact(session_id, seq, history, events, true).await?;
-                        match self.provider.stream_completion(req).await {
+                        // The request must be REBUILT from the compacted
+                        // history: retrying with the original req sends the
+                        // same oversized transcript straight back — the
+                        // provider rejects it identically, so the emergency
+                        // path used to be a guaranteed double-failure that
+                        // only LOOKED like a retry in the logs.
+                        let retry_req = CompletionRequest {
+                            messages: opaline_providers::normalize_for_wire(history),
+                            ..req
+                        };
+                        match self.provider.stream_completion(retry_req).await {
                             Ok(s) => s,
                             Err(e2) if is_context_overflow(&e2.to_string()) => {
                                 return Err(anyhow::anyhow!(
@@ -817,13 +941,33 @@ impl AgentRuntime {
             let mut reasoning = String::new();
             let mut calls: HashMap<usize, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
             let mut stop_reason = "stop".to_string();
-            let mut stream_error: Option<String> = None;
+            let mut stream_error: Option<(String, bool)> = None;
 
-            while let Some(event) = stream.next().await {
-                if interrupt.load(Ordering::SeqCst) {
-                    drop(stream);
-                    return Ok((total_usage, "interrupted".into()));
-                }
+            // Every wait on the stream races two exits: the human's
+            // interrupt (a wedged socket that never delivers another event
+            // must not pin the turn after Stop — the flag check between
+            // events alone never fires while next() is parked) and an idle
+            // timeout (a stream gone silent mid-completion is a dead
+            // connection, not deep thought; the partial response is
+            // discarded and the completion transparently retried). The
+            // sleep is constructed inside select!, so the budget resets
+            // with every event — only TRUE silence trips it.
+            let idle = self.stream_idle.unwrap_or_else(stream_idle_timeout);
+            loop {
+                let event = tokio::select! {
+                    ev = stream.next() => ev,
+                    _ = wait_for_interrupt(interrupt) => {
+                        return Ok((total_usage, "interrupted".into()));
+                    }
+                    _ = tokio::time::sleep(idle) => {
+                        stream_error = Some((
+                            format!("stream idle for {}s with no events — treating as a dead connection", idle.as_secs()),
+                            true,
+                        ));
+                        break;
+                    }
+                };
+                let Some(event) = event else { break };
                 match event {
                     ProviderEvent::TextDelta(delta) => {
                         text.push_str(&delta);
@@ -855,11 +999,11 @@ impl AgentRuntime {
                         last_input_tokens = u.input;
                     }
                     ProviderEvent::Done { stop_reason: r } => stop_reason = r,
-                    ProviderEvent::Error { message, .. } => stream_error = Some(message),
+                    ProviderEvent::Error { message, retryable } => stream_error = Some((message, retryable)),
                 }
             }
 
-            if let Some(err) = stream_error {
+            if let Some((err, retryable)) = stream_error {
                 // Mid-stream overflow: the partial response is discarded and
                 // the history unchanged, so compaction plus the next loop
                 // iteration is an honest retry.
@@ -867,8 +1011,22 @@ impl AgentRuntime {
                     self.compact(session_id, seq, history, events, true).await?;
                     continue;
                 }
+                // Retryable transport failure — truncated stream, dead
+                // connection, idle socket. Nothing was persisted, so the
+                // next iteration rebuilds the completion against the same
+                // history. The budget counts consecutive failures: an
+                // endpoint that never answers whole must fail loudly, not
+                // loop forever burning nothing but wall-clock.
+                if retryable && stream_retries < MAX_STREAM_RETRIES {
+                    stream_retries += 1;
+                    let _ = events.send(RuntimeEvent::Error(format!(
+                        "stream failed ({err}) — retrying the completion ({stream_retries}/{MAX_STREAM_RETRIES})"
+                    )));
+                    continue;
+                }
                 anyhow::bail!("provider error: {err}");
             }
+            stream_retries = 0;
 
             // Assemble the assistant message.
             let mut parts = Vec::new();
@@ -880,15 +1038,21 @@ impl AgentRuntime {
             }
             let mut ordered: Vec<(usize, (String, String, String))> = calls.into_iter().collect();
             ordered.sort_by_key(|(i, _)| *i);
-            let mut parsed_calls = Vec::new();
+            let mut parsed_calls: Vec<(String, String, Result<Value, String>)> = Vec::new();
             for (_, (id, name, args_raw)) in &ordered {
-                let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| {
-                    // Lenient: some local models emit malformed JSON — treat
-                    // it as an error result the model can recover from.
-                    Value::Object(serde_json::Map::new())
-                });
-                parsed_calls.push((id.clone(), name.clone(), args.clone()));
-                parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: args });
+                // Malformed arguments must NEVER execute. The old lenient
+                // path substituted an empty object and ran the tool anyway —
+                // for a tool whose parameters are all optional that is a
+                // real, unintended invocation (imagine an MCP tool defaulting
+                // its path to the whole workspace), and a truncated stream
+                // turned into exactly that. The wire still needs valid JSON
+                // on the assistant tool_call, so the empty object rides as a
+                // placeholder there — but the execution loop below answers
+                // the call with an honest error instead of running it.
+                let parsed = serde_json::from_str::<Value>(args_raw).map_err(|e| e.to_string());
+                let wire_args = parsed.clone().unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                parsed_calls.push((id.clone(), name.clone(), parsed));
+                parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: wire_args });
             }
             let assistant = Message { role: opaline_providers::Role::Assistant, parts };
             self.persist(&sessions, session_id, seq, &assistant)?;
@@ -901,72 +1065,36 @@ impl AgentRuntime {
             }
 
             if parsed_calls.is_empty() {
+                // A text-only answer ends the turn ONLY if the human has
+                // not spoken in the meantime. A steer typed while the model
+                // wrote its final text means "redirect this work now", and
+                // ending the turn anyway converts "now" into "as a fresh
+                // turn afterwards" — a full extra roundtrip the human did
+                // not ask for. Inject and iterate instead; the leash caps
+                // the loop exactly as for tool batches.
+                if drain_mid_turn_input(&sessions, session_id, seq, inbox, held, events, history)? {
+                    continue;
+                }
                 return Ok((total_usage, stop_reason));
             }
 
-            // Execute the batch in order. Each tool races the interrupt
-            // flag: a sleep-60 must die when the human says stop, not run
-            // its full timeout — interruption is meaningless otherwise.
-            let mut interrupted_mid_batch = false;
-            for (id, name, args) in &parsed_calls {
-                if interrupted_mid_batch || interrupt.load(Ordering::SeqCst) {
-                    // Orphaned calls get honest results — never silence.
-                    // An assistant tool-call without its result is a
-                    // wire-level 400 on the NEXT completion (strict
-                    // providers reject unpaired calls outright), and a
-                    // model reading its transcript cannot tell a call that
-                    // never ran from one that did. The note says exactly
-                    // what happened; the pairing stays intact.
-                    interrupted_mid_batch = true;
-                    let note = "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.";
-                    let result_msg = Message::tool_result(id.clone(), note, true);
-                    self.persist(&sessions, session_id, seq, &result_msg)?;
-                    history.push(result_msg);
-                    continue;
-                }
-                // The uncertainty window, measured honestly: the flag is
-                // clear BEFORE the call — if it is set AFTER, the interrupt
-                // landed while the tool ran, and a mutating tool may have
-                // partially completed. False positives cost a verification
-                // read; false negatives cost the model assuming undone
-                // what is done — the asymmetry is the whole point (NOCA's
-                // uncertain_call_id, their best safety idea).
-                let risk = self.tools.iter().find(|t| t.name() == name).map(|t| t.risk(args));
-                let output = self.execute_one(session_id, seq, name, args, events, interrupt).await;
-                let uncertain = interrupt.load(Ordering::SeqCst)
-                    && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
-                let has_images = !output.images.is_empty();
-                let mut rendered = render(&output);
-                if uncertain {
-                    rendered = format!(
-                        "{rendered}
-
-[opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
-                    );
-                }
-                if output.is_error {
-                    error_streak += 1;
-                } else {
-                    error_streak = 0;
-                }
-                let result_msg = Message::tool_result(id.clone(), rendered, output.is_error);
-                self.persist(&sessions, session_id, seq, &result_msg)?;
-                history.push(result_msg);
-                // Vision channel: a tool that produced images (screenshots
-                // first among them) gets them to the model through the one
-                // wire shape every provider honors — image parts in a
-                // user-role message. The bracketed-note precedent of
-                // compaction/supervision applies: the annotation says where
-                // the image came from so the model does not hallucinate the
-                // provenance. This rides AFTER the tool result so the
-                // pairing of image to producing call is unambiguous.
-                if has_images {
-                    let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
-                    let msg = Message::user_with_images(note, output.images);
-                    self.persist(&sessions, session_id, seq, &msg)?;
-                    history.push(msg);
-                }
+            // Execute the batch. Two shapes sharing one ordered recording
+            // pass: sequential (the default — writes, mixed batches,
+            // anything that can ask permission) and parallel read-scan.
+            // The parallel shape is exact, not heuristic: permission
+            // checks are pure adjudication and Read is auto-allowed in
+            // every mode, so a batch the pre-scan approves contains no
+            // permission card, no mutation, no ordering hazard — only
+            // independent reads the model obviously intended together
+            // (the most common multi-call shape small models emit).
+            // Serializing those taxes exactly the workloads this runtime
+            // is built for.
+            if self.is_read_parallel_batch(&parsed_calls) {
+                self.execute_read_batch_parallel(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak).await?;
+            } else {
+                self.execute_batch_sequential(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak).await?;
             }
+
 
             // The meter — one compact status line per iteration, the
             // Freehand lesson: the model cannot manage what it cannot
@@ -1004,45 +1132,310 @@ impl AgentRuntime {
                 history.push(msg);
             }
 
-            // Mid-turn input splits by intent: steering joins this turn at
-            // the tool boundary, queue-mode input is held untouched for the
-            // next one — redirecting work in flight is a choice the human
-            // makes, not the default accident of typing.
-            let mut steered: Vec<UserInput> = Vec::new();
-            while let Ok(input) = inbox.try_recv() {
-                match input.mode {
-                    InputMode::Steer => steered.push(input),
-                    InputMode::Queue => {
-                        let _ = events.send(RuntimeEvent::InputQueued { text: input.text.clone() });
-                        held.push(input);
-                    }
-                }
-            }
-            if !steered.is_empty() {
-                let joined = steered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
-                let images: Vec<(String, String)> = steered.into_iter().flat_map(|s| s.images).collect();
-                let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
-                let msg = if images.is_empty() {
-                    Message::user(joined)
-                } else {
-                    Message::user_with_images(joined, images)
-                };
-                // Steering is the HUMAN speaking mid-turn — authored so the
-                // duo projection prefixes it [пользователь] instead of
-                // reading it as machinery. persist() keys the author off the
-                // role (user-role means machinery there), so the honest tag
-                // is written here explicitly.
-                sessions.append_message_authored(session_id, seq, &msg, "user")?;
-                history.push(msg);
-            }
+            // Steering joins the turn at the tool boundary — the model
+            // reads it before deciding its next action.
+            drain_mid_turn_input(&sessions, session_id, seq, inbox, held, events, history)?;
 
         }
+    }
+
+    /// Render, persist and integrate one tool result into the transcript —
+    /// the single recording path both batch shapes share: uncertainty
+    /// warning for interrupted mutations, the error-streak meter, the
+    /// vision image channel. Ordering is the caller's responsibility;
+    /// everything here is strictly per-call.
+    #[allow(clippy::too_many_arguments)]
+    fn record_tool_result(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        id: &str,
+        name: &str,
+        output: ToolOutput,
+        uncertain: bool,
+    ) -> anyhow::Result<()> {
+        let has_images = !output.images.is_empty();
+        let mut rendered = render(&output);
+        if uncertain {
+            rendered = format!(
+                "{rendered}\n\n[opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
+            );
+        }
+        if output.is_error {
+            *error_streak += 1;
+        } else {
+            *error_streak = 0;
+        }
+        let result_msg = Message::tool_result(id.to_string(), rendered, output.is_error);
+        self.persist(sessions, session_id, seq, &result_msg)?;
+        history.push(result_msg);
+        // Vision channel: a tool that produced images (screenshots first
+        // among them) gets them to the model through the one wire shape
+        // every provider honors — image parts in a user-role message. The
+        // bracketed-note precedent of compaction/supervision applies: the
+        // annotation says where the image came from so the model does not
+        // hallucinate the provenance. This rides AFTER the tool result so
+        // the pairing of image to producing call is unambiguous — and the
+        // wire normalizer rehomes it out of the batch interior when a
+        // sibling result has not landed yet.
+        if has_images {
+            let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
+            let msg = Message::user_with_images(note, output.images);
+            self.persist(sessions, session_id, seq, &msg)?;
+            history.push(msg);
+        }
+        Ok(())
+    }
+
+    /// Answer one call that must not execute — malformed arguments, schema
+    /// rejection, or an interruption that orphaned it — with an honest
+    /// error result. Interruption skips never touch the error streak (not
+    /// the model's failure); arg-shape refusals always do (exactly the
+    /// model's failure, and the repair loop needs the meter).
+    fn record_skipped_call(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        id: &str,
+        note: String,
+        counts_as_model_error: bool,
+    ) -> anyhow::Result<()> {
+        if counts_as_model_error {
+            *error_streak += 1;
+        }
+        let result_msg = Message::tool_result(id.to_string(), note, true);
+        self.persist(sessions, session_id, seq, &result_msg)?;
+        history.push(result_msg);
+        Ok(())
+    }
+
+    /// Instant-disposition analysis shared by both batch shapes: parse and
+    /// schema outcomes decided before anything executes, so neither shape
+    /// can accidentally run a call that was meant to be refused.
+    /// Returns the refusal note for calls that must not execute.
+    fn pre_execution_refusal(&self, name: &str, args: &Result<Value, String>) -> Option<String> {
+        let args = match args {
+            Ok(a) => a,
+            Err(parse_err) => {
+                return Some(format!(
+                    "[opaline] malformed tool arguments from the provider — the call was NOT executed. The arguments fragment is not valid JSON ({parse_err}). Resend the same call with valid JSON arguments."
+                ));
+            }
+        };
+        if let Some(tool) = self.tools.iter().find(|t| t.name() == name) {
+            let schema = tool.spec().parameters;
+            if let Err(problem) = validate_tool_args(&schema, args) {
+                return Some(format!(
+                    "[opaline] tool '{name}' arguments rejected before execution: {problem}. Nothing ran — resend with arguments that satisfy the schema."
+                ));
+            }
+        }
+        None
+    }
+
+    /// The exact parallel-eligibility scan: every surviving call is an
+    /// auto-allowed Read. Permission checks are pure adjudication, and
+    /// Read is auto-allowed in every mode — so a batch passing this scan
+    /// contains no permission card, no mutation, no write-ordering hazard.
+    /// Refused calls (parse/schema) are instant results that never execute;
+    /// they neither block nor benefit from parallelism. Unknown tools are
+    /// instant errors inside execute_one — same neutrality. Two or more
+    /// real executions are the bar: parallelism below that is bookkeeping
+    /// without payoff.
+    fn is_read_parallel_batch(&self, parsed_calls: &[(String, String, Result<Value, String>)]) -> bool {
+        let mut executable = 0usize;
+        for (_, name, args) in parsed_calls {
+            if self.pre_execution_refusal(name, args).is_some() {
+                continue;
+            }
+            let Ok(a) = args else { continue };
+            let Some(tool) = self.tools.iter().find(|t| t.name() == *name) else { continue };
+            let risk = tool.risk(a);
+            if !matches!(risk, RiskClass::Read) {
+                return false;
+            }
+            if !matches!(self.permissions.check(name, &summarize_args(a), risk), Verdict::Allow) {
+                return false;
+            }
+            executable += 1;
+        }
+        executable >= 2
+    }
+
+    /// Sequential batch execution — the default shape. Each tool races the
+    /// interrupt flag: a sleep-60 must die when the human says stop, not
+    /// run its full timeout. Orphaned calls get honest results, never
+    /// silence: an assistant tool-call without its result is a wire-level
+    /// 400 on the NEXT completion, and a model reading its transcript
+    /// cannot tell a call that never ran from one that did.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_batch_sequential(
+        &self,
+        parsed_calls: &[(String, String, Result<Value, String>)],
+        session_id: &str,
+        seq: i64,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        interrupt: &Arc<AtomicBool>,
+        sessions: &SessionStore,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+    ) -> anyhow::Result<()> {
+        let mut interrupted_mid_batch = false;
+        for (id, name, args) in parsed_calls {
+            if interrupted_mid_batch || interrupt.load(Ordering::SeqCst) {
+                interrupted_mid_batch = true;
+                self.record_skipped_call(
+                    sessions, session_id, seq, history, error_streak, id,
+                    "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.".into(),
+                    false,
+                )?;
+                continue;
+            }
+            if let Some(note) = self.pre_execution_refusal(name, args) {
+                self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note, true)?;
+                continue;
+            }
+            let args = args.as_ref().expect("refusal-free call has valid args");
+            // The uncertainty window, measured honestly: the flag is clear
+            // BEFORE the call — if it is set AFTER, the interrupt landed
+            // while the tool ran, and a mutating tool may have partially
+            // completed. False positives cost a verification read; false
+            // negatives cost the model assuming undone what is done — the
+            // asymmetry is the whole point (NOCA's uncertain_call_id).
+            let risk = self.tools.iter().find(|t| t.name() == name).map(|t| t.risk(args));
+            let output = self.execute_one(session_id, seq, id, name, args, events, interrupt).await;
+            let uncertain = interrupt.load(Ordering::SeqCst)
+                && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
+            self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, uncertain)?;
+        }
+        Ok(())
+    }
+
+    /// Parallel read-scan execution: all surviving calls are auto-allowed
+    /// Reads by the pre-scan — no permission card can fire mid-flight, no
+    /// mutation means no uncertainty window, and results record strictly
+    /// in batch order regardless of completion order. The fanout is capped
+    /// so a wide read batch does not open dozens of processes at once; the
+    /// cap rides FuturesUnordered's refill loop, so completed slots recycle
+    /// immediately. Interruption mid-flight keeps the results that already
+    /// completed (a finished read is information, discarding it helps no
+    /// one) and answers the rest honestly — reads leave no partial state
+    /// behind, so "interrupted" IS the whole truth for them.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_read_batch_parallel(
+        &self,
+        parsed_calls: &[(String, String, Result<Value, String>)],
+        session_id: &str,
+        seq: i64,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        interrupt: &Arc<AtomicBool>,
+        sessions: &SessionStore,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+    ) -> anyhow::Result<()> {
+        const MAX_FANOUT: usize = 8;
+        use futures::stream::FuturesUnordered;
+
+        enum Slot {
+            Refused(String),
+            Executing,
+            Done(ToolOutput),
+            Interrupted,
+        }
+
+        let mut slots: Vec<Slot> = Vec::with_capacity(parsed_calls.len());
+        let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = (usize, ToolOutput)> + Send + '_>>> = FuturesUnordered::new();
+        let mut interrupted = interrupt.load(Ordering::SeqCst);
+
+        // Seed slots with instant dispositions; collect executable positions.
+        let mut executable_positions: Vec<usize> = Vec::new();
+        for (pos, (_, name, args)) in parsed_calls.iter().enumerate() {
+            if let Some(note) = self.pre_execution_refusal(name, args) {
+                slots.push(Slot::Refused(note));
+            } else {
+                slots.push(Slot::Executing);
+                executable_positions.push(pos);
+            }
+        }
+
+        // Refill loop: keep up to MAX_FANOUT executions in flight, harvest
+        // completions in ANY order into their positional slots. The
+        // interrupt BREAKS the loop outright — results already harvested
+        // are kept (a finished read is information), everything still in
+        // flight is cancelled with the batch future. Reads leave no
+        // partial state, so cancellation is the whole truth; draining a
+        // wedged read instead would resurrect exactly the uninterruptible-
+        // hang the flag exists to kill.
+        let mut launched = 0usize;
+        while launched < executable_positions.len() || !in_flight.is_empty() {
+            while !interrupted && launched < executable_positions.len() && in_flight.len() < MAX_FANOUT {
+                let pos = executable_positions[launched];
+                let (id, name, args) = &parsed_calls[pos];
+                let args_ref = args.as_ref().expect("refusal-free call has valid args");
+                let fut = async move {
+                    let out = self.execute_one(session_id, seq, id, name, args_ref, events, interrupt).await;
+                    (pos, out)
+                };
+                in_flight.push(Box::pin(fut));
+                launched += 1;
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            tokio::select! {
+                harvested = in_flight.next() => {
+                    if let Some((pos, output)) = harvested {
+                        slots[pos] = Slot::Done(output);
+                    }
+                }
+                _ = wait_for_interrupt(interrupt) => {
+                    interrupted = true;
+                    break;
+                }
+            }
+        }
+        drop(in_flight);
+        if interrupt.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        // Ordered recording pass: results land in history strictly in
+        // batch order — the wire pairing does not care how they were
+        // produced, and the model reads a coherent transcript.
+        for (pos, (id, name, _)) in parsed_calls.iter().enumerate() {
+            match std::mem::replace(&mut slots[pos], Slot::Interrupted) {
+                Slot::Refused(note) => {
+                    self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note, true)?;
+                }
+                Slot::Done(output) => {
+                    // Reads never mutate — no uncertainty window exists,
+                    // even when the interrupt fired during the batch.
+                    self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, false)?;
+                }
+                Slot::Executing | Slot::Interrupted => {
+                    let note = if interrupted {
+                        "[opaline] this read was interrupted before completing — no result is available. Nothing it would have read has been seen; re-issue the call if the information is still needed."
+                    } else {
+                        "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened."
+                    };
+                    self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note.into(), false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn execute_one(
         &self,
         session_id: &str,
         seq: i64,
+        id: &str,
         name: &str,
         args: &Value,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
@@ -1054,13 +1447,13 @@ impl AgentRuntime {
                 self.tools.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
             ));
         };
-        let _ = events.send(RuntimeEvent::ToolCallStarted { name: name.into(), args: args.clone() });
+        let _ = events.send(RuntimeEvent::ToolCallStarted { id: id.into(), name: name.into(), args: args.clone() });
 
         let summary = summarize_args(args);
         let risk = tool.risk(args);
         match self.permissions.check(name, &summary, risk) {
             Verdict::Deny(reason) => {
-                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
+                let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
                 return opaline_tools::error_output(format!("permission denied: {reason}"));
             }
             Verdict::Ask(explanation) => {
@@ -1074,14 +1467,7 @@ impl AgentRuntime {
                 // nobody asked for.
                 let granted = tokio::select! {
                     answer = self.handler.ask(name, &explanation, args) => answer,
-                    _ = async {
-                        loop {
-                            if interrupt.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    } => false,
+                    _ = wait_for_interrupt(interrupt) => false,
                 };
                 let _ = events.send(RuntimeEvent::ToolPermissionAsked {
                     name: name.into(),
@@ -1109,7 +1495,7 @@ impl AgentRuntime {
                 "workspace": self.workspace,
             });
             if let Some(reason) = self.hooks.pre_tool(name, &payload) {
-                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
+                let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
                 return opaline_tools::error_output(format!("blocked by hook: {reason}"));
             }
         }
@@ -1137,22 +1523,17 @@ impl AgentRuntime {
             // Poll the interrupt flag alongside the tool: cheap, portable,
             // and independent of whether the tool itself is cancellable —
             // the process is killed on drop either way (kill_on_drop).
-            let interrupted = interrupt.clone();
-            let watcher = async move {
-                while !interrupted.load(Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            };
             tokio::select! {
                 result = &mut execution => match result {
                     Ok(o) => o,
                     Err(e) => opaline_tools::error_output(format!("tool error: {e:#}")),
                 },
-                _ = watcher => opaline_tools::error_output("interrupted by user during execution"),
+                _ = wait_for_interrupt(interrupt) => opaline_tools::error_output("interrupted by user during execution"),
             }
         };
         let preview: String = output.content.chars().take(160).collect();
         let _ = events.send(RuntimeEvent::ToolCompleted {
+            id: id.into(),
             name: name.into(),
             preview,
             is_error: output.is_error,
@@ -1310,11 +1691,140 @@ impl AgentRuntime {
     }
 }
 
+/// Maximum consecutive retryable transport failures (truncated stream,
+/// dead socket, idle silence) a turn tolerates before giving up loudly.
+/// The budget resets on every clean completion — only an endpoint that
+/// never answers whole exhausts it.
+const MAX_STREAM_RETRIES: usize = 2;
+
 /// Does a provider error mean "the transcript no longer fits the window"?
 /// Every provider words it differently — these are the documented
 /// signatures, matched case-insensitively. Quota and billing phrasing is
 /// deliberately NOT matched: those are a different wall, and no amount of
 /// compaction helps there.
+
+/// Default idle-stream budget: no events at all for this long means the
+/// connection is dead in everything but TCP state. 120s covers slow local
+/// reasoning models (a thinking model still EMITS reasoning deltas — true
+/// silence is pathological); OPALINE_STREAM_IDLE_SECS overrides for
+/// pathological hardware.
+fn stream_idle_timeout() -> std::time::Duration {
+    let secs = std::env::var("OPALINE_STREAM_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Drain pending mid-turn input at a boundary where injection is legal:
+/// steering joins the running turn (its messages append to the in-memory
+/// history AND persist), queue-mode input is held untouched for the next
+/// turn — redirecting work in flight is a choice the human makes, not the
+/// default accident of typing. Returns true when steering was injected.
+fn drain_mid_turn_input(
+    sessions: &SessionStore,
+    session_id: &str,
+    seq: i64,
+    inbox: &mut mpsc::UnboundedReceiver<UserInput>,
+    held: &mut Vec<UserInput>,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+    history: &mut Vec<Message>,
+) -> anyhow::Result<bool> {
+    let mut steered: Vec<UserInput> = Vec::new();
+    while let Ok(input) = inbox.try_recv() {
+        match input.mode {
+            InputMode::Steer => steered.push(input),
+            InputMode::Queue => {
+                let _ = events.send(RuntimeEvent::InputQueued { text: input.text.clone() });
+                held.push(input);
+            }
+        }
+    }
+    if steered.is_empty() {
+        return Ok(false);
+    }
+    let joined = steered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("
+
+");
+    let images: Vec<(String, String)> = steered.into_iter().flat_map(|s| s.images).collect();
+    let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
+    let msg = if images.is_empty() {
+        Message::user(joined)
+    } else {
+        Message::user_with_images(joined, images)
+    };
+    // Steering is the HUMAN speaking mid-turn — authored so the duo
+    // projection prefixes it as the user instead of reading it as
+    // machinery. persist() keys the author off the role (user-role means
+    // machinery there), so the honest tag is written here explicitly.
+    sessions.append_message_authored(session_id, seq, &msg, "user")?;
+    history.push(msg);
+    Ok(true)
+}
+
+/// Resolves once the interrupt flag is set — the select! partner that
+/// turns "check the flag between events" into "react at the next await",
+/// so a parked read never outlives the human's Stop.
+async fn wait_for_interrupt(flag: &Arc<AtomicBool>) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Load a session transcript the way the runtime must: resilient to
+/// individual corrupt rows, loud about what was lost. Corruption surfaces
+/// twice — once for the human (the event stream) and once for the model
+/// (an in-memory bracketed harness note at the transcript tail, so it
+/// does not trust memories it cannot see). The note is deliberately NOT
+/// persisted: a session restarted twice must not compound it.
+fn load_history_loudly(
+    sessions: &SessionStore,
+    session_id: &str,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+) -> Vec<Message> {
+    match sessions.load_messages_resilient(session_id) {
+        Ok((rows, problems)) => {
+            let mut messages: Vec<Message> = rows.into_iter().map(|(m, _)| m).collect();
+            if !problems.is_empty() {
+                let summary = format!(
+                    "{} transcript row(s) of this session failed to load and were dropped",
+                    problems.len()
+                );
+                let _ = events.send(RuntimeEvent::Error(format!("{summary}: {}", problems.join("; "))));
+                messages.push(Message::user(format!(
+                    "[opaline] {summary} — the session continues with partial memory. \
+                     Anything you cannot see in this transcript did not happen as far as you know; \
+                     re-verify before building on assumptions about earlier work."
+                )));
+            }
+            messages
+        }
+        Err(e) => {
+            // A dead database is not amnesia-shaped corruption — there is
+            // no honest transcript to continue from, and the driver will
+            // fail the next persist loudly anyway. Empty memory with a
+            // screamed warning beats a silent lie.
+            let _ = events.send(RuntimeEvent::Error(format!(
+                "transcript store unreadable ({e:#}) — starting with empty memory"
+            )));
+            Vec::new()
+        }
+    }
+}
+
+/// The honest close-out status for a finished turn: the stop reason IS
+/// the status. "done" claims completion — an interrupted or leash-cut
+/// turn is neither, and the transcript browser has no business rendering
+/// them alike.
+fn honest_turn_status(stop: &str) -> &'static str {
+    match stop {
+        "interrupted" => "interrupted",
+        "leash-limit" => "leash-limit",
+        _ => "done",
+    }
+}
+
 fn is_context_overflow(error: &str) -> bool {
     let e = error.to_lowercase();
     [
@@ -1410,6 +1920,81 @@ fn summarize_args(args: &Value) -> String {
             serde_json::to_string(args).unwrap_or_default().chars().take(200).collect()
         }
         _ => String::new(),
+    }
+}
+
+/// Lightweight JSON-schema validation for tool arguments: required keys
+/// and primitive types only. Not a full validator — the goal is catching
+/// the two failure shapes local models actually produce (a missing
+/// mandatory field, a stringified scalar like count:"5") cheaply enough
+/// to run on every call, BEFORE anything executes. Compound types
+/// (oneOf/anyOf, arrays of types) pass — false acceptance is the design
+/// direction here, false rejection would break legitimate calls.
+fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
+    if !args.is_object() {
+        return Err(format!("arguments must be a JSON object, got {}", json_kind(args)));
+    }
+    let obj = args.as_object().expect("checked is_object");
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !obj.contains_key(key) {
+                return Err(format!("missing required field '{key}'"));
+            }
+        }
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (key, value) in obj {
+            let Some(prop_schema) = properties.get(key) else { continue };
+            check_declared_type(key, prop_schema, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_declared_type(key: &str, prop_schema: &Value, value: &Value) -> Result<(), String> {
+    let matches_one = |declared: &str| -> bool {
+        match declared {
+            "string" => value.is_string(),
+            "integer" => {
+                value.is_i64()
+                    || value.is_u64()
+                    // An integral float (5.0) is the shape number-typing
+                    // models actually emit for integer fields; rejecting it
+                    // would false-positive constantly for zero gain.
+                    || value.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite())
+            }
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "null" => value.is_null(),
+            _ => true,
+        }
+    };
+    let ok = match prop_schema.get("type") {
+        Some(Value::String(declared)) => matches_one(declared),
+        Some(Value::Array(declared)) => declared.iter().filter_map(Value::as_str).any(matches_one),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "field '{key}' must be {}, got {}",
+            prop_schema.get("type").map(|t| t.to_string()).unwrap_or_else(|| "typed".into()),
+            json_kind(value)
+        ))
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 

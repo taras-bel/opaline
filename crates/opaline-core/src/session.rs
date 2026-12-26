@@ -176,24 +176,48 @@ impl SessionStore {
     /// empty for natural authorship. Duo rendering and the mirrored
     /// projection both key off this.
     pub fn load_messages_authored(&self, session_id: &str) -> anyhow::Result<Vec<(Message, String)>> {
+        let (messages, problems) = self.load_messages_resilient(session_id)?;
+        if let Some(first) = problems.into_iter().next() {
+            return Err(anyhow::anyhow!(first));
+        }
+        Ok(messages)
+    }
+
+    /// The resilient form: rows whose stored JSON no longer deserializes
+    /// (part-shape drift across versions, a torn write) are SKIPPED, not
+    /// fatal. Partial memory serves the model better than the alternative
+    /// the strict form actually produced at every call site — the error
+    /// met `unwrap_or_default` and the session continued with TOTAL
+    /// amnesia, silently. Corruption is still never invisible: the
+    /// problems vector names each lost row so the runtime can say out
+    /// loud what happened. SQL-level failures (a dead database) still
+    /// error — there is no honest transcript without a readable store.
+    pub fn load_messages_resilient(&self, session_id: &str) -> anyhow::Result<(Vec<(Message, String)>, Vec<String>)> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare(
-            "SELECT role, parts, author FROM messages WHERE session_id = ?1 ORDER BY id",
+            "SELECT id, role, parts, author FROM messages WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([session_id], |row| {
-            let role: String = row.get(0)?;
-            let parts: String = row.get(1)?;
-            let author: String = row.get(2)?;
-            Ok((role, parts, author))
+            let id: i64 = row.get(0)?;
+            let role: String = row.get(1)?;
+            let parts: String = row.get(2)?;
+            let author: String = row.get(3)?;
+            Ok((id, role, parts, author))
         })?;
         let mut out = Vec::new();
+        let mut problems = Vec::new();
         for row in rows {
-            let (role, parts, author) = row?;
-            let role = serde_json::from_str(&format!("\"{role}\""))?;
-            let parts = serde_json::from_str(&parts)?;
-            out.push((Message { role, parts }, author));
+            let (id, role, parts, author) = row?;
+            let parsed = serde_json::from_str::<opaline_providers::Role>(&format!("\"{role}\""))
+                .and_then(|role| serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).map(|parts| (role, parts)));
+            match parsed {
+                Ok((role, parts)) => out.push((Message { role, parts }, author)),
+                Err(e) => problems.push(format!(
+                    "message row {id} of session {session_id} failed to deserialize and was dropped from the transcript: {e}"
+                )),
+            }
         }
-        Ok(out)
+        Ok((out, problems))
     }
 
     /// Sessions of this workspace, most recently active first, each with a
