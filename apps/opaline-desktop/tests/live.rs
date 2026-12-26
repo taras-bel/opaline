@@ -1249,6 +1249,9 @@ fn design_stack_scaffolds_builds_and_tests_end_to_end() {
 #[test]
 fn live_mentor_mode_delegates_and_the_ward_delivers() {
     use opaline_core::orchestra::{Arrangement, ModelRef};
+    if !config_live_opted_in() {
+        return;
+    }
     let real = OpalineConfig::load();
     let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
         eprintln!("windsurf provider not configured — skipping mentor live test");
@@ -1343,6 +1346,9 @@ fn live_mentor_mode_delegates_and_the_ward_delivers() {
 #[test]
 fn live_duo_mode_reaches_consensus_and_delivers() {
     use opaline_core::orchestra::{Arrangement, ModelRef};
+    if !config_live_opted_in() {
+        return;
+    }
     let real = OpalineConfig::load();
     let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
         eprintln!("windsurf provider not configured — skipping duo live test");
@@ -1433,4 +1439,20 @@ fn live_skip(reason: &str) -> bool {
     }
     eprintln!("OPALINE-SKIP: {reason}");
     true
+}
+
+/// Explicit opt-in for tests that spend the machine's REAL configured
+/// providers (windsurf/opencode read from ~/.opaline/config.json). Unlike
+/// the Kimi suite — which requires a key to be deliberately exported —
+/// these tests would otherwise fire on every casual `cargo test` on the
+/// dev machine, burning quota-limited external accounts without anyone
+/// having asked for a live verification. The opencode monthly limit this
+/// machine hit was partly exactly that leakage. Set OPALINE_LIVE_CONFIG=1
+/// when the run IS the deliberate live verification.
+fn config_live_opted_in() -> bool {
+    if std::env::var("OPALINE_LIVE_CONFIG").ok().as_deref() == Some("1") {
+        return true;
+    }
+    live_skip("OPALINE_LIVE_CONFIG=1 not set — real-config arrangement test (spends configured provider quotas)");
+    false
 }
