@@ -210,8 +210,9 @@ fn load_edited_roundtrips_a_valid_projection() {
 struct CaptureProvider {
     calls: AtomicUsize,
     /// Message-count and full-text snapshots of every request — the wire
-    /// truth about what the model would have seen.
-    requests: Mutex<Vec<String>>,
+    /// truth about what the model would have seen. Arc-shared so the
+    /// WireStrict wrapper can OWN the provider while the test keeps the log.
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -328,10 +329,11 @@ impl Tool for Editor {
 async fn mid_turn_edit_is_adopted_into_the_next_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = opaline_storage::Store::open(dir.path()).unwrap();
-    let provider = Arc::new(CaptureProvider {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn opaline_providers::Provider> = Arc::new(opaline_providers::WireStrict::new(CaptureProvider {
         calls: AtomicUsize::new(0),
-        requests: Mutex::new(Vec::new()),
-    });
+        requests: log.clone(),
+    }));
     let rt = AgentRuntime::new(
         provider.clone(),
         vec![Arc::new(Noop), Arc::new(Editor)],
@@ -364,7 +366,7 @@ async fn mid_turn_edit_is_adopted_into_the_next_request() {
     drop(control);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
 
-    let requests = provider.requests.lock().unwrap();
+    let requests = log.lock().unwrap();
     assert!(requests.len() >= 3, "three completions expected, got {}", requests.len());
 
     // Request 2 (index 1) — the one that triggers the edit — still sees
