@@ -82,6 +82,11 @@ pub struct Destruction {
     /// Impulse threshold in newton-seconds before the object fractures.
     #[serde(default = "default_strength")]
     pub strength: f64,
+    /// The engine-native fragment mesh the chain imports (`assets/
+    /// <name>_fragments.mesh`); filled by the chain, read by the
+    /// Destructible actor. Serialized forward/backward compatibly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragments_mesh: Option<String>,
 }
 
 fn default_pieces() -> u32 {

@@ -236,22 +236,57 @@ pub async fn execute_asset_import(client: &crate::client::PulsarClient, project_
         bail!("asset_import_source returned no task ids: {started}");
     }
 
-    // The converted artifacts land next to the source: <name>.mesh plus the
-    // <name>.material/ directory. Poll the filesystem — the truthful channel.
-    let mesh = glb.with_extension("mesh");
+    // The converted artifacts land next to the source, in TWO measured
+    // shapes: single-node sources write <stem>.mesh; multi-node sources
+    // (recipes, fragment sets) write one <stem>_<node>.mesh per node —
+    // measured live with the fragment GLBs. Poll the filesystem (the
+    // truthful channel) for either shape, collecting until the count
+    // stabilizes so late siblings of the first node are not missed.
+    let stem = glb
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| anyhow::anyhow!("import source has no file stem: {}", glb.display()))?;
+    let assets_dir = project_root.join("assets");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let (mut last_count, mut stable) = (0usize, 0u32);
+    let mut collected: Vec<PathBuf> = Vec::new();
     while std::time::Instant::now() < deadline {
-        if mesh.is_file() {
-            let mut artifacts = vec![mesh.clone()];
-            let material_dir = glb.with_extension("material");
-            if material_dir.is_dir() {
-                artifacts.push(material_dir);
+        let mut found: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(&stem) && name.ends_with(".mesh") {
+                    found.push(entry.path());
+                }
             }
-            return Ok(artifacts);
+        }
+        found.sort();
+        if found.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        }
+        if found.len() == last_count {
+            stable += 1;
+            if stable >= 3 {
+                collected = found;
+                break;
+            }
+        } else {
+            last_count = found.len();
+            stable = 0;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    bail!("asset import of {} did not materialize {} within 120s", rel, mesh.display());
+    if collected.is_empty() {
+        let expected = glb.with_extension("mesh");
+        bail!("asset import of {} did not materialize {} (or per-node meshes) within 120s", rel, expected.display());
+    }
+    let mut artifacts = collected;
+    let material_dir = glb.with_extension("material");
+    if material_dir.is_dir() {
+        artifacts.push(material_dir);
+    }
+    Ok(artifacts)
 }
 
 /// The staged-write helper for texture artifacts: copy verified files onto

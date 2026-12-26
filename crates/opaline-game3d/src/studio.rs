@@ -148,6 +148,7 @@ impl GameStudio {
 
         // 2b. the destruction aspect pre-cuts the fragment set (§8.8): a
         // separate GLB the Destructible behavior swaps in on impact.
+        let mut fragments_glb = None;
         if let Some(destruction) = &object.destruction {
             let preset = match destruction.preset.as_str() {
                 "wood" => opaline_model3d::Preset::Planks,
@@ -155,7 +156,7 @@ impl GameStudio {
                 _ => opaline_model3d::Preset::Rubble,
             };
             let fragments = opaline_model3d::fracture_box(cut_size, destruction.pieces as usize, seed_for(name), preset);
-            let fragments_glb = self.workspace.join("build/meshes").join(format!("{name}_fragments.glb"));
+            let path = self.workspace.join("build/meshes").join(format!("{name}_fragments.glb"));
             let parts: Vec<opaline_model3d::Part> = fragments
                 .into_iter()
                 .map(|mesh| opaline_model3d::Part {
@@ -166,7 +167,8 @@ impl GameStudio {
                     material_slot: slot_of_preset(&destruction.preset),
                 })
                 .collect();
-            opaline_model3d::write_glb_parts(&parts, &fragments_glb).context("fragment GLB build")?;
+            opaline_model3d::write_glb_parts(&parts, &path).context("fragment GLB build")?;
+            fragments_glb = Some(path);
         }
 
         // 3. material — uniform color recipe through MaterialCraft.
@@ -200,12 +202,38 @@ impl GameStudio {
                 p.strip_prefix(&project).unwrap_or(p).to_string_lossy().replace('\\', "/")
             })
             .ok_or_else(|| anyhow::anyhow!("import produced no mesh"))?;
+        // The fragment set imports beside the main mesh: the Destructible
+        // actor swaps to this asset on impact (§8.8).
+        let fragments_mesh_asset = match &fragments_glb {
+            Some(path) => {
+                let staged = project.join("assets").join(path.file_name().context("fragment file name")?);
+                std::fs::create_dir_all(staged.parent().unwrap()).ok();
+                std::fs::copy(path, &staged).context("stage fragments into project assets")?;
+                crate::execute::execute_asset_import(client, &project, &staged)
+                    .await
+                    .context("fragment asset import")?;
+                // The actor loads pieces by convention: the per-node meshes
+                // are <stem>_fragment_<i>.mesh (fracture_box names nodes
+                // fragment_N), so the PREFIX is the deterministic handle.
+                let stem = staged.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                Some(format!("assets/{stem}"))
+            }
+            None => None,
+        };
 
         // 7. spawn into the scene + persist. The save retries across the
         // boot hydration window: the supervisor's kick frame starts the
         // default level's background load, and until it binds
         // `current_scene` the engine honestly refuses saves ("no file
         // yet"). A few seconds cover the measured window.
+        // The fragment mesh path rides the destruction aspect — the
+        // Destructible actor reads it from the object file, not from
+        // convention.
+        if let (Some(destruction), Some(fragments)) = (object.destruction.as_mut(), &fragments_mesh_asset) {
+            destruction.fragments_mesh = Some(fragments.clone());
+        }
+        object.save(&obj_path)?;
+
         let engine_id = crate::scene::spawn_object(client, &object, Some(&mesh_asset), position).await?;
         let mut save_error = None;
         for attempt in 0..5 {

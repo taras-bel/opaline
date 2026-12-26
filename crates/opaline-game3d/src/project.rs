@@ -395,6 +395,7 @@ const SCRIPT_STUB: &str = r####"//! Gameplay scripts — hot-reloadable in Play-
 
 use pulsar_game::lifecycle::{ActorCx, NativeActor};
 use pulsar_game::prelude::*;
+use pulsar_game::scene::Transform;
 use pulsar_game::tick::TickLoop;
 
 /// Rotates around Y forever — the proof-of-life actor the scaffold ships.
@@ -410,9 +411,235 @@ impl NativeActor for Spinner {
     }
 }
 
+pub mod destructible;
+
 pub fn register_scripts(game: &mut TickLoop) -> Result<(), String> {
     game.register_native_actor::<Spinner>(Spinner { degrees_per_second: 45.0 });
+    // Destructible objects: one line per object, parameters from the
+    // object file's destruction aspect (see destructible.rs docs):
+    // game.register_native_actor::<destructible::Destructible>(
+    //     destructible::Destructible::new("live_crate", "assets/live_crate_fragments", 8, 12.0),
+    // );
     Ok(())
+}
+"####;
+
+/// The Destructible actor: watches collision events for its target object
+/// and swaps it for the pre-cut fragment meshes on a strong impact.
+/// Shipped as a template because the parameters (target name, fragment
+/// prefix, pieces, strength) are per-object — registration is one line in
+/// `register_scripts`, which the agent writes from the object's
+/// destruction aspect.
+const DESTRUCTIBLE_RS: &str = r####"//! Destructible — swaps an object for its pre-cut fragment meshes when
+//! something hits it harder than the configured strength.
+//!
+//! The fragment meshes are engine assets cut by the opaline chain at build
+//! time (`assets/<name>_fragments_fragment_<i>.mesh`); their prefix lives
+//! in the object file's destruction aspect. Wire one object up with ONE
+//! line in `register_scripts`:
+//!
+//! ```ignore
+//! game.register_native_actor::<Destructible>(Destructible::new(
+//!     "live_crate",                  // the object's name in the scene
+//!     "assets/live_crate_fragments", // the fragment asset prefix
+//!     8,                             // pieces cut
+//!     12.0,                          // breaking relative speed, m/s
+//! ));
+//! ```
+//!
+//! Impact strength is estimated as the relative speed between the two
+//! collision parties on `collision_enter` — the engine publishes no
+//! impulse magnitude (measured: the contact-force stream is discarded),
+//! and rigid-body velocities are written back every physics run, so the
+//! estimate is current.
+
+use std::sync::{Arc, Mutex};
+
+use pulsar_events::gamma::{DynEvent, DynValue, EventDescriptor, SubscribeOptions, SyncSubscription};
+use pulsar_events::entity_channel;
+use pulsar_world_registry::get_component_property;
+use pulsar_game::scene::{attach_class, Name, Transform, Visibility};
+use pulsar_game::lifecycle::{ActorCx, NativeActor};
+use pulsar_game::{Entity, World};
+
+pub struct Destructible {
+    target_name: String,
+    fragments_prefix: String,
+    pieces: usize,
+    strength: f32,
+    /// Other-entity handles queued by the collision subscription between
+    /// ticks (the hub flushes between ticks, never inside one).
+    hits: Arc<Mutex<Vec<u64>>>,
+    broken: bool,
+    subscription: Option<SyncSubscription>,
+}
+
+impl Destructible {
+    pub fn new(target_name: &str, fragments_prefix: &str, pieces: usize, strength: f32) -> Self {
+        Self {
+            target_name: target_name.to_owned(),
+            fragments_prefix: fragments_prefix.to_owned(),
+            pieces,
+            strength,
+            hits: Arc::new(Mutex::new(Vec::new())),
+            broken: false,
+            subscription: None,
+        }
+    }
+
+    /// Relative speed of two collision parties in m/s. Missing rigid
+    /// bodies read as zero (static geometry cannot dodge).
+    fn relative_speed(world: &World, entity: Entity, other: Entity) -> f32 {
+        let read = |e: Entity| -> [f64; 3] {
+            let zero = serde_json::json!([0.0, 0.0, 0.0]);
+            let value = get_component_property(world, e, "RigidBodyComponent", 0, "linear_velocity")
+                .unwrap_or(zero);
+            [
+                value.get(0).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                value.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                value.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            ]
+        };
+        let a = read(entity);
+        let b = read(other);
+        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32)
+    }
+
+    /// The object's own current velocity (inherited by the fragments).
+    fn own_velocity_of(world: &World, entity: Entity) -> [f64; 3] {
+        let zero = serde_json::json!([0.0, 0.0, 0.0]);
+        let value = get_component_property(world, entity, "RigidBodyComponent", 0, "linear_velocity")
+            .unwrap_or(zero);
+        [
+            value.get(0).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            value.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            value.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+        ]
+    }
+
+    /// The swap: scatter fragment entities around the object, inheriting
+    /// its velocity plus an outward kick, then park the husk far below the
+    /// level (its collider leaves play with it — the proper collider
+    /// disable needs a play-mode API probe; documented debt).
+    fn fracture(&mut self, entity: Entity, world: &mut World) {
+        self.broken = true;
+        let mut origin = Transform::default();
+        if let Some(t) = world.get::<Transform>(entity) {
+            origin = *t;
+        }
+        let velocity = Self::own_velocity_of(world, entity);
+
+        if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+            visibility.visible = false;
+        }
+        // The husk leaves play with its collider.
+        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+            transform.position[1] -= 1000.0;
+        }
+
+        let spread = 0.35_f32;
+        for i in 0..self.pieces {
+            let angle = (i as f32) * std::f32::consts::TAU / self.pieces as f32;
+            let mesh_path = format!("\"{}_fragment_{}.mesh\"", self.fragments_prefix, i);
+            let kicked = [
+                velocity[0] + (angle.cos() * spread) as f64,
+                velocity[1] + 1.5,
+                velocity[2] + (angle.sin() * spread) as f64,
+            ];
+            let spawned = world.spawn();
+            world.insert(
+                spawned,
+                Transform {
+                    position: [
+                        origin.position[0] + (angle.cos() * spread * 0.4) as f64,
+                        origin.position[1] + 0.1,
+                        origin.position[2] + (angle.sin() * spread * 0.4) as f64,
+                    ],
+                    ..Transform::default()
+                },
+            );
+            let _ = attach_class(world, spawned, "StaticMeshComponent", &[("mesh_asset", mesh_path.as_str())]);
+            let velocity_json = format!("[{}, {}, {}]", kicked[0], kicked[1], kicked[2]);
+            let _ = attach_class(
+                world,
+                spawned,
+                "RigidBodyComponent",
+                &[
+                    ("body_type", "\"Dynamic\""),
+                    ("linear_velocity", velocity_json.as_str()),
+                    ("mass", "0.25"),
+                ],
+            );
+            let _ = attach_class(
+                world,
+                spawned,
+                "ColliderComponent",
+                &[("shape", "\"Sphere\""), ("radius", "0.12")],
+            );
+        }
+        // Impact audio, when the object binds one: the SoundEffect one-shot
+        // queue is one attach_class away (see the audio plugin docs).
+    }
+}
+
+impl NativeActor for Destructible {
+    fn begin_play(&mut self, entity: Entity, _world: &mut World, cx: &mut ActorCx<'_>) {
+        let Some(descriptor): Option<Arc<EventDescriptor>> = cx
+            .events
+            .descriptor_by_name("physics::ColliderComponent.collision_enter")
+        else {
+            // No physics plugin in this project: the actor idles.
+            return;
+        };
+        let hits = Arc::clone(&self.hits);
+        let subscription = cx.events.bus().subscribe_dyn(
+            descriptor.id,
+            SubscribeOptions::channel(entity_channel(entity.bits())),
+            move |event: &DynEvent| {
+                // Field 2 is `other` (fields in descriptor order: entity,
+                // component, other).
+                let other = match event.fields.get(2) {
+                    Some(DynValue::U64(bits)) => *bits,
+                    _ => 0,
+                };
+                if other != 0 {
+                    hits.lock().unwrap_or_else(|p| p.into_inner()).push(other);
+                }
+            },
+        );
+        self.subscription = Some(subscription);
+    }
+
+    fn tick(&mut self, entity: Entity, world: &mut World, _cx: &mut ActorCx<'_>, _delta_seconds: f32) {
+        if self.broken {
+            return;
+        }
+        let drained: Vec<u64> = self
+            .hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for other in drained {
+            let other_entity = Entity::from_bits(other);
+            let other_name = world.get::<Name>(other_entity).map(|n| n.0.clone());
+            let own_name = world.get::<Name>(entity).map(|n| n.0.clone());
+            let involves_target = other_name.as_deref() == Some(self.target_name.as_str())
+                || own_name.as_deref() == Some(self.target_name.as_str());
+            if !involves_target {
+                continue;
+            }
+            if Self::relative_speed(world, entity, other_entity) >= self.strength {
+                self.fracture(entity, world);
+                return;
+            }
+        }
+    }
+
+    fn end_play(&mut self, _entity: Entity, _world: &mut World, _cx: &mut ActorCx<'_>) {
+        self.subscription = None; // unsubscribes on drop
+    }
 }
 "####;
 
@@ -434,6 +661,10 @@ publish = false
 # Same absolute path the generated game manifest uses for `pulsar_game`,
 # so both unify to ONE compiled copy of the engine runtime.
 pulsar_game = { path = "{ENGINE}/crates/core/pulsar_game" }
+# The Destructible actor's event subscription and component dispatch:
+pulsar_events = { path = "{ENGINE}/crates/core/pulsar_events" }
+pulsar_world_registry = { path = "{ENGINE}/crates/core/pulsar_world_registry" }
+serde_json = "1"
 "####;
 
 /// Where the hidden engine tree lives inside the workspace. The user-facing
@@ -464,6 +695,7 @@ pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<
         (root.join("src/plugins.rs"), render(PLUGINS_RS, game, engine_checkout)),
         (root.join("src/classes/mod.rs"), CLASSES_MOD.to_string()),
         (root.join(format!("scripts/{scripts}/Cargo.toml")), render(SCRIPT_CARGO, game, engine_checkout)),
+        (root.join(format!("scripts/{scripts}/src/destructible.rs")), DESTRUCTIBLE_RS.to_string()),
         (root.join("Cargo.lock"), LOCKFILE.replace("{GAME}", game)),
     ];
     for (path, content) in files {
@@ -520,6 +752,7 @@ mod tests {
             "src/classes/mod.rs",
             "scripts/mygame_scripts/Cargo.toml",
             "scripts/mygame_scripts/src/lib.rs",
+            "scripts/mygame_scripts/src/destructible.rs",
             "Cargo.lock",
         ] {
             assert!(root.join(rel).is_file(), "{rel} written");

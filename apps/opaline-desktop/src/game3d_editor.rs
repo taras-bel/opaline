@@ -708,6 +708,7 @@ impl OpalineApp {
                     preset: "wood".into(),
                     pieces: 16,
                     strength: 300.0,
+                    fragments_mesh: None,
                 });
                 if object.physics.is_none() {
                     object.physics = Some(opaline_game3d::object::Physics {

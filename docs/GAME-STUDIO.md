@@ -310,6 +310,29 @@ TextureCraft красит готовую сетку, MaterialCraft делает 
 **Рекомендация: А и В сразу, Б отдельным адаптером.** Blender остаётся внешним
 процессом и не поставляется вместе с opaline.
 
+**Destructible внедрён (2026-12-26).** API зондирован по исходникам и
+шаблон `scripts/<game>_scripts/src/destructible.rs` входит в каждый
+скаффолд: NativeActor, подписанный на `physics::ColliderComponent
+.collision_enter` своего канала (EventHub: descriptor_by_name →
+bus().subscribe_dyn → entity_channel(entity.bits()); колбэки текают
+МЕЖДУ тиками — очередь Arc<Mutex>, дрейн в tick). Импакт-магнитуды в
+движке НЕТ (contact-force поток отбрасывается) — сила удара оценена
+относительной скоростью сторон: RigidBodyComponent.linear_velocity
+перезаписывается каждым физическим шагом (и запись скорости = импульс
+следующего шага; мгновенного impulse API нет). Подмена: скрыть husk
+(Visibility.get_mut), увести коллайдер из игры (position.y -= 1000 —
+честное «правильное отключение коллайдера» ждёт play-mode зонд),
+заспавнить куски: world.spawn + insert(Transform) + attach_class
+(StaticMeshComponent mesh_asset / RigidBodyComponent Dynamic+velocity /
+ColliderComponent Sphere). Гвозди: компонентные ИНСТАНСЫ vs владельцы
+(world.get::<T> — по инстансу; строковый dispatch — по владельцу),
+фильтрация по Name объекта, подписка умирает в end_play. Регистрация —
+одна строка в register_scripts (параметры из destruction-аспекта:
+префикс осколков записывает цепочка в объектный файл). Скаффолд-крейт
+получил deps pulsar_events/pulsar_world_registry/serde_json; шаблон
+проверен живой cargo-check против реального чекаута (73с, вся
+экосистема).
+
 **Фрактура v1 внедрена (2026-12-26, `model3d::fracture`).** Вороной-резка
 бокса: детерминированные сиды (SplitMix64 — тот же рецепт режется
 идентично при каждой пересборке), ячейка = пересечение полуплоскостей
