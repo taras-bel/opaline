@@ -8,7 +8,7 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 
 ## Verification rules (non-negotiable)
 
-- **No mocks for verification.** Behavior is verified against real inference on a local llama.cpp server and real tool execution. Unit tests cover pure logic (classifiers, serializers, journal math); end-to-end behavior is verified live.
+- **Verification honesty, precisely**: unit tests pin pure logic and wire shapes (classifiers, serializers, journal math, codec framing) — scripted in-process providers and socket-level fixtures are legitimate there, because the edge under test is OUR half of a spec-defined wire. Product behavior and provider caprices are verified against real inference and real tool execution — a scripted provider cannot reproduce Kimi's streaming usage ordering or Windsurf's trailer semantics. **A skipped live test is never verification**: live scenarios print an `OPALINE-SKIP` marker when their key/tool is missing, CI summarizes what went unverified, and `OPALINE_LIVE_STRICT=1` converts a missing live environment into a panic. A fast green run with skips is a compile check, not a verification.
 - Verification loop, in order:
   1. `cargo test -p <crate>` for the crates you touched — always green before you finish
   2. `opaline ping` — provider smoke test against the live server

@@ -25,7 +25,8 @@ target/release/opaline.exe --help       # the headless runtime
 
 **Agent runtime, in-process.** Streaming tool-calling loop with compaction,
 steering, interruption and supervision — no external server, no plumbing.
-Verified against live inference, never mocks.
+Behavior verified against live inference; wire shapes pinned by fixtures
+(see Verification discipline below for the honest split).
 
 **Any provider, including free local ones.** OpenAI, Anthropic, Google, xAI
 and any OpenAI-compatible endpoint. One-click discovery of local inference:
@@ -175,12 +176,21 @@ opaline workspace / repo                                       # fleet managemen
 
 ## Verification discipline
 
-This project does not mock its way to green. Unit tests cover pure logic;
-behavior is verified against real inference on real endpoints. GUI rendering
-is pinned by snapshot tests — real widgets rendered headlessly and compared
-pixel-wise against committed references. Eval criteria are written down
-before the run and never edited after. `AGENTS.md` is the operational memory
-of hard-won lessons and is part of the engineering surface.
+The honest version, because the short one ("never mocks") was a lie of
+omission: **unit tests pin pure logic and wire shapes** — classifiers,
+serializers, journal math, codec framing — using scripted in-process
+providers and socket-level fixtures where the edge under test is OUR half
+of a spec-defined wire. **Product behavior and provider caprices are
+verified against live inference** on real endpoints (Docker Model Runner
+and Kimi are the working paths). **A skipped live test is never
+verification** — live scenarios print an `OPALINE-SKIP` marker when their
+key or tool is missing, CI lists exactly what went unverified, and
+`OPALINE_LIVE_STRICT=1` turns any missing live environment into a loud
+failure instead of a green 0.00s run. GUI rendering is pinned by snapshot
+tests — real widgets rendered headlessly and compared pixel-wise against
+committed references. Eval criteria are written down before the run and
+never edited after. `AGENTS.md` is the operational memory of hard-won
+lessons and is part of the engineering surface.
 
 ## License
 
