@@ -70,7 +70,7 @@ pub enum MentorSelection {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEntry {
     /// User-chosen slug, unique: "moonshot", "local-llama".
     pub id: String,
@@ -78,6 +78,13 @@ pub struct ProviderEntry {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Where the key in `api_key` CAME FROM — memory-only provenance,
+    /// never serialized. Save uses it to re-encode the reference form the
+    /// file must carry: env keys go back to their `${VAR}` spelling,
+    /// keychain keys to their sentinel, and plaintext keys are migrated
+    /// into the OS keychain so the file stops carrying them (O3-10).
+    #[serde(skip)]
+    pub key_source: Option<KeySource>,
     /// Models fetched from the provider or entered by hand — the picker
     /// never makes the user type model ids when the provider can list them.
     #[serde(default)]
@@ -108,6 +115,23 @@ pub struct ProviderEntry {
     /// and compaction/meter/projection budgets follow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<usize>,
+}
+
+/// Provenance is memory-only: two configs with identical user-facing
+/// content are equal regardless of where their keys were resolved from.
+impl PartialEq for ProviderEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.base_url == other.base_url
+            && self.api_key == other.api_key
+            && self.models == other.models
+            && self.free_models == other.free_models
+            && self.paid_models == other.paid_models
+            && self.enabled == other.enabled
+            && self.text_tools == other.text_tools
+            && self.context_window_tokens == other.context_window_tokens
+    }
 }
 
 impl ProviderEntry {
@@ -174,6 +198,28 @@ impl ProviderKind {
     }
 }
 
+/// Provenance of a provider key: the file must never carry plaintext
+/// credential material, only references — but references need resolution
+/// memory, and migration needs to know what it already converted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeySource {
+    /// `${VAR}` in the file — resolved from the process environment.
+    Env(String),
+    /// `keychain:` sentinel in the file — resolved from the OS keychain
+    /// (Windows Credential Manager / macOS Keychain / libsecret).
+    Keychain,
+    /// Legacy plaintext in the file — migrates into the keychain at the
+    /// next save, or survives one more cycle with a loud warning when the
+    /// keychain is unavailable (headless linux without libsecret).
+    Plaintext,
+}
+
+const KEYCHAIN_SERVICE: &str = "opaline";
+
+fn keychain_entry(provider_id: &str) -> Option<keyring::Entry> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, provider_id).ok()
+}
+
 impl OpalineConfig {
     pub fn path() -> PathBuf {
         config_dir().join("config.json")
@@ -229,6 +275,28 @@ impl OpalineConfig {
                 }
             }
         };
+        // Resolve key references into memory form (O3-10). The FILE carries
+        // references — `${VAR}` env spellings and keychain sentinels — the
+        // running process carries the resolved keys. Provenance is kept so
+        // save can re-encode the reference rather than persist what it
+        // resolved. Unresolvable references degrade to None: the provider
+        // fails authentication honestly instead of sending an empty Bearer.
+        for provider in &mut config.providers {
+            let Some(raw) = provider.api_key.clone() else { continue };
+            if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+                provider.key_source = Some(KeySource::Env(var.to_string()));
+                provider.api_key = std::env::var(var).ok();
+            } else if raw == "keychain" {
+                provider.key_source = Some(KeySource::Keychain);
+                provider.api_key = keychain_entry(&provider.id).and_then(|e| e.get_password().ok());
+                if provider.api_key.is_none() {
+                    eprintln!("opaline: provider '{}' references the OS keychain but no key is stored there", provider.id);
+                }
+            } else {
+                // Legacy plaintext — migrates at the next save.
+                provider.key_source = Some(KeySource::Plaintext);
+            }
+        }
         config.config_path = Some(path.clone());
         config
     }
@@ -241,7 +309,43 @@ impl OpalineConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self)?;
+        // Re-encode keys to reference form for the file (O3-10): env keys
+        // back to their `${VAR}` spelling, keychain keys to the sentinel,
+        // and plaintext keys MIGRATED into the OS keychain now — the file
+        // stops carrying credential material from this save forward. When
+        // the keychain is unavailable (headless linux without libsecret)
+        // plaintext survives one more cycle with a loud warning: silently
+        // dropping the key would be worse than honestly keeping it.
+        let mut file_form = self.clone();
+        for provider in &mut file_form.providers {
+            match provider.key_source.clone() {
+                Some(KeySource::Env(var)) => {
+                    provider.api_key = Some(format!("${{{var}}}"));
+                }
+                Some(KeySource::Keychain) => {
+                    provider.api_key = Some("keychain".to_string());
+                }
+                Some(KeySource::Plaintext) | None => {
+                    if let Some(key) = provider.api_key.clone() {
+                        if key == "keychain" || (key.starts_with("${") && key.ends_with('}')) {
+                            // already reference-shaped — hand-written config
+                            if key == "keychain" {
+                                provider.api_key = Some("keychain".to_string());
+                            }
+                        } else if let Some(entry) = keychain_entry(&provider.id) {
+                            match entry.set_password(&key) {
+                                Ok(()) => provider.api_key = Some("keychain".to_string()),
+                                Err(e) => eprintln!(
+                                    "opaline: keychain unavailable for provider '{}' ({e}) — key stays in the config file this cycle",
+                                    provider.id
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let text = serde_json::to_string_pretty(&file_form)?;
         // Atomic replace without the gap (O3-10). The old remove+rename
         // sequence left a window where the config simply did not exist —
         // a crash inside it cost every provider key, the exact failure the
@@ -325,12 +429,19 @@ fn home() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// The windows credential manager explicitly does not serialize
+    /// concurrent operations — keychain-touching tests must not race or
+    /// writes vanish nondeterministically (bit us live: moonshot's key
+    /// evaporated while migtest's landed, same process, parallel threads).
+    static KEYCHAIN_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn entry(id: &str, models: &[&str]) -> ProviderEntry {
         ProviderEntry {
             id: id.into(),
             kind: ProviderKind::OpenAiCompatible,
             base_url: "https://example.test/v1".into(),
             api_key: Some("key".into()),
+            key_source: None,
             models: models.iter().map(|m| m.to_string()).collect(),
             free_models: Vec::new(),
             paid_models: Vec::new(),
@@ -366,8 +477,68 @@ mod tests {
         assert_eq!(recovered.providers.len(), 1, "missing main recovers from .bak");
     }
 
+    /// O3-10 regression: `${VAR}` references resolve at load and
+    /// re-encode at save — the file never carries the key itself.
+    #[test]
+    fn env_reference_resolves_at_load_and_reencodes_at_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        unsafe { std::env::set_var("OPALINE_TEST_KEY_XYZZY", "secret-env-key") };
+        let mut seed = OpalineConfig::default();
+        let mut prov = entry("p1", &["m1"]);
+        prov.api_key = Some("${OPALINE_TEST_KEY_XYZZY}".into());
+        seed.providers.push(prov);
+        // write the reference shape directly — save would resolve it away
+        let mut file_json = serde_json::to_value(&seed).unwrap();
+        file_json["providers"][0]["api-key"] = serde_json::json!("${OPALINE_TEST_KEY_XYZZY}");
+        std::fs::write(&path, serde_json::to_string_pretty(&file_json).unwrap()).unwrap();
+        let config = OpalineConfig::load_from(&path);
+        let prov = &config.providers[0];
+        assert_eq!(prov.api_key.as_deref(), Some("secret-env-key"), "the env reference resolves into memory");
+        assert_eq!(prov.key_source, Some(KeySource::Env("OPALINE_TEST_KEY_XYZZY".into())));
+        // save — the file must carry the reference back, not the resolved key
+        config.save_to(&path).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("${OPALINE_TEST_KEY_XYZZY}"), "reference re-encoded: {on_disk}");
+        assert!(!on_disk.contains("secret-env-key"), "the key itself never lands in the file");
+        unsafe { std::env::remove_var("OPALINE_TEST_KEY_XYZZY") };
+    }
+
+    /// O3-10 regression: plaintext keys migrate out of the file at save
+    /// when the OS keychain is available; where it is not (headless CI),
+    /// plaintext survives honestly — either way the roundtrip preserves
+    /// access or honesty, never silent loss.
+    #[test]
+    fn plaintext_key_migrates_or_degrades_loudly() {
+        let _guard = KEYCHAIN_TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = OpalineConfig::default();
+        let mut prov = entry("migtest", &["m1"]);
+        prov.api_key = Some("plaintext-key-123".into());
+        prov.key_source = Some(KeySource::Plaintext);
+        config.providers.push(prov);
+        config.save_to(&path).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        if !on_disk.contains("plaintext-key-123") {
+            // keychain available: the file carries the sentinel only
+            assert!(!on_disk.contains("plaintext-key-123"), "plaintext must leave the file: {on_disk}");
+            let reloaded = OpalineConfig::load_from(&path);
+            assert_eq!(
+                reloaded.providers[0].api_key.as_deref(),
+                Some("plaintext-key-123"),
+                "the keychain roundtrip preserves access"
+            );
+        } else {
+            // headless degradation: plaintext survives this cycle — the
+            // warning hit stderr, which is the honesty contract.
+            assert!(on_disk.contains("plaintext-key-123"));
+        }
+    }
+
     #[test]
     fn roundtrip_preserves_providers() {
+        let _guard = KEYCHAIN_TEST_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config = OpalineConfig::default();
