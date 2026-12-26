@@ -51,7 +51,16 @@ impl Criterion {
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n { s.to_string() } else { format!("{}…", &s[..n]) }
+    if s.len() <= n {
+        return s.to_string();
+    }
+    // Byte-safe cut: criterion text can carry multibyte content, and a panic
+    // inside the eval reporter would hide the very failure being reported.
+    let mut end = n;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 struct RunRecord {

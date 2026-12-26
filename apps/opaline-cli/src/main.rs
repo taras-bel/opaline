@@ -137,6 +137,15 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Install or upgrade cqs (jamie8johnson/cqs, MIT) — the semantic
+    /// code-search binary the code_* tools drive. Same discipline as
+    /// browser-install: pinned tag by default, the release's own
+    /// checksums file verifies the asset, placement proven by probe.
+    CqsInstall {
+        /// Pin a release tag instead of the tested one, e.g. "v1.54.0".
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Install ffmpeg+ffprobe into the managed bin dir — the legacy video
     /// studio's render backend, same external-binary discipline.
     FfmpegInstall,
@@ -438,6 +447,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
+        Commands::CqsInstall { tag } => cqs_install(tag).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
         Commands::TensorhiveInstall { tag } => tensorhive_install(tag).await,
@@ -822,10 +832,18 @@ async fn vork_install(tag: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pinned obscura version + windows-asset hash, measured 2026-12-26
+/// (installed binary reports 0.2.9; latest redirects to tag v0.2.9).
+/// `--tag` overrides the version; the hash check applies only to the
+/// windows asset it was measured on — other platforms keep the
+/// structural verification (asset present + `--version` probe below).
+const OBSCURA_PINNED_TAG: &str = "v0.2.9";
+const OBSCURA_WIN_SHA256: &str = "3f0b770e5eee4aa2f3de8c0fff871cab47f5ec3c315312f7659b420acc9554e9";
+
 async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
     let api = match &tag {
         Some(t) => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{t}"),
-        None => "https://api.github.com/repos/h4ckf0r0day/obscura/releases/latest".to_string(),
+        None => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{OBSCURA_PINNED_TAG}"),
     };
     let client = reqwest::Client::builder().user_agent("opaline-browser-install").build()?;
     let release: serde_json::Value = client.get(&api).send().await?.error_for_status()?.json().await?;
@@ -857,6 +875,14 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
 
     println!("[browser-install] downloading {wanted} ({tag_name})");
     let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+    if wanted == "obscura-x86_64-windows.zip" && tag_name == OBSCURA_PINNED_TAG {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != OBSCURA_WIN_SHA256 {
+            anyhow::bail!("sha256 mismatch for {wanted}: expected {OBSCURA_WIN_SHA256}, got {actual}");
+        }
+        println!("[browser-install] sha256 verified");
+    }
 
     let staging = std::env::temp_dir().join(format!("opaline-obscura-install-{}", std::process::id()));
     std::fs::create_dir_all(&staging)?;
@@ -906,6 +932,92 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
             println!("[browser-install] {placed} files into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
         }
         _ => println!("[browser-install] {placed} files into {} — WARNING: --version probe failed, DLLs may be missing", bin_dir.display()),
+    }
+    Ok(())
+}
+
+/// The tested cqs tag (installed binary reports 1.54.0; upstream latest
+/// redirects to the same). `--tag` overrides; the release's own
+/// checksums file is the integrity contract either way.
+const CQS_PINNED_TAG: &str = "v1.54.0";
+
+async fn cqs_install(tag: Option<String>) -> anyhow::Result<()> {
+    let tag = tag.unwrap_or_else(|| CQS_PINNED_TAG.to_string());
+    let wanted = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        format!("cqs-{tag}-x86_64-pc-windows-msvc.zip")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        format!("cqs-{tag}-x86_64-unknown-linux-gnu.tar.gz")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        format!("cqs-{tag}-aarch64-apple-darwin.tar.gz")
+    } else {
+        anyhow::bail!("no cqs asset mapping for this platform — install manually from the releases page");
+    };
+    let base = format!("https://github.com/jamie8johnson/cqs/releases/download/{tag}");
+    let client = reqwest::Client::builder().user_agent("opaline-cqs-install").build()?;
+    println!("[cqs-install] downloading {wanted} ({tag})");
+    let bytes = client.get(format!("{base}/{wanted}")).send().await?.error_for_status()?.bytes().await?;
+    // Integrity: the release publishes its own SHA256SUMS-style file —
+    // refuse to place an unverified 150MB binary on a mismatch.
+    let sums_url = format!("{base}/cqs-{tag}-checksums-sha256.txt");
+    let sums = client.get(&sums_url).send().await?.error_for_status()?.text().await?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?;
+            (name == wanted.as_str()).then(|| hash.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("checksums file for {tag} has no entry for {wanted}"))?;
+    {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != expected {
+            anyhow::bail!("sha256 mismatch for {wanted}: expected {expected}, got {actual}");
+        }
+    }
+    println!("[cqs-install] sha256 verified");
+
+    let staging = std::env::temp_dir().join(format!("opaline-cqs-install-{}", std::process::id()));
+    std::fs::create_dir_all(&staging)?;
+    let archive = staging.join(&wanted);
+    std::fs::write(&archive, &bytes)?;
+    let out = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .current_dir(&staging)
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let bin_dir = managed_bin_dir();
+    std::fs::create_dir_all(&bin_dir)?;
+    let mut placed = 0usize;
+    for entry in walk_files(&staging)? {
+        let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let wanted_file = name == "cqs.exe" || name == "cqs" || name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib");
+        if !wanted_file || name == wanted {
+            continue;
+        }
+        if let Err(e) = std::fs::copy(&entry, bin_dir.join(&name)) {
+            eprintln!("[cqs-install] copy of {name} failed ({e}) — if cqs is running, kill it and re-run");
+        } else {
+            placed += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let exe = bin_dir.join(if cfg!(windows) { "cqs.exe" } else { "cqs" });
+    if !exe.exists() {
+        anyhow::bail!("cqs binary missing after install — the archive layout may have changed in {tag}");
+    }
+    let probe = std::process::Command::new(&exe).arg("--version").output();
+    match probe {
+        Ok(o) if o.status.success() => {
+            println!("[cqs-install] {placed} files into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
+        }
+        _ => println!("[cqs-install] {placed} files into {} — WARNING: --version probe failed", bin_dir.display()),
     }
     Ok(())
 }
@@ -1274,6 +1386,7 @@ async fn run(
     }
     let mut driver_provider = provider;
     let mut driver_model: String = model.into();
+    let mut driver_ctx_cli: Option<usize> = None;
     // Subagent wiring (solo arrangement): the child's toolset is the
     // parent's own MINUS the task tool — depth-1 is structural, not a
     // counter. Everything else (engine, handler, hooks, vault-armed
@@ -1288,16 +1401,16 @@ async fn run(
             anyhow::bail!("mentor arrangement contradicts the freehand profile — one shell tool is the measurement");
         }
         let config = opaline_core::config::OpalineConfig::load();
-        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, String)> {
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, String, Option<usize>)> {
             let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
             let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
-            Ok((p, pid.to_string(), m.to_string()))
+            Ok((p, pid.to_string(), m.to_string(), entry.context_window_bytes()))
         };
-        let (mentor_p, _mentor_pid, mentor_m) = resolve(driver_ref)?;
-        let (ward_p, ward_pid, ward_m) = resolve(ward_ref)?;
+        let (mentor_p, _mentor_pid, mentor_m, mentor_ctx) = resolve(driver_ref)?;
+        let (ward_p, ward_pid, ward_m, ward_ctx) = resolve(ward_ref)?;
         // The base toolset is everything assembled so far MINUS the
         // consult-mentor — a mentor-driven session has no use for the
         // inverse topology's tool riding along.
@@ -1313,11 +1426,13 @@ async fn run(
             workspace.clone(),
             &system_prompt,
             hooks.clone(),
+            ward_ctx,
         );
         tools = mentor_tools;
         system_prompt = mentor_prompt;
         driver_provider = mentor_p;
         driver_model = mentor_m.clone();
+        driver_ctx_cli = mentor_ctx;
         eprintln!("[arrangement] mentor — driver {driver_ref}, ward {ward_ref}");
     } else if !freehand {
         let child_tools = tools.clone();
@@ -1344,21 +1459,21 @@ async fn run(
         // truncation is the orchestrator's job, the transcript is one
         // truth neither side may rewrite under the other.
         let config = opaline_core::config::OpalineConfig::load();
-        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String)> {
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, Option<usize>)> {
             let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
             let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
-            Ok((p, m.to_string()))
+            Ok((p, m.to_string(), entry.context_window_bytes()))
         };
-        let (provider_a, model_a) = resolve(a_ref)?;
-        let (provider_b, model_b) = resolve(b_ref)?;
+        let (provider_a, model_a, ctx_a) = resolve(a_ref)?;
+        let (provider_b, model_b, ctx_b) = resolve(b_ref)?;
         let section_a = opaline_core::duo::duo_prompt_section(&model_a, &model_b);
         let section_b = opaline_core::duo::duo_prompt_section(&model_b, &model_a);
         let prompt_a = format!("{system_prompt}{section_a}");
         let prompt_b = format!("{system_prompt}{section_b}");
-        let mk_side = |provider: Arc<dyn opaline_providers::Provider>, model: &str, author: &'static str| {
+        let mk_side = |provider: Arc<dyn opaline_providers::Provider>, model: &str, author: &'static str, context_bytes: Option<usize>| {
             let mut side_tools = tools.clone();
             side_tools.retain(|t| t.name() != "consult_mentor" && t.name() != "delegate");
             side_tools.push(Arc::new(opaline_core::duo::ProposeDoneTool));
@@ -1373,11 +1488,12 @@ async fn run(
             )
             .with_author(author)
             .with_auto_compact(false)
-            .with_hooks(hooks.clone());
+            .with_hooks(hooks.clone())
+            .with_context_window_opt(context_bytes);
             opaline_core::duo::DuoSide { runtime: Arc::new(runtime), author, label: model.to_string() }
         };
-        let side_a = mk_side(provider_a, &model_a, "a");
-        let side_b = mk_side(provider_b, &model_b, "b");
+        let side_a = mk_side(provider_a, &model_a, "a", ctx_a);
+        let side_b = mk_side(provider_b, &model_b, "b", ctx_b);
         eprintln!("[arrangement] duo — {a_ref} + {b_ref}, concurrent blackboard");
         let orchestrator = opaline_core::duo::DuoOrchestrator::new(side_a, side_b, store.clone(), 40);
         orchestrator.run(session_id.clone(), prompt_a, prompt_b, events_tx)
@@ -1395,7 +1511,8 @@ async fn run(
         .with_transcript_editing(freehand)
         // Editable history INSTEAD of forced compaction is the thesis —
         // enabling one while keeping the other is two gardeners, one plot.
-        .with_auto_compact(!freehand));
+        .with_auto_compact(!freehand)
+        .with_context_window_opt(driver_ctx_cli));
         runtime
             .run(session_id.clone(), system_prompt, events_tx)
             .await
@@ -2076,7 +2193,7 @@ fn seed_from_env(config: &mut opaline_core::config::OpalineConfig) {
         free_models: Vec::new(),
         paid_models: Vec::new(),
         enabled: true,
-        text_tools: false,
+        text_tools: false, context_window_tokens: None,
     });
     if config.default_provider.is_none() {
         config.default_provider = Some("env-seed".into());
