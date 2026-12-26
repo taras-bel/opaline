@@ -41,7 +41,7 @@ fn obscura_spec() -> Option<McpServerSpec> {
 #[tokio::test(flavor = "multi_thread")]
 async fn handshake_discovers_real_tools_and_stateful_roundtrip_works() {
     let Some(spec) = obscura_spec() else {
-        eprintln!("obscura binary not installed — skipping (binary discipline)");
+        live_skip("obscura binary not installed");
         return;
     };
     let conn = McpConnection::spawn("obscura", &spec).await.expect("handshake");
@@ -631,11 +631,11 @@ async fn loader_routes_url_specs_and_interpolates_env_headers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn live_devin_handshake_and_readonly_session_listing() {
     let Ok(key) = std::env::var("DEVIN_MCP_KEY") else {
-        eprintln!("DEVIN_MCP_KEY not set — skipping the live devin gate (mint one in Devin Settings → API)");
+        live_skip("DEVIN_MCP_KEY not set — the live devin gate (mint one in Devin Settings -> API)");
         return;
     };
     if key.contains("PASTE") || key.len() < 10 {
-        eprintln!("DEVIN_MCP_KEY is still the placeholder — skipping");
+        live_skip("DEVIN_MCP_KEY is still the placeholder");
         return;
     }
     let spec = McpServerSpec {
@@ -674,7 +674,7 @@ async fn live_devin_handshake_and_readonly_session_listing() {
 async fn pool_serves_repeat_mounts_from_live_connections() {
     use opaline_tools::mcp_client::McpPool;
     let Some(spec) = obscura_spec() else {
-        eprintln!("obscura binary not installed — skipping (binary discipline)");
+        live_skip("obscura binary not installed");
         return;
     };
     let specs = vec![("obscura".to_string(), spec)];
@@ -696,4 +696,16 @@ async fn pool_serves_repeat_mounts_from_live_connections() {
         repeat_cost < std::time::Duration::from_millis(100),
         "a pooled repeat is Arc clones, not network: took {repeat_cost:?}"
     );
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

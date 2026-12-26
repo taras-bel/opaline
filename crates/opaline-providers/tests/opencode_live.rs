@@ -17,7 +17,10 @@ fn key() -> Option<String> {
 
 fn skip() -> bool {
     if key().is_none() {
-        eprintln!("skipping: OPENCODE_KEY not set");
+        if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+            panic!("OPALINE_LIVE_STRICT=1 but OPENCODE_KEY is not set");
+        }
+        eprintln!("OPALINE-SKIP: OPENCODE_KEY not set");
         return true;
     }
     false

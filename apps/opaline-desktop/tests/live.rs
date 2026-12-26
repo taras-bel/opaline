@@ -85,7 +85,7 @@ fn type_and_click(harness: &mut Harness<OpalineApp>, text: &str, button: &str) {
 #[test]
 fn live_write_flow_with_permission_approval() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -136,7 +136,7 @@ fn live_write_flow_with_permission_approval() {
 #[test]
 fn live_interruption_stops_the_turn() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -165,7 +165,7 @@ fn live_interruption_stops_the_turn() {
 #[test]
 fn live_steering_reaches_the_agent_mid_turn() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -205,7 +205,7 @@ fn live_steering_reaches_the_agent_mid_turn() {
 #[test]
 fn live_sessions_switch_and_resume_history() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -260,7 +260,7 @@ fn live_provider_setup_through_the_ui_itself() {
     let api_key = match std::env::var("OPALINE_API_KEY") {
         Ok(k) => k,
         Err(_) => {
-            eprintln!("OPALINE_API_KEY not set — skipping live test");
+            live_skip("OPALINE_API_KEY not set — live GUI test");
             return;
         }
     };
@@ -324,7 +324,7 @@ fn live_provider_setup_through_the_ui_itself() {
 #[test]
 fn live_image_attachment_vision() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -402,7 +402,7 @@ fn live_image_attachment_vision() {
 #[test]
 fn live_parallel_workspaces_both_complete() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     // The launch dir is a REAL git repository — bootstrap imports it as a
@@ -873,7 +873,7 @@ fn run_scripts_stream_into_the_terminal_panel() {
 #[test]
 fn live_queue_waits_for_the_turn_then_runs() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -926,7 +926,7 @@ fn live_queue_waits_for_the_turn_then_runs() {
 #[test]
 fn live_plan_mode_never_writes() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -974,7 +974,7 @@ fn live_plan_mode_never_writes() {
 #[test]
 fn live_effort_session_completes_and_persists() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -1421,4 +1421,16 @@ fn live_duo_mode_reaches_consensus_and_delivers() {
         items.iter().any(|i| i.starts_with("tool:write_file:done") || i.starts_with("tool:edit_file:done")),
         "somebody wrote through real tools: {items:?}"
     );
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }
