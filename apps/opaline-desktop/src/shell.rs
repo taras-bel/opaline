@@ -787,6 +787,31 @@ pub fn permission_card(ui: &mut Ui<'_>, req: &crate::bridge::PermissionRequest, 
                     ui.text(&req.explanation).mono().text_size(12).line_height(18).selectable();
                 });
             }
+            // The full action, always (O3-01): shell commands whole —
+            // hidden tails are how a truncated rendering rides an allow —
+            // other tools as complete pretty JSON. Bounded height with
+            // scroll so a 400-line command does not eat the window, but
+            // nothing is ever elided from reach.
+            let full_detail = permission_detail(&req.args);
+            if !full_detail.is_empty() && full_detail != req.explanation {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(if req.args.get("command").is_some() { "Полная команда" } else { "Полные аргументы" })
+                        .text_size(11)
+                        .text_color(tk.faint);
+                    // Height tracks content up to the cap — a two-line
+                    // command must not render as a void, a 400-line one
+                    // must not eat the window.
+                    let lines = full_detail.lines().count().max(1) as f32;
+                    let detail_h = (lines * 17.0 + 16.0).min(140.0);
+                    ui.column().w_fill().rounded(8).bg(tk.code).border(1, tk.code_border).children(|ui| {
+                        ui.scroll().w_fill().h(detail_h).children(|ui| {
+                            ui.column().w_fill().px(10).py(8).children(|ui| {
+                                ui.text(&full_detail).mono().text_size(12).line_height(17).selectable();
+                            });
+                        });
+                    });
+                });
+            }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.spacer();
                 if ui.button("Отклонить").outline().clicked() {
@@ -797,6 +822,17 @@ pub fn permission_card(ui: &mut Ui<'_>, req: &crate::bridge::PermissionRequest, 
                 }
             });
         });
+}
+
+/// What the permission card shows beyond the summary: the shell command
+/// WHOLE, or the complete pretty-printed arguments for other tools.
+/// Never truncated — the summary exists for scanning, this exists for
+/// deciding, and a hidden tail is how truncation rides an allow (O3-01).
+pub(crate) fn permission_detail(args: &serde_json::Value) -> String {
+    args.get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string_pretty(args).unwrap_or_default())
 }
 
 // ───────────────────────────── composer ─────────────────────────────

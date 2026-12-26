@@ -425,16 +425,32 @@ struct CliPermissionHandler;
 
 #[async_trait::async_trait]
 impl PermissionHandler for CliPermissionHandler {
-    async fn ask(&self, _tool: &str, explanation: &str, _args: &serde_json::Value) -> bool {
+    async fn ask(&self, _tool: &str, explanation: &str, args: &serde_json::Value) -> bool {
         eprintln!("\n[permission] {explanation}");
+        // The full action, not just the 200-char summary (O3-01): a shell
+        // command is shown whole, other tools as complete JSON. Deciding
+        // from a truncated rendering is how a hidden tail rides an allow.
+        if let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) {
+            eprintln!("--- full command ---\n{cmd}\n--------------------");
+        } else {
+            eprintln!("--- full args ---\n{}\n-----------------", serde_json::to_string_pretty(args).unwrap_or_default());
+        }
         eprint!("allow? [y/N] ");
         use std::io::Write;
         let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_err() {
-            return false;
-        }
-        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+        // stdin read_line is blocking IO — inside an async handler it
+        // freezes the worker thread and every select! riding it (the
+        // interrupt poller included) until Enter. spawn_blocking moves the
+        // wait to the blocking pool where freezing is the design.
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() {
+                return false;
+            }
+            matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 

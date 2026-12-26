@@ -35,6 +35,7 @@ fn fixture_app() -> OpalineApp {
         kind: opaline_core::config::ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("key".into()),
+        key_source: None,
         models: vec!["kimi-k3".into(), "kimi-k3.1-pro".into()],
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2337,6 +2338,7 @@ fn model_cascade_filters_a_large_catalog() {
         kind: ProviderKind::Windsurf,
         base_url: String::new(),
         api_key: Some("cog_x".into()),
+        key_source: None,
         models,
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2406,6 +2408,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         kind: ProviderKind::Windsurf,
         base_url: String::new(),
         api_key: None,
+        key_source: None,
         models: (0..320).map(|i| format!("swe-model-{i:03}")).collect(),
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2418,6 +2421,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://openrouter.ai/api/v1".into(),
         api_key: None,
+        key_source: None,
         models: vec!["aion/aion-3.0".into(), "google/gemma-4-31b-it:free".into(), "meta/llama-5:free".into()],
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2490,6 +2494,7 @@ fn cascade_picker_big_submenu_renders_at_scale() {
         kind: ProviderKind::Windsurf,
         base_url: String::new(),
         api_key: None,
+        key_source: None,
         models: (0..321).map(|i| format!("swe-model-{i:03}")).collect(),
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2555,6 +2560,7 @@ fn cascade_keyboard_navigation_scrolls() {
         kind: ProviderKind::Windsurf,
         base_url: String::new(),
         api_key: None,
+        key_source: None,
         models: (0..321).map(|i| format!("swe-model-{i:03}")).collect(),
         free_models: Vec::new(),
         paid_models: Vec::new(),
@@ -2615,6 +2621,7 @@ fn cascade_picker_filter_flattens_and_picks() {
             kind,
             base_url: String::new(),
             api_key: None,
+            key_source: None,
             models: models.iter().map(|s| s.to_string()).collect(),
             free_models: Vec::new(),
             paid_models: Vec::new(),
@@ -2983,4 +2990,22 @@ fn duo_transcript_attributes_voices() {
         "chair B label rendered"
     );
     pin_snapshot(&mut harness, "duo_attributed_transcript");
+}
+
+/// O3-01 DoD lock: a 400-character shell command reaches the card's
+/// detail layer WHOLE — not the 200-char summary the decision used to
+/// be made from.
+#[test]
+fn permission_card_shows_long_commands_whole() {
+    let long_cmd = format!("echo {} > {}", "x".repeat(380), "target-file.txt");
+    assert!(long_cmd.len() > 400, "the fixture exceeds the old summary cap");
+    let args = serde_json::json!({"command": long_cmd});
+    let detail = crate::shell::permission_detail(&args);
+    assert_eq!(detail, long_cmd, "the full command survives whole");
+    assert!(detail.contains("target-file.txt"), "the tail is visible — it is the part that matters");
+
+    // non-shell tools render complete json, truncation-free
+    let args = serde_json::json!({"path": "src/main.rs", "content": "c".repeat(500)});
+    let detail = crate::shell::permission_detail(&args);
+    assert!(detail.contains(&"c".repeat(500)), "json content survives whole");
 }

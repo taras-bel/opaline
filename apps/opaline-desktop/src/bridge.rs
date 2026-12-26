@@ -17,6 +17,10 @@ use tokio::sync::oneshot;
 pub struct PermissionRequest {
     pub tool: String,
     pub explanation: String,
+    /// The complete tool arguments — the card renders the full command /
+    /// full JSON, because deciding from the 200-char summary is how a
+    /// hidden tail rides an allow click (O3-01).
+    pub args: serde_json::Value,
     responder: Mutex<Option<oneshot::Sender<bool>>>,
 }
 
@@ -30,6 +34,7 @@ impl PermissionRequest {
             std::sync::Arc::new(PermissionRequest {
                 tool: tool.into(),
                 explanation: "test question".into(),
+                args: serde_json::json!({"command": "git push --force origin main"}),
                 responder: Mutex::new(Some(tx)),
             }),
             rx,
@@ -87,11 +92,12 @@ pub struct GuiPermissionHandler {
 
 #[async_trait::async_trait]
 impl PermissionHandler for GuiPermissionHandler {
-    async fn ask(&self, tool: &str, explanation: &str, _args: &serde_json::Value) -> bool {
+    async fn ask(&self, tool: &str, explanation: &str, args: &serde_json::Value) -> bool {
         let (tx, rx) = oneshot::channel();
         let request = Arc::new(PermissionRequest {
             tool: tool.to_string(),
             explanation: explanation.to_string(),
+            args: args.clone(),
             responder: Mutex::new(Some(tx)),
         });
         if self
