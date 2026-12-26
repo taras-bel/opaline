@@ -3998,6 +3998,7 @@ dependencies = [
  "futures",
  "keyring",
  "opaline-providers",
+ "opaline-skills",
  "opaline-storage",
  "opaline-tools",
  "opaline-vault",
