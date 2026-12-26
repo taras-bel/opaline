@@ -149,9 +149,10 @@ impl Anthropic {
             .map_err(|e| anyhow::anyhow!("anthropic request failed: {e}"))?;
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("anthropic completion failed with {status}: {}", crate::truncate_on_boundary(&text, 500));
-        }
+            return Err(crate::retry::http_status_error(status.as_u16(), &headers, crate::truncate_on_boundary(&text, 500)));
+            }
 
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {

@@ -461,13 +461,12 @@ impl Windsurf {
                 }
                 Ok(resp) => {
                     let status = resp.status();
-                    let text = response_text_limited(resp).await;
-                    let hint = if text.contains("no longer available") {
-                        " — the catalog moves fast; refresh the model list in settings"
-                    } else {
-                        ""
-                    };
-                    last_err = Some(anyhow::anyhow!("windsurf completion failed with {status}: {text}{hint}"));
+                    let headers = resp.headers().clone();
+                    let mut text = response_text_limited(resp).await;
+                    if text.contains("no longer available") {
+                        text.push_str(" — the catalog moves fast; refresh the model list in settings");
+                    }
+                    last_err = Some(crate::retry::http_status_error(status.as_u16(), &headers, crate::truncate_on_boundary(&text, 500)));
                 }
                 Err(e) => {
                     last_err = Some(anyhow::anyhow!("windsurf request failed: {e}"));

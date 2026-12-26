@@ -43,6 +43,18 @@ enum Failure {
 }
 
 fn classify(err: &anyhow::Error) -> Failure {
+    // Structured first: opaline's own providers carry HttpStatusError with
+    // the real status, so classification never depends on message wording.
+    // The message-parse fallback remains for foreign errors (transport
+    // failures from deep in reqwest/hyper carry no status at all).
+    if let Some((status, _)) = crate::retry::status_details(err) {
+        return match status {
+            429 => Failure::Retryable,
+            s if (500..=599).contains(&s) => Failure::Retryable,
+            s if (400..=499).contains(&s) => Failure::Fatal,
+            _ => Failure::Fatal,
+        };
+    }
     let msg = err.to_string();
     // extract the first 3-digit status-looking number in the message
     let status = msg

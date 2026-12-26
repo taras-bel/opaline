@@ -808,6 +808,11 @@ impl AgentRuntime {
         // socket). The budget resets on the first clean completion — only
         // an endpoint that NEVER answers whole exhausts it.
         let mut stream_retries = 0usize;
+        // Consecutive retryable ESTABLISHMENT failures (429/5xx before the
+        // first byte). The server-asked Retry-After wait is honored up to
+        // the parser's cap; without it the retry is a hot loop against an
+        // endpoint that just said it is drowning.
+        let mut establish_retries = 0usize;
 
         loop {
             iterations += 1;
@@ -970,6 +975,29 @@ impl AgentRuntime {
                             }
                             Err(e2) => return Err(e2),
                         }
+                    } else if let Some((status, retry_after)) = opaline_providers::retry::status_details(&e) {
+                        // Rate-limit and 5xx at establishment: nothing was
+                        // consumed, nothing persisted — sleeping the
+                        // server-asked wait and retrying is the honest
+                        // recovery. 4xx falls through to immediate failure:
+                        // a dead key or malformed request never heals by waiting.
+                        if (status == 429 || (500..=599).contains(&status)) && establish_retries < MAX_ESTABLISH_RETRIES {
+                            establish_retries += 1;
+                            let wait = retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2u64.pow(establish_retries as u32)));
+                            let _ = events.send(RuntimeEvent::Error(format!(
+                                "completion rejected with {status} — waiting {}s{} before retry ({establish_retries}/{MAX_ESTABLISH_RETRIES})",
+                                wait.as_secs(),
+                                if retry_after.is_some() { " (server-asked)" } else { "" }
+                            )));
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait) => {}
+                                _ = wait_for_interrupt(interrupt) => {
+                                    return Ok((total_usage, "interrupted".into()));
+                                }
+                            }
+                            continue;
+                        }
+                        return Err(e);
                     } else {
                         return Err(e);
                     }
@@ -1071,6 +1099,7 @@ impl AgentRuntime {
                 anyhow::bail!("provider error: {err}");
             }
             stream_retries = 0;
+            establish_retries = 0;
 
             // Assemble the assistant message.
             let mut parts = Vec::new();
@@ -1897,6 +1926,11 @@ impl AgentRuntime {
     }
 
 }
+
+/// Maximum consecutive retryable establishment failures (429/5xx before
+/// the first byte). Two retries with backoff is long enough for a rate
+/// window to reset and short enough that a dead endpoint fails in human time.
+const MAX_ESTABLISH_RETRIES: usize = 2;
 
 /// Maximum consecutive retryable transport failures (truncated stream,
 /// dead socket, idle silence) a turn tolerates before giving up loudly.

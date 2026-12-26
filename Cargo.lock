@@ -3972,6 +3972,7 @@ dependencies = [
  "axum",
  "clap",
  "futures",
+ "keyring",
  "opaline-core",
  "opaline-fleet",
  "opaline-game3d",

@@ -103,9 +103,10 @@ impl OpenAiCompatible {
             .map_err(|e| anyhow::anyhow!("completion request failed to reach {}: {e}", self.base_url))?;
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("completion failed with {status}: {}", truncate(&text, 500));
-        }
+            return Err(crate::retry::http_status_error(status.as_u16(), &headers, crate::truncate_on_boundary(&text, 500)));
+            }
 
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {

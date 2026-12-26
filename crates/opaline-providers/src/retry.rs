@@ -119,3 +119,42 @@ mod tests {
         assert_eq!(days_from_civil(2015, 10, 21), 16729); // 1445385600/86400 exact
     }
 }
+
+/// Structured establishment failure: the HTTP status, the server-asked
+/// wait where one was sent, and the truncated body for diagnostics.
+/// Carried through anyhow so consumers downcast instead of parsing
+/// message strings — the seam the older message-grep classification
+/// documented as temporary. Display deliberately matches the historical
+/// "…failed with {status}: {body}" shape so any residual string matching
+/// (overflow detection scans for other phrases entirely) keeps working.
+#[derive(Debug)]
+pub struct HttpStatusError {
+    pub status: u16,
+    pub retry_after: Option<std::time::Duration>,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "completion failed with {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+/// Build the structured error from a failed response's parts. Header
+/// extraction is case-insensitive per HTTP; absence degrades to None and
+/// the caller's own backoff — never a guess.
+pub fn http_status_error(status: u16, headers: &reqwest::header::HeaderMap, body: String) -> anyhow::Error {
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(Some(v)));
+    HttpStatusError { status, retry_after, body }.into()
+}
+
+/// Downcast helper for consumers: the status and server-asked wait of an
+/// establishment failure, wherever the error sits in the anyhow chain.
+pub fn status_details(err: &anyhow::Error) -> Option<(u16, Option<std::time::Duration>)> {
+    err.chain().find_map(|e| e.downcast_ref::<HttpStatusError>()).map(|e| (e.status, e.retry_after))
+}
