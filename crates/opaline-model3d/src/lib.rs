@@ -5,8 +5,10 @@
 //! part with named material slots, which is the stable surface the
 //! GameObject's materials map and Pulsar's import bindings key on.
 
+pub mod fracture;
 pub mod mesh;
 pub mod recipe;
 
+pub use fracture::{fracture_box, is_watertight, mesh_volume, Preset};
 pub use mesh::{box_mesh, cylinder_mesh, sphere_mesh, write_glb, write_glb_parts, Mesh, Part};
 pub use recipe::{ModelRecipe, MODEL_FORMAT};

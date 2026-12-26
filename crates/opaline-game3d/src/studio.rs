@@ -104,25 +104,69 @@ impl GameStudio {
         model_recipe: Option<&Path>,
     ) -> Result<String> {
         // 1. GameObject source file — canonical, in the user-facing tree.
-        let mut object = GameObject::new(name);
+        // An existing file (the agent's game_object write) is LOADED, not
+        // replaced: the chain fills id/model and keeps every aspect the
+        // file already carries — measured failure otherwise: the rewrite
+        // silently dropped the destruction aspect and the fragment cut
+        // never ran.
+        let obj_path = self.workspace.join("objects").join(format!("{name}.object.json"));
+        let mut object = GameObject::load(&obj_path).unwrap_or_else(|_| GameObject::new(name));
         if let Some(recipe_path) = model_recipe {
             object.model = Some(recipe_path.to_string_lossy().replace('\\', "/"));
         }
-        let obj_dir = self.workspace.join("objects");
-        std::fs::create_dir_all(&obj_dir).ok();
-        object.save(&obj_dir.join(format!("{name}.object.json")))?;
+        if let Some(parent) = obj_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        object.save(&obj_path)?;
 
         // 2. mesh — from the recipe when given, else the proof-of-life box.
         let mesh_glb = self.workspace.join("build/meshes").join(format!("{name}.glb"));
-        match model_recipe.map(opaline_model3d::ModelRecipe::load).transpose() {
+        let cut_size = match model_recipe.map(opaline_model3d::ModelRecipe::load).transpose() {
             Ok(Some(recipe)) => {
                 let parts = recipe.generate().context("model recipe generate")?;
+                // The fracture box wraps the recipe's extent: fragments are
+                // convex-cell approximations of the whole model's bounds
+                // (doc §8.8 — convex cell cuts; mesh-exact fracture is a
+                // later increment).
+                let mut extent = [0.2f64; 3];
+                for part in &parts {
+                    for v in &part.mesh.positions {
+                        for a in 0..3 {
+                            extent[a] = extent[a].max((v[a] as f64 * part.scale[a] as f64).abs() * 2.0);
+                        }
+                    }
+                }
                 opaline_model3d::write_glb_parts(&parts, &mesh_glb).context("mesh build from recipe")?;
+                extent
             }
             Ok(None) => {
                 write_glb(&box_mesh([1.0, 1.0, 1.0], name), &mesh_glb).context("mesh build")?;
+                [1.0; 3]
             }
             Err(e) => return Err(e).context("model recipe load"),
+        };
+
+        // 2b. the destruction aspect pre-cuts the fragment set (§8.8): a
+        // separate GLB the Destructible behavior swaps in on impact.
+        if let Some(destruction) = &object.destruction {
+            let preset = match destruction.preset.as_str() {
+                "wood" => opaline_model3d::Preset::Planks,
+                "glass" => opaline_model3d::Preset::Glass,
+                _ => opaline_model3d::Preset::Rubble,
+            };
+            let fragments = opaline_model3d::fracture_box(cut_size, destruction.pieces as usize, seed_for(name), preset);
+            let fragments_glb = self.workspace.join("build/meshes").join(format!("{name}_fragments.glb"));
+            let parts: Vec<opaline_model3d::Part> = fragments
+                .into_iter()
+                .map(|mesh| opaline_model3d::Part {
+                    mesh,
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    material_slot: slot_of_preset(&destruction.preset),
+                })
+                .collect();
+            opaline_model3d::write_glb_parts(&parts, &fragments_glb).context("fragment GLB build")?;
         }
 
         // 3. material — uniform color recipe through MaterialCraft.
@@ -221,6 +265,26 @@ impl GameStudio {
     /// already hold everything of value.
     pub async fn shutdown(&mut self) {
         self.backend = None;
+    }
+}
+
+/// Deterministic per-name fracture seed: the same object cuts identically
+/// on every rebuild (the asset graph's reproducibility contract).
+fn seed_for(name: &str) -> u64 {
+    let mut hash: u64 = 0x9E37_79B9_7F4A_7C15;
+    for byte in name.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01B3);
+    }
+    hash
+}
+
+/// The fragment material slot the preset cuts into.
+fn slot_of_preset(preset: &str) -> String {
+    match preset {
+        "wood" => "wood_shards".to_owned(),
+        "glass" => "glass_shards".to_owned(),
+        _ => "rubble".to_owned(),
     }
 }
 

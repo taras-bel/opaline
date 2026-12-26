@@ -436,6 +436,20 @@ mod tests {
             .unwrap();
         assert!(!object_write.is_error, "{}", object_write.content);
 
+        // The destruction aspect rides the same object write: the chain
+        // must also pre-cut the fragment GLB (§8.8).
+        let object_doc = json!({
+            "format": "opaline-object/v1",
+            "id": "live_crate",
+            "model": "art/models/live_crate.model.json",
+            "destruction": { "preset": "wood", "pieces": 8, "strength": 300.0 }
+        });
+        let object_write = by_name("game_object")
+            .execute(json!({"name": "live_crate", "object": object_doc}), &mut ctx)
+            .await
+            .unwrap();
+        assert!(!object_write.is_error, "{}", object_write.content);
+
         let asset = by_name("game_asset")
             .execute(json!({"name": "live_crate", "color": [0.2, 0.7, 0.3, 1.0]}), &mut ctx)
             .await
@@ -445,6 +459,9 @@ mod tests {
         // geometry than the 24-vertex default box.
         let glb = std::fs::read(dir.path().join("build/meshes/live_crate.glb")).unwrap();
         assert!(glb.len() > 6_000, "a 5-part GLB is substantial, got {}", glb.len());
+        // And the pre-cut fragments beside it.
+        let fragments = std::fs::read(dir.path().join("build/meshes/live_crate_fragments.glb")).unwrap();
+        assert!(fragments.len() > 4_000, "a 8-piece fragment GLB is substantial, got {}", fragments.len());
 
         let preview = by_name("game_preview").execute(json!({"mode": "viewport"}), &mut ctx).await.unwrap();
         assert!(!preview.is_error, "{}", preview.content);
