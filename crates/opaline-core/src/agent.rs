@@ -512,7 +512,7 @@ impl AgentRuntime {
                             "session_id": session_id,
                             "workspace": self.workspace,
                         });
-                        self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
+                        self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload).await;
                         // The loop-closing half: inject-capable hooks that
                         // failed yield fix-me tasks. They ride as queued
                         // input — the NEXT turn, first in line — and the
@@ -525,7 +525,7 @@ impl AgentRuntime {
                         let failures = if matches!(stop.as_str(), "interrupted" | "leash-limit") {
                             Vec::new()
                         } else {
-                            self.hooks.injections(&payload)
+                            self.hooks.injections(&payload).await
                         };
                         if !failures.is_empty() && quality_chain >= 2 {
                             let _ = events.send(RuntimeEvent::Error(
@@ -656,8 +656,8 @@ impl AgentRuntime {
                         "session_id": session_id,
                         "workspace": self.workspace,
                     });
-                    self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
-                    let failures = self.hooks.injections(&payload);
+                    self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload).await;
+                    let failures = self.hooks.injections(&payload).await;
                     if failures.is_empty() {
                         break;
                     }
@@ -1495,11 +1495,37 @@ impl AgentRuntime {
 
         let summary = summarize_args(args);
         let risk = tool.risk(args);
-        match self.permissions.check(name, args, risk) {
-            Verdict::Deny(reason) => {
+        let verdict = self.permissions.check(name, args, risk);
+        if let Verdict::Deny(reason) = &verdict {
+            let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
+            return opaline_tools::error_output(format!("permission denied: {reason}"));
+        }
+
+        // Pre-tool hooks run BEFORE the human is asked (O3-09): automation
+        // is instant and free, the human's attention is neither. A hook
+        // that blocks must block before a card is ever shown — the old
+        // order had the human press Allow and the tool still die, spending
+        // attention on a decision that never took effect. The hook's
+        // stderr IS the denial reason: it must reach the model verbatim,
+        // because "do not commit on master" only changes behavior when the
+        // model reads it.
+        if !self.hooks.is_empty() {
+            let payload = serde_json::json!({
+                "event": "pre-tool",
+                "tool": name,
+                "args": args,
+                "session_id": session_id,
+                "turn_seq": seq,
+                "workspace": self.workspace,
+            });
+            if let Some(reason) = self.hooks.pre_tool(name, &payload).await {
                 let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
-                return opaline_tools::error_output(format!("permission denied: {reason}"));
+                return opaline_tools::error_output(format!("blocked by hook: {reason}"));
             }
+        }
+
+        match verdict {
+            Verdict::Deny(_) => unreachable!("deny verdicts return above"),
             Verdict::Ask(explanation) => {
                 // The ask waits on the HUMAN, but the human's other control
                 // surface — Stop — must still cut through: a bare .await here
@@ -1525,24 +1551,6 @@ impl AgentRuntime {
             Verdict::Allow => {}
         }
 
-        // Pre-tool hooks — the user's automation can still block what the
-        // permission engine allowed. The hook's stderr IS the denial
-        // reason: it must reach the model verbatim, because "do not commit
-        // on master" only changes behavior when the model reads it.
-        if !self.hooks.is_empty() {
-            let payload = serde_json::json!({
-                "event": "pre-tool",
-                "tool": name,
-                "args": args,
-                "session_id": session_id,
-                "turn_seq": seq,
-                "workspace": self.workspace,
-            });
-            if let Some(reason) = self.hooks.pre_tool(name, &payload) {
-                let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
-                return opaline_tools::error_output(format!("blocked by hook: {reason}"));
-            }
-        }
 
         // Journal mutations before they happen — but ONLY when the
         // pre-state is honestly known. `.ok()` used to merge PermissionDenied
@@ -1619,7 +1627,7 @@ impl AgentRuntime {
                 "turn_seq": seq,
                 "workspace": self.workspace,
             });
-            self.hooks.fire(crate::hooks::HookEvent::PostTool, Some(name), &payload);
+            self.hooks.fire(crate::hooks::HookEvent::PostTool, Some(name), &payload).await;
         }
         output
     }
