@@ -505,6 +505,24 @@ fn zcode_builtin_config() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// Scrub cmd.exe's own operator characters out of a brief that will ride a
+/// cmd command line. `%` goes first — removing it before the others means a
+/// crafted `%` pair never re-forms after later passes. Escaping is not the
+/// right tool here: cmd's escape rules differ between the batch-parse phase
+/// and the interactive phase (and a .cmd shim re-parses), so content that
+/// must survive exactly right does not belong on a cmd argv in the first
+/// place — it belongs on stdin, which stays verbatim. What this pass
+/// guarantees is only that the argv form cannot break OUT of its argument
+/// position, not that it arrives byte-identical.
+fn scrub_cmd_metacharacters(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
 async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     // The brief carries the advisory contract because a print-mode CLI
@@ -527,6 +545,23 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "cmd" | "bat"))
         .unwrap_or(false);
+    // Newline-flattening alone is not a sanitiser. cmd.exe re-parses the
+    // whole line AFTER the .cmd shim forwards its arguments, and the
+    // characters that survive whitespace-flattening — &, |, <, >, ^, % —
+    // are cmd's own operators: `&` chains commands, `%VAR%` expands, `<`/`>`
+    // redirect. A brief carrying "a && b" is a shell injection into whatever
+    // user account runs the shim. When the spawn routes through cmd, the
+    // brief is additionally scrubbed of cmd metacharacters — semantically
+    // lossy (a code snippet in the question may lose an operator) but the
+    // brief is prose for a consultant, not code for an interpreter, and the
+    // stdin path below keeps the verbatim bytes for CLIs that support it.
+    let safe_flat;
+    let flat = if is_script {
+        safe_flat = scrub_cmd_metacharacters(&flat);
+        &safe_flat
+    } else {
+        &flat
+    };
     let mut cmd = if is_script {
         let mut c = tokio::process::Command::new("cmd");
         c.arg("/c").arg(&cli.program);
@@ -537,7 +572,7 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     let uses_placeholder = cli.args.iter().any(|a| a.contains("{prompt}"));
     for arg in &cli.args {
         if arg.contains("{prompt}") {
-            cmd.arg(arg.replace("{prompt}", &flat));
+            cmd.arg(arg.replace("{prompt}", flat));
         } else {
             cmd.arg(arg);
         }
@@ -547,7 +582,7 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     }
     let stdin_prompt = cli.stdin_prompt && !uses_placeholder;
     if !stdin_prompt && !uses_placeholder {
-        cmd.arg(&flat);
+        cmd.arg(flat);
     }
     cmd.stdin(if stdin_prompt { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
@@ -558,7 +593,15 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|e| format!("{}: spawn failed: {e}", cli.program.display()))?;
     if stdin_prompt {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(full.as_bytes()).await;
+            // The write itself must be inside the timeout budget: a CLI that
+            // never drains stdin (a shim that exited but left the pipe open,
+            // a wrapper waiting on its own prompt) otherwise wedges the turn
+            // here — the 600s wait_with_output timeout below never starts
+            // because we never reach it. 60s for a bounded-size brief is
+            // already generous; failure degrades to EOF and the CLI answers
+            // from whatever it received, or fails honestly.
+            let write = stdin.write_all(full.as_bytes());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), write).await;
             drop(stdin); // EOF — print-mode CLIs start on stdin close
         }
     }

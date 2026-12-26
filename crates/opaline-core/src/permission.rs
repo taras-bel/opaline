@@ -65,11 +65,11 @@ impl PermissionEngine {
     }
 
     pub fn mode(&self) -> PermissionMode {
-        *self.mode.read().unwrap()
+        *self.mode.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
-        *self.mode.write().unwrap() = mode;
+        *self.mode.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
     }
 
     /// Decide what happens with one concrete tool call.

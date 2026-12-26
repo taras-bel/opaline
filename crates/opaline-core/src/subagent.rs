@@ -57,6 +57,9 @@ pub struct SubagentTool {
     /// vault's lessons re-learns them at token cost.
     system_prompt: String,
     hooks: crate::hooks::HookSet,
+    /// The parent provider entry's declared context budget — the child
+    /// runs on the same provider/model, so it inherits the same window.
+    context_window_bytes: Option<usize>,
 }
 
 const ADDENDUM: &str = "\n\nYou are a SUBAGENT completing one delegated task inside a larger session. \
@@ -87,7 +90,15 @@ impl SubagentTool {
             workspace,
             system_prompt: format!("{system_prompt}{ADDENDUM}"),
             hooks,
+            context_window_bytes: None,
         }
+    }
+
+    /// The parent provider's declared context budget, applied to every
+    /// child runtime this tool constructs.
+    pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
+        self.context_window_bytes = bytes;
+        self
     }
 }
 
@@ -160,7 +171,8 @@ impl Tool for SubagentTool {
             self.model.clone(),
             self.workspace.clone(),
         )
-        .with_hooks(self.hooks.clone());
+        .with_hooks(self.hooks.clone())
+        .with_context_window_opt(self.context_window_bytes);
 
         // The whole design in one line: awaited directly on this future,
         // so dropping it (parent interrupted) kills the child with it.

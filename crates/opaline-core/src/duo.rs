@@ -504,7 +504,7 @@ impl DuoOrchestrator {
                 let new_msgs = &after[watermark_pos.min(after.len())..];
                 let my_proposal = last_propose_done(new_msgs, author);
                 {
-                    let mut lock = state.proposals.lock().unwrap();
+                    let mut lock = state.proposals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     if author == "a" {
                         lock.0 = my_proposal.clone();
                     } else {

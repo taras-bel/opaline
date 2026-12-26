@@ -237,6 +237,16 @@ impl AgentRuntime {
         self
     }
 
+    /// Apply a user-declared context budget when one exists; None (or a
+    /// degenerate zero) keeps the conservative default. The wiring knows
+    /// the provider entry; the runtime should not have to.
+    pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
+        if let Some(b) = bytes.filter(|b| *b > 0) {
+            self.context_window = b;
+        }
+        self
+    }
+
     /// The projection budget for duo handoffs — the same bytes-as-tokens
     /// guard the compaction trigger uses.
     pub fn context_window_bytes(&self) -> usize {
@@ -1054,7 +1064,25 @@ impl AgentRuntime {
                 return opaline_tools::error_output(format!("permission denied: {reason}"));
             }
             Verdict::Ask(explanation) => {
-                let granted = self.handler.ask(name, &explanation, args).await;
+                // The ask waits on the HUMAN, but the human's other control
+                // surface — Stop — must still cut through: a bare .await here
+                // means a turn holding an unanswered card ignores interruption
+                // entirely, and the user who pressed Stop watches the turn
+                // sit there until they also answer the card. Poll the flag
+                // alongside; interrupt while asking resolves as a decline,
+                // because granting silently in that state is the one outcome
+                // nobody asked for.
+                let granted = tokio::select! {
+                    answer = self.handler.ask(name, &explanation, args) => answer,
+                    _ = async {
+                        loop {
+                            if interrupt.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    } => false,
+                };
                 let _ = events.send(RuntimeEvent::ToolPermissionAsked {
                     name: name.into(),
                     explanation: explanation.clone(),

@@ -58,6 +58,10 @@ pub struct DelegateTool {
     workspace: PathBuf,
     system_prompt: String,
     hooks: crate::hooks::HookSet,
+    /// The ward provider entry's declared context budget (see
+    /// ProviderEntry::context_window_tokens) — the ward runtime is built
+    /// per delegation inside execute(), so the budget rides the tool.
+    context_window_bytes: Option<usize>,
 }
 
 impl DelegateTool {
@@ -85,7 +89,15 @@ impl DelegateTool {
             workspace,
             system_prompt: format!("{system_prompt}{WARD_ADDENDUM}"),
             hooks,
+            context_window_bytes: None,
         }
+    }
+
+    /// The ward provider's declared context budget, applied to every
+    /// ward runtime this tool constructs.
+    pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
+        self.context_window_bytes = bytes;
+        self
     }
 }
 
@@ -157,7 +169,8 @@ impl Tool for DelegateTool {
             self.model.clone(),
             self.workspace.clone(),
         )
-        .with_hooks(self.hooks.clone());
+        .with_hooks(self.hooks.clone())
+        .with_context_window_opt(self.context_window_bytes);
 
         // The oracle, again: awaited directly on this future — dropping
         // it (mentor interrupted) kills the ward mid-tool with it.
@@ -286,6 +299,7 @@ pub fn assemble_mentor_driver(
     workspace: PathBuf,
     base_prompt: &str,
     hooks: crate::hooks::HookSet,
+    ward_context_bytes: Option<usize>,
 ) -> (Vec<Arc<dyn Tool>>, String) {
     let ward_tools: Vec<Arc<dyn Tool>> = base_tools.to_vec();
     let mut mentor_tools: Vec<Arc<dyn Tool>> = base_tools
@@ -306,7 +320,8 @@ pub fn assemble_mentor_driver(
         // skills, all of it — plus the executor addendum inside the tool.
         base_prompt.to_string(),
         hooks,
-    )));
+    )
+    .with_context_window_opt(ward_context_bytes)));
     let ward_label = format!("{ward_provider_id}/{ward_model}");
     let prompt = format!("{base_prompt}{}", mentor_driver_prompt_section(&ward_label));
     (mentor_tools, prompt)

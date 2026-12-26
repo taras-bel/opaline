@@ -100,11 +100,26 @@ pub struct ProviderEntry {
     /// the double-signaling cost.
     #[serde(default)]
     pub text_tools: bool,
+    /// User-declared context window of this provider's models, in TOKENS.
+    /// None leaves the runtime's conservative default (131072 bytes ≈
+    /// 32k tokens of estimated headroom), which compacts very early on
+    /// 128k+ models. The user knows their endpoint's real limit better
+    /// than a guessed table — set it (e.g. 256000 for a 256k-token model)
+    /// and compaction/meter/projection budgets follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<usize>,
 }
 
 impl ProviderEntry {
     /// The picker's grouping axis for one model of this entry — delegates
     /// to the pricing layer's verified heuristics, overrides first.
+    /// The runtime's context budget in its bytes-as-tokens scale
+    /// (tokens × 4, the same overestimate guard the default uses), or
+    /// None when the user declared no window.
+    pub fn context_window_bytes(&self) -> Option<usize> {
+        self.context_window_tokens.filter(|t| *t > 0).map(|t| t * 4)
+    }
+
     pub fn cost_class_of(&self, model: &str) -> opaline_providers::pricing::CostClass {
         opaline_providers::pricing::cost_class(
             self.kind.wire_key(),
@@ -170,7 +185,26 @@ impl OpalineConfig {
 
     pub fn load_from(path: &PathBuf) -> Self {
         let mut config: Self = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    // A corrupt config must NEVER silently evaporate every
+                    // provider and key the user ever entered — the original
+                    // unwrap_or_default did exactly that, and the first the
+                    // user heard of it was an empty provider list. Preserve
+                    // the evidence next to the original before degrading:
+                    // the keys inside are usually still recoverable by hand.
+                    let backup = path.with_extension("json.corrupt");
+                    let _ = std::fs::copy(path, &backup);
+                    eprintln!(
+                        "opaline: config at {} is not valid JSON ({e}) — starting from defaults; \
+                         the corrupt original was preserved at {}",
+                        path.display(),
+                        backup.display()
+                    );
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         };
         config.config_path = Some(path.clone());
@@ -186,7 +220,20 @@ impl OpalineConfig {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, text)?;
+        // Atomic replace: write-temp-then-rename. The plain truncate+write
+        // meant a crash mid-save left a HALF-WRITTEN config, which the load
+        // path then "recovered" by silently resetting everything to factory
+        // — a power flicker at the wrong millisecond used to cost the user
+        // every provider key. On Windows rename over an existing file needs
+        // the target gone first, and the small race that opens is still a
+        // full-file-not-corrupt-file story: worst case the NEXT save
+        // re-creates it.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -246,6 +293,8 @@ mod tests {
             free_models: Vec::new(),
             paid_models: Vec::new(),
             enabled: true,
+            text_tools: false,
+            context_window_tokens: None,
         }
     }
 
