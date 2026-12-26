@@ -8,12 +8,33 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The real app binary, built alongside the tests by cargo. Integration
-/// test exes live in target/debug/deps/ — the binary is one level up.
+/// The real app binary, built alongside the tests by cargo. The exact
+/// path comes from cargo itself: CARGO_BIN_EXE_<name> is set for
+/// integration tests of the same package and is immune to target-dir
+/// layouts — including the relocated build/<pkg>/<hash>/out/ layout some
+/// CI runners produce, where navigating up from the test exe lands
+/// nowhere near the binary. The deps-relative walk stays as a fallback
+/// for invocation outside cargo's env, with the platform exe suffix
+/// instead of a hardcoded .exe (the Linux/macOS binary carries none).
 fn app_binary() -> Option<PathBuf> {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_opaline-desktop") {
+        let binary = PathBuf::from(path);
+        if binary.exists() {
+            return Some(binary);
+        }
+    }
     let exe = std::env::current_exe().ok()?;
-    let binary = exe.parent()?.parent()?.join("opaline-desktop.exe");
-    binary.exists().then_some(binary)
+    let name = format!("opaline-desktop{}", std::env::consts::EXE_SUFFIX);
+    // Walk up from the test exe looking for the target-dir root: the exe
+    // may sit at deps/, at build/<pkg>/<hash>/out/, or deeper — the
+    // binary always lands at the root regardless.
+    for ancestor in exe.ancestors().skip(1).take(5) {
+        let candidate = ancestor.join(&name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn run_worker(binary: &PathBuf, file: &PathBuf, budget: Duration) -> (String, bool) {

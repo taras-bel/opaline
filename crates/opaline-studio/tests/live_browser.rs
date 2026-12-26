@@ -105,7 +105,16 @@ async fn wheel_scrolls_the_page_for_real() {
     // The assertion that proves it: frames arrive on damage, so wheeling
     // down a 2000px page MUST produce frames that a static page never
     // emits. Count frames strictly after the wheel.
+    //
+    // The readiness gate must not depend on event ORDERING: nothing
+    // guarantees the first damage frame lands after the Navigated event —
+    // on a fast headless renderer the initial paint completes before the
+    // navigation commit is delivered, and waiting for a post-load frame
+    // that never comes times the test out. ANY frame proves the
+    // compositor is alive; once both that and the navigation have been
+    // seen, the wheel is legal input.
     let mut loaded = false;
+    let mut saw_frame = false;
     let mut wheeled = false;
     let mut post_wheel_frames = 0usize;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
@@ -116,6 +125,7 @@ async fn wheel_scrolls_the_page_for_real() {
         };
         match ev {
             LiveEvent::Frame { .. } => {
+                saw_frame = true;
                 if wheeled {
                     post_wheel_frames += 1;
                     if post_wheel_frames >= 1 {
@@ -128,6 +138,10 @@ async fn wheel_scrolls_the_page_for_real() {
             }
             LiveEvent::Navigated(_) => {
                 loaded = true;
+                if saw_frame && !wheeled {
+                    wheeled = true;
+                    browser.cmd.send(LiveCommand::Wheel { x: 400.0, y: 300.0, delta_x: 0.0, delta_y: 800.0 }).unwrap();
+                }
             }
             LiveEvent::Closed(why) => panic!("browser closed unexpectedly: {why}"),
         }

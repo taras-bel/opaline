@@ -39,9 +39,31 @@ fn kimi_config() -> Option<OpalineConfig> {
 /// %APPDATA% fleet belongs to the user, and parallel tests sharing one
 /// registry would race each other's rows.
 fn fleet_dir_for(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("opaline-test-fleet-{}-{}", std::process::id(), tag));
+    let dir = long_temp_dir().join(format!("opaline-test-fleet-{}-{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The CI runner's TEMP is the 8.3 short form (`C:\Users\RUNNER~1\...`)
+/// and node tooling resolves file URLs through the LONG form — the tilde
+/// ends up percent-encoded as %7E in vite's resolution and every scaffold
+/// test dies with a phantom "does the file exist?". Canonicalizing the
+/// (existing) temp root yields long names; the `\\?\` verbatim prefix is
+/// stripped because the same URL-parsing tooling chokes on it too. This
+/// is a real-user shape as much as a CI one: any Windows account whose
+/// profile path carries non-ASCII or long segments can end up with a
+/// short-name TEMP expansion.
+fn long_temp_dir() -> std::path::PathBuf {
+    let t = std::env::temp_dir();
+    let canon = std::fs::canonicalize(&t).unwrap_or(t);
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    canon
 }
 
 /// Pump frames while real time passes, until the condition holds or the

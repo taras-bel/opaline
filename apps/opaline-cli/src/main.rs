@@ -845,8 +845,18 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
         Some(t) => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{t}"),
         None => format!("https://api.github.com/repos/h4ckf0r0day/obscura/releases/tags/{OBSCURA_PINNED_TAG}"),
     };
+    // Anonymous GitHub API is 60 requests/hour per IP — a shared NAT or a
+    // busy dev machine exhausts that in minutes and the install dies with a
+    // bare 403. An authenticated token raises the ceiling sixtyfold; read
+    // one if the environment already carries it (gh auth token is the
+    // zero-config source), stay anonymous otherwise.
     let client = reqwest::Client::builder().user_agent("opaline-browser-install").build()?;
-    let release: serde_json::Value = client.get(&api).send().await?.error_for_status()?.json().await?;
+    let token = std::env::var("GH_TOKEN").ok().or_else(|| std::env::var("GITHUB_TOKEN").ok()).filter(|t| !t.is_empty());
+    let auth = |req: reqwest::RequestBuilder| match &token {
+        Some(t) => req.bearer_auth(t),
+        None => req,
+    };
+    let release: serde_json::Value = auth(client.get(&api)).send().await?.error_for_status()?.json().await?;
     let tag_name = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
 
     let wanted = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
@@ -874,7 +884,7 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("asset {wanted} not found in release {tag_name}"))?;
 
     println!("[browser-install] downloading {wanted} ({tag_name})");
-    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+    let bytes = auth(client.get(&url)).send().await?.error_for_status()?.bytes().await?;
     if wanted == "obscura-x86_64-windows.zip" && tag_name == OBSCURA_PINNED_TAG {
         use sha2::Digest;
         let actual = format!("{:x}", sha2::Sha256::digest(&bytes));

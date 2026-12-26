@@ -1735,7 +1735,14 @@ installStudioHook('onyx');
     // The common real-world state of a stacked project: the dev script is
     // declared (the scaffold writes it) but the server is not running —
     // pins the honest dev-down card WITH the launch button.
-    let ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    // The fixture workspaces point at /x — an absolute unix path that is
+    // drive-relative (and creatable) on Windows but filesystem-root on
+    // Linux, where opening the store means mkdir at / and an EACCES death
+    // on every CI runner. Point the row at the real tempdir project first —
+    // the discipline the other host_open tests already follow.
+    let mut ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    ws_a.path = app.workspace_path.to_string_lossy().to_string();
+    app.fleet_workspaces.iter_mut().find(|w| w.id == "ws-a").unwrap().path = ws_a.path.clone();
     app.host_open(&ws_a).unwrap();
     app.hosts.get_mut("ws-a").unwrap().project_config.scripts.run = vec![
         opaline_fleet::scripts::RunAction { name: "dev".into(), command: "npm run dev".into(), stop_command: String::new(), mode: String::new() },
