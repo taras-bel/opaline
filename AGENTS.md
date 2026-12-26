@@ -394,6 +394,15 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Journal rewind is currency-checked**: a file rewinds only while its bytes still match the newest journaled after-hash — foreign edits are conflicts, never silent overwrites. Read errors never merge with NotFound (the shape that could delete user files). `opaline undo --workspace x [--session] [--turn]`.
 - **Live browser tests: recv starvation is not browser death** — on loaded CI runners event gaps legitimately exceed 5s; only a closed channel means death. Same for machine-speed-dependent absolute bounds in orchestration tests: assert containment (the burn STOPS), not counts.
 
+## Permissions/security (phase O3) operational facts
+
+- **keyring 3.x without platform feature flags is an in-memory MOCK** — `set_password` returns Ok, retrieval on a fresh Entry finds nothing, cmdkey shows no credential, and every test passes until the second process runs. The real backends are `windows-native` / `apple-native` / `linux-native-sync-persistent` (+ `crypto-rust` to avoid openssl on CI). Verify keychain behavior through a FRESH Entry object, never the one that wrote.
+- **Windows Credential Manager does not serialize concurrent operations even across distinct entries** (documented keyring caveat, proven live: parallel test threads — one key landed, the other evaporated). Tests touching the keychain run under a shared mutex; production writes are user-paced so no product locking is needed.
+- **The shell classifier's `Read` verdict is the formal whitelist** — post-O3-02, Read-class means: no redirects, no substitutions, no interpreter escapes, whitelisted read-only program. Anything the tokenizer cannot parse floors at Write (fail-closed). When extending it, never add wrapper-shaped programs (`env`, `nice`) to the read list — they are stripped as wrappers, and listing them re-opens the `env rm -rf` hole.
+- **`resolve_confined` is the only honest write-path gate** — lexical `..` math is invalid across symlinks (the kernel resolves `..` against the link TARGET's parent). Callers must open the RETURNED path; checking one path and opening another is decorative. Reads are deliberately wider than writes; the only read boundary is `is_secret_path` (credential material never enters the transcript).
+- **Hook ordering: engine-deny → pre-hooks → human ask** — automation before attention. Pre-tool hooks run on tokio::process with EOF-draining pipes (storage capped, stream never), tree-kill on timeout (taskkill /T, process-group on unix), and `fail_closed` as the security-policy opt-in.
+- **Config keys are references in the file, resolved in memory** — `keychain` sentinel or `${VAR}` spelling on disk, plaintext only in RAM with provenance. Migration runs at every save; headless-linux degradation keeps plaintext one more cycle with a loud warning rather than losing the key.
+
 ## Conventions
 
 - Module-level doc comments (`//!`) explain the why; compact Rust, edition 2024, resolver 3.
