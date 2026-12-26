@@ -13,6 +13,16 @@ pub struct EvidenceRef {
     pub hash: String,
 }
 
+/// What a session-scoped fetch came back with. Found carries the byte
+/// window; Missing is never-existed-or-foreign (one face, deliberately);
+/// Evicted is the honest tombstone of retention.
+#[derive(Debug)]
+pub enum EvidenceFetch {
+    Found(String),
+    Missing,
+    Evicted,
+}
+
 #[derive(Clone)]
 pub struct EvidenceStore {
     store: Store,
@@ -81,13 +91,28 @@ impl EvidenceStore {
             if count <= MAX_PER_SESSION && bytes <= MAX_BYTES_PER_SESSION {
                 break;
             }
-            let deleted = conn.execute(
-                "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE session_id = ?1 ORDER BY id ASC LIMIT 1)",
-                [session_id],
+            // Pins first: a row compaction just pointed the model at is
+            // not eviction material — deleting it would strand a live
+            // reference. Pinned overflow simply stays over budget; the
+            // caps are retention discipline, not a license to strand.
+            let victim: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT id, byte_len FROM evidence WHERE session_id = ?1
+                     AND id NOT IN (SELECT evidence_id FROM evidence_pins WHERE session_id = ?1)
+                     ORDER BY id ASC LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            let Some((victim_id, victim_len)) = victim else { break };
+            // Journal BEFORE the delete: the row is about to stop existing,
+            // and "evicted by retention" vs "never existed" is the
+            // difference between a dead end and a wrong turn at fetch time.
+            conn.execute(
+                "INSERT INTO evidence_evictions (evidence_id, session_id, byte_len, evicted_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![victim_id, session_id, victim_len, now_millis()],
             )?;
-            if deleted == 0 {
-                break;
-            }
+            conn.execute("DELETE FROM evidence WHERE id = ?1", [victim_id])?;
         }
         Ok(EvidenceRef {
             id,
@@ -109,8 +134,60 @@ impl EvidenceStore {
         Ok((count as u64, bytes.unwrap_or(0) as u64))
     }
 
+    /// Pin one row against retention eviction — the mechanism behind
+    /// "tombstone references survive the turn": compaction pins every id
+    /// it writes into the transcript, so FIFO pressure evicts genuinely
+    /// dead weight instead of live references. Insert-or-ignore: repeat
+    /// pins are free, and pins die with their session row.
+    pub fn pin(&self, session_id: &str, evidence_id: i64) -> anyhow::Result<()> {
+        let conn = self.store.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO evidence_pins (evidence_id, session_id, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![evidence_id, session_id, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Session-scoped retrieval: the evidence index is per-session, and a
+    /// bare numeric id must not read across that boundary — same database
+    /// or not. The miss shapes are deliberately distinct: Missing covers
+    /// never-existed AND foreign ids alike (existence across the boundary
+    /// is not the model's business), Evicted means the row was real and
+    /// retention took it — the difference between a wrong turn and a
+    /// documented dead end.
+    pub fn fetch_for_session(&self, session_id: &str, id: i64, offset: usize, limit: usize) -> anyhow::Result<EvidenceFetch> {
+        let owner: Option<String> = {
+            let conn = self.store.lock();
+            conn.query_row("SELECT session_id FROM evidence WHERE id = ?1", [id], |r| r.get(0)).ok()
+        };
+        match owner.as_deref() {
+            None => {
+                // Never existed — or retention already took it. The journal
+                // knows which.
+                let conn = self.store.lock();
+                let was_evicted: bool = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM evidence_evictions WHERE evidence_id = ?1 AND session_id = ?2",
+                        rusqlite::params![id, session_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+                return Ok(if was_evicted { EvidenceFetch::Evicted } else { EvidenceFetch::Missing });
+            }
+            Some(s) if s != session_id => return Ok(EvidenceFetch::Missing),
+            _ => {}
+        }
+        Ok(match self.fetch(id, offset, limit)? {
+            Some(text) => EvidenceFetch::Found(text),
+            None => EvidenceFetch::Missing,
+        })
+    }
+
     /// Fetch a window of one evidence blob. Windows are how the agent pulls
     /// larger excerpts deliberately instead of loading everything at once.
+    /// UNscoped — internal/trusted callers only; the model-facing path is
+    /// fetch_for_session, because a bare numeric id is not a capability.
     pub fn fetch(&self, id: i64, offset: usize, limit: usize) -> anyhow::Result<Option<String>> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare("SELECT content FROM evidence WHERE id = ?1")?;
@@ -258,4 +335,81 @@ mod tests {
         let tail = ev.fetch(last_id, 0, 100).unwrap().expect("newest row survives");
         assert!(tail.contains("unique blob number 599"), "newest survives eviction: {tail}");
     }
+
+    #[test]
+    fn fetch_for_session_denies_cross_session_reads() {
+        // A bare numeric id is not a capability: session B must not read
+        // session A's blobs in the same database, and the denial is the
+        // same face as never-existed — existence across the boundary is
+        // not the model's business.
+        let store = Store::open_memory().unwrap();
+        session(&store, "sa");
+        session(&store, "sb");
+        let ev = EvidenceStore::new(store.clone());
+        let r = ev.insert("sa", 1, "shell:x", "session-a secret bytes").unwrap();
+
+        match ev.fetch_for_session("sb", r.id, 0, 8192).unwrap() {
+            EvidenceFetch::Missing => {}
+            other => panic!("cross-session read must be Missing-shaped, got {other:?}"),
+        }
+        // The owner session reads fine.
+        match ev.fetch_for_session("sa", r.id, 0, 8192).unwrap() {
+            EvidenceFetch::Found(text) => assert!(text.contains("secret bytes")),
+            other => panic!("owner must read its own evidence, got {other:?}"),
+        }
+        // And an id that never existed is Missing, not an error.
+        match ev.fetch_for_session("sa", 99999, 0, 8192).unwrap() {
+            EvidenceFetch::Missing => {}
+            other => panic!("never-existed must be Missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eviction_is_distinguished_from_never_existed() {
+        // Retention used to answer with the same emptiness as a wrong id —
+        // a silent lie at retrieval time. The journal makes "evicted by
+        // retention" a distinct, honest dead end.
+        let store = Store::open_memory().unwrap();
+        session(&store, "s1");
+        let ev = EvidenceStore::new(store.clone());
+        // Fill past the 512-row cap: 520 rows forces eviction of the oldest.
+        let first = ev.insert("s1", 1, "shell:0", "the oldest row — eviction material").unwrap();
+        for i in 1..520 {
+            ev.insert("s1", 1, &format!("shell:{i}"), &format!("row {i} content {}", "x".repeat(20))).unwrap();
+        }
+        match ev.fetch_for_session("s1", first.id, 0, 8192).unwrap() {
+            EvidenceFetch::Evicted => {}
+            other => panic!("the evicted row must say so honestly, got {other:?}"),
+        }
+        match ev.fetch_for_session("s1", 987654, 0, 8192).unwrap() {
+            EvidenceFetch::Missing => {}
+            other => panic!("never-existed stays Missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinned_rows_survive_retention_pressure() {
+        // The pin is the promise behind every compaction tombstone: the id
+        // the model is being pointed at does not evaporate under FIFO.
+        let store = Store::open_memory().unwrap();
+        session(&store, "s1");
+        let ev = EvidenceStore::new(store.clone());
+        let pinned = ev.insert("s1", 1, "compaction-result", "precious pinned bytes").unwrap();
+        ev.pin("s1", pinned.id).unwrap();
+        let unpinned = ev.insert("s1", 1, "shell:0", "unpinned oldest — eviction material").unwrap();
+        for i in 2..520 {
+            ev.insert("s1", 1, &format!("shell:{i}"), &format!("row {i} {}", "y".repeat(20))).unwrap();
+        }
+        // The pinned row is older than everything after it and STILL here.
+        match ev.fetch_for_session("s1", pinned.id, 0, 8192).unwrap() {
+            EvidenceFetch::Found(text) => assert!(text.contains("precious")),
+            other => panic!("pinned row must survive retention pressure, got {other:?}"),
+        }
+        // The unpinned elder is honestly gone.
+        match ev.fetch_for_session("s1", unpinned.id, 0, 8192).unwrap() {
+            EvidenceFetch::Evicted => {}
+            other => panic!("the unpinned elder should be the eviction victim, got {other:?}"),
+        }
+    }
+
 }

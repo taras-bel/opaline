@@ -769,6 +769,10 @@ impl AgentRuntime {
         let mut iterations = 0usize;
         let turn_start = std::time::Instant::now();
         let mut last_input_tokens = 0u64;
+        // The history byte-size at the moment that measurement was taken —
+        // the baseline the token-growth estimate hangs off. Zero means "no
+        // real measurement yet" and the trigger falls back to bytes.
+        let mut history_bytes_at_usage = 0usize;
         // Consecutive errored tool results — the measurable signal of
         // being stuck. When a mentor rides the toolset, the meter nudges
         // the executor toward it exactly when ignorance is visible.
@@ -793,8 +797,18 @@ impl AgentRuntime {
             }
 
             if self.auto_compact {
-                self.maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens)
-                    .await?;
+                if self
+                    .maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens, history_bytes_at_usage)
+                    .await?
+                {
+                    // The measurement predates the compression — trusting
+                    // it now would retrigger compaction every iteration of
+                    // the same turn. Falling back to bytes for exactly one
+                    // call is the honest state; the next completion
+                    // re-anchors against the compressed transcript.
+                    last_input_tokens = 0;
+                    history_bytes_at_usage = 0;
+                }
             }
 
             // Transcript self-editing: adopt a valid edit before the call.
@@ -997,6 +1011,10 @@ impl AgentRuntime {
                         // cached portion — pricing.rs subtracts it back
                         // out for billing, so it must not be re-added.)
                         last_input_tokens = u.input;
+                        history_bytes_at_usage = history
+                            .iter()
+                            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+                            .sum();
                     }
                     ProviderEvent::Done { stop_reason: r } => stop_reason = r,
                     ProviderEvent::Error { message, retryable } => stream_error = Some((message, retryable)),
@@ -1579,20 +1597,42 @@ impl AgentRuntime {
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         system_bytes: usize,
         last_input_tokens: u64,
-    ) -> anyhow::Result<()> {
+        history_bytes_at_usage: usize,
+    ) -> anyhow::Result<bool> {
         let overhead = system_bytes + self.tools_bytes();
         let size: usize = history
             .iter()
             .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
             .sum();
-        let budget = self.context_window * 3 / 4;
         let window_tokens = self.context_window / 4;
+
+        // The real measurement beats the byte estimate wherever it exists:
+        // last_input_tokens IS the exact previous request size — system,
+        // tools, history, everything, counted by the authority that will
+        // reject the next one. What the next request adds is only the
+        // history growth since that measurement, estimated from bytes.
+        // The byte estimate stays as the first-call fallback — before the
+        // first usage lands it is the only signal in the room.
+        if window_tokens > 0 && last_input_tokens > 0 {
+            let growth_bytes = size.saturating_sub(history_bytes_at_usage);
+            let growth_tokens = (growth_bytes / 4) as u64;
+            let projected = last_input_tokens + growth_tokens;
+            let emergency = projected >= (window_tokens * 7 / 8) as u64;
+            if projected < (window_tokens * 3 / 4) as u64 && !emergency {
+                return Ok(false);
+            }
+            self.compact(session_id, seq, history, events, emergency).await?;
+            return Ok(true);
+        }
+
+        let budget = self.context_window * 3 / 4;
         let emergency = size + overhead >= self.context_window
             || (window_tokens > 0 && last_input_tokens >= (window_tokens * 7 / 8) as u64);
         if size + overhead < budget && !emergency {
-            return Ok(());
+            return Ok(false);
         }
-        self.compact(session_id, seq, history, events, emergency).await
+        self.compact(session_id, seq, history, events, emergency).await?;
+        Ok(true)
     }
 
     /// Serialized size of the tool specs — the fixed part of every request
@@ -1785,10 +1825,16 @@ impl AgentRuntime {
         if content.is_empty() {
             return None;
         }
-        opaline_storage::EvidenceStore::new(self.store.clone())
-            .insert(session_id, seq, source, content)
-            .ok()
-            .map(|r| r.id)
+        let store = opaline_storage::EvidenceStore::new(self.store.clone());
+        let reference = store.insert(session_id, seq, source, content).ok().map(|r| r.id);
+        // Pin what the tombstones reference: FIFO retention must evict
+        // genuinely dead weight, never the id the model is about to be
+        // pointed at — a stranded reference is the exact failure pinning
+        // exists to prevent, and repeat pins cost nothing.
+        if let Some(id) = reference {
+            let _ = store.pin(session_id, id);
+        }
+        reference
     }
 
 }
@@ -2215,7 +2261,7 @@ mod compaction_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         // The regression assertion is that this RETURNS rather than
         // panicking — before the fix the driver died exactly here.
-        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
 
         let compacted_any = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.ends_with("[compacted]")))
@@ -2278,7 +2324,7 @@ mod compaction_tests {
             });
         }
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
 
         let compacted_args = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some()))
@@ -2812,6 +2858,123 @@ mod compaction_tests {
             last.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("после компакции"))),
             "the newest message is intact at the tail"
         );
+    }
+
+    #[tokio::test]
+    async fn token_measurement_drives_compaction_not_byte_estimates() {
+        // The byte estimate overestimates tokens ~4x by design — with the
+        // real measurement in hand it must stop being the authority. Two
+        // sides of the same coin:
+        // (a) byte size small, but measured tokens near the wall — compaction
+        //     MUST fire (the bytes were blind to the real pressure);
+        // (b) byte size enormous, but measured tokens comfortable — compaction
+        //     MUST NOT fire (the bytes were panicking over nothing).
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        ensure_session_row(&store, "sess-tok");
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(10_000 * 4); // 10k tokens in the byte scale
+
+        let mk_history = |n: usize, byte_size: usize| -> Vec<Message> {
+            let mut h = vec![Message::user("задача")];
+            for i in 0..n {
+                h.push(Message {
+                    role: opaline_providers::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call_id: format!("c{i}"),
+                        content: "x".repeat(byte_size),
+                        is_error: false,
+                    }],
+                });
+            }
+            h
+        };
+        let size_of = |h: &[Message]| -> usize {
+            h.iter().map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0)).sum()
+        };
+
+        // (a) small byte footprint, but the last measured request was 7.8k
+        // tokens of a 10k window — over the 75% proactive line.
+        let mut h_small = mk_history(3, 100);
+        let baseline = size_of(&h_small);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_small, &tx, 100, 7_800, baseline).await.unwrap();
+        let compacted = { let mut saw = false; while let Ok(ev) = rx.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(compacted, "real token pressure must trigger compaction even when bytes look tiny");
+
+        // (b) huge byte footprint — 60KB of history would trip the byte
+        // budget instantly — but measured tokens are 2k of 10k: the server
+        // itself said the request is comfortable, and the truth of tokens
+        // is that dense repetitive content compresses far past 4 chars.
+        let mut h_big = mk_history(30, 2000);
+        let baseline_big = size_of(&h_big);
+        let len_before = h_big.len();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_big, &tx2, 100, 2_000, baseline_big).await.unwrap();
+        let compacted2 = { let mut saw = false; while let Ok(ev) = rx2.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(!compacted2, "comfortable measured tokens must not compact on byte panic");
+        assert_eq!(h_big.len(), len_before, "history untouched");
+
+        // (c) growth since the measurement counts: tokens measured at 5k
+        // but the tail since grew by ~14KB — over 3k estimated new tokens —
+        // projection crosses the line.
+        let mut h_grow = mk_history(3, 100);
+        let base = size_of(&h_grow);
+        h_grow.push(Message {
+            role: opaline_providers::Role::Tool,
+            parts: vec![Part::ToolResult { call_id: "g".into(), content: "y".repeat(14_000), is_error: false }],
+        });
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_grow, &tx3, 100, 5_000, base).await.unwrap();
+        let compacted3 = { let mut saw = false; while let Ok(ev) = rx3.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(compacted3, "tail growth since the measurement must project into the budget");
+    }
+
+    #[tokio::test]
+    async fn compaction_invalidates_the_stale_measurement() {
+        // Regression lock for the retrigger loop: the measurement predates
+        // the compression, and trusting it again would compact on every
+        // iteration of the same turn. The caller resets to the byte
+        // fallback for exactly one call — asserted here as a contract
+        // documentation, since the reset lives at the turn loop.
+        // (The loop-level behavior is exercised by the scripted-provider
+        // drive tests; this test pins that maybe_compact reports honestly.)
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        ensure_session_row(&store, "sess-inv");
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(10_000 * 4);
+
+        let mut h = vec![Message::user("задача")];
+        for i in 0..6 {
+            h.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult { call_id: format!("c{i}"), content: "x".repeat(600), is_error: false }],
+            });
+        }
+        let size: usize = h.iter().map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0)).sum();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let did = rt.maybe_compact("sess-inv", 1, &mut h, &tx, 100, 9_000, size).await.unwrap();
+        assert!(did, "over-pressure reports the compaction it ran");
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let did2 = rt.maybe_compact("sess-inv", 1, &mut h, &tx2, 100, 0, 0).await.unwrap();
+        assert!(!did2, "with no measurement the small post-compaction bytes stay put");
     }
 
     #[test]

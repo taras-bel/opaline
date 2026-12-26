@@ -513,6 +513,21 @@ fn cli_provider_text_tools(kind: &str, base_url: &str, api_key: Option<String>, 
     })
 }
 
+/// The context window the runtime compacts against, in the bytes-as-tokens
+/// scale the runtime carries. Explicit user configuration always wins —
+/// the user knows their endpoint better than any probe. Otherwise ask the
+/// server itself: llama.cpp-compatible servers publish their real slot
+/// context at /props, which is the difference between compacting before
+/// the wall and discovering it as a 400. Probe failure is silent fallback
+/// to the runtime default — a dying server must not tax startup beyond
+/// the probe's own two-second budget.
+async fn window_bytes_for(configured: Option<usize>, base_url: &str) -> Option<usize> {
+    if configured.is_some() {
+        return configured;
+    }
+    opaline_providers::registry::probe_context_window(base_url).await.map(|tokens| tokens * 4)
+}
+
 async fn ping(base_url: &str, kind: &str, model: &str, api_key: Option<String>) -> anyhow::Result<()> {
     use futures::StreamExt;
     use opaline_providers::{CompletionRequest, Message, ProviderEvent};
@@ -1396,7 +1411,12 @@ async fn run(
     }
     let mut driver_provider = provider;
     let mut driver_model: String = model.into();
-    let mut driver_ctx_cli: Option<usize> = None;
+    // The window the runtime compacts against: nothing explicit exists on
+    // the plain-run path, so the server itself is the next authority —
+    // llama.cpp-compatible servers publish their real slot context at
+    // /props, and compacting against truth beats the 32k default guess
+    // that 8k local servers overflow through.
+    let mut driver_ctx_cli: Option<usize> = window_bytes_for(None, base_url).await;
     // Subagent wiring (solo arrangement): the child's toolset is the
     // parent's own MINUS the task tool — depth-1 is structural, not a
     // counter. Everything else (engine, handler, hooks, vault-armed
@@ -1411,16 +1431,16 @@ async fn run(
             anyhow::bail!("mentor arrangement contradicts the freehand profile — one shell tool is the measurement");
         }
         let config = opaline_core::config::OpalineConfig::load();
-        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, String, Option<usize>)> {
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, String, Option<usize>, String)> {
             let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
             let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
-            Ok((p, pid.to_string(), m.to_string(), entry.context_window_bytes()))
+            Ok((p, pid.to_string(), m.to_string(), entry.context_window_bytes(), entry.base_url.clone()))
         };
-        let (mentor_p, _mentor_pid, mentor_m, mentor_ctx) = resolve(driver_ref)?;
-        let (ward_p, ward_pid, ward_m, ward_ctx) = resolve(ward_ref)?;
+        let (mentor_p, _mentor_pid, mentor_m, mentor_ctx, mentor_url) = resolve(driver_ref)?;
+        let (ward_p, ward_pid, ward_m, ward_ctx, ward_url) = resolve(ward_ref)?;
         // The base toolset is everything assembled so far MINUS the
         // consult-mentor — a mentor-driven session has no use for the
         // inverse topology's tool riding along.
@@ -1436,13 +1456,13 @@ async fn run(
             workspace.clone(),
             &system_prompt,
             hooks.clone(),
-            ward_ctx,
+            window_bytes_for(ward_ctx, &ward_url).await,
         );
         tools = mentor_tools;
         system_prompt = mentor_prompt;
         driver_provider = mentor_p;
         driver_model = mentor_m.clone();
-        driver_ctx_cli = mentor_ctx;
+        driver_ctx_cli = window_bytes_for(mentor_ctx, &mentor_url).await;
         eprintln!("[arrangement] mentor — driver {driver_ref}, ward {ward_ref}");
     } else if !freehand {
         let child_tools = tools.clone();
@@ -1469,16 +1489,18 @@ async fn run(
         // truncation is the orchestrator's job, the transcript is one
         // truth neither side may rewrite under the other.
         let config = opaline_core::config::OpalineConfig::load();
-        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, Option<usize>)> {
+        let resolve = |reference: &str| -> anyhow::Result<(Arc<dyn opaline_providers::Provider>, String, Option<usize>, String)> {
             let (pid, m) = reference.split_once('/').ok_or_else(|| anyhow::anyhow!("arrangement ref '{reference}' must be provider/model"))?;
             let entry = config.provider(pid).ok_or_else(|| anyhow::anyhow!("provider '{pid}' is not in the user config"))?;
             let p = opaline_providers::registry::build(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("provider '{pid}' failed to build — key missing?"))?;
             let p = if entry.text_tools { opaline_providers::text_tools::TextToolsFallback::wrap(p) } else { p };
-            Ok((p, m.to_string(), entry.context_window_bytes()))
+            Ok((p, m.to_string(), entry.context_window_bytes(), entry.base_url.clone()))
         };
-        let (provider_a, model_a, ctx_a) = resolve(a_ref)?;
-        let (provider_b, model_b, ctx_b) = resolve(b_ref)?;
+        let (provider_a, model_a, ctx_a, url_a) = resolve(a_ref)?;
+        let (provider_b, model_b, ctx_b, url_b) = resolve(b_ref)?;
+        let ctx_a = window_bytes_for(ctx_a, &url_a).await;
+        let ctx_b = window_bytes_for(ctx_b, &url_b).await;
         let section_a = opaline_core::duo::duo_prompt_section(&model_a, &model_b);
         let section_b = opaline_core::duo::duo_prompt_section(&model_b, &model_a);
         let prompt_a = format!("{system_prompt}{section_a}");
@@ -2065,7 +2087,8 @@ async fn run_headless_impl(
         Arc::new(CliPermissionHandler),
         model,
         path.clone(),
-    ));
+    )
+    .with_context_window_opt(window_bytes_for(provider_entry.context_window_bytes(), &provider_entry.base_url).await));
 
     let full_prompt = format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra);
     // OPALINE_DEBUG_PROMPT dumps the composed system prompt before the turn —

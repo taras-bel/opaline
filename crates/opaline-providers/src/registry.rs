@@ -254,3 +254,37 @@ mod tests {
         assert_eq!(engine_hint(&not_list), None);
     }
 }
+
+/// Best-effort discovery of the server's real context window. llama.cpp
+/// exposes it at GET /props as `default_generation_settings.n_ctx` — the
+/// slot context the server was actually started with, not the model's
+/// training maximum and not a guessed table entry. Everything about the
+/// probe is defensive by contract: any transport failure, any missing or
+/// non-positive field, any schema drift is simply None, and the caller
+/// falls back to the configured or default window. Two seconds of budget —
+/// startup must never hang on a dying server.
+///
+/// The window the probe reports is the honest ceiling for compaction
+/// decisions: exceeding it is what produces the provider's 400, so a
+/// runtime that knows it compacts BEFORE the wall instead of after.
+pub async fn probe_context_window(base_url: &str) -> Option<usize> {
+    let parsed = reqwest::Url::parse(base_url).ok()?;
+    let origin = format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        parsed.host_str()?,
+        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    let url = format!("{origin}/props");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let body: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
+    let n_ctx = body
+        .get("default_generation_settings")
+        .and_then(|d| d.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)?;
+    Some(n_ctx as usize)
+}

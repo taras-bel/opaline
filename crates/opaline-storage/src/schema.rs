@@ -136,6 +136,26 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     "#,
+    // v8 — evidence isolation and honest retention. Pins protect the ids
+    // compaction tombstones actively reference: a row the model is about
+    // to be pointed at must not evaporate under FIFO pressure mid-turn.
+    // The evictions journal is what lets a fetch distinguish "never
+    // existed" from "evicted by retention" — emptiness used to answer
+    // both, and a silent lie at retrieval time is worse than a loud miss.
+    r#"
+    CREATE TABLE evidence_pins (
+        evidence_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (evidence_id, session_id)
+    );
+    CREATE TABLE evidence_evictions (
+        evidence_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL,
+        byte_len INTEGER NOT NULL,
+        evicted_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {

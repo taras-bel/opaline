@@ -456,7 +456,7 @@ impl OpalineApp {
         // Build the driver. Channels are tagged; the old control dropping
         // closes the old driver's inbox and it winds down on its own.
         let provider_entry = self.config.provider(&provider_id).cloned();
-        let solo_ctx = provider_entry.as_ref().and_then(|e| e.context_window_bytes());
+        let solo_ctx = provider_entry.as_ref().and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
         let mut control = None;
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry) {
@@ -614,13 +614,13 @@ impl OpalineApp {
                                 workspace_path.clone(),
                                 &full_prompt,
                                 hooks.clone(),
-                                ward_entry.context_window_bytes(),
+                                window_bytes_for(ward_entry.context_window_bytes(), &ward_entry.base_url),
                             );
                             tools = mentor_tools;
                             full_prompt = mentor_prompt;
                             driver_provider = mentor_p;
                             driver_model = driver_ref.model.clone();
-                            driver_ctx = mentor_entry.context_window_bytes();
+                            driver_ctx = window_bytes_for(mentor_entry.context_window_bytes(), &mentor_entry.base_url);
                         }
                     } else {
                         let child_tools = tools.clone();
@@ -660,8 +660,8 @@ impl OpalineApp {
                         let eb = self.config.provider(&b_ref.provider).cloned();
                         let pa = ea.as_ref().and_then(|e| build_provider(e));
                         let pb = eb.as_ref().and_then(|e| build_provider(e));
-                        let ctx_a = ea.and_then(|e| e.context_window_bytes());
-                        let ctx_b = eb.and_then(|e| e.context_window_bytes());
+                        let ctx_a = ea.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
+                        let ctx_b = eb.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
                         pa.zip(pb).map(|pair| (a_ref, b_ref, pair, ctx_a, ctx_b))
                     });
                     let (ctrl, driver_handle) = if let Some((a_ref, b_ref, (provider_a, provider_b), ctx_a, ctx_b)) = duo_build {
@@ -1326,6 +1326,46 @@ impl OpalineApp {
             _ => {}
         }
     }
+}
+
+/// The driver-construction context window: explicit user configuration
+/// always wins; otherwise ask the server itself — llama.cpp-compatible
+/// servers publish their real slot context at GET /props, and compacting
+/// against the truth beats the 32k default guess that small local servers
+/// overflow straight through. Blocking and tiny by design: connection
+/// refusal is instant, the two-second budget only ever fires on a
+/// blackholed server, and session start already pays this cost class for
+/// the MCP mount. Any failure shape is simply None — the runtime default
+/// is the fallback, never the crash.
+fn window_bytes_for(configured: Option<usize>, base_url: &str) -> Option<usize> {
+    if configured.is_some() {
+        return configured;
+    }
+    let parsed = ureq::http::Uri::try_from(base_url).ok()?;
+    let host = parsed.host()?;
+    let origin = format!(
+        "{}://{}{}",
+        parsed.scheme_str().unwrap_or("http"),
+        host,
+        parsed.port_u16().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(2)))
+        .build()
+        .into();
+    let body: serde_json::Value = agent
+        .get(&format!("{origin}/props"))
+        .call()
+        .ok()?
+        .into_body()
+        .read_json()
+        .ok()?;
+    let n_ctx = body
+        .get("default_generation_settings")
+        .and_then(|d| d.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)?;
+    Some((n_ctx as usize) * 4)
 }
 
 pub(crate) fn open_in_browser(url: &str) {
