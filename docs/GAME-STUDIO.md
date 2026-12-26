@@ -208,16 +208,24 @@ sRGB, остальные карты линейные. Имена стабиль�
 
 ### 5.3 Адаптеры Craft-инструментов
 
-Внешне похожи, но правила путей различаются **[док]**:
+Внешне похожи, но правила путей различаются **[док]** (поправлено живой
+схема-разведкой 2026-12-25 — см. 13.12):
 
 | | TextureCraft | MaterialCraft | SoundCraft | EffectCraft |
 |---|---|---|---|---|
 | Запуск | `mcp --headless` | `mcp --headless` | `mcp` + корни | `mcp --headless` |
 | Флаги корней | `--read-root`, `--write-root` | `--automation-read-root`, `--automation-write-root` | как у MaterialCraft | как у MaterialCraft |
-| Пути в командах | относительно корня | относительно корня | внутри корня | абсолютные |
+| Пути в командах | относительно корня | относительно корня | **абсолютные внутри корня** (относительный bounce отвергается «outside the write root») | абсолютные |
 | Без корней | не стартует | нет доступа к файлам | **доступ не ограничен** | нет доступа к файлам |
-| Главный выход | `textures_export`, `mesh_export` | `outputs_export`, `material_export` | `bounce_mix` | `renderQueue.render` |
-| Предпросмотр | `viewport_render` | `view_render` | peak и LUFS из `bounce_mix` | `render_preview` |
+| Главный выход | `textures_export`, `mesh_export` | `outputs_export`, `material_export` | `bounce_mix {path, format?, normalize?, start?, end?}` | `render_frame {path, time\|times, max_side, transparent}` |
+| Предпросмотр | `viewport_render` | `view_render` | peak и LUFS из `bounce_mix` | `render_preview` (то же без записи PNG) |
+
+Сессии и проекты (измерено): SoundCraft — `new_session {template?: blank\|demo}`
+→ `open_session {path}` → `save_session`; EffectCraft — `open_project {path?
+(.ecproj), new?, demo?}` → `save_project {path? (Save As)}`; у обоих движков
+есть demo-шаблоны — честный источник контента для живых тестов. Оба движка НЕ
+создают родительские каталоги под выводом (os error 3) — исполнители создают
+сами.
 
 Общий контракт адаптера: `probe`, `open`, `inspect`, `apply`, `preview`, `export`,
 `save`, `close`. Различия скрыты внутри.
@@ -249,11 +257,24 @@ sRGB, остальные карты линейные. Имена стабиль�
 
 Известные пробелы **[док]**:
 
-- Окно редактора существует всегда, headless-режима редактора нет.
 - Нет инъекции ввода в игру.
 - Через MCP нельзя полностью создать Blueprint-класс. Отсюда выбор Rust.
 - Некоторые вызовы сообщают об успехе при фактической неудаче. После каждой
   записи адаптер перечитывает состояние.
+
+**Headless — измерено по исходникам чекаута 76bd529 (2026-12-25), закрывается
+веткой `opaline/headless-backend` (живая проверка — §13.11).** В релизе v0.3.3
+окно редактора существует всегда, но форк wgpui уже несёт всё нужное:
+`Application::headless()` (`wgpui/src/app.rs`), поле `show` у окна
+(`platform/cross/platform.rs:651`), `force_render` (`window.rs:2180`) и
+полностью offscreen-захват скриншотов — `viewport_screenshot` рендерит тайлы в
+`RENDER_ATTACHMENT`-текстуры со staging-readback (`thumbnail.rs`), swapchain не
+читается никогда. Патч добавляет `--headless`/`PULSAR_HEADLESS=1`: окно
+редактора создаётся с `show=false` (ничего на экране и в таскбаре), кадры
+вьюпорта отрисовываются по требованию MCP (принудительный кадр при паркованном
+запросе скриншота + Presence-оверрайд). До патча banish в -32000 (§4б) остаётся
+рабочим фолбэком для релизных сборок; на патченном движке он не запускается
+вовсе.
 
 ### 5.5 Плагин-мост для Pulsar
 
@@ -288,6 +309,24 @@ TextureCraft красит готовую сетку, MaterialCraft делает 
 
 **Рекомендация: А и В сразу, Б отдельным адаптером.** Blender остаётся внешним
 процессом и не поставляется вместе с opaline.
+
+**Vork как шестой инструмент (2026-12-25, решение пользователя).**
+[voyager-so/vork](https://github.com/voyager-so/vork) — Rust-рендерер для
+агентских воркфлоу (MIT OR Apache-2.0, CLI-first: `vork render scene.json
+--profile std/previs --out preview.png`), пинненные релизы с SHA256SUMS —
+ровно наша процессная дисциплина. В сцене — glTF/USD-импорт (`type:"asset"`),
+**булевы операции, фаски, scatter, terrain-билдер** — это закрывает
+рецептную часть §6 сильнее самописного `opaline-model3d`; профили
+`std/previs`/`std/path`/`std/final` дают превью и финальный рендер (трейлеры,
+маркетинговые кадры — поверхность, которой у студии не было). Ограничения,
+измеренные по репо: mesh-EXPORT не документирован (только PNG/MP4) — смоделированная
+в vork геометрия возвращается в конвейер Pulsar только через экспорт, который
+надо проверить живьём (`vork help`, при отсутствии — vork остаётся
+превью/VFX-модулем, сетки продолжает строить `opaline-model3d`). Нужен
+ray-query GPU (RTX), для видео — системный ffmpeg (уже в managed bin).
+Разрешение: `OPALINE_VORK` → `%APPDATA%/opaline/bin/vork/` → PATH,
+`vork-install` ставит пинненный `vork-0.9.5-windows-x64.zip` с проверкой
+SHA256SUMS; GPU-арбитр учитывает path tracing как тяжёлую задачу.
 
 Модель хранится как рецепт, а не как набор вершин:
 
@@ -566,9 +605,18 @@ Craft-процессы запускаются по требованию и за�
    но нужны MSVC, PowerShell 7, `just`, Rust 1.99.1 и много места.
 
 Этап 0 решил: build-linked основной (релиз не собирает игровой код — см. 13).
+Уточнение 2026-12-25: основной путь — **патченная build-linked сборка** из
+закреплённого коммита с веткой `opaline/headless-backend` (headless-бэкенд,
+фиксы порта/endpoint/паник-хука, GPU-автовыбор, см. 13.11). Готовая сборка
+кладётся в `%APPDATA%/opaline/bin/pulsar/` (managed dir, тот же порядок, что у
+Concat); `opaline game-tools-install` поддерживает и локальный zip, и релиз
+форка (SHA256SUMS + `--version` probe). Релизный zip v0.3.3 без патчей остаётся
+сценографией-only: супервизор опалина распознаёт патченный движок по полю
+`capabilities` в endpoint-файле и на нём не запускает banish-хак.
 
 Лицензии при внешних процессах не мешают opaline. Изменённые файлы Pulsar
-придётся публиковать под MPL-2.0, поэтому мост делаем отдельным плагином.
+придётся публиковать под MPL-2.0 (патч-ветка публикуется при первой внешней
+дистрибуции), поэтому мост делаем отдельным плагином.
 Тексты лицензий и NOTICE сохраняются рядом с установленными инструментами.
 
 ---
@@ -687,6 +735,107 @@ Craft-процессы запускаются по требованию и за�
     маршрутизируются по умолчанию корректно. Полный прогон цепочки через крейт
     — 4.8 с. Спавн импортированного меша в сцену и визуальное подтверждение
     остаются — редактор умер до проверки (п. 7).
+
+11. **Механизмы измеренных багов найдены в исходниках чекаута 76bd529
+    (2026-12-25, чтение кода, три независимые разведки):**
+    - **Порт (п. 4б соседствовал с ложью доков):** `pulsar_mcp/server.rs`
+      делает ОДНУ попытку bind без всякого фолбэка; `AddrInUse` уезжает в
+      `ui_mcp/lifecycle.rs`, где `LAST_FAILED` глушит повторные попытки
+      навечно (очищается только успешным стартом). «Free-port fallback» из
+      документации upstream в коде не существует вовсе.
+    - **Endpoint:** пишется один общий `endpoint.json` без pid в имени
+      (`write_endpoint`, fields url/token/pid/client_config); при неудаче
+      записи — только warn, сервер живёт без опубликованного endpoint.
+    - **Молчаливые смерти (п. 7):** в редакторе НЕ установлен panic hook —
+      единственный `set_hook` в воркспейсе лежит в андроид-игре; дефолтный
+      хук пишет в stderr, мимо engine.log. Build/import стартуют прямо на
+      UI-потоке GPUI (`runner/mod.rs run_configuration` через `ui_call`) —
+      паника там разматывает event loop до выхода процесса. Воркеры задач и
+      MCP-вызовы уже защищены catch_unwind — потому смерти и выглядели
+      «без паники»: она не попадала в читаемый лог.
+    - **Шаблон скрипта:** в HEAD чекаута УЖЕ исправлен (ActorCx/NativeActor,
+      `templates.rs`); релиз v0.3.3 собран до фикса. Наша сборка из HEAD
+      несёт правильный шаблон, opaline и так пишет свой stub первым.
+    - **Запечённые пути:** `engine_backend/build.rs` абсолютизирует пути при
+      сборке ДВИЖКА (в т.ч. include_str! абсолютных путей в бинар);
+      `engine_checkout_path` и `default_engine_assets` читают
+      `env!(CARGO_MANIFEST_DIR)`. Для сборки из своего чекаута пути верны
+      автоматически; для zip-дистрибуции патч добавляет PULSAR_ENGINE_ROOT.
+    - **GPU-выбор:** `renderer_backends("auto")` сегодня — «Vulkan если
+      найден адаптер, иначе Backends::all()»; helio-core намеренно держит
+      `Backends::PRIMARY` (без GL, обоснование в комментарии instance.rs);
+      `WGPU_BACKEND` env работает через `.with_env()`. Адаптер UI требует
+      `MULTI_DRAW_INDIRECT_COUNT | TIMESTAMP_QUERY*` — слабые адаптеры
+      отбрасываются целиком.
+    - **Готовые детали для headless:** `Application::headless()`,
+      `WindowOptions.show` → `with_visible`, `force_render` при
+      `is_dirty || force`, Presence-таблица пейсинга (minimized/hidden-tab →
+      сон рантайма), offscreen-захват тайлами, `headless_device()` +
+      `OffscreenTarget`, headless-раннер игры `--headless --frames N`.
+
+12. **Wire-разведка Sound/Effect + живые исполнители (2026-12-25).** Схемы
+    сняты с установленных 0.21.0/0.27.0 (`craft_schema_probe`): имена из
+    §5.3 выше поправлены; bounce и render_frame прогнаны вживую на
+    demo-шаблонах — настоящий WAV (RIFF) и настоящий PNG пишутся в рабочую
+    папку через `execute_sound_bounce`/`execute_effect_render`. Гвозди:
+    SoundCraft отвергает относительный путь bounce («outside the write
+    root» — абсолют внутри корня обязателен); оба движка не создают
+    родительские каталоги; EffectCraft умирает на initialize, если корень
+    не существует (как и TextureCraft по фазе 0).
+
+13. **Патченный движок — живая проверка headless-контракта (2026-12-26).**
+    Сборка `opaline/headless-backend` (7a81cc0) каноническим рецептом
+    (`-p pulsar_engine -p profiling_impl -p scenedb_impl -p
+    pulsar_workspace_hack --features pulsar_engine/link-plugins,scenedb_impl/gpu`,
+    17 мин инкрементальной) и упаковка `scripts/package-release.sh` (16
+    файлов; **обязательно dxcompiler.dll и std-<hash>.dll рядом с exe** —
+    без них процесс не стартует вовсе: STATUS_DLL_NOT_FOUND; ATL-компонента
+    VS нужна линковщику из-за wgpu static-dxc). Установка в managed dir
+    через `game-tools-install --pulsar-from <zip>` — replace-семантика с
+    очисткой каталога (без неё старый exe переживает установку «успешно» —
+    измерено), probe требует identity JSON с capabilities. Живьём:
+    `--version` → `{"name":"pulsar_engine","version":"0.3.3",
+    "capabilities":["mcp","headless"]}`; endpoint-<pid>.json с
+    capabilities; **все реальные окна за экраном** (гейдж допускает
+    инфраструктурные окна <64×64 — «Winit Thread Event Target» 16×16 в
+    углу — машинерия, не UI); спавн/позиция/скриншот/сохранение сцены;
+    полная агентская цепочка game_* (inspect→asset→preview→verify) зелёная
+    против managed-установки.
+    **Механизм гидрации уровня (гвоздь):** `begin_default_level_load`
+    стартует на первом отрисованном кадре панели уровня; недamage'енное
+    off-screen окно само не рисует ни одного кадра — `current_scene`
+    остаётся несвязанным, и save_scene честно отвечает «This level has no
+    file yet». Фиксы: супервизор делает kick-кадр (один маленький
+    скриншот) после коннекта; сохранение цепочки ретраит окно гидрации.
+    **Второй гвоздь:** не писать свой default.level — движок ставит
+    встроенный starter (210KB, канонический формат); наш минимальный
+    «2.1»-JSON отвергается («missing field `metadata`», видно в engine.log
+    — panic hook работает). Движок молча умирает и по-другому тоже: без
+    dxcompiler/std-библиотек рядом с exe процесс не стартует — и ни одна
+    паника не успевает дойти до hook'а; managed-install решает составом
+    zip'а.
+14. **GPU-арбитр v1 + жизненный цикл редакторов (2026-12-26).** Семафор
+    тяжёлых GPU задач (одна за раз, процесс-глобально): держится на весь
+    boot редактора (прогрев пайплайнов + kick-кадр) и на каждый vork
+    рендер — два измеренных GPU-потребителя; крафт-запекание (CPU по
+    умолчанию, доли секунды) пока вне арбитра — подключается при первом
+    измеренном GPU-голодном запекании. VRAM-бюджет «что выгрузить» —
+    следующий шаг (нужен NVML), арбитр пока только сериализует.
+    Жизненный цикл: kill_on_drop токио-child НЕ срабатывает при teardown
+    рантайма — измерены два зомби по 500МБ; супервизор получил
+    `shutdown_blocking` (start_kill не зависит от рантайма), приложение
+    гасит пул в `OpalineApp::drop` рядом с Concat-пулом, живые тесты
+    выключают пул явно. Инспектор редактирует массу и параметры разрушения
+    по месту — запись канонического файла и есть фича (§8.6-стайл честность:
+    реализация — на следующем build графа).
+
+    **Vork (0.9.5, live):** сцена — ТОЛЬКО версия 2 (v1 отвергается с
+    «rewrite the scene using version 2 fields»); минимальный превью-меш —
+    asset-нода + camera-нода с `render.camera` (без камеры — «install
+    requires a camera matching render.camera»); освещение и clay-шейдинг
+    дают профили std/* (studio lights в std/previs); `vork help TOPIC` —
+    самодокументирующийся CLI, установленный пакет отвечает
+    `vork 0.9.5 (commit …; API v2)` на --version.
 
 **Перенесено в реализацию:** вопросы 4–6 (TextureCraft-GLB, повторный импорт,
 переживание привязок) проверяются первой же цепочкой ассетов внутри опалина;

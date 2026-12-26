@@ -131,9 +131,29 @@ impl GameStudio {
             })
             .ok_or_else(|| anyhow::anyhow!("import produced no mesh"))?;
 
-        // 7. spawn into the scene + persist.
+        // 7. spawn into the scene + persist. The save retries across the
+        // boot hydration window: the supervisor's kick frame starts the
+        // default level's background load, and until it binds
+        // `current_scene` the engine honestly refuses saves ("no file
+        // yet"). A few seconds cover the measured window.
         let engine_id = crate::scene::spawn_object(client, &object, Some(&mesh_asset), position).await?;
-        client.save_scene().await.context("save scene")?;
+        let mut save_error = None;
+        for attempt in 0..5 {
+            match client.save_scene().await {
+                Ok(()) => {
+                    save_error = None;
+                    break;
+                }
+                Err(e) if attempt < 4 && format!("{e:#}").contains("no file yet") => {
+                    save_error = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                }
+                Err(e) => return Err(e).context("save scene"),
+            }
+        }
+        if let Some(e) = save_error {
+            return Err(e).context("save scene (level never hydrated during retries)");
+        }
 
         self.entries.push(SceneEntry { object, engine_id: Some(engine_id.clone()), position });
         Ok(engine_id)

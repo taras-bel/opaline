@@ -432,17 +432,26 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
             });
 
             // Chat plus the workspace's own work surface: code gets the
-            // IDE, a design project gets the studio surface. Offering the
-            // other one would open a dead/foreign view.
+            // IDE, a studio project gets its native workbench. Offering
+            // another surface would open a dead/foreign view.
             if !app.vault_open && app.studio.is_none() {
-                let design_workspace = app.active_workspace_is_design();
+                let surface = app.active_workspace_surface();
                 let mut mode = app.view_mode;
                 let changed = ui.segmented(&mut mode).small().aria_label("Вид").children(|g| {
                     g.item(crate::app::ViewMode::Chat, "Чат").icon(IconName::MessageSquare);
-                    if design_workspace {
-                        g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
-                    } else {
-                        g.item(crate::app::ViewMode::Editor, "IDE").icon(IconName::Code);
+                    match surface {
+                        crate::app::WorkspaceSurface::Design => {
+                            g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
+                        }
+                        crate::app::WorkspaceSurface::Video => {
+                            g.item(crate::app::ViewMode::Video, "Видео").icon(IconName::Film);
+                        }
+                        crate::app::WorkspaceSurface::Game3d => {
+                            g.item(crate::app::ViewMode::Game3d, "Игра").icon(IconName::Package);
+                        }
+                        crate::app::WorkspaceSurface::Code => {
+                            g.item(crate::app::ViewMode::Editor, "IDE").icon(IconName::Code);
+                        }
                     }
                 });
                 if changed {
@@ -1286,6 +1295,8 @@ enum PaletteAction {
     Chat,
     Editor,
     Design,
+    Video,
+    Game3d,
     Settings,
     Inspector,
     Theme,
@@ -1339,11 +1350,11 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             entries.push(PaletteEntry::Session { id: s.id.clone(), title });
         }
     }
-    let design_workspace = app.active_workspace_is_design();
-    let mode_action = if design_workspace {
-        ("Режим дизайна", IconName::Palette, PaletteAction::Design)
-    } else {
-        ("Режим IDE", IconName::Code, PaletteAction::Editor)
+    let mode_action = match app.active_workspace_surface() {
+        crate::app::WorkspaceSurface::Design => ("Режим дизайна", IconName::Palette, PaletteAction::Design),
+        crate::app::WorkspaceSurface::Video => ("Режим видео", IconName::Film, PaletteAction::Video),
+        crate::app::WorkspaceSurface::Game3d => ("Режим игры", IconName::Package, PaletteAction::Game3d),
+        crate::app::WorkspaceSurface::Code => ("Режим IDE", IconName::Code, PaletteAction::Editor),
     };
     let actions = [
         ("Новая сессия", IconName::Edit, PaletteAction::NewSession),
@@ -1455,6 +1466,8 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 PaletteAction::Review => it.studio_page = Some(crate::studio_view::StudioPage::Review),
                 PaletteAction::Editor => it.view_mode = Some(crate::app::ViewMode::Editor),
                 PaletteAction::Design => it.view_mode = Some(crate::app::ViewMode::Design),
+                PaletteAction::Video => it.view_mode = Some(crate::app::ViewMode::Video),
+                PaletteAction::Game3d => it.view_mode = Some(crate::app::ViewMode::Game3d),
                 PaletteAction::Chat => it.view_mode = Some(crate::app::ViewMode::Chat),
                 PaletteAction::Settings => it.open_settings = true,
                 PaletteAction::Inspector => it.toggle_inspector = true,

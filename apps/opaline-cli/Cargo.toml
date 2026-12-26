@@ -23,10 +23,12 @@ opaline-tools = { path = "../../crates/opaline-tools" }
 opaline-vault = { path = "../../crates/opaline-vault" }
 opaline-skills = { path = "../../crates/opaline-skills" }
 opaline-storage = { path = "../../crates/opaline-storage" }
+opaline-game3d = { path = "../../crates/opaline-game3d" }
 clap = { version = "4", features = ["derive", "env"] }
 serde_yaml = "0.9"
 reqwest.workspace = true
 axum = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

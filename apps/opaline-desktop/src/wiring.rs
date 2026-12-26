@@ -512,6 +512,39 @@ impl OpalineApp {
                     if let Some(mount) = mcp_mount {
                         tools.extend(mount.1.iter().cloned());
                     }
+                    // Video-studio tools ride the editor's backend pool.
+                    // This is the crucial process discipline: agent edits
+                    // and GUI edits are two clients of ONE Concat process,
+                    // never two Concat processes fighting over one project
+                    // lock. The tools open lazily, so a chat-only session
+                    // does not pay backend startup until video is touched.
+                    let is_video_project = opaline_studio::project::StudioProject::open(std::path::Path::new(&workspace_path))
+                        .map(|p| p.manifest.kind == opaline_studio::project::ProjectKind::Video)
+                        .unwrap_or(false);
+                    if is_video_project {
+                        let bridge = crate::video_tools::VideoToolBridge::new(
+                            PathBuf::from(&workspace_path),
+                            &self.video_editor,
+                            wiring.wake.clone(),
+                        );
+                        tools.extend(crate::video_tools::video_tools(bridge));
+                    }
+                    // Game3d tools ride the same shared engine pool the GUI
+                    // editor uses — one Pulsar backend per workspace, agent
+                    // and surface are two clients of it, never two editors
+                    // fighting over one scene. The five-tool facade replaces
+                    // the 116-tool raw MCP mount the context discipline
+                    // forbids.
+                    let is_game3d_project = opaline_studio::project::StudioProject::open(std::path::Path::new(&workspace_path))
+                        .map(|p| p.manifest.kind == opaline_studio::project::ProjectKind::Game3d)
+                        .unwrap_or(false);
+                    if is_game3d_project {
+                        let bridge = crate::game3d_tools::GameToolBridge::new(
+                            PathBuf::from(&workspace_path),
+                            wiring.wake.clone(),
+                        );
+                        tools.extend(crate::game3d_tools::game_tools(bridge));
+                    }
                     // Subagent wiring — same contract as the CLI: the
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach

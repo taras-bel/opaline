@@ -246,33 +246,249 @@ fn design_workspace_offers_design_not_ide() {
 }
 
 #[test]
-fn non_design_studios_offer_ide_not_design() {
-    for kind in [
-        opaline_studio::project::ProjectKind::Game,
-        opaline_studio::project::ProjectKind::Video,
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        opaline_studio::project::StudioProject::create(
-            dir.path(),
-            opaline_studio::project::ProjectManifest::new(kind, "Проект"),
-        )
-        .unwrap();
-        let mut app = fixture_app();
-        app.workspace_path = dir.path().to_path_buf();
-        let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
-        harness.frame();
-        assert!(harness.find(Role::RadioButton, "IDE").is_some(), "{kind:?} workspaces keep the code surface");
-        assert!(harness.find(Role::RadioButton, "Дизайн").is_none(), "{kind:?} is not the design surface");
+fn game_studio_offers_ide_not_design_or_video() {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Game, "Игра"),
+    )
+    .unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::RadioButton, "IDE").is_some(), "game workspaces keep the code surface");
+    assert!(harness.find(Role::RadioButton, "Дизайн").is_none(), "game is not the design surface");
+    assert!(harness.find(Role::RadioButton, "Видео").is_none(), "game is not the video surface");
+}
+
+#[test]
+fn video_workspace_offers_video_not_ide_or_design() {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "Ролик"),
+    )
+    .unwrap();
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    harness.frame();
+    assert!(harness.find(Role::RadioButton, "Чат").is_some(), "chat stays everywhere");
+    assert!(harness.find(Role::RadioButton, "Видео").is_some(), "video projects get the video editor surface");
+    assert!(harness.find(Role::RadioButton, "IDE").is_none(), "the video studio does not offer the generic IDE mode");
+    assert!(harness.find(Role::RadioButton, "Дизайн").is_none(), "the video studio does not offer the design surface");
+    harness.shortcut(cpui::Shortcut::command('k'));
+    harness.frame();
+    harness.frame();
+    let all = harness.app.palette.as_ref().map(|p| p.shown.clone()).unwrap_or_default();
+    assert!(all.iter().any(|s| s == "Режим видео"), "video projects offer the video action: {all:?}");
+    assert!(!all.iter().any(|s| s == "Режим IDE"), "IDE does not leak into video projects: {all:?}");
+}
+
+#[test]
+fn video_editor_panel_exposes_media_clip_title_and_export_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "Ролик"),
+    )
+    .unwrap();
+    let summary = crate::concat_client::TimelineSummary {
+        project: crate::concat_client::ProjectSummary { name: "Ролик".into(), width: 1920, height: 1080, fps: 30.0, ..Default::default() },
+        timeline: crate::concat_client::TimelineData {
+            id: "tl".into(),
+            name: "Timeline".into(),
+            duration: 8.0,
+            tracks: vec![crate::concat_client::Track { id: "t1".into(), index: 0, ..Default::default() }],
+            clips: vec![crate::concat_client::Clip {
+                id: "c1".into(),
+                track: "t1".into(),
+                kind: "video".into(),
+                start: 1.0,
+                duration: 4.0,
+                end: 5.0,
+                media: Some("m1".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        media: vec![crate::concat_client::MediaItem {
+            id: "m1".into(),
+            name: "take.mp4".into(),
+            path: "take.mp4".into(),
+            kind: "video".into(),
+            duration: Some(8.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let state = crate::video_editor::VideoProjectState {
+        backend: crate::video_editor::BackendStatus::Ready,
+        summary: Some(summary),
+        playhead: 2.0,
+        selected_clip: Some("c1".into()),
+        title_input: "Заголовок".into(),
+        legacy_timeline: true,
+        ..Default::default()
+    };
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    app.view_mode = crate::app::ViewMode::Video;
+    app.video_editor.projects.insert(dir.path().to_path_buf(), state);
+    let mut harness = Harness::with(Setup::new().size(1280, 800).theme(crate::opaline_theme()), app);
+    harness.frame();
+
+    for button in ["Импорт…", "+", "Добавить титр", "Разрезать", "Дублировать", "Удалить", "Экспорт…", "1280×720", "1080×1920"] {
+        assert!(harness.find(Role::Button, button).is_some(), "missing video control {button}");
     }
+    assert!(harness.all(Role::Label).iter().any(|w| w.name() == Some("take.mp4")), "the media bin renders media names");
+    assert!(
+        harness.all(Role::Label).iter().any(|w| w.name().is_some_and(|n| n.contains("legacy timeline.json"))),
+        "legacy ffmpeg timelines get an explicit migration warning"
+    );
+}
+
+#[test]
+fn video_backend_lifecycle_runs_inside_the_real_shell() {
+    if opaline_video::concat::resolve_concat().is_none() {
+        eprintln!("Concat not installed; real-shell video lifecycle skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "Ролик"),
+    )
+    .unwrap();
+    let fleet = tempfile::tempdir().unwrap();
+    let mut app = OpalineApp::new(dir.path().to_path_buf(), opaline_core::config::OpalineConfig::default())
+        .with_fleet_dir(fleet.path().to_path_buf());
+    app.view_mode = crate::app::ViewMode::Video;
+    let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut video_root = None;
+    loop {
+        harness.frame();
+        let root = harness.app.workspace_path.clone();
+        let ready = harness
+            .app
+            .video_editor
+            .projects
+            .get(&root)
+            .map(|state| state.backend == crate::video_editor::BackendStatus::Ready && state.preview.is_some())
+            .unwrap_or(false);
+        video_root = Some(root);
+        if ready || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    let video_root = video_root.expect("at least one rendered frame names its workspace");
+    let state = harness
+        .app
+        .video_editor
+        .projects
+        .get(&video_root)
+        .unwrap_or_else(|| panic!("video project state at {}; workspace is {}; states: {:?}", video_root.display(), harness.app.workspace_path.display(), harness.app.video_editor.projects.keys().collect::<Vec<_>>()));
+    assert_eq!(state.backend, crate::video_editor::BackendStatus::Ready, "backend error: {:?}", state.error);
+    assert!(state.summary.is_some(), "timeline summary arrived");
+    assert!(state.preview.is_some(), "empty project still renders an engine frame: {:?}", state.preview_error);
+}
+
+#[test]
+fn video_editor_mode_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    opaline_studio::project::StudioProject::create(
+        dir.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "Ролик"),
+    )
+    .unwrap();
+    let summary = crate::concat_client::TimelineSummary {
+        project: crate::concat_client::ProjectSummary { name: "Ролик".into(), width: 1280, height: 720, fps: 30.0, ..Default::default() },
+        timeline: crate::concat_client::TimelineData {
+            id: "tl".into(),
+            name: "Timeline".into(),
+            duration: 8.0,
+            tracks: vec![
+                crate::concat_client::Track { id: "video".into(), index: 0, ..Default::default() },
+                crate::concat_client::Track { id: "titles".into(), index: 1, ..Default::default() },
+            ],
+            clips: vec![
+                crate::concat_client::Clip {
+                    id: "picture".into(),
+                    track: "video".into(),
+                    kind: "video".into(),
+                    start: 0.5,
+                    duration: 6.0,
+                    end: 6.5,
+                    media: Some("m1".into()),
+                    ..Default::default()
+                },
+                crate::concat_client::Clip {
+                    id: "title".into(),
+                    track: "titles".into(),
+                    kind: "text".into(),
+                    start: 1.25,
+                    duration: 2.5,
+                    end: 3.75,
+                    text: Some("Заголовок".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        media: vec![crate::concat_client::MediaItem {
+            id: "m1".into(),
+            name: "take.mp4".into(),
+            path: "take.mp4".into(),
+            kind: "video".into(),
+            duration: Some(8.0),
+            width: Some(1280),
+            height: Some(720),
+            has_audio: true,
+            ..Default::default()
+        }],
+        can_undo: true,
+        ..Default::default()
+    };
+    let mut rgba = Vec::with_capacity(320 * 180 * 4);
+    for y in 0..180u32 {
+        for x in 0..320u32 {
+            rgba.extend_from_slice(&[(x / 2) as u8, (40 + y / 2) as u8, 180, 255]);
+        }
+    }
+    let state = crate::video_editor::VideoProjectState {
+        backend: crate::video_editor::BackendStatus::Ready,
+        summary: Some(summary),
+        playhead: 2.0,
+        selected_clip: Some("picture".into()),
+        preview: cpui::Bitmap::from_rgba(320, 180, rgba),
+        ..Default::default()
+    };
+    let mut app = fixture_app();
+    app.workspace_path = dir.path().to_path_buf();
+    app.view_mode = crate::app::ViewMode::Video;
+    app.video_editor.projects.insert(dir.path().to_path_buf(), state);
+    let mut harness = Harness::with(Setup::new().size(1440, 900).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.frame();
+    pin_snapshot(&mut harness, "video_editor_mode");
 }
 
 #[test]
 fn view_mode_normalizes_to_the_workspace_type() {
     let ordinary = tempfile::tempdir().unwrap();
     let design = tempfile::tempdir().unwrap();
+    let video = tempfile::tempdir().unwrap();
     opaline_studio::project::StudioProject::create(
         design.path(),
         opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::DesignPrototype, "d"),
+    )
+    .unwrap();
+    opaline_studio::project::StudioProject::create(
+        video.path(),
+        opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "v"),
     )
     .unwrap();
     let mut app = fixture_app();
@@ -293,6 +509,17 @@ fn view_mode_normalizes_to_the_workspace_type() {
     app.view_mode = crate::app::ViewMode::Design;
     app.normalize_view_mode();
     assert_eq!(app.view_mode, crate::app::ViewMode::Design, "design is valid in a design project");
+
+    app.workspace_path = video.path().to_path_buf();
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Chat, "design cannot ride into a video project");
+    app.view_mode = crate::app::ViewMode::Video;
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Video, "video is valid in a video project");
+
+    app.workspace_path = ordinary.path().to_path_buf();
+    app.normalize_view_mode();
+    assert_eq!(app.view_mode, crate::app::ViewMode::Chat, "video cannot ride into an ordinary workspace");
 }
 
 /// Enter submits the composer, Shift+Enter keeps the newline. A multiline
@@ -1750,7 +1977,8 @@ fn design_inspector_checks_the_contract() {
 }
 
 /// The studio prompt is what makes a studio workspace's agent a studio
-/// agent — the design charter for design, the timeline model for video.
+/// agent — the design charter for design, the shared-Concat tool contract
+/// for video.
 #[test]
 fn studio_prompts_follow_the_project_kind() {
     let dir = tempfile::tempdir().unwrap();
@@ -1778,7 +2006,10 @@ fn studio_prompts_follow_the_project_kind() {
 
     let v = dir.path().join("v");
     opaline_studio::project::StudioProject::create(&v, opaline_studio::project::ProjectManifest::new(opaline_studio::project::ProjectKind::Video, "v")).unwrap();
-    assert!(crate::studio_view::studio_prompt_for(&v).unwrap().contains("timeline.json"));
+    let vp = crate::studio_view::studio_prompt_for(&v).unwrap();
+    assert!(vp.contains("video_read"), "the video prompt teaches the native façade");
+    assert!(vp.contains("ONE live Concat engine session"), "the shared-backend discipline is explicit");
+    assert!(vp.contains("timeline.json"), "legacy ffmpeg projects are called out as reference-only");
     assert!(crate::studio_view::studio_prompt_for(dir.path()).is_none(), "plain dirs get no studio prompt");
 }
 

@@ -396,6 +396,89 @@ ffmpeg 9.1 установлен в managed bin, `opaline ffmpeg-install` в CLI.
 
 ---
 
+# Видеостудия: Concat как движок, opaline как редактор
+
+Дата обновления: 25.12.2026. Этот раздел описывает АКТУАЛЬНУЮ архитектуру.
+Нижележащий openshot/ffmpeg-текст остаётся историей и описанием legacy-компилятора;
+новый редактор не читает и не пишет `timeline.json`.
+
+## Решение
+
+Concat (jub0t/Concat, AGPL) — внешний движок редактирования и рендера. Opaline —
+единственный GUI: вся поверхность нативная cpui, без встраивания Slint/GPUI/wgpu
+и без копирования AGPL-кода. Процессная граница та же по смыслу, что у RSCode:
+специализированный backend живет снаружи, продуктовый интерфейс принадлежит opaline.
+
+## Установка и resolution
+
+- `opaline concat-install` — Windows x86_64 MSI из официального релиза,
+  SHA256 из `SHA256SUMS`, administrative extraction MSI через `msiexec /a`
+  (без системной регистрации), установка в `%APPDATA%/opaline/bin/concat`. Concat НЕ один portable exe: DLL обязаны
+  лежать рядом, поэтому managed install — каталог, а не файл.
+- Resolution: `OPALINE_CONCAT` → managed install → well-known system install →
+  PATH probe через `--version`.
+- Backend запускается только как `concat --mcp headless`; протокол —
+  newline-delimited JSON-RPC MCP поверх stdio, structuredContent является
+  машинным результатом.
+
+## Project layout и единственный writer
+
+- Рабочий проект Concat скрыт в `<workspace>/.concat/edit`. Это каталог:
+  `concat.json` — manifest/settings, `project.concat` — timeline document,
+  `concat.lock` — lock. Пользовательский workspace остаётся местом медиа и
+  экспортов, engine state не замусоривает корень.
+- `CONCAT_MCP_ROOTS=<workspace>` обязателен: записи backend ограничены
+  workspace. Поэтому UI-export наружу идёт в два шага — Concat пишет скрытый
+  файл внутри workspace, opaline копирует результат в явно выбранный пользователем
+  внешний путь. Agent-export наружу запрещён по workspace-write discipline.
+- Один Concat project НЕЛЬЗЯ открывать двумя Concat-процессами. GUI и agent tools
+  обязаны идти через один `ConcatBackendPool`/`ConcatClient`. Не монтировать Concat
+  второй раз через `.opaline/mcp.json` и не спавнить его из agent tools.
+- Shutdown ordering критичен: клиенты Concat сбрасываются до teardown tokio runtime,
+  иначе concat.exe держит stdio pipes и закрытие приложения/теста зависает.
+
+## Что уже делает нативный редактор
+
+- async lifecycle без блокировки UI: open/create, ошибки установки/запуска,
+  summary, engine-rendered preview frame в cpui Bitmap
+- timeline в секундах: seek по ruler/empty lane, выбор клипа, drag-move,
+  trim обеих кромок, undo/redo/save, dirty state
+- media import через системный file dialog, добавление media на timeline,
+  титры, split/duplicate/delete
+- export с progress/cancel; внешний путь копируется после завершения; agent export
+  тоже отменяется при interrupt, а не остаётся невидимой фоновой нагрузкой
+
+## Agent-facing facade
+
+Видеопроект получает 12 `video_*` tools в session driver: read/probe/import,
+apply_edit/add_clips/add_title/set_format, undo/redo/save, preview, export. Это НЕ монтирование
+всех ~47 MCP tools upstream — полный набор стоил бы слишком много контекста.
+`video_apply_edit` сохраняет доступ к полной алгебре правок через `op` и atomic
+`batch`. Tools открывают backend лениво через тот же pool, поэтому правки агента
+немедленно появляются в редакторе, а `video_save` делает их durable.
+
+## Legacy `timeline.json`
+
+`timeline.json` — старый ffmpeg-studio формат. Он не является live project Concat.
+При его наличии редактор показывает migration warning; агент может читать файл как
+reference, но обязан собирать монтаж заново через video_* tools. Автоматической
+миграции пока нет — семантика моделей различается (frames/layers против seconds/tracks),
+и молчаливый псевдоперенос хуже честного предупреждения.
+
+## Verification
+
+- `cargo test -p opaline-desktop concat_client::tests --lib` — live backend tests
+  пропускаются только если Concat не установлен; на этой машине они реально открывают
+  проект, импортируют PNG, редактируют, рендерят preview и mp4.
+- `cargo test -p opaline-desktop video_tools::tests --lib` — live facade roundtrip:
+  import → clips → title → preview image → save → export mp4 через shared pool.
+- `concat_client::tests::live_backend_pool_reuses_one_connection_per_workspace`
+  лочит ключевой invariant: повторный open возвращает тот же `Arc<McpConnection>`,
+  а не второй backend. Отдельные live tests проверяют export cancel и то, что
+  preview `maxWidth/maxHeight` реально ограничивает возвращённые пиксели.
+
+---
+
 # Видеостудия: openshot внутри opaline
 
 Дата: 21.12.2026. Третий домен студий, самый тяжёлый. Оригинал —

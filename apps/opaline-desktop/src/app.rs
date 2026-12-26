@@ -53,22 +53,37 @@ pub struct AttachmentRef {
 /// badges — so what the user sees IS what the agent receives.
 pub const SHOT_AREA_TAG: u32 = 77;
 
+/// The work surface a workspace owns besides chat. Ordinary code and game
+/// workspaces use the IDE; each studio kind that has a native workbench
+/// replaces it with its own surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceSurface {
+    Code,
+    Design,
+    Video,
+    Game3d,
+}
+
 /// The ways to look at a workspace. Chat exists everywhere; the second
 /// surface depends on what the workspace IS — code gets the IDE, a design
-/// studio project gets the design surface.
+/// studio project gets the design surface, a video project the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Chat,
     Editor,
     Design,
+    Video,
+    Game3d,
 }
 
 impl ViewMode {
-    fn allowed(self, design_workspace: bool) -> bool {
+    fn allowed(self, surface: WorkspaceSurface) -> bool {
         match self {
             ViewMode::Chat => true,
-            ViewMode::Editor => !design_workspace,
-            ViewMode::Design => design_workspace,
+            ViewMode::Editor => surface == WorkspaceSurface::Code,
+            ViewMode::Design => surface == WorkspaceSurface::Design,
+            ViewMode::Video => surface == WorkspaceSurface::Video,
+            ViewMode::Game3d => surface == WorkspaceSurface::Game3d,
         }
     }
 }
@@ -111,9 +126,11 @@ pub struct OpalineApp {
     pub studio: Option<crate::studio_view::StudioPage>,
     pub studio_state: crate::studio_view::StudioState,
     pub editor: crate::editor::EditorState,
+    pub video_editor: crate::video_editor::VideoEditorState,
+    pub game3d: crate::game3d_editor::Game3dEditorState,
     /// The workspace's studio kind is immutable after project creation, so
     /// the probe runs once per path — never as per-frame filesystem IO.
-    pub(crate) workspace_design_cache: Option<(PathBuf, bool)>,
+    pub(crate) workspace_surface_cache: Option<(PathBuf, WorkspaceSurface)>,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -231,7 +248,9 @@ impl OpalineApp {
             studio: None,
             studio_state: crate::studio_view::StudioState::default(),
             editor: crate::editor::EditorState::default(),
-            workspace_design_cache: None,
+            video_editor: crate::video_editor::VideoEditorState::default(),
+            game3d: crate::game3d_editor::Game3dEditorState::default(),
+            workspace_surface_cache: None,
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
@@ -297,31 +316,33 @@ impl OpalineApp {
         self
     }
 
-    /// Whether the active workspace is a design-studio project. The answer
-    /// is cached per path: project kind is immutable after creation, and
-    /// the top bar asks every frame.
-    pub(crate) fn active_workspace_is_design(&mut self) -> bool {
-        if let Some((root, design)) = &self.workspace_design_cache {
+    /// Which work surface the active workspace owns. The answer is cached
+    /// per path: project kind is immutable after creation, and the top bar
+    /// asks every frame.
+    pub(crate) fn active_workspace_surface(&mut self) -> WorkspaceSurface {
+        if let Some((root, surface)) = &self.workspace_surface_cache {
             if root == &self.workspace_path {
-                return *design;
+                return *surface;
             }
         }
-        let design = opaline_studio::project::StudioProject::open(&self.workspace_path)
-            .map(|p| matches!(
-                p.manifest.kind,
-                opaline_studio::project::ProjectKind::DesignPrototype | opaline_studio::project::ProjectKind::DesignSystem
-            ))
-            .unwrap_or(false);
-        self.workspace_design_cache = Some((self.workspace_path.clone(), design));
-        design
+        let surface = opaline_studio::project::StudioProject::open(&self.workspace_path)
+            .map(|p| match p.manifest.kind {
+                opaline_studio::project::ProjectKind::DesignPrototype | opaline_studio::project::ProjectKind::DesignSystem => WorkspaceSurface::Design,
+                opaline_studio::project::ProjectKind::Video => WorkspaceSurface::Video,
+                opaline_studio::project::ProjectKind::Game3d => WorkspaceSurface::Game3d,
+                opaline_studio::project::ProjectKind::Game => WorkspaceSurface::Code,
+            })
+            .unwrap_or(WorkspaceSurface::Code);
+        self.workspace_surface_cache = Some((self.workspace_path.clone(), surface));
+        surface
     }
 
-    /// Mode validity is workspace-shaped: IDE in a design project would
-    /// hide the studio surface, Design anywhere else is an empty promise.
+    /// Mode validity is workspace-shaped: IDE in a studio project would
+    /// hide its workbench, Design/Video anywhere else is an empty promise.
     /// Invalid states fall back to Chat rather than rendering a dead mode.
     pub(crate) fn normalize_view_mode(&mut self) {
-        let design = self.active_workspace_is_design();
-        if !self.view_mode.allowed(design) {
+        let surface = self.active_workspace_surface();
+        if !self.view_mode.allowed(surface) {
             self.view_mode = ViewMode::Chat;
         }
     }
@@ -1336,6 +1357,12 @@ impl App for OpalineApp {
         }
 
         self.poll_studio();
+        if self.poll_game3d() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if self.poll_video() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
 
         // Interactions inside the views set intents; state changes happen
         // after the declarations, when no borrows are live.
@@ -1351,7 +1378,9 @@ impl App for OpalineApp {
         let (win_w, _) = ui.window_size();
         let design_mode = self.view_mode == ViewMode::Design && !self.vault_open && self.studio.is_none();
         let editor_mode = self.view_mode == ViewMode::Editor && !self.vault_open && self.studio.is_none();
-        let docked_mode = design_mode || editor_mode;
+        let video_mode = self.view_mode == ViewMode::Video && !self.vault_open && self.studio.is_none();
+        let game3d_mode = self.view_mode == ViewMode::Game3d && !self.vault_open && self.studio.is_none();
+        let docked_mode = design_mode || editor_mode || video_mode || game3d_mode;
         let inspector_open = self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN)
             && !self.vault_open
             && !docked_mode;
@@ -1386,6 +1415,10 @@ impl App for OpalineApp {
                             crate::editor::editor_view(ui, self, &mut it);
                         } else if design_mode {
                             crate::design::design_view(ui, self, &mut it);
+                        } else if video_mode {
+                            crate::video_editor::video_view(ui, self, &mut it);
+                        } else if game3d_mode {
+                            crate::game3d_editor::game3d_view(ui, self, &mut it);
                         } else if empty_chat {
                             crate::shell::hero(ui, self, &mut it);
                         } else {
@@ -2188,3 +2221,19 @@ pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
 // The system prompt is authored ONCE in opaline_core::prompt — both
 // frontends consume it, because a behavioral contract in two copies is a
 // drift race. Sessions are composed in wiring.rs.
+
+impl Drop for OpalineApp {
+    fn drop(&mut self) {
+        // Concat backends own child processes whose stdin/stdout tasks live
+        // on the app runtime. They must be dropped BEFORE the wiring field's
+        // runtime teardown begins, or concat.exe can hold the pipes open and
+        // turn application/test shutdown into a permanent wait.
+        self.video_editor.projects.clear();
+        self.video_editor.backend_pool.shutdown_blocking();
+        // Same ordering for the game studio's editors: the shared pool holds
+        // pulsar_engine processes (each hundreds of MB) that kill_on_drop
+        // cannot reap once the runtime is gone — synchronous start_kill is
+        // the only kill that lands here.
+        opaline_game3d::supervise::shared_pool().shutdown_blocking();
+    }
+}

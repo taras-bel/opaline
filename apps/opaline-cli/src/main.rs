@@ -137,9 +137,18 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Install ffmpeg+ffprobe into the managed bin dir — the video
+    /// Install ffmpeg+ffprobe into the managed bin dir — the legacy video
     /// studio's render backend, same external-binary discipline.
     FfmpegInstall,
+    /// Install or upgrade Concat, the video editor engine the video
+    /// studio drives over MCP. Windows x86_64 uses the MSI as an
+    /// administrative extraction — files land in opaline's managed dir
+    /// without registering a system install.
+    ConcatInstall {
+        /// Pin a release tag instead of latest, e.g. "v0.2.14".
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Install or upgrade tensorhive (the user's own GGUF inference
     /// engine) from its GitHub releases into the managed bin dir —
     /// opaline's local-inference backend, same external-binary
@@ -148,6 +157,30 @@ enum Commands {
     /// instead of pretending.
     TensorhiveInstall {
         /// Pin a release tag instead of latest, e.g. "v0.1.0".
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Install the game-studio tool family into the managed bin dir:
+    /// the patched Pulsar engine (headless backend), the four Craft
+    /// tools and the vork renderer — whatever is missing, each
+    /// reported per tool. Existing valid installs are kept.
+    GameToolsInstall {
+        /// Install the PATCHED Pulsar engine from a local release-shaped zip
+        /// (pulsar_engine.exe + sibling DLLs) instead of the upstream v0.3.3
+        /// scene-work archive — the build-linked artifact this machine
+        /// produces from the opaline/headless-backend branch.
+        #[arg(long)]
+        pulsar_from: Option<std::path::PathBuf>,
+    },
+    /// Probe every game-studio tool's resolution and version — the
+    /// doctor the design document's install discipline calls for.
+    GameDoctor,
+    /// Install or upgrade vork (voyager-so/vork, MIT OR Apache-2.0) —
+    /// the game studio's agent-first renderer for asset previews and
+    /// VFX. Verifies the release's own SHA256SUMS before placing the
+    /// 250MB payload into the managed bin dir.
+    VorkInstall {
+        /// Pin a version instead of the tested one, e.g. "0.9.5".
         #[arg(long)]
         tag: Option<String>,
     },
@@ -406,7 +439,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
+        Commands::ConcatInstall { tag } => concat_install(tag).await,
         Commands::TensorhiveInstall { tag } => tensorhive_install(tag).await,
+        Commands::GameToolsInstall { pulsar_from } => game_tools_install(pulsar_from).await,
+        Commands::GameDoctor => { game_doctor(); Ok(()) }
+        Commands::VorkInstall { tag } => vork_install(tag).await,
         Commands::Serve { port } => serve::serve(port).await,
         Commands::Review { workspace, base, diff_cap, model, base_url, kind, api_key, outside_base_url, outside_model, outside_api_key } => {
             review(&workspace, base, diff_cap, &model, &base_url, &kind, api_key, outside_base_url, outside_model, outside_api_key).await
@@ -590,6 +627,197 @@ async fn ffmpeg_install() -> anyhow::Result<()> {
             println!("[ffmpeg-install] {placed} binaries into {} — verified: {line}", bin_dir.display());
         }
         _ => println!("[ffmpeg-install] {placed} binaries into {} — WARNING: -version probe failed", bin_dir.display()),
+    }
+    Ok(())
+}
+
+/// Install or upgrade Concat from jub0t/Concat releases. The MSI is not
+/// installed into Windows: `msiexec /a` performs an administrative
+/// extraction into a scratch folder, and opaline copies the payload into
+/// its own managed directory. That keeps the backend updateable and
+/// removable without machine-wide registration, while the payload layout
+/// (concat.exe plus ffmpeg/whisper/onnx DLLs beside it) stays exactly the
+/// one upstream ships.
+async fn concat_install(tag: Option<String>) -> anyhow::Result<()> {
+    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        anyhow::bail!("concat-install knows the Windows x86_64 MSI only — install Concat manually and point OPALINE_CONCAT at its executable");
+    }
+    let api = match &tag {
+        Some(t) => format!("https://api.github.com/repos/jub0t/Concat/releases/tags/{t}"),
+        None => "https://api.github.com/repos/jub0t/Concat/releases/latest".to_string(),
+    };
+    let client = reqwest::Client::builder().user_agent("opaline-concat-install").build()?;
+    let release: serde_json::Value = client.get(&api).send().await?.error_for_status()?.json().await?;
+    let tag_name = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
+    let assets = release.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let asset_url = |suffix: &str| -> Option<String> {
+        assets.iter().find_map(|a| {
+            let name = a.get("name").and_then(|n| n.as_str())?;
+            name.ends_with(suffix)
+                .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+                .flatten()
+        })
+    };
+    let msi_name = assets
+        .iter()
+        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+        .find(|name| name.ends_with("windows-x86_64.msi"))
+        .ok_or_else(|| anyhow::anyhow!("Concat release {tag_name} has no windows-x86_64 MSI asset"))?
+        .to_string();
+    let url = asset_url("windows-x86_64.msi")
+        .ok_or_else(|| anyhow::anyhow!("asset {msi_name} has no download url in release {tag_name}"))?;
+
+    println!("[concat-install] downloading {msi_name} ({tag_name}, ~126MB)");
+    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+
+    // Concat publishes SHA256SUMS beside the installers. Verification is
+    // cheap here and turns a corrupt/replaced 126MB payload into an honest
+    // install failure instead of a broken video backend weeks later.
+    let Some(sums_url) = assets.iter().find_map(|a| {
+        (a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS"))
+            .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+            .flatten()
+    }) else {
+        anyhow::bail!("Concat release {tag_name} has no SHA256SUMS asset — refusing an unverified 126MB installer");
+    };
+    let sums = client.get(&sums_url).send().await?.error_for_status()?.text().await?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == msi_name).then(|| hash.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("SHA256SUMS in Concat release {tag_name} has no entry for {msi_name}"))?;
+    use sha2::Digest;
+    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if actual != expected {
+        anyhow::bail!("sha256 mismatch for {msi_name}: expected {expected}, got {actual}");
+    }
+    println!("[concat-install] sha256 verified");
+
+    let staging = std::env::temp_dir().join(format!("opaline-concat-install-{}", std::process::id()));
+    let extract = staging.join("extracted");
+    std::fs::create_dir_all(&extract)?;
+    let msi = staging.join(&msi_name);
+    std::fs::write(&msi, &bytes)?;
+    let out = std::process::Command::new("msiexec")
+        .arg("/a")
+        .arg(&msi)
+        .arg("/qn")
+        .arg(format!("TARGETDIR={}", extract.display()))
+        .output()
+        .context("msiexec administrative extraction failed to start")?;
+    if !out.status.success() {
+        anyhow::bail!("msiexec administrative extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let payload = extract.join("PFiles64").join("Concat");
+    if !payload.join("concat.exe").is_file() {
+        anyhow::bail!("concat.exe missing after MSI extraction — upstream layout changed in {tag_name}");
+    }
+
+    let target = managed_bin_dir().join("concat");
+    std::fs::create_dir_all(&target)?;
+    if let Err(e) = copy_dir_all(&payload, &target) {
+        anyhow::bail!("copying Concat into {} failed: {e:#} — close running concat/opaline video sessions and retry", target.display());
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let exe = target.join("concat.exe");
+    match std::process::Command::new(&exe).arg("--version").output() {
+        Ok(o) if o.status.success() => {
+            println!("[concat-install] installed into {} — verified: {}", target.display(), String::from_utf8_lossy(&o.stdout).trim());
+        }
+        _ => println!("[concat-install] installed into {} — WARNING: --version probe failed, runtime DLLs may be missing", target.display()),
+    }
+    Ok(())
+}
+
+/// Install whatever is missing from the game-studio tool family. The crate's
+/// installer owns the policy (what exists, what is skipped); the CLI prints
+/// the per-tool reports. `pulsar_from` places a locally built PATCHED engine
+/// zip into the managed dir first — the fork-release URL takes over once the
+/// patch branch is published.
+async fn game_tools_install(pulsar_from: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+    if let Some(zip) = pulsar_from {
+        let report = opaline_game3d::install::install_pulsar_from_zip(&zip, &|line| println!("[game-tools] {line}")).await;
+        println!("[game-tools] {} {}: {}", if report.installed { "+" } else { "!" }, report.name, report.detail);
+        if !report.installed {
+            anyhow::bail!("патченный движок из {} не установился", zip.display());
+        }
+    }
+    let reports = opaline_game3d::install::install_all(|line| println!("[game-tools] {line}")).await;
+    for report in &reports {
+        let mark = if report.installed { "+" } else { "·" };
+        println!("[game-tools] {mark} {}: {}", report.name, report.detail);
+    }
+    let failed = reports.iter().filter(|r| !r.installed && r.detail != "уже установлен").count();
+    if failed > 0 {
+        anyhow::bail!("{failed} инструмент(ов) не установились — см. отчёт выше");
+    }
+    Ok(())
+}
+
+/// `opaline game doctor`: resolve every studio tool and probe the engine's
+/// version — the honest answer to "почему студия не работает" before any
+/// inference is spent discovering the same facts.
+fn game_doctor() {
+    println!("game studio doctor:");
+    let pulsar = opaline_game3d::resolve::resolve_pulsar();
+    println!(
+        "  pulsar: {}",
+        pulsar.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "НЕ НАЙДЕН (game-tools-install или OPALINE_PULSAR)".into())
+    );
+    if let Some(exe) = &pulsar {
+        // --headless rides along: a PATCHED engine answers --version and
+        // exits before anything else; an unpatched one ignores both flags,
+        // finds no project and quits — a brief spin-up, never a window.
+        match std::process::Command::new(exe).arg("--version").arg("--headless").output() {
+            Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+                // The engine prints its startup hint first; the identity
+                // JSON is the last non-empty line.
+                let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                let identity = text
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("");
+                println!("    версия: {identity}");
+            }
+            Ok(_) => println!("    --version молчит: релизная сборка без патча (scene-work only; capabilities читаются из endpoint-файла)"),
+            Err(e) => println!("    --version: {e}"),
+        }
+    }
+    for tool in opaline_game3d::craft::CraftTool::ALL {
+        let resolved = opaline_game3d::craft::resolve_craft(tool);
+        println!(
+            "  {}: {}",
+            tool.id(),
+            resolved.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "НЕ НАЙДЕН (game-tools-install)".into())
+        );
+    }
+    let vork = opaline_game3d::vork::resolve_vork();
+    println!(
+        "  vork: {}",
+        vork.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "НЕ НАЙДЕН (vork-install, опционально)".into())
+    );
+    if let Some(exe) = &vork {
+        match opaline_game3d::vork::probe(exe) {
+            Ok(identity) => println!("    версия: {identity}"),
+            Err(e) => println!("    --version: {e:#}"),
+        }
+    }
+}
+
+/// Install vork, the game studio's renderer, with SHA256SUMS verification.
+async fn vork_install(tag: Option<String>) -> anyhow::Result<()> {
+    let report = opaline_game3d::install::install_vork(tag, &|line| println!("[vork-install] {line}")).await;
+    if report.installed {
+        println!("[vork-install] {}", report.detail);
+    } else {
+        anyhow::bail!("[vork-install] {}", report.detail);
     }
     Ok(())
 }

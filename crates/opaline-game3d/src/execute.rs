@@ -270,6 +270,50 @@ pub fn stage_textures(files: &[PathBuf], final_dir: &Path) -> Result<Vec<PathBuf
     Ok(out)
 }
 
+/// Execute `sound.bounce`: bounce a SoundCraft session to a WAV/FLAC file —
+/// the object audio aspects' backing artifacts.
+///
+/// Measured wire (2026-12-25, live schema probe against the installed
+/// 0.21.0): the session tools are `new_session`/`open_session`/`save_session`,
+/// and the bounce is `bounce_mix {path, format?, normalize?, start?, end?}` —
+/// NOT the `bounce_export` the design document guessed. Both paths are
+/// relative to the confinement root; SoundCraft spawns with roots always
+/// (its own docs: rootless is unrestricted). The honest verification is the
+/// file on disk, never the tool's reply.
+pub async fn execute_sound_bounce(workspace: &Path, session: &Path, out: &Path) -> Result<PathBuf> {
+    let client = CraftClient::spawn(CraftTool::Sound, workspace).await?;
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(workspace).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    };
+    client
+        .call_structured("open_session", json!({ "path": rel(session) }))
+        .await
+        .context("soundcraft open_session")?;
+    execute_sound_bounce_session(workspace, &client, out).await
+}
+
+/// Execute `effect.render`: render an EffectCraft comp frame — or a contact
+/// sheet across `times` — into a PNG. The VFX aspect's backing artifact.
+///
+/// Measured wire (2026-12-25, live schema probe against the installed
+/// 0.27.0): the tool family is `open_project {path}` (an `.ecproj`) →
+/// `render_frame {path, time|times, max_side, transparent}` — NOT the
+/// `renderQueue.render` the design document guessed, and EffectCraft takes
+/// ABSOLUTE paths (its confinement grammar differs per §5.3). Renders do
+/// not save the project, so the session stays read-only by construction.
+pub async fn execute_effect_render(workspace: &Path, project: &Path, out_png: &Path, times: Option<Vec<f64>>) -> Result<PathBuf> {
+    let client = CraftClient::spawn(CraftTool::Effect, workspace).await?;
+    let absolute = |p: &Path| -> String {
+        let joined = if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) };
+        joined.to_string_lossy().replace('\\', "/")
+    };
+    client
+        .call_structured("open_project", json!({ "path": absolute(project) }))
+        .await
+        .context("effectcraft open_project")?;
+    execute_effect_render_session(workspace, &client, out_png, times).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,4 +393,94 @@ mod tests {
         assert_eq!(&bytes[0..4], b"glTF", "the output is a real GLB");
         assert!(bytes.len() > 10_000, "embedded textures make the file substantial, got {}", bytes.len());
     }
+
+    /// Live bounce through the installed SoundCraft: the demo template is
+    /// the honest content source — a real session, a real WAV on disk.
+    /// Skips when soundcraft is not installed.
+    #[tokio::test]
+    async fn live_sound_bounce_writes_a_real_wav() {
+        if crate::craft::resolve_craft(CraftTool::Sound).is_none() {
+            eprintln!("soundcraft not installed; live bounce skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let client = CraftClient::spawn(CraftTool::Sound, ws).await.unwrap();
+        client.call_structured("new_session", json!({ "template": "demo" })).await.unwrap();
+
+        let out = ws.join("audio/demo.wav");
+        let bounced = execute_sound_bounce_session(ws, &client, &out).await.expect("bounce demo session");
+        let bytes = std::fs::read(&bounced).unwrap();
+        assert!(bytes.len() > 1_000, "a real bounce is substantial, got {}", bytes.len());
+        assert_eq!(&bytes[0..4], b"RIFF", "the output is a real WAV");
+    }
+
+    /// Live render through the installed EffectCraft: the demo project
+    /// renders a real PNG frame. Skips when effectcraft is not installed.
+    #[tokio::test]
+    async fn live_effect_render_writes_a_real_png() {
+        if crate::craft::resolve_craft(CraftTool::Effect).is_none() {
+            eprintln!("effectcraft not installed; live render skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let client = CraftClient::spawn(CraftTool::Effect, ws).await.unwrap();
+        client.call_structured("open_project", json!({ "demo": true })).await.unwrap();
+
+        let out = ws.join("vfx/demo-frame.png");
+        let rendered = execute_effect_render_session(ws, &client, &out, None).await.expect("render demo frame");
+        let bytes = std::fs::read(&rendered).unwrap();
+        assert!(bytes.len() > 1_000, "a real frame is substantial, got {}", bytes.len());
+        assert_eq!(&bytes[0..4], b"\x89PNG", "the output is a real PNG");
+    }
+}
+
+/// The session-carrying variants of the sound/effect executors: the session
+/// (or project) is opened by the caller, so one spawned tool serves several
+/// renders — the bounce/render half assumes the session is live.
+async fn execute_sound_bounce_session(workspace: &Path, client: &CraftClient, out: &Path) -> Result<PathBuf> {
+    // Measured (live 0.21.0): SoundCraft rejects workspace-RELATIVE bounce
+    // paths ("outside the write root") — unlike Material/TextureCraft, its
+    // confinement grammar wants the path INSIDE the root spelled absolutely.
+    let joined = if out.is_absolute() { out.to_path_buf() } else { workspace.join(out) };
+    let path = joined.to_string_lossy().replace('\\', "/");
+    // The engine does not create parent directories — measured: bounce into
+    // a missing dir fails with os error 3.
+    if let Some(parent) = joined.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    client
+        .call_structured("bounce_mix", json!({ "path": path, "format": "wav" }))
+        .await
+        .context("soundcraft bounce_mix")?;
+    if !joined.is_file() {
+        bail!("soundcraft claims success but {} is absent — bounce failed honestly", joined.display());
+    }
+    Ok(joined)
+}
+
+async fn execute_effect_render_session(workspace: &Path, client: &CraftClient, out_png: &Path, times: Option<Vec<f64>>) -> Result<PathBuf> {
+    let absolute = {
+        let joined = if out_png.is_absolute() { out_png.to_path_buf() } else { workspace.join(out_png) };
+        joined.to_string_lossy().replace('\\', "/")
+    };
+    let mut render = json!({ "path": absolute, "max_side": 960, "inline": false });
+    match times {
+        Some(times) => render["times"] = json!(times),
+        None => render["time"] = json!(0.0),
+    }
+    // The engine does not create parent directories — measured: render into
+    // a missing dir fails with os error 3.
+    if let Some(parent) = out_png.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    client
+        .call_structured("render_frame", render)
+        .await
+        .context("effectcraft render_frame")?;
+    if !out_png.is_file() {
+        bail!("effectcraft claims success but {} is absent — render failed honestly", out_png.display());
+    }
+    Ok(out_png.to_path_buf())
 }

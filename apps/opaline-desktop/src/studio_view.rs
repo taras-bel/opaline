@@ -103,7 +103,8 @@ pub struct StudioState {
     pub loaded: bool,
     pub systems: Vec<SystemCard>,
     pub projects: Vec<ProjectRow>,
-    pub form_video: bool,
+    /// 0 = design, 1 = video, 2 = game3d
+    pub form_kind: u8,
     pub form_name: String,
     pub form_brief: String,
     pub form_system: String,
@@ -214,7 +215,7 @@ impl Default for StudioState {
             loaded: false,
             systems: Vec::new(),
             projects: Vec::new(),
-            form_video: false,
+            form_kind: 0,
             form_name: String::new(),
             form_brief: String::new(),
             form_system: String::new(),
@@ -342,7 +343,8 @@ pub fn studio_prompt_for(dir: &Path) -> Option<String> {
             };
             Some(opaline_design::compose::render(&layers))
         }
-        ProjectKind::Video => Some(opaline_video::agent::agent_prompt()),
+        ProjectKind::Video => Some(crate::video_tools::concat_agent_prompt()),
+        ProjectKind::Game3d => Some(crate::game3d_tools::game3d_agent_prompt()),
         ProjectKind::Game => None,
     }
 }
@@ -558,7 +560,9 @@ impl OpalineApp {
             self.studio_state.status = "Нужно название проекта".into();
             return;
         }
-        let video = self.studio_state.form_video;
+        let kind_sel = self.studio_state.form_kind;
+        let video = kind_sel == 1;
+        let game3d = kind_sel == 2;
         let base = wiring.workspaces_root.join("studio");
         let slug = slugify(&name);
         let mut root = base.join(&slug);
@@ -567,10 +571,16 @@ impl OpalineApp {
             root = base.join(format!("{slug}-{n}"));
             n += 1;
         }
-        let kind = if video { ProjectKind::Video } else { ProjectKind::DesignPrototype };
+        let kind = if video {
+            ProjectKind::Video
+        } else if game3d {
+            ProjectKind::Game3d
+        } else {
+            ProjectKind::DesignPrototype
+        };
         let mut manifest = ProjectManifest::new(kind, &name);
         let mut stack: Option<opaline_design::stack::StackSpec> = None;
-        if !video {
+        if !video && !game3d {
             if !self.studio_state.form_system.is_empty() {
                 manifest.design_system = Some(self.studio_state.form_system.clone());
             }
@@ -592,6 +602,9 @@ impl OpalineApp {
         if video {
             let _ = std::fs::create_dir_all(root.join("media"));
         }
+        if game3d {
+            let _ = std::fs::create_dir_all(root.join("objects"));
+        }
         let Some(ws_id) = self.insert_chat_workspace(&name, &root) else { return };
         self.refresh_fleet();
         let brief = self.studio_state.form_brief.trim().to_string();
@@ -603,9 +616,18 @@ impl OpalineApp {
         self.view_mode = crate::app::ViewMode::Chat;
         self.inspector_pref = Some(true);
         self.switch_workspace_now(&ws_id);
-        let first = if video {
+        let first = if game3d {
             format!(
-                "Новый видеопроект «{name}».\n\n{}\n\nМедиа лежат в папке media/ (если её пополнят). Собери timeline.json.",
+                "Новый game3d-проект «{name}».
+
+{}
+
+Объекты — .object.json в objects/, скрытое дерево движка собирает студия. Начни с композиции первого объекта.",
+                if brief.is_empty() { "Бриф будет следующим сообщением." } else { brief.as_str() }
+            )
+        } else if video {
+            format!(
+                "Новый видеопроект «{name}».\n\n{}\n\nМедиа лежат в папке media/ (если её пополнят). Собери монтаж через video_* инструменты: video_read → video_import_media → video_add_clips → video_preview → video_save. timeline.json — legacy-формат старой ffmpeg-студии, живой проект Concat его не читает.",
                 if brief.is_empty() { "Бриф будет следующим сообщением." } else { brief.as_str() }
             )
         } else {
@@ -1334,21 +1356,22 @@ fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
                             ui.text("Новый проект").font_semibold();
                             ui.spacer();
-                            let mut video = st.form_video;
-                            ui.segmented(&mut video).small().aria_label("Тип проекта").children(|g| {
-                                g.item(false, "Дизайн").icon(IconName::Palette);
-                                g.item(true, "Видео").icon(IconName::Film);
+                            let mut kind_sel = st.form_kind;
+                            ui.segmented(&mut kind_sel).small().aria_label("Тип проекта").children(|g| {
+                                g.item(0u8, "Дизайн").icon(IconName::Palette);
+                                g.item(1u8, "Видео").icon(IconName::Film);
+                                g.item(2u8, "Игра").icon(IconName::Package);
                             });
-                            st.form_video = video;
+                            st.form_kind = kind_sel;
                         });
                         ui.field("Название").children(|ui| {
-                            ui.text_input(&mut st.form_name).w_fill().placeholder(if st.form_video {
-                                "например: трейлер meteor-shower"
-                            } else {
-                                "например: лендинг журнала"
+                            ui.text_input(&mut st.form_name).w_fill().placeholder(match st.form_kind {
+                                1 => "например: трейлер meteor-shower",
+                                2 => "например: breaking-mirror",
+                                _ => "например: лендинг журнала",
                             });
                         });
-                        if !st.form_video {
+                        if st.form_kind == 0 {
                             ui.text("Дизайн-система").text_sm().font_medium();
                             if st.systems.is_empty() {
                                 ui.text("Дизайн-систем не найдено (studios/design-systems).").text_size(12).text_color(tk.warning);
@@ -1388,7 +1411,7 @@ fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         // product decision: SolidJS recommended, the user
                         // overrides; the backend joins the dev scripts.
                         // Video projects have no frontend stack.
-                        if !st.form_video {
+                        if st.form_kind == 0 {
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.text("Фронтенд").text_size(12).text_color(tk.faint);
@@ -1417,10 +1440,10 @@ fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                                 .w_fill()
                                 .multiline(3)
                                 .max_rows(8)
-                                .placeholder(if st.form_video {
-                                    "Что за ролик, длительность, настроение, какие медиа использовать…"
-                                } else {
-                                    "Что за страница, для кого, какие секции, тон…"
+                                .placeholder(match st.form_kind {
+                                    1 => "Что за ролик, длительность, настроение, какие медиа использовать…",
+                                    2 => "Что за мир, камера, какие объекты, какие действия («сделать разрушаемым»)…",
+                                    _ => "Что за страница, для кого, какие секции, тон…",
                                 });
                         });
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
@@ -1443,6 +1466,7 @@ fn hub(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     for p in &app.studio_state.projects {
                         let (icon, label) = match p.kind {
                             ProjectKind::Video => (IconName::Film, "видео"),
+                            ProjectKind::Game3d => (IconName::Package, "игра 3d"),
                             ProjectKind::Game => (IconName::Cube, "игра"),
                             _ => (IconName::Palette, "дизайн"),
                         };
@@ -1684,8 +1708,23 @@ pub fn studio_inspector(ui: &mut Ui<'_>, app: &mut OpalineApp) {
     match project.manifest.kind {
         ProjectKind::DesignPrototype | ProjectKind::DesignSystem => design_panel(ui, app, &project),
         ProjectKind::Video => video_panel(ui, app, &project),
+        ProjectKind::Game3d => game3d_panel(ui, app, &project),
         ProjectKind::Game => {}
     }
+}
+
+/// The game3d studio's inspector slice: project header plus the surface's
+/// own state condensed — the full workbench lives in the Game3d mode, the
+/// inspector shows status and hops into it.
+fn game3d_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
+    let tk = crate::theme::tokens(ui);
+    card(ui, |ui| {
+        ui.text(&project.manifest.name).text_sm().font_semibold();
+        ui.text("game3d-студия · pulsar-native").text_size(11).text_color(tk.faint);
+        if ui.button("Открыть поверхность").icon(IconName::Package).small().primary().clicked() {
+            app.view_mode = crate::app::ViewMode::Game3d;
+        }
+    });
 }
 
 fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
@@ -1880,6 +1919,23 @@ fn video_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
     let t = ui.theme();
     let root = project.root.clone();
     let path = root.join(opaline_video::agent::TIMELINE_FILE);
+    if !path.is_file() {
+        section_label(ui, "Видеостудия");
+        card(ui, |ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.icon(IconName::Film).size(14).text_color(tk.accent);
+                ui.text(&project.manifest.name).text_sm().font_semibold().truncate();
+            });
+            ui.text("Это видеопроект Concat. Живой монтаж, превью и экспорт теперь находятся в режиме «Видео»; старого legacy timeline.json здесь нет.")
+                .text_size(12)
+                .text_color(tk.faint)
+                .line_height(18);
+            if ui.button("Открыть видеоредактор").icon(IconName::Film).small().primary().clicked() {
+                app.view_mode = crate::app::ViewMode::Video;
+            }
+        });
+        return;
+    }
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let reload = app.studio_state.timeline.as_ref().map(|v| v.root != root || v.mtime != mtime).unwrap_or(true);
     if reload {
@@ -1901,6 +1957,10 @@ fn video_panel(ui: &mut Ui<'_>, app: &mut OpalineApp, project: &StudioProject) {
             ui.icon(IconName::Film).size(14).text_color(tk.accent);
             ui.text(&project.manifest.name).text_sm().font_semibold().truncate();
         });
+        ui.text("Найден legacy timeline.json старой ffmpeg-студии. Ниже — reference/старый рендер; живой проект Concat редактируется в режиме «Видео».")
+            .text_size(12)
+            .text_color(tk.warning)
+            .line_height(18);
         if let Some(tl) = &view.timeline {
             let fps = tl.fps.to_f64().max(1.0);
             let frames = tl.duration_frames();

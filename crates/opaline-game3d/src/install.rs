@@ -18,14 +18,14 @@ use crate::resolve::{managed_pulsar_dir, resolve_pulsar};
 /// install must contain when done.
 pub struct InstallSpec {
     pub name: &'static str,
-    pub url: &'static str,
+    pub url: String,
     pub exe: &'static str,
 }
 
 pub fn pulsar_spec() -> InstallSpec {
     InstallSpec {
         name: "pulsar",
-        url: "https://github.com/Far-Beyond-Pulsar/Pulsar-Native/releases/download/v0.3.3/pulsar_engine-windows-x86_64.zip",
+        url: "https://github.com/Far-Beyond-Pulsar/Pulsar-Native/releases/download/v0.3.3/pulsar_engine-windows-x86_64.zip".into(),
         exe: if cfg!(windows) { "pulsar_engine.exe" } else { "pulsar_engine" },
     }
 }
@@ -46,7 +46,7 @@ pub fn craft_spec(tool: CraftTool) -> InstallSpec {
         CraftTool::Sound => "https://github.com/storytold/soundcraft/releases/download/v0.21.0/soundcraft-0.21.0-windows-x64-portable.zip",
         CraftTool::Effect => "https://github.com/storytold/effectcraft/releases/download/v0.27.0/effectcraft-0.27.0-windows-x64-portable.zip",
     };
-    InstallSpec { name, url, exe }
+    InstallSpec { name, url: url.to_owned(), exe }
 }
 
 pub struct InstallReport {
@@ -72,7 +72,142 @@ pub async fn install_all(progress: impl Fn(&str) + Sync) -> Vec<InstallReport> {
             reports.push(install_one(craft_spec(tool), managed_craft_dir(tool), &progress).await);
         }
     }
+    // Vork last: it is optional preview machinery — the studio works without
+    // it, so a failure here never blocks the core tools' reports.
+    if crate::vork::resolve_vork().is_some() {
+        reports.push(InstallReport { name: "vork".into(), installed: false, detail: "уже установлен".into() });
+    } else {
+        reports.push(install_vork(None, &progress).await);
+    }
     reports
+}
+
+/// Vork's release asset — a pinned tag keeps `latest` out of the installer.
+pub fn vork_spec(tag: &str) -> InstallSpec {
+    InstallSpec {
+        name: "vork",
+        url: format!("https://github.com/voyager-so/vork/releases/download/v{tag}/vork-{tag}-windows-x64.zip"),
+        exe: if cfg!(windows) { "vork.exe" } else { "vork" },
+    }
+}
+
+/// Install vork with the SHA256SUMS verification its releases publish — the
+/// strongest check in the game-tool family, and warranted for a 250MB
+/// payload. `tag` overrides the pinned version; the integrity contract is
+/// the release's own SHA256SUMS asset.
+pub async fn install_vork(tag: Option<String>, progress: &impl Fn(&str)) -> InstallReport {
+    let tag = tag.unwrap_or_else(|| crate::vork::PINNED_VERSION.to_owned());
+    let spec = vork_spec(&tag);
+    match install_vork_inner(&spec, &tag, progress).await {
+        Ok(()) => InstallReport { name: "vork".into(), installed: true, detail: "установлен".into() },
+        Err(err) => InstallReport { name: "vork".into(), installed: false, detail: format!("{err:#}") },
+    }
+}
+
+async fn install_vork_inner(spec: &InstallSpec, tag: &str, progress: &impl Fn(&str)) -> Result<()> {
+    if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        bail!("vork-install знает только windows-x64 ассет — установите vork вручную и задайте OPALINE_VORK");
+    }
+    let target = crate::vork::managed_vork_dir()
+        .ok_or_else(|| anyhow::anyhow!("no managed install dir on this platform"))?;
+    progress("vork: скачивание…");
+    let bytes = download(&spec.url, progress, "vork").await?;
+    progress("vork: проверка SHA256SUMS…");
+    let sums_url = format!("https://github.com/voyager-so/vork/releases/download/v{tag}/SHA256SUMS");
+    let sums = reqwest::get(&sums_url).await.with_context(|| format!("download {sums_url}"))?;
+    if !sums.status().is_success() {
+        bail!("SHA256SUMS недоступен в релизе v{tag} (HTTP {}) — отказываюсь ставить непроверенные 250МБ", sums.status());
+    }
+    let sums = sums.text().await?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == format!("vork-{tag}-windows-x64.zip")).then(|| hash.to_owned())
+        })
+        .ok_or_else(|| anyhow::anyhow!("SHA256SUMS в v{tag} не содержит запись для vork-{tag}-windows-x64.zip"))?;
+    use sha2::Digest;
+    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if actual != expected {
+        bail!("sha256 mismatch для vork-{tag}: ожидалось {expected}, получено {actual}");
+    }
+    progress("vork: распаковка…");
+    std::fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
+    extract_zip(&bytes, &target).with_context(|| format!("extract vork"))?;
+    flatten_single_folder(&target)?;
+    let Some(exe) = find_exe(&target, spec.exe) else {
+        bail!("vork распакован, но {} не найден — состав релиза изменился", spec.exe);
+    };
+    // Verified by its own probe, never by hope.
+    match crate::vork::probe(&exe) {
+        Ok(identity) => progress(&format!("vork: {identity}")),
+        Err(err) => progress(&format!("vork: WARNING — --version не прошёл: {err:#}")),
+    }
+    Ok(())
+}
+
+/// Place a locally built PATCHED engine zip (the `opaline/headless-backend`
+/// release shape: `pulsar_engine.exe` + sibling DLLs) into the managed dir.
+/// This is how the build-linked artifact ships until the patch branch has a
+/// published fork release for the installer's URL.
+pub async fn install_pulsar_from_zip(zip_path: &Path, progress: &impl Fn(&str)) -> InstallReport {
+    match install_pulsar_from_zip_inner(zip_path, progress) {
+        Ok(()) => InstallReport { name: "pulsar (patched)".into(), installed: true, detail: "установлен".into() },
+        Err(err) => InstallReport { name: "pulsar (patched)".into(), installed: false, detail: format!("{err:#}") },
+    }
+}
+
+fn install_pulsar_from_zip_inner(zip_path: &Path, progress: &impl Fn(&str)) -> Result<()> {
+    let Some(target) = managed_pulsar_dir() else {
+        anyhow::bail!("no managed install dir on this platform");
+    };
+    let bytes = std::fs::read(zip_path).with_context(|| format!("read {}", zip_path.display()))?;
+    progress("pulsar (patched): распаковка…");
+    // Replace semantics, deliberately: the caller decided to place the
+    // patched build, so the managed dir is wiped clean first. Measured
+    // failure without this: an older release exe at the root makes the
+    // layout mixed, the flatten guard refuses, and find_exe hands back the
+    // STALE engine — installed "successfully" against the wrong binary.
+    // A source-tree install (OPALINE_PULSAR env) is untouched either way,
+    // it wins by resolution order.
+    if target.exists() {
+        for entry in std::fs::read_dir(&target)?.flatten() {
+            if entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())
+                    .with_context(|| format!("clear {}", entry.path().display()))?;
+            } else {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("clear {}", entry.path().display()))?;
+            }
+        }
+    }
+    std::fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
+    extract_zip(&bytes, &target).with_context(|| "extract patched pulsar")?;
+    flatten_single_folder(&target)?;
+    let exe = if cfg!(windows) { "pulsar_engine.exe" } else { "pulsar_engine" };
+    let Some(exe_path) = find_exe(&target, exe) else {
+        anyhow::bail!("{exe} не найден после распаковки — не тот zip?");
+    };
+    // The patched build answers --version with its identity JSON; anything
+    // else — including the startup hint alone — means an unpatched archive
+    // was handed in. Measured: the release exe exits 0 printing only the
+    // hint, so success-and-non-empty is NOT proof.
+    progress("pulsar (patched): --version probe…");
+    let output = std::process::Command::new(&exe_path).arg("--version").output()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let identity = text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let parsed: serde_json::Result<serde_json::Value> = serde_json::from_str(identity);
+    match parsed {
+        Ok(value) if value["name"] == "pulsar_engine" && value["capabilities"].is_array() => {
+            progress(&format!("pulsar (patched): {identity}"));
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "архив не отвечает identity JSON с capabilities — это не патченная сборка (релизный zip v0.3.3 остаётся scene-work only)"
+        ),
+    }
 }
 
 async fn install_one(spec: InstallSpec, dir: Option<PathBuf>, progress: &impl Fn(&str)) -> InstallReport {
@@ -85,7 +220,7 @@ async fn install_one(spec: InstallSpec, dir: Option<PathBuf>, progress: &impl Fn
 async fn install_one_inner(spec: &InstallSpec, dir: Option<PathBuf>, progress: &impl Fn(&str)) -> Result<()> {
     let target = dir.ok_or_else(|| anyhow::anyhow!("no managed install dir on this platform"))?;
     progress(&format!("{}: скачивание…", spec.name));
-    let bytes = download(spec.url, progress, spec.name).await?;
+    let bytes = download(&spec.url, progress, spec.name).await?;
     progress(&format!("{}: распаковка…", spec.name));
     std::fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
     extract_zip(&bytes, &target).with_context(|| format!("extract {}", spec.name))?;

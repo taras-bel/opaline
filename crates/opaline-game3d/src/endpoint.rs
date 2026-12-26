@@ -12,7 +12,10 @@ use std::path::PathBuf;
 
 /// The parsed endpoint file. Fields beyond the measured minimum stay
 /// optional: upstream documents `project` and `client_config` blocks that
-/// the v0.3.3 release does not write, and either shape must parse.
+/// the v0.3.3 release does not write, and either shape must parse. The
+/// patched engine (branch `opaline/headless-backend`) adds `capabilities`
+/// — `"headless"` there means the editor spawned as an off-screen backend
+/// and the supervisor needs no window banishing.
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpEndpoint {
     pub url: String,
@@ -20,6 +23,18 @@ pub struct McpEndpoint {
     pub pid: u32,
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl McpEndpoint {
+    /// The patched engine's announcement that it runs as a headless
+    /// backend: windows exist but are born off-screen, invisible to the
+    /// user, and the supervisor must not move them (it would only fight
+    /// the engine's own placement).
+    pub fn is_headless(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "headless")
+    }
 }
 
 /// The directory the editor writes endpoint files into.
@@ -135,5 +150,18 @@ mod tests {
         assert_eq!(endpoint.url, "http://127.0.0.1:47832/mcp");
         assert_eq!(endpoint.pid, 41256);
         assert!(endpoint.project.is_none(), "v0.3.3 writes no project field");
+        assert!(!endpoint.is_headless(), "the release build advertises nothing");
+    }
+
+    #[test]
+    fn patched_engine_advertises_headless_capability() {
+        let raw = r#"{
+            "url": "http://127.0.0.1:47833/mcp",
+            "token": "abc",
+            "pid": 41300,
+            "capabilities": ["headless"]
+        }"#;
+        let endpoint: McpEndpoint = serde_json::from_str(raw).unwrap();
+        assert!(endpoint.is_headless(), "the patch's capability is the negotiation channel");
     }
 }
