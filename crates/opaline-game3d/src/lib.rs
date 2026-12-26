@@ -10,6 +10,8 @@ pub mod endpoint;
 pub mod execute;
 pub mod gpu;
 pub mod install;
+#[cfg(feature = "rapier")]
+pub mod lab;
 pub mod object;
 pub mod pipeline;
 pub mod project;

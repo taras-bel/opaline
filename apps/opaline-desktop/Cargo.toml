@@ -32,6 +32,10 @@ pdf-extract = "0.12.1"
 base64 = "0.23.1"
 ureq = { version = "3", features = ["json"] }
 
+[features]
+# Forward the physics lab (rapier) to the game3d crate.
+rapier = ["opaline-game3d/rapier"]
+
 [dev-dependencies]
 cpui-test = "0.4.0"
 tempfile = "3"

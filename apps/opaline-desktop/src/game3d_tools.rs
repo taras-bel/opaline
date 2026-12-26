@@ -312,6 +312,26 @@ impl Tool for GameTool {
                 if let Ok(backend) = opaline_game3d::supervise::shared_pool().open(&root).await {
                     report["engine_problems"] = backend.client.problems().await.unwrap_or_else(|e| json!(format!("problems_list: {e:#}")));
                 }
+                // The physics lab rides the verify loop when the object
+                // carries a physics aspect and opaline was built with the
+                // lab (the rapier feature). The engine's verdict stays the
+                // authority — the lab catches nonsense numbers in
+                // milliseconds before anyone launches anything.
+                #[cfg(feature = "rapier")]
+                if report["cargo_check"] == json!("green") {
+                    if let Ok(object) =
+                        opaline_game3d::object::GameObject::load(&root.join("objects").join(format!("{}.object.json", "live_crate")))
+                    {
+                        if let Some(phys) = object.physics {
+                            let lab_object = opaline_game3d::lab::LabObject::new([0.6; 3], phys.mass as f32);
+                            let lab_report = opaline_game3d::lab::stability_probe(&lab_object, 180);
+                            report["physics_lab"] = serde_json::to_value(&lab_report).unwrap_or(json!({}));
+                        }
+                    }
+                }
+                if report.get("physics_lab").is_none() {
+                    report["physics_lab"] = json!("недоступна — сборка без rapier-фичи");
+                }
                 let green = report["cargo_check"] == json!("green");
                 if green {
                     Ok(json_output(report, self.name(), ctx))

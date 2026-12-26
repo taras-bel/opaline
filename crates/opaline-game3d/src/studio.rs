@@ -242,7 +242,16 @@ impl GameStudio {
                     save_error = None;
                     break;
                 }
-                Err(e) if attempt < 4 && format!("{e:#}").contains("no file yet") => {
+                // Retried: the boot hydration window ("no file yet") and
+                // transient Windows file locks on the atomic level replace
+                // ("Failed to atomically replace") — measured mid-test.
+                Err(e)
+                    if attempt < 4
+                        && {
+                            let text = format!("{e:#}");
+                            text.contains("no file yet") || text.contains("atomically replace")
+                        } =>
+                {
                     save_error = Some(e);
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 }
