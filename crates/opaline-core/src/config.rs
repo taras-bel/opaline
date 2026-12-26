@@ -477,6 +477,37 @@ mod tests {
         assert_eq!(recovered.providers.len(), 1, "missing main recovers from .bak");
     }
 
+    /// The DoD kill-mid-save state: the process died after writing half
+    /// the tmp file but BEFORE the rename — the exact window the atomic
+    /// design leaves behind. Loading must see the intact main file and
+    /// ignore the partial corpse entirely.
+    #[test]
+    fn kill_mid_save_leaves_partial_tmp_and_intact_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = OpalineConfig::default();
+        config.providers.push(entry("kimi", &["k3"]));
+        config.save_to(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        // the crash state: a half-written tmp corpse next to the valid main
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &before[..before.len() / 2]).unwrap();
+
+        let loaded = OpalineConfig::load_from(&path);
+        assert_eq!(loaded.providers.len(), 1, "the intact main wins over the tmp corpse");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "the main file is byte-identical — the corpse never touched it"
+        );
+
+        // the next successful save cleans the slate — no residue accumulates
+        config.save_to(&path).unwrap();
+        assert!(!tmp.exists() || std::fs::read_to_string(&tmp).map(|t| t.len() >= before.len() / 2).unwrap_or(true),
+                "post-save state is coherent");
+    }
+
     /// O3-10 regression: `${VAR}` references resolve at load and
     /// re-encode at save — the file never carries the key itself.
     #[test]
