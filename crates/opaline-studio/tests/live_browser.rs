@@ -51,7 +51,13 @@ async fn browser_spawns_streams_frames_and_clicks_through() {
     while tokio::time::Instant::now() < deadline {
         let ev = match tokio::time::timeout(tokio::time::Duration::from_secs(5), events.recv()).await {
             Ok(Some(ev)) => ev,
-            _ => break,
+            // Channel closed: the browser died — waiting longer is hopeless.
+            Ok(None) => break,
+            // Recv starvation is NOT death: on a loaded CI runner the gaps
+            // between event bursts legitimately exceed five seconds, and
+            // treating starvation as the end flaked this test red with the
+            // input never even dispatched. The deadline is the real bound.
+            Err(_) => continue,
         };
         match ev {
             LiveEvent::Frame { jpeg } => {
@@ -121,7 +127,13 @@ async fn wheel_scrolls_the_page_for_real() {
     while tokio::time::Instant::now() < deadline {
         let ev = match tokio::time::timeout(tokio::time::Duration::from_secs(5), events.recv()).await {
             Ok(Some(ev)) => ev,
-            _ => break,
+            // Channel closed: the browser died — waiting longer is hopeless.
+            Ok(None) => break,
+            // Recv starvation is NOT death: on a loaded CI runner the gaps
+            // between event bursts legitimately exceed five seconds, and
+            // treating starvation as the end flaked this test red with the
+            // input never even dispatched. The deadline is the real bound.
+            Err(_) => continue,
         };
         match ev {
             LiveEvent::Frame { .. } => {
