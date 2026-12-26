@@ -392,8 +392,34 @@ impl AgentRuntime {
         // silently undo the model's own context curation.
         if self.transcript_editing {
             let path = crate::transcript_edit::TranscriptProjection::path_for(&self.workspace, &session_id);
-            if let Some(edited) = crate::transcript_edit::load_edited(&path) {
+            if let Some((edited, watermark)) = crate::transcript_edit::load_edited_with_meta(&path) {
                 history = edited;
+                // Crash-window reconciliation: rows written to the
+                // append-only audit AFTER the projection's last stamp are
+                // reality the projection never saw — physically executed
+                // tool results most of all. Replacing history wholesale
+                // would silently eat them; append them instead, in order,
+                // parsed through the same role/parts path as the loader.
+                if let Some(wm) = watermark {
+                    let surplus: Vec<Message> = {
+                        let conn = sessions.store().lock();
+                        let mut stmt = conn
+                            .prepare("SELECT role, parts FROM messages WHERE session_id = ?1 AND id > ?2 ORDER BY id")
+                            .unwrap();
+                        stmt.query_map(rusqlite::params![session_id, wm], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .unwrap()
+                        .filter_map(|row| row.ok())
+                        .filter_map(|(role, parts)| {
+                            let role = serde_json::from_str::<opaline_providers::Role>(&format!("\"{role}\"")).ok()?;
+                            let parts = serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).ok()?;
+                            Some(Message { role, parts })
+                        })
+                        .collect()
+                    };
+                    history.extend(surplus);
+                }
             }
         }
         let mut projection = if self.transcript_editing {
@@ -823,13 +849,13 @@ impl AgentRuntime {
                         self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
                         // re-baseline so the note itself is part of the file
-                        let _ = proj.write(history);
+                        let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                     }
                     crate::transcript_edit::AdoptOutcome::Invalid { note } => {
                         let msg = Message::user(note);
                         self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
-                        let _ = proj.write(history);
+                        let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                     }
                 }
             }
@@ -842,7 +868,7 @@ impl AgentRuntime {
             // mistake.) The file the model edits shows the transcript as
             // it was at the last call — tail preservation covers the rest.
             if let Some(proj) = projection.as_deref_mut() {
-                let _ = proj.write(history);
+                let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
             }
 
             // The wire-grammar gate: canonical history may legally carry
@@ -899,8 +925,8 @@ impl AgentRuntime {
                     // with no edit in flight is the ordinary failure path.
                     let mut handled = false;
                     if let Some(proj) = projection.as_deref_mut() {
-                        if proj.edited_pending {
-                            let restored = proj.revert_to_last_good();
+                        if proj.edited_pending && is_shape_rejection(&e.to_string()) {
+                            let restored = proj.revert_to_last_good(history);
                             *history = restored;
                             let note = format!(
                                 "[opaline] the API rejected your edited transcript; the last accepted transcript was restored. Error: {}",
@@ -909,7 +935,7 @@ impl AgentRuntime {
                             let msg = Message::user(note);
                             self.persist(&sessions, session_id, seq, &msg)?;
                             history.push(msg);
-                            let _ = proj.write(history);
+                            let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                             handled = true;
                         }
                     }
@@ -1518,13 +1544,27 @@ impl AgentRuntime {
             }
         }
 
-        // Journal mutations before they happen.
+        // Journal mutations before they happen — but ONLY when the
+        // pre-state is honestly known. `.ok()` used to merge PermissionDenied
+        // with NotFound: an unreadable existing file journaled as "created
+        // by the agent", and rewind would then DELETE a user file. NotFound
+        // genuinely means creation; anything else means unrewindable, and
+        // an unrewindable mutation gets no row rather than a lying one.
+        let mut journal_row: Option<(i64, String)> = None;
         if matches!(risk, RiskClass::Write | RiskClass::Destructive) && matches!(name, "write_file" | "edit_file") {
             if let Some(rel) = args.get("path").and_then(Value::as_str) {
                 let full = self.workspace.join(rel);
-                let before = std::fs::read(&full).ok();
-                let journal = Journal::new(self.store.clone());
-                let _ = journal.record(session_id, seq, rel, name, before.as_deref());
+                let before = match std::fs::read(&full) {
+                    Ok(bytes) => Some(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                    Err(_) => None,
+                };
+                if let Some(before) = before {
+                    let journal = Journal::new(self.store.clone());
+                    if let Ok(id) = journal.record(session_id, seq, rel, name, before.as_deref()) {
+                        journal_row = Some((id, rel.to_string()));
+                    }
+                }
             }
         }
 
@@ -1549,6 +1589,17 @@ impl AgentRuntime {
                 _ = wait_for_interrupt(interrupt) => opaline_tools::error_output("interrupted by user during execution"),
             }
         };
+        // Stamp the post-mutation hash: rewind's currency check compares
+        // against THIS, and without the stamp every journaled file is
+        // permanently unverifiable — unrewindable by design default.
+        if let Some((row_id, rel)) = journal_row {
+            if !output.is_error {
+                if let Ok(after) = std::fs::read(self.workspace.join(&rel)) {
+                    let journal = Journal::new(self.store.clone());
+                    let _ = journal.fill_after_hash(row_id, &after);
+                }
+            }
+        }
         let preview: String = output.content.chars().take(160).collect();
         let _ = events.send(RuntimeEvent::ToolCompleted {
             id: id.into(),
@@ -1926,6 +1977,20 @@ async fn wait_for_interrupt(flag: &Arc<AtomicBool>) {
 /// (an in-memory bracketed harness note at the transcript tail, so it
 /// does not trust memories it cannot see). The note is deliberately NOT
 /// persisted: a session restarted twice must not compound it.
+/// The store watermark for transcript projections: MAX(message id) of
+/// the session, or None when the audit is empty. Rows beyond this id at
+/// restart time are the crash-window surplus the projection never saw.
+fn store_watermark(sessions: &SessionStore, session_id: &str) -> Option<i64> {
+    let conn = sessions.store().lock();
+    conn.query_row(
+        "SELECT MAX(id) FROM messages WHERE session_id = ?1",
+        rusqlite::params![session_id],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
 fn load_history_loudly(
     sessions: &SessionStore,
     session_id: &str,
@@ -2025,6 +2090,24 @@ fn honest_turn_status(stop: &str) -> &'static str {
         "leash-limit" => "leash-limit",
         _ => "done",
     }
+}
+
+/// Is this provider error plausibly caused by the transcript's CONTENT —
+/// the only errors for which reverting an in-flight edit makes sense.
+/// Network failures, rate limits and server crashes say nothing about the
+/// edit's validity: reverting on them destroys good work for a transport
+/// blip. The negative list wins over the positive — a 400-shaped message
+/// embedded in a timeout report is still a timeout.
+fn is_shape_rejection(err: &str) -> bool {
+    let e = err.to_lowercase();
+    const TRANSPORT: &[&str] = &[
+        "timeout", "timed out", "connection", "refused", "dns", "eof", "reset",
+        "429", "rate limit", "too many requests", "502", "503", "500 ", "unavailable",
+    ];
+    if TRANSPORT.iter().any(|t| e.contains(t)) {
+        return false;
+    }
+    e.contains("400") || e.contains("invalid") || is_context_overflow(err)
 }
 
 fn is_context_overflow(error: &str) -> bool {
@@ -2858,6 +2941,31 @@ mod compaction_tests {
             last.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("после компакции"))),
             "the newest message is intact at the tail"
         );
+    }
+
+    #[test]
+    fn shape_rejection_classifier_spares_transport_errors() {
+        // Network blips and rate limits say nothing about an edit's validity.
+        for transport in [
+            "connection refused",
+            "request timed out after 30s",
+            "429 too many requests",
+            "rate limit exceeded",
+            "502 bad gateway",
+            "error sending request: eof",
+        ] {
+            assert!(
+                !is_shape_rejection(transport),
+                "transport error must not trigger edit revert: {transport}"
+            );
+        }
+        for shape in [
+            "400 Bad Request: invalid messages",
+            "invalid_request_error",
+            "context length exceeded",
+        ] {
+            assert!(is_shape_rejection(shape), "shape error triggers revert: {shape}");
+        }
     }
 
     #[tokio::test]

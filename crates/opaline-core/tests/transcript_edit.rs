@@ -158,7 +158,7 @@ fn revert_restores_the_last_accepted_state() {
     assert!(proj.edited_pending, "the edit is provisional until accepted");
 
     // The API rejects: revert yields the pre-edit state.
-    let restored = proj.revert_to_last_good();
+    let restored = proj.revert_to_last_good(&adopted);
     let text = restored[0].parts.iter().find_map(|p| match p {
         Part::Text { text } => Some(text.as_str()),
         _ => None,
@@ -184,7 +184,7 @@ fn confirmed_edit_becomes_the_new_revert_target() {
     assert!(!proj.edited_pending);
 
     // A later rejection now reverts to the EDITED state, not the original.
-    let restored = proj.revert_to_last_good();
+    let restored = proj.revert_to_last_good(&[]);
     let text = restored[0].parts.iter().find_map(|p| match p {
         Part::Text { text } => Some(text.as_str()),
         _ => None,
@@ -391,4 +391,127 @@ async fn mid_turn_edit_is_adopted_into_the_next_request() {
         "the tail — the edit's own tool result — must survive the edit:\n{post}"
     );
     assert!(post.contains("go"), "the kept first message survives:\n{post}");
+}
+
+#[test]
+fn revert_preserves_physically_executed_tool_results() {
+    // The crown invariant: a revert rewrites the transcript BACK, never
+    // sideways. The tool result that physically ran after the edit was
+    // adopted is a fact of the world — dropping it teaches the transcript
+    // to lie about what happened.
+    let dir = tempfile::tempdir().unwrap();
+    let accepted = vec![user("original")];
+    let mut proj = TranscriptProjection::open(dir.path(), "s", &accepted);
+
+    let edited = serde_json::json!({"messages": [serde_json::to_value(user("edited-state")).unwrap()]});
+    std::fs::write(proj.file_path(), serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    let mut live = match proj.adopt_if_edited(&accepted) {
+        AdoptOutcome::Adopted { messages, .. } => messages,
+        _ => panic!("setup adoption must succeed"),
+    };
+
+    // A tool physically executes after adoption — a file got written
+    // somewhere, reality changed. This MUST survive any revert.
+    live.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall {
+            id: "call-real".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        }],
+    });
+    live.push(Message {
+        role: Role::Tool,
+        parts: vec![Part::ToolResult {
+            call_id: "call-real".into(),
+            content: "file written: /etc/proof".into(),
+            is_error: false,
+        }],
+    });
+
+    let restored = proj.revert_to_last_good(&live);
+    let has_proof = restored.iter().any(|m| {
+        m.parts.iter().any(|p| matches!(p, Part::ToolResult { content, .. } if content.contains("/etc/proof")))
+    });
+    assert!(has_proof, "the executed tool result must survive the revert — it is reality, not edit");
+    let has_original = restored.iter().any(|m| {
+        m.parts.iter().any(|p| matches!(p, Part::Text { text } if text == "original"))
+    });
+    assert!(has_original, "the last accepted state is still the revert base");
+}
+
+#[test]
+fn merged_validation_rejects_tail_orphaning_deletions() {
+    // The structural hole the merge-order fix closes: the model deletes a
+    // call from the edited prefix while its result sits in the unwritten
+    // tail — a pre-merge check validates each piece separately and both
+    // look fine; the merged whole is wire-illegal.
+    let dir = tempfile::tempdir().unwrap();
+    // Baseline: a call+result pair in the transcript.
+    let baseline = vec![
+        user("start"),
+        Message {
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall { id: "c1".into(), name: "read_file".into(), arguments: "{}".into() }],
+        },
+    ];
+    let mut proj = TranscriptProjection::open(dir.path(), "s", &baseline);
+
+    // The tail: c1's result landed AFTER the projection write — the exact
+    // mid-flight state of a real turn.
+    let mut live = baseline.clone();
+    live.push(Message {
+        role: Role::Tool,
+        parts: vec![Part::ToolResult { call_id: "c1".into(), content: "data".into(), is_error: false }],
+    });
+
+    // The edit deletes the assistant message carrying call c1 — with the
+    // result in the tail, the merged transcript orphans it.
+    let edited = serde_json::json!({"messages": [serde_json::to_value(user("start")).unwrap()]});
+    std::fs::write(proj.file_path(), serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    match proj.adopt_if_edited(&live) {
+        AdoptOutcome::Invalid { note } => {
+            assert!(note.contains("wire grammar") || note.contains("c1"), "the orphan is named: {note}");
+        }
+        AdoptOutcome::Adopted { .. } => panic!("a tail-orphaning edit must NOT be adopted"),
+        AdoptOutcome::Unchanged => panic!("the edit exists — unchanged is impossible"),
+    }
+}
+
+#[test]
+fn rejected_edits_are_preserved_on_disk() {
+    // The model's edit is her work product: rejection must not silently
+    // clobber it with the next projection write. The copy is named in the
+    // note so she can read what the validator saw.
+    let dir = tempfile::tempdir().unwrap();
+    let accepted = vec![user("x")];
+    let mut proj = TranscriptProjection::open(dir.path(), "s", &accepted);
+
+    std::fs::write(proj.file_path(), "this is not json at all").unwrap();
+    let note = match proj.adopt_if_edited(&accepted) {
+        AdoptOutcome::Invalid { note } => note,
+        _ => panic!("unparseable must reject"),
+    };
+    assert!(note.contains("rejected-"), "the note names the preservation file: {note}");
+    let rejected: Vec<_> = std::fs::read_dir(dir.path().join(".opaline"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("rejected-"))
+        .collect();
+    assert_eq!(rejected.len(), 1, "exactly one preservation copy on disk");
+    let body = std::fs::read_to_string(rejected[0].path()).unwrap();
+    assert_eq!(body, "this is not json at all", "the copy is byte-exact her edit");
+}
+
+
+#[test]
+fn watermark_roundtrips_through_the_projection_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = vec![user("stamped")];
+    let mut proj = TranscriptProjection::open(dir.path(), "s", &history);
+    proj.write_stamped(&history, Some(4242)).unwrap();
+    let (loaded, watermark) = opaline_core::transcript_edit::load_edited_with_meta(proj.file_path())
+        .expect("stamped projection loads");
+    assert_eq!(watermark, Some(4242), "the watermark survives the roundtrip");
+    assert_eq!(loaded.len(), 1);
 }

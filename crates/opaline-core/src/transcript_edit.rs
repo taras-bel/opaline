@@ -54,6 +54,11 @@ pub struct TranscriptProjection {
     last_good: Vec<Message>,
     /// An adopted edit not yet accepted by the API — provisional state.
     pub edited_pending: bool,
+    /// History length at the moment the pending edit was adopted. The
+    /// revert target is last_good PLUS whatever was appended after this
+    /// mark — those messages are physically executed tool results, and
+    /// a revert that drops them rewrites reality.
+    len_at_adoption: usize,
 }
 
 impl TranscriptProjection {
@@ -72,6 +77,7 @@ impl TranscriptProjection {
             saved_len: 0,
             last_good: current.to_vec(),
             edited_pending: false,
+            len_at_adoption: 0,
         };
         // First write establishes the baseline the edit-detection diffs.
         let _ = proj.write(current);
@@ -87,10 +93,17 @@ impl TranscriptProjection {
     /// a read-only workspace must not kill the turn; editing simply
     /// doesn't work there.
     pub fn write(&mut self, messages: &[Message]) -> std::io::Result<()> {
+        self.write_stamped(messages, None)
+    }
+
+    /// write + the store watermark — see render_with_watermark for why
+    /// the stamp exists. Callers without store access degrade to plain
+    /// write; the runtime path always stamps.
+    pub fn write_stamped(&mut self, messages: &[Message], watermark: Option<i64>) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let body = render(messages);
+        let body = render_with_watermark(messages, watermark);
         std::fs::write(&self.path, &body)?;
         self.sha = sha256(body.as_bytes());
         self.saved_len = messages.len();
@@ -114,30 +127,52 @@ impl TranscriptProjection {
         if sha256(body.as_bytes()) == self.sha {
             return AdoptOutcome::Unchanged;
         }
-        let messages: Vec<Message> = match parse(&body) {
-            Ok(m) => m,
-            Err(e) => {
-                return AdoptOutcome::Invalid {
-                    note: format!("[opaline] transcript file was edited but could not be loaded ({e}); the previous transcript is used."),
-                };
+        // The model's edit is her work product: before ANY rejection
+        // path, the edited file is copied aside — the next projection
+        // write would otherwise overwrite it, and the error note alone
+        // cannot reconstruct what she actually wrote. The copy is named
+        // in the note so she can read her own failed edit and fix it.
+        let preserve_rejected = |why: &str| -> AdoptOutcome {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let copy = self.path.with_extension(format!("rejected-{stamp}.json"));
+            let _ = std::fs::write(&copy, &body);
+            AdoptOutcome::Invalid {
+                note: format!("[opaline] transcript edit rejected: {why}; the previous transcript is used. Your edited file was preserved at {} — read it to see what the validator saw.", copy.display()),
             }
         };
-        if let Err(reason) = validate_structure(&messages) {
-            return AdoptOutcome::Invalid {
-                note: format!("[opaline] transcript edit rejected structurally: {reason}; the previous transcript is used."),
-            };
-        }
+        let messages: Vec<Message> = match parse(&body) {
+            Ok(m) => m,
+            Err(e) => return preserve_rejected(&format!("could not be loaded ({e})")),
+        };
         // Tail preservation: everything appended since the write —
         // the edit command's own result, meter lines, steering — is
         // re-appended after the edited prefix. Losing it would be the
         // edit silently eating the present.
         let tail: Vec<Message> = current.iter().skip(self.saved_len).cloned().collect();
-        let mut adopted = messages;
         let tail_len = tail.len();
+        let mut adopted = messages;
         adopted.extend(tail);
+        // Validation runs on the MERGED transcript — validating the edit
+        // alone was the structural hole: the model can legally delete a
+        // call whose result sits in the not-yet-written tail, and a
+        // pre-merge check cannot see the breakage. The wire-grammar
+        // validator rides second: pairing alone is necessary, not
+        // sufficient — ordering, adjacency and duplicates are what the
+        // strict providers 400 on.
+        if let Err(reason) = validate_structure(&adopted) {
+            return preserve_rejected(&reason);
+        }
+        let violations = opaline_providers::normalize::validate_wire_grammar(&adopted);
+        if !violations.is_empty() {
+            return preserve_rejected(&format!("wire grammar: {}", violations.join("; ")));
+        }
         let kept = if tail_len > 0 { format!(", {tail_len} recent messages kept") } else { String::new() };
         let before = current.len();
         self.saved_len = adopted.len() - tail_len; // the edit becomes the new baseline prefix
+        self.len_at_adoption = adopted.len();
         self.edited_pending = true;
         // Re-baseline the hash so the same file isn't re-adopted every
         // iteration — the sha now matches what we just consumed.
@@ -149,10 +184,19 @@ impl TranscriptProjection {
     }
 
     /// The API rejected the transcript — revert to the last accepted
-    /// state. Returns the restored messages for history replacement.
-    pub fn revert_to_last_good(&mut self) -> Vec<Message> {
+    /// state, WITHOUT dropping what physically happened since the edit:
+    /// tool results executed after adoption are real-world facts (files
+    /// written, commands run) and a revert that erases them teaches the
+    /// transcript to lie about reality. They are appended on top of
+    /// last_good, exactly as tail preservation appends them on top of an
+    /// edit — the same invariant in both directions.
+    pub fn revert_to_last_good(&mut self, current: &[Message]) -> Vec<Message> {
         self.edited_pending = false;
-        self.last_good.clone()
+        let mut restored = self.last_good.clone();
+        if current.len() > self.len_at_adoption {
+            restored.extend(current.iter().skip(self.len_at_adoption).cloned());
+        }
+        restored
     }
 
     /// The API accepted the provisional edit — promote it to the
@@ -169,15 +213,37 @@ impl TranscriptProjection {
 /// None on any defect — a corrupt file must never replace a good store
 /// rebuild, it just means "no edited context to continue".
 pub fn load_edited(path: &Path) -> Option<Vec<Message>> {
+    load_edited_with_meta(path).map(|(messages, _)| messages)
+}
+
+/// The load-plus-watermark variant: restart reconciliation needs to
+/// know how much of the append-only store this projection already
+/// covers — rows written after the stamp are the crash-window surplus
+/// the caller must re-append, or the projection silently eats reality.
+pub fn load_edited_with_meta(path: &Path) -> Option<(Vec<Message>, Option<i64>)> {
     let body = std::fs::read_to_string(path).ok()?;
+    let watermark = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("_opaline_meta")?.get("store_watermark")?.as_i64());
     let messages = parse(&body).ok()?;
     validate_structure(&messages).ok()?;
-    if messages.is_empty() { None } else { Some(messages) }
+    if messages.is_empty() { None } else { Some((messages, watermark)) }
 }
 
 fn render(messages: &[Message]) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({ "messages": messages }))
-        .unwrap_or_else(|_| "{\"messages\":[]}".into())
+    render_with_watermark(messages, None)
+}
+
+fn render_with_watermark(messages: &[Message], watermark: Option<i64>) -> String {
+    // The watermark is the store's MAX(message id) at projection time —
+    // rows beyond it were written to the append-only audit AFTER this
+    // projection and must not silently drop out at restart. The file's
+    // consumers ignore unknown top-level keys, so the meta rides free.
+    let mut root = serde_json::json!({ "messages": messages });
+    if let Some(wm) = watermark {
+        root["_opaline_meta"] = serde_json::json!({ "store_watermark": wm });
+    }
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{\"messages\":[]}".into())
 }
 
 fn parse(body: &str) -> anyhow::Result<Vec<Message>> {

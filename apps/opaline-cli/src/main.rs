@@ -266,6 +266,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Rewind workspace files to their state before a turn — the safe
+    /// instrument over the edit journal. Files changed by anything other
+    /// than the journaled mutations are conflicts, never silent overwrites.
+    Undo {
+        /// Addressing: repo-name/workspace-name.
+        #[arg(long)]
+        workspace: String,
+        /// Session whose edits to rewind — the most recent one by default.
+        #[arg(long)]
+        session: Option<String>,
+        /// Rewind this turn and everything after it; default is the latest
+        /// journaled turn only.
+        #[arg(long)]
+        turn: Option<i64>,
+    },
     /// Promote a vault procedure into a project skill (§3.3 promotion):
     /// the note's body becomes `.opaline/skills/<slug>/SKILL.md`, activatable
     /// by every future session of every workspace of this repo.
@@ -464,6 +479,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Reflect { workspace, session, mode, json } => {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
+        Commands::Undo { workspace, session, turn } => undo(&workspace, session, turn),
         Commands::Promote { workspace, note, slug, description, json } => {
             promote(&workspace, &note, slug, description, json)
         }
@@ -1866,6 +1882,59 @@ async fn send(
 /// procedure the vault holds IS the skill body, because a paraphrase would
 /// drift from what was actually verified. Editing for activation quality
 /// is a human pass over the resulting file, not the machine's guess.
+/// Rewind workspace files to their pre-turn state through the edit
+/// journal. The safety lives in the journal itself — currency-check by
+/// after-hash, conflicts instead of silent overwrites; this command is
+/// the thinnest possible shell over it: resolve, rewind, report.
+fn undo(address: &str, session: Option<String>, turn: Option<i64>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let (fleet, _) = fleet_cli::open_fleet()?;
+    let ws = fleet_cli::resolve(&fleet, address)?;
+    let ws_path = std::path::Path::new(&ws.path);
+    let store = Store::open(ws_path)?;
+    let sessions = opaline_core::SessionStore::new(store.clone());
+    let session_id = match session {
+        Some(s) => s,
+        None => sessions
+            .list_sessions()?
+            .into_iter()
+            .next()
+            .map(|s| s.id)
+            .context("no sessions in this workspace yet — nothing to undo")?,
+    };
+    let journal = opaline_core::Journal::new(store);
+    let turn_seq = match turn {
+        Some(t) => t,
+        None => journal
+            .entries(&session_id)?
+            .iter()
+            .map(|e| e.turn_seq)
+            .max()
+            .context("no journaled edits in this session — nothing to undo")?,
+    };
+    let outcome = journal.rewind_to_before_turn(&session_id, turn_seq, ws_path)?;
+    for path in &outcome.restored {
+        println!("restored: {path}");
+    }
+    for conflict in &outcome.conflicts {
+        println!("conflict: {conflict}");
+    }
+    if outcome.restored.is_empty() && outcome.conflicts.is_empty() {
+        println!("nothing journaled for turn {turn_seq} — nothing to undo");
+    } else if !outcome.conflicts.is_empty() {
+        println!(
+            "
+{} file(s) rewound, {} conflicted — conflicts keep both the file and the journal row; merge by hand.",
+            outcome.restored.len(),
+            outcome.conflicts.len()
+        );
+    } else {
+        println!("
+{} file(s) rewound to before turn {turn_seq}.", outcome.restored.len());
+    }
+    Ok(())
+}
+
 fn promote(
     address: &str,
     note_path: &str,
