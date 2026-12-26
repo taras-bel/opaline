@@ -10,6 +10,7 @@ pub mod failover;
 pub mod gemini;
 pub mod openai;
 pub mod text_tools;
+pub mod normalize;
 pub mod opencode;
 pub mod types;
 
@@ -19,6 +20,7 @@ pub use gemini::Gemini;
 pub use failover::{Failover, Link};
 pub use openai::OpenAiCompatible;
 pub use opencode::OpenCode;
+pub use normalize::{normalize_for_wire, validate_wire_grammar, WireStrict};
 pub use types::{CompletionRequest, Message, Part, ProviderEvent, Role, ToolSpec, Usage};
 
 use futures::Stream;
@@ -63,6 +65,20 @@ pub(crate) fn truncate_on_boundary(text: &str, max: usize) -> String {
 pub trait Provider: Send + Sync {
     async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream>;
     fn name(&self) -> &str;
+}
+
+/// Blanket forwarding for shared providers: wrappers (WireStrict,
+/// Failover) compose over the Arc-owned construction every runtime and
+/// test harness actually uses, without forcing an unwrap of the Arc.
+#[async_trait::async_trait]
+impl<P: Provider + ?Sized> Provider for std::sync::Arc<P> {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        (**self).stream_completion(req).await
+    }
+
+    fn name(&self) -> &str {
+        (**self).name()
+    }
 }
 
 #[async_trait::async_trait]

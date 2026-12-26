@@ -121,13 +121,38 @@ impl OpenAiCompatible {
                     }
                 };
                 buf.extend_from_slice(&chunk);
-                // SSE events are separated by blank lines.
-                while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-                    let event_bytes: Vec<u8> = buf.drain(..pos + 2).collect();
+                // SSE events are separated by blank lines — but the spec
+                // allows CRLF line endings, and a strict \n\n scan never
+                // fires on a \r\n\r\n stream: the buffer grows forever, no
+                // event ever parses, the turn hangs until the socket dies.
+                // find_event_end accepts both shapes (and mixed streams).
+                while let Some(end) = find_event_end(&buf) {
+                    let event_bytes: Vec<u8> = buf.drain(..end).collect();
+                    // Decoding happens per-EVENT, never per TCP chunk: a
+                    // multibyte character split across packets is whole
+                    // again by the time its event boundary arrives.
                     let event = String::from_utf8_lossy(&event_bytes);
-                    for line in event.lines() {
-                        let Some(data) = line.strip_prefix("data:") else { continue };
-                        let data = data.trim();
+                    // The spec concatenates multiple data: lines of one
+                    // event with \n. OpenAI-family servers send exactly one
+                    // data line per event, so the concatenated form IS the
+                    // payload in practice; the per-line fallback covers a
+                    // server that frames several independent payloads into
+                    // one event block.
+                    let data_lines: Vec<String> = event
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data:").map(|d| d.trim().to_string()))
+                        .filter(|d| !d.is_empty())
+                        .collect();
+                    if data_lines.is_empty() {
+                        continue;
+                    }
+                    let concatenated = data_lines.join("\n");
+                    let payloads: Vec<&str> = if concatenated == "[DONE]" || serde_json::from_str::<Value>(&concatenated).is_ok() {
+                        vec![concatenated.as_str()]
+                    } else {
+                        data_lines.iter().map(String::as_str).collect()
+                    };
+                    for data in payloads {
                         if data == "[DONE]" {
                             // Wire order is: deltas → finish chunk → usage chunk → [DONE].
                             // Emit Done here, once, with the remembered reason — never at
@@ -191,9 +216,65 @@ impl OpenAiCompatible {
                     }
                 }
             }
+            // EOF without [DONE]: the socket closed but the completion
+            // never terminated cleanly. Partial tool-call arguments used
+            // to flow downstream as if complete — the runtime then
+            // "recovered" them into an executable shape, which is how a
+            // truncated stream became an unintended tool invocation.
+            // Finish-without-done is the one tolerant case: the server
+            // was sloppy about the sentinel but the generation itself is
+            // complete by definition, so nothing can have been lost.
+            match pending_finish {
+                // finish_reason means the generation itself is complete —
+                // tool calls included — so a sloppy server that merely
+                // forgot the sentinel loses nothing by closing early.
+                Some(reason) => {
+                    for index in &open_tools {
+                        yield ProviderEvent::ToolCallEnd { index: *index };
+                    }
+                    yield ProviderEvent::Done { stop_reason: reason };
+                }
+                // No finish, no sentinel: truncation is unknowable and
+                // partial arguments may be mid-token. Error honestly —
+                // the runtime discards the partial response and retries
+                // instead of executing a truncated call.
+                None => {
+                    yield ProviderEvent::Error {
+                        message: "stream ended without [DONE] or finish_reason — truncated completion, partial output discarded".into(),
+                        retryable: true,
+                    };
+                }
+            }
         };
         Ok(Box::pin(stream))
     }
+}
+
+/// Find the end of the next complete SSE event in the buffer — the byte
+/// position just past the blank-line separator. SSE blank lines come as
+/// `\n\n` on LF streams and `\r\n\r\n` on CRLF ones; a `\n` sitting at the
+/// very end of the buffer is undecidable (it could start either shape or
+/// be ordinary content), so the scan waits for more bytes instead of
+/// guessing.
+fn find_event_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == b'\n' {
+            if i + 1 < buf.len() && buf[i + 1] == b'\n' {
+                return Some(i + 2);
+            }
+            if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
+                return Some(i + 3);
+            }
+            let undecidable_at_end = i + 1 == buf.len()
+                || (buf[i + 1] == b'\r' && i + 2 == buf.len());
+            if undecidable_at_end {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn serialize_message(m: &Message, out: &mut Vec<Value>) {

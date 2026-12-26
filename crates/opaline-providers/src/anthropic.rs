@@ -53,7 +53,29 @@ impl Anthropic {
     }
 
     fn body(req: &CompletionRequest) -> Value {
-        let messages: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
+        // Anthropic requires alternating roles AND every tool_result of a
+        // batch packed into the FIRST user message after the tool_use —
+        // one canonical Role::Tool message per result would emit one user
+        // wire message PER RESULT, which is neither alternating nor packed.
+        // Normalization (normalize_for_wire) guarantees the results sit
+        // contiguously with any trailing user note right behind them, so
+        // merging consecutive same-role wire messages yields exactly the
+        // shape the API demands: tool_result blocks first, text after.
+        let serialized: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
+        let mut messages: Vec<Value> = Vec::with_capacity(serialized.len());
+        for msg in serialized {
+            let role = msg["role"].as_str().unwrap_or("").to_string();
+            if let Some(last) = messages.last_mut() {
+                if last["role"].as_str() == Some(role.as_str()) {
+                    let mut incoming = msg["content"].as_array().cloned().unwrap_or_default();
+                    if let Some(existing) = last["content"].as_array_mut() {
+                        existing.append(&mut incoming);
+                        continue;
+                    }
+                }
+            }
+            messages.push(msg);
+        }
         let tools: Vec<Value> = req
             .tools
             .iter()
