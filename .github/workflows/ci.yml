@@ -35,9 +35,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+      # cargo build compiles bins/libs only — a broken TEST literal (the
+      # classic missing-field struct literal after a config evolution) sails
+      # through it and fails CI minutes later, or worse, sails through a
+      # pipeline that never gets to the test step. check --all-targets is
+      # the fast, complete compile gate and runs FIRST.
+      - name: Check all targets (libs, bins, tests, benches)
+        run: cargo check --workspace --all-targets
       - name: Build workspace
         run: cargo build --workspace
-      # Tests requiring live inference or local services skip gracefully
-      # without their environment — CI verifies compilation and offline logic.
+      # Tests requiring live inference or local services print an
+      # OPALINE-SKIP marker and pass trivially without their environment —
+      # CI verifies compilation and offline logic, and the summary step
+      # below keeps exactly what was NOT verified visible instead of
+      # letting a fast green run masquerade as a verified one.
       - name: Tests
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast -- --show-output 2>&1 | tee test-log.txt
+      - name: Live-scenario skip summary
+        if: always()
+        shell: bash
+        run: |
+          SKIPS=$(grep -h "OPALINE-SKIP" test-log.txt | sort -u)
+          if [ -n "$SKIPS" ]; then
+            echo "Live scenarios NOT verified in this run (missing keys/tools):"
+            echo "$SKIPS" | sed 's/^/  - /'
+          else
+            echo "No live-scenario skips recorded."
+          fi
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}
+          path: test-log.txt
+          if-no-files-found: ignore
