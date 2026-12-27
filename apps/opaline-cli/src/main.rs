@@ -339,6 +339,44 @@ enum Commands {
         #[arg(long)]
         allow_workspace_write_import: bool,
     },
+    /// Static security triage over a findings JSON: adversarial
+    /// N-vote verification in fresh isolated contexts, machine-clamped
+    /// severity, checkpointed resume. Headless — no interactive questions.
+    SecTriage {
+        /// Findings JSON: {"findings": [{path, line, rule_id, scanner, title}]}.
+        /// Required unless --resume is given.
+        findings_path: Option<PathBuf>,
+        /// Workspace root the findings are confined to.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Independent verifier votes per finding: 1, 3 or 5.
+        #[arg(long, default_value = "3")]
+        votes: usize,
+        /// Additional false-positive rules file (defaults to .opaline/security/fp-rules.txt).
+        #[arg(long)]
+        fp_rules: Option<PathBuf>,
+        /// Start a new run even if an unfinished one exists (history is kept).
+        #[arg(long)]
+        fresh: bool,
+        /// Export directory for TRIAGE.md/TRIAGE.json.
+        #[arg(long, default_value = ".opaline/security")]
+        out: PathBuf,
+        /// Resume an interrupted run by id instead of starting fresh.
+        #[arg(long)]
+        resume: Option<String>,
+        /// Model id passed to the endpoint.
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+        /// OpenAI-compatible base URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        /// Provider wire kind: openai-compatible, anthropic, gemini.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
+        /// API key (or OPALINE_API_KEY env).
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
+    },
     /// MCP server over stdio — exposes the fleet read surface to external
     /// agents (the supervisor pattern, §2.9).
     Mcp,
@@ -543,6 +581,9 @@ async fn main() -> anyhow::Result<()> {
         // yields nothing here and the sync loop keeps framing simple.
         Commands::SubagentsImport { dir, out, overwrite, allow_workspace_write_import } => {
             subagents_import(&dir, &out, overwrite, allow_workspace_write_import)
+        }
+        Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
+            sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2604,6 +2645,127 @@ fn imported_read_tools() -> Vec<String> {
         .map(|t| t.name().to_string())
         .filter(|n| !EXCLUDED.contains(&n.as_str()))
         .collect()
+}
+
+/// Headless static security triage (O5-09). The CLI prints the cost
+/// bound BEFORE starting — candidates x votes verifier calls plus one
+/// questionnaire per confirmed finding — because inference is money and
+/// a headless user cannot be asked mid-run.
+async fn sec_triage(
+    findings_path: Option<PathBuf>,
+    repo: &PathBuf,
+    votes: usize,
+    fp_rules: Option<PathBuf>,
+    fresh: bool,
+    out: &PathBuf,
+    resume: Option<String>,
+    model: &str,
+    base_url: &str,
+    kind: &str,
+    api_key: Option<String>,
+) -> anyhow::Result<()> {
+    if ![1, 3, 5].contains(&votes) {
+        anyhow::bail!("--votes must be 1, 3 or 5 (got {votes})");
+    }
+    let repo = repo
+        .canonicalize()
+        .with_context(|| format!("repo {} does not exist", repo.display()))?;
+    let store = Store::open(&repo)?;
+    let ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
+
+    // The verifier toolset is structurally read-only: read_file, list_dir,
+    // grep, glob, code_search — no shell, no writes, no network, whatever
+    // the parent session's mode. This is a mechanical guarantee (the tools
+    // do not exist in the child), not a prompt request.
+    let verifier_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+        Arc::new(opaline_tools::fs::ReadFile),
+        Arc::new(opaline_tools::fs::ListDir),
+        Arc::new(opaline_tools::search::Grep),
+        Arc::new(opaline_tools::search::Glob),
+        Arc::new(opaline_tools::cqs::CodeSearch),
+    ];
+    let engine = PermissionEngine::new(PermissionMode::Auto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
+    let fanout = opaline_core::sec_pipeline::VerifierFanout::new(
+        provider.clone(),
+        verifier_tools,
+        store.clone(),
+        engine,
+        handler,
+        model.to_string(),
+        repo.clone(),
+    );
+
+    // The excerpt reader quotes ±5 lines around the finding's line —
+    // the verifier sees the exact code under accusation, confined reads
+    // do the rest.
+    let repo_for_excerpt = repo.clone();
+    let read_excerpt = move |path: &str, line: u32| -> Option<String> {
+        let full = repo_for_excerpt.join(path);
+        let text = std::fs::read_to_string(full).ok()?;
+        let lines: Vec<&str> = text.lines().collect();
+        let idx = (line as usize).saturating_sub(1);
+        let start = idx.saturating_sub(5);
+        let end = (idx + 6).min(lines.len());
+        if start >= lines.len() {
+            return None;
+        }
+        Some(
+            lines[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{}: {}", start + i + 1, l))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+
+    let config = opaline_core::sec_run::TriageConfig { votes, fp_rules_path: fp_rules, fresh };
+    let workspace_hash = opaline_core::sec_threat_model::sha256_hex(repo.to_string_lossy().as_bytes());
+
+    let report = if let Some(run_id) = resume {
+        eprintln!("[sec-triage] resuming run {run_id}");
+        opaline_core::sec_run::resume_static_triage(
+            &ledger, &fanout, &provider, model, &repo, &run_id, &config, &read_excerpt,
+        )
+        .await?
+    } else {
+        let findings_path = findings_path
+            .ok_or_else(|| anyhow::anyhow!("findings-path is required unless --resume is given"))?;
+        let (inputs, input_warnings) = opaline_core::sec_run::load_findings_json(&findings_path, &repo, &store)?;
+        if inputs.is_empty() {
+            anyhow::bail!("no confined findings in {} — nothing to triage", findings_path.display());
+        }
+        // The honest cost bound, printed before a single token is spent.
+        eprintln!(
+            "[sec-triage] {} findings, {votes} votes each — at most {} verifier calls + 1 questionnaire per confirmed finding",
+            inputs.len(),
+            inputs.len() * votes,
+        );
+        for w in &input_warnings {
+            eprintln!("[sec-triage] input warning: {w}");
+        }
+        opaline_core::sec_run::run_static_triage(
+            &ledger, &fanout, &provider, model, &repo, inputs, input_warnings, &config, &workspace_hash, &read_excerpt,
+        )
+        .await?
+    };
+
+    let (md_path, json_path) = opaline_core::sec_run::export_report(&report, out)?;
+    let confirmed = report.rows.iter().filter(|r| r.outcome == opaline_core::sec_triage::TallyOutcome::Exploitable).count();
+    let fps = report.rows.iter().filter(|r| r.outcome == opaline_core::sec_triage::TallyOutcome::LikelyFp).count();
+    let inconclusive = report.rows.iter().filter(|r| r.outcome == opaline_core::sec_triage::TallyOutcome::Inconclusive).count();
+    let rejected = report.rows.iter().filter(|r| r.outcome == opaline_core::sec_triage::TallyOutcome::RejectedThreatModel).count();
+    println!(
+        "triage run {}: {} statically confirmed, {} likely fp, {} inconclusive, {} threat-model rejected",
+        report.run_id, confirmed, fps, inconclusive, rejected
+    );
+    println!("report: {} | {}", md_path.display(), json_path.display());
+    for w in &report.warnings {
+        println!("WARNING: {w}");
+    }
+    Ok(())
 }
 
 fn subagents_import(

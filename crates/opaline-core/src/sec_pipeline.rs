@@ -91,17 +91,18 @@ impl VerifierFanout {
             let reply = match raw {
                 Ok(text) => parse_verdict_reply(&text),
                 Err(e) => {
-                    // a failed vote is uncertain-with-parse-error, never
-                    // silently dropped — the denominator must feel it
-                    crate::sec_verdict::VerdictReply {
-                        verdict: Verdict::Uncertain,
-                        evidence_refs: vec![],
-                        disproof_attempts: vec![],
-                        threat_model_conflict: None,
-                        confidence_note: format!("vote execution failed: {e:#}"),
-                        parse_error: true,
-                        raw_excerpt: String::new(),
-                    }
+                    // The line that matters: bytes RECEIVED but unparseable
+                    // are a paid uncertain vote (the denominator feels them);
+                    // a call that never completed is no vote at all. Recording
+                    // a fake for a dead call would forge checkpoint progress
+                    // and steal the re-payment resume owes. Propagate instead:
+                    // the run halts honestly, and the next --resume re-pays
+                    // exactly this vote.
+                    return Err(e).map_err(|err| {
+                        err.context(format!(
+                            "verifier vote {idx} for {finding_id} never completed —                              the vote is unpaid and resume will re-run it"
+                        ))
+                    });
                 }
             };
             ledger.record_vote(

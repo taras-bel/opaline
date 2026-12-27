@@ -19,6 +19,7 @@ pub struct LedgerFinding {
     pub line: u32,
     pub redacted_title: String,
     pub status: FindingStatus,
+    pub payload_json: String,
 }
 
 pub struct SecLedger {
@@ -77,7 +78,7 @@ impl SecLedger {
         conn.execute(
             "INSERT INTO sec_findings (id, run_id, fingerprint, rule_id, path, line, redacted_title, payload_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-            rusqlite::params![id, run_id, fingerprint, rule_id, path, line, redacted_title, payload_json, now],
+            rusqlite::params![id, run_id, fingerprint, rule_id, path, line, crate::sec_redact::redact_secrets(redacted_title), crate::sec_redact::redact_secrets(payload_json), now],
         )?;
         drop(conn);
         Ok(id)
@@ -138,6 +139,51 @@ impl SecLedger {
 
     /// Votes recorded so far, in index order — the resume path reads this
     /// to continue exactly where the tally stopped.
+    /// Persist the severity questionnaire outcome: the structural inputs
+    /// AND the machine-clamped result travel together, so a reader can
+    /// always check the clamp against the answers it rode in on. Written
+    /// once per finding — the resume path reads it back instead of
+    /// re-paying the questionnaire call.
+    pub fn store_severity(
+        &self,
+        finding_id: &str,
+        inputs: &crate::sec_triage::SeverityInputs,
+        clamped: crate::sec_triage::Severity,
+    ) -> anyhow::Result<()> {
+        let payload = serde_json::json!({
+            "inputs": inputs,
+            "severity": clamped.as_str(),
+        });
+        self.store.lock().execute(
+            "UPDATE sec_findings SET severity_inputs_json = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![finding_id, payload.to_string(), now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// The clamped severity stored by a previous attempt, if any.
+    pub fn stored_severity(&self, finding_id: &str) -> anyhow::Result<Option<crate::sec_triage::Severity>> {
+        let json: Option<String> = self
+            .store
+            .lock()
+            .query_row(
+                "SELECT severity_inputs_json FROM sec_findings WHERE id = ?1",
+                rusqlite::params![finding_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let Some(json) = json else { return Ok(None) };
+        let parsed: serde_json::Value = match serde_json::from_str(&json) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        Ok(parsed
+            .get("severity")
+            .and_then(|s| s.as_str())
+            .and_then(crate::sec_triage::Severity::parse))
+    }
+
     pub fn completed_votes(&self, finding_id: &str) -> anyhow::Result<Vec<(usize, Verdict, bool)>> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare(
@@ -170,8 +216,8 @@ impl SecLedger {
     pub fn findings_of(&self, run_id: &str, status: Option<FindingStatus>) -> anyhow::Result<Vec<LedgerFinding>> {
         let conn = self.store.lock();
         let sql = match status {
-            Some(_) => "SELECT id, fingerprint, rule_id, path, line, redacted_title, status FROM sec_findings WHERE run_id = ?1 AND status = ?2 ORDER BY created_at",
-            None => "SELECT id, fingerprint, rule_id, path, line, redacted_title, status FROM sec_findings WHERE run_id = ?1 ORDER BY created_at",
+            Some(_) => "SELECT id, fingerprint, rule_id, path, line, redacted_title, status, payload_json FROM sec_findings WHERE run_id = ?1 AND status = ?2 ORDER BY created_at",
+            None => "SELECT id, fingerprint, rule_id, path, line, redacted_title, status, payload_json FROM sec_findings WHERE run_id = ?1 ORDER BY created_at",
         };
         let mut stmt = conn.prepare(sql)?;
         let map_row = |r: &rusqlite::Row| {
@@ -184,6 +230,7 @@ impl SecLedger {
                 line: r.get::<_, i64>(4)? as u32,
                 redacted_title: r.get(5)?,
                 status: FindingStatus::parse(&status_s).unwrap_or(FindingStatus::Candidate),
+                payload_json: r.get(7)?,
             })
         };
         let rows: Vec<LedgerFinding> = match status {
@@ -270,5 +317,30 @@ mod ledger_tests {
         let b = l.upsert_finding(&run, "samefp", "x", "a", 1, "t", "{}").unwrap();
         assert_eq!(a, b, "reprocessing an interrupted batch never duplicates");
         assert_eq!(l.findings_of(&run, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn secrets_never_reach_the_database_file_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(tmp.path()).unwrap();
+        let ledger = SecLedger::new(store);
+        let run = ledger.create_run("ws", "scope", "sha", "static").unwrap();
+        let secret_key = "sk-live-zz9y8x7w6v5u4t3s2r1q";
+        let secret_pw = "password=Sup3rSecretHunter2";
+        let payload = format!("{{\"snippet\": \"key {secret_key} and {secret_pw} in cfg\"}}");
+        ledger.upsert_finding(&run, "fp", "rule", "src/a.rs", 1, "title password=TopSecret99", &payload).unwrap();
+        // flush and close so every page is on disk
+        drop(ledger);
+        // grep the raw bytes of every file in the store directory
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                let haystack = String::from_utf8_lossy(&bytes);
+                assert!(!haystack.contains(secret_key), "secret key reached {:?}", path);
+                assert!(!haystack.contains("Sup3rSecretHunter2"), "secret password value reached {:?}", path);
+                assert!(!haystack.contains("TopSecret99"), "secret in title reached {:?}", path);
+            }
+        }
     }
 }

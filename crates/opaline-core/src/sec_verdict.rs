@@ -74,7 +74,7 @@ pub fn parse_verdict_reply(raw: &str) -> VerdictReply {
 }
 
 /// Extract the first balanced {...} object from prose-wrapped output.
-fn extract_json_object(raw: &str) -> Option<String> {
+pub fn extract_json_object(raw: &str) -> Option<String> {
     let start = raw.find('{')?;
     let mut depth = 0i32;
     let mut in_string = false;
