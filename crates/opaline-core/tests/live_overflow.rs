@@ -74,7 +74,16 @@ async fn overflow_compaction_retry_chain_on_real_inference() {
     let rt = std::sync::Arc::new(
         AgentRuntime::new(
             provider,
-            opaline_tools::default_tools(),
+            vec![
+                // One small read tool, not the default eighteen: the full
+                // toolset's schemas alone blow past a 2048-token window
+                // before a single message exists, making overflow literally
+                // unrecoverable-by-compaction and the scenario impossible.
+                // The automaton under test is the transcript retreat, and
+                // one declared tool keeps the seeded tool-role rows
+                // wire-consistent.
+                std::sync::Arc::new(opaline_tools::fs::ReadFile),
+            ],
             store.clone(),
             PermissionEngine::new(PermissionMode::FullAuto),
             std::sync::Arc::new(opaline_core::ApproveAll),
@@ -93,16 +102,22 @@ async fn overflow_compaction_retry_chain_on_real_inference() {
     let mut compacted = false;
     let mut finished: Option<String> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let t0 = std::time::Instant::now();
     while std::time::Instant::now() < deadline {
         match tokio::time::timeout(std::time::Duration::from_secs(30), events_rx.recv()).await {
-            Ok(Some(opaline_core::RuntimeEvent::Compacted { .. })) => compacted = true,
+            Ok(Some(opaline_core::RuntimeEvent::Compacted { .. })) => {
+                eprintln!("[{:>6.1}s] Compacted", t0.elapsed().as_secs_f32());
+                compacted = true;
+            }
             Ok(Some(opaline_core::RuntimeEvent::TurnFinished { stop_reason, .. })) => {
+                eprintln!("[{:>6.1}s] TurnFinished({stop_reason})", t0.elapsed().as_secs_f32());
                 finished = Some(stop_reason);
                 break;
             }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) => continue,
+            Ok(Some(opaline_core::RuntimeEvent::Error(m))) => eprintln!("[{:>6.1}s] Error: {}", t0.elapsed().as_secs_f32(), &m[..m.len().min(200)]),
+            Ok(Some(other)) => eprintln!("[{:>6.1}s] {:?}", t0.elapsed().as_secs_f32(), std::mem::discriminant(&other)),
+            Ok(None) => { eprintln!("[{:>6.1}s] channel closed", t0.elapsed().as_secs_f32()); break }
+            Err(_) => { eprintln!("[{:>6.1}s] ...30s silence...", t0.elapsed().as_secs_f32()); continue }
         }
     }
     drop(control);
@@ -185,7 +200,16 @@ async fn giant_tail_result_is_elided_on_real_inference() {
     let rt = std::sync::Arc::new(
         AgentRuntime::new(
             provider,
-            opaline_tools::default_tools(),
+            vec![
+                // One small read tool, not the default eighteen: the full
+                // toolset's schemas alone blow past a 2048-token window
+                // before a single message exists, making overflow literally
+                // unrecoverable-by-compaction and the scenario impossible.
+                // The automaton under test is the transcript retreat, and
+                // one declared tool keeps the seeded tool-role rows
+                // wire-consistent.
+                std::sync::Arc::new(opaline_tools::fs::ReadFile),
+            ],
             store.clone(),
             PermissionEngine::new(PermissionMode::FullAuto),
             std::sync::Arc::new(opaline_core::ApproveAll),

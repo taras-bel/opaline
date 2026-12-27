@@ -554,13 +554,30 @@ impl AgentRuntime {
                 Err(e) => {
                     sessions.close_turn(&session_id, seq, "error", Usage::default())?;
                     let _ = events.send(RuntimeEvent::Error(format!("{e:#}")));
-                    let note = Message::user(format!(
+                    // One Started, exactly one Finished — the projected path
+                    // documents the invariant and honors it; the drive loop
+                    // used to skip the emission here, leaking every errored
+                    // turn as forever-open in the UI and hanging any waiter
+                    // keyed on TurnFinished.
+                    let _ = events.send(RuntimeEvent::TurnFinished { seq, usage: Usage::default(), stop_reason: "error".into() });
+                    // Deterministic-unrecoverable errors never heal by
+                    // re-asking the model: a context-exhausted transcript
+                    // overflows again on the very next establishment, so
+                    // injecting the acknowledge-and-continue note would loop
+                    // the same rejection forever — the exact infinite
+                    // overflow cycle O4-08 forbids, one level up. The honest
+                    // end is the error event above plus silence: the human
+                    // sees what happened and decides.
+                    let recoverable = !e.to_string().starts_with("context exhausted");
+                    if recoverable {
+                        let note = Message::user(format!(
                         "[opaline runtime — not the user] turn {seq} died before completing: {e:#}. \
                          Partial work may exist; the evidence index holds what tools produced. \
                          Acknowledge briefly and continue the task."
                     ));
                     let _ = sessions.append_message(&session_id, seq, &note);
                     history = load_history_loudly(&sessions, &session_id, &events);
+                    }
                 }
             }
 
