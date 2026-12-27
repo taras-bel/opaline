@@ -50,7 +50,7 @@ fn opaline_ok(fleet_dir: &Path, args: &[&str], budget: Duration, what: &str) -> 
 #[ignore = "live reflection verification: real inference"]
 fn reflection_writes_an_episode_with_provenance() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the reflection scenario");
+        live_skip("OPALINE_API_KEY not set — the reflection scenario");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -144,7 +144,7 @@ fn reflection_writes_an_episode_with_provenance() {
 #[ignore = "live reflection verification: real inference"]
 fn reflect_flag_on_send_distills_without_a_separate_command() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the chained reflection scenario");
+        live_skip("OPALINE_API_KEY not set — the chained reflection scenario");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -207,4 +207,16 @@ build-command 2>&1 > build.log
         "the chained --reflect trigger produced an episode with no separate command"
     );
     println!("== CHAINED REFLECTION COMPLETE: {} episode(s) from one send", found.len());
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

@@ -25,7 +25,7 @@ pub struct Gemini {
 impl Gemini {
     pub fn new(api_key: impl Into<String>) -> Self {
         Gemini {
-            client: Client::builder().build().expect("reqwest client builds"),
+            client: crate::client_builder().build().expect("reqwest client builds"),
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             api_key: api_key.into(),
         }
@@ -34,6 +34,11 @@ impl Gemini {
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn body(req: &CompletionRequest) -> Value {
@@ -82,9 +87,10 @@ impl Gemini {
             .map_err(|e| anyhow::anyhow!("gemini request failed: {e}"))?;
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("gemini completion failed with {status}: {}", &text[..text.len().min(500)]);
-        }
+            return Err(crate::retry::http_status_error(status.as_u16(), &headers, crate::truncate_on_boundary(&text, 500)));
+            }
 
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {
@@ -113,11 +119,16 @@ impl Gemini {
                             continue;
                         }
                         if let Some(usage) = value.get("usageMetadata") {
+                            // promptTokenCount includes the cached portion
+                            // on this wire too — subtract for the additive
+                            // contract (types.rs).
+                            let prompt = usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+                            let cached = usage.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
                             yield ProviderEvent::Usage(Usage {
-                                input: usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0),
+                                input: prompt.saturating_sub(cached),
                                 output: usage.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0)
                                     + usage.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0),
-                                cache_read: usage.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0),
+                                cache_read: cached,
                                 cache_write: 0,
                             });
                         }
@@ -216,6 +227,12 @@ mod tests {
         let wire = serialize_message(&m).unwrap();
         assert_eq!(wire["parts"][0]["functionCall"]["name"], "read_file");
         assert_eq!(wire["parts"][0]["functionCall"]["args"]["path"], "a");
+    }
+
+    #[test]
+    fn with_base_url_overrides_default_and_trims_trailing_slash() {
+        let provider = Gemini::new("k").with_base_url("https://gemini.example/v1beta/");
+        assert_eq!(provider.base_url, "https://gemini.example/v1beta");
     }
 
     #[test]

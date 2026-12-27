@@ -28,7 +28,7 @@ impl McpBrowserDriver {
         let spec = McpServerSpec {
             command,
             args: vec!["mcp".into(), "--allow-private-network".into()],
-            env: Default::default(),
+            ..Default::default()
         };
         let conn = McpConnection::spawn("obscura", &spec).await?;
         Ok(Self { conn })

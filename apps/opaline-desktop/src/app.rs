@@ -11,6 +11,7 @@ use crate::preview::{Preview, PreviewJob};
 use crate::transcript::{DisplayItem, ToolStatus};
 use cpui::{App, Ui};
 use opaline_core::config::OpalineConfig;
+use opaline_core::subscriptions::{parse_provider_kind, ProviderPreset};
 use opaline_core::{PermissionMode, RuntimeEvent};
 use opaline_fleet::{Repo, Workspace};
 use opaline_providers::Usage;
@@ -47,12 +48,44 @@ pub struct AttachmentRef {
     pub thumb: Option<cpui::Bitmap>,
 }
 
-/// The two ways to look at a workspace: the conversation, or the code
-/// with the conversation docked beside it.
+/// The custom-area tag of the design studio's shot surface. Painted by
+/// [`App::paint`] with the composited pixels — shot plus annotation
+/// badges — so what the user sees IS what the agent receives.
+pub const SHOT_AREA_TAG: u32 = 77;
+
+/// The work surface a workspace owns besides chat. Ordinary code and game
+/// workspaces use the IDE; each studio kind that has a native workbench
+/// replaces it with its own surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceSurface {
+    Code,
+    Design,
+    Video,
+    Game3d,
+}
+
+/// The ways to look at a workspace. Chat exists everywhere; the second
+/// surface depends on what the workspace IS — code gets the IDE, a design
+/// studio project gets the design surface, a video project the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Chat,
     Editor,
+    Design,
+    Video,
+    Game3d,
+}
+
+impl ViewMode {
+    fn allowed(self, surface: WorkspaceSurface) -> bool {
+        match self {
+            ViewMode::Chat => true,
+            ViewMode::Editor => surface == WorkspaceSurface::Code,
+            ViewMode::Design => surface == WorkspaceSurface::Design,
+            ViewMode::Video => surface == WorkspaceSurface::Video,
+            ViewMode::Game3d => surface == WorkspaceSurface::Game3d,
+        }
+    }
 }
 
 pub struct OpalineApp {
@@ -87,12 +120,17 @@ pub struct OpalineApp {
     /// OPALINE_FPS=1: frame timing shown in the top bar — the honest way
     /// to judge the renderer on this machine, in this build.
     pub(crate) fps_text: Option<String>,
-    /// Chat or editor layout for the active workspace.
+    /// Chat, IDE, or design layout for the active workspace.
     pub view_mode: ViewMode,
     /// A studio page in the main column (hub or review); None = workspace.
     pub studio: Option<crate::studio_view::StudioPage>,
     pub studio_state: crate::studio_view::StudioState,
     pub editor: crate::editor::EditorState,
+    pub video_editor: crate::video_editor::VideoEditorState,
+    pub game3d: crate::game3d_editor::Game3dEditorState,
+    /// The workspace's studio kind is immutable after project creation, so
+    /// the probe runs once per path — never as per-frame filesystem IO.
+    pub(crate) workspace_surface_cache: Option<(PathBuf, WorkspaceSurface)>,
     /// Last badge count pushed to the OS — badge updates only on change.
     pub badge_shown: usize,
     pub(crate) session_id: String,
@@ -100,16 +138,35 @@ pub struct OpalineApp {
     /// (outputs spilled, bytes kept out of context) for the current session.
     pub(crate) spill_stats: (u64, u64),
     pub(crate) items: Vec<DisplayItem>,
+    /// Per-author open streaming bubble: author cell ("a"/"b"/label or ""
+    /// for solo) → index into items. Concurrent voices append to their OWN
+    /// bubble wherever it sits — a foreign lane's items sliding in below
+    /// never shatter the monologue. The index is validated at every use
+    /// (items are only ever appended during streaming, so a valid index
+    /// stays exact; wholesale rebuilds invalidate it and the voice simply
+    /// opens a fresh bubble).
+    pub(crate) open_bubbles: std::collections::HashMap<String, usize>,
+    /// (session, author cell) → display label memo for duo attribution —
+    /// see duo_label_of for why this exists.
+    pub(crate) duo_labels: std::collections::HashMap<(String, String), String>,
     pub(crate) input: String,
     pub(crate) mode: PermissionMode,
     pub(crate) pending_permission: Option<Arc<crate::bridge::PermissionRequest>>,
     pub(crate) usage: Usage,
     pub(crate) turn_active: bool,
+    /// Duo runs two turns at once — the bool derives from this count.
+    /// Saturating because error paths can end a turn without its finish
+    /// event; the next turn always re-establishes the truth.
+    pub(crate) open_turns: usize,
     pub(crate) config: OpalineConfig,
     /// (provider id, model) of the current session — per the product rule
     /// that every session owns its model/provider.
     pub(crate) selection: Option<(String, String)>,
     pub(crate) settings: SettingsState,
+    /// Test-only seam: when set, the devin key flow writes mcp.json here
+    /// instead of the user's real ~/.opaline/mcp.json. Production leaves
+    /// it None; anything else means a test can clobber the user's keys.
+    pub mcp_path_override: Option<std::path::PathBuf>,
     pub(crate) settings_rx: std::sync::mpsc::Receiver<settings::SettingsEvent>,
     pub(crate) settings_tx: std::sync::mpsc::Sender<settings::SettingsEvent>,
     pub(crate) update: crate::update::UpdateState,
@@ -122,6 +179,12 @@ pub struct OpalineApp {
     /// Fixture-only: render the real input card without a driver.
     pub force_ready: bool,
     pub(crate) attachments: Vec<PendingAttachment>,
+    /// A send waiting on its attachment: the text flies the moment every
+    /// chip leaves Processing. The annotation submit rides this — the
+    /// annotated shot is written to disk, attached, and the structured
+    /// feedback follows automatically instead of dying on the "still
+    /// processing" refusal.
+    pub(crate) deferred_send: Option<String>,
     pub(crate) preview_jobs: Vec<PreviewJob>,
     /// Worker binary for preview parsing. `None` = this very executable —
     /// production. Tests point it at the real built binary, because the
@@ -155,6 +218,9 @@ pub struct OpalineApp {
     /// What the running driver was built with — the composer select
     /// compares against this to detect a change needing a driver rebuild.
     pub(crate) mentor_in_driver: opaline_core::config::MentorSelection,
+    /// The orchestration arrangement of the active session, synced from
+    /// its row on every switch — the mode switcher's display state.
+    pub(crate) arrangement: opaline_core::orchestra::Arrangement,
 }
 
 impl OpalineApp {
@@ -182,19 +248,26 @@ impl OpalineApp {
             studio: None,
             studio_state: crate::studio_view::StudioState::default(),
             editor: crate::editor::EditorState::default(),
+            video_editor: crate::video_editor::VideoEditorState::default(),
+            game3d: crate::game3d_editor::Game3dEditorState::default(),
+            workspace_surface_cache: None,
             badge_shown: 0,
             session_id: String::new(),
             sessions: Vec::new(),
             spill_stats: (0, 0),
             items: Vec::new(),
+            open_bubbles: std::collections::HashMap::new(),
+            duo_labels: std::collections::HashMap::new(),
             input: String::new(),
             mode: PermissionMode::Ask,
             pending_permission: None,
             usage: Usage::default(),
             turn_active: false,
+            open_turns: 0,
             config,
             selection: None,
             settings: SettingsState::new(),
+            mcp_path_override: None,
             settings_rx,
             settings_tx,
             update: crate::update::UpdateState::Unknown,
@@ -205,6 +278,7 @@ impl OpalineApp {
             startup_failed: false,
             force_ready: false,
             attachments: Vec::new(),
+            deferred_send: None,
             preview_jobs: Vec::new(),
             preview_exe: None,
             queued: Vec::new(),
@@ -216,6 +290,7 @@ impl OpalineApp {
             editors: None,
             cli_mentors: None,
             mentor_in_driver,
+            arrangement: opaline_core::orchestra::Arrangement::default(),
             scroll_needed: true,
         }
     }
@@ -239,6 +314,37 @@ impl OpalineApp {
     pub fn with_effort_setting(mut self, effort: &str) -> Self {
         self.effort = effort.to_string();
         self
+    }
+
+    /// Which work surface the active workspace owns. The answer is cached
+    /// per path: project kind is immutable after creation, and the top bar
+    /// asks every frame.
+    pub(crate) fn active_workspace_surface(&mut self) -> WorkspaceSurface {
+        if let Some((root, surface)) = &self.workspace_surface_cache {
+            if root == &self.workspace_path {
+                return *surface;
+            }
+        }
+        let surface = opaline_studio::project::StudioProject::open(&self.workspace_path)
+            .map(|p| match p.manifest.kind {
+                opaline_studio::project::ProjectKind::DesignPrototype | opaline_studio::project::ProjectKind::DesignSystem => WorkspaceSurface::Design,
+                opaline_studio::project::ProjectKind::Video => WorkspaceSurface::Video,
+                opaline_studio::project::ProjectKind::Game3d => WorkspaceSurface::Game3d,
+                opaline_studio::project::ProjectKind::Game => WorkspaceSurface::Code,
+            })
+            .unwrap_or(WorkspaceSurface::Code);
+        self.workspace_surface_cache = Some((self.workspace_path.clone(), surface));
+        surface
+    }
+
+    /// Mode validity is workspace-shaped: IDE in a studio project would
+    /// hide its workbench, Design/Video anywhere else is an empty promise.
+    /// Invalid states fall back to Chat rather than rendering a dead mode.
+    pub(crate) fn normalize_view_mode(&mut self) {
+        let surface = self.active_workspace_surface();
+        if !self.view_mode.allowed(surface) {
+            self.view_mode = ViewMode::Chat;
+        }
     }
 
     /// Current session id — tests assert against persisted state.
@@ -268,7 +374,7 @@ impl OpalineApp {
             .iter()
             .map(|item| match item {
                 DisplayItem::User { text, .. } => format!("user: {}", text.lines().next().unwrap_or("")),
-                DisplayItem::Assistant { text, done } => format!("assistant{}: {}", if *done { "" } else { "…" }, text.lines().next().unwrap_or("")),
+                DisplayItem::Assistant { text, done, .. } => format!("assistant{}: {}", if *done { "" } else { "…" }, text.lines().next().unwrap_or("")),
                 DisplayItem::Reasoning { text } => format!("reasoning: {}", text.lines().next().unwrap_or("")),
                 DisplayItem::Tool { name, status, .. } => format!("tool:{name}:{}", match status {
                     ToolStatus::Running => "running",
@@ -278,6 +384,12 @@ impl OpalineApp {
                 }),
                 DisplayItem::System { text } => format!("system: {text}"),
                 DisplayItem::Todos { items } => format!("todos: {} items", items.len()),
+                DisplayItem::Delegation { nested, status, .. } => format!("delegation:{}:{}", match status {
+                    ToolStatus::Running => "running",
+                    ToolStatus::Done => "done",
+                    ToolStatus::Errored => "error",
+                    ToolStatus::Denied => "denied",
+                }, nested.len()),
             })
             .collect()
     }
@@ -310,6 +422,15 @@ impl OpalineApp {
             .get(&self.active_workspace)
             .map(|h| h.run_snapshot.iter().map(|(_, _, out)| out.clone()).collect::<Vec<_>>().join("
 "))
+            .unwrap_or_default()
+    }
+
+    /// The run panel's actions for the active workspace — the test surface
+    /// for the scaffold's opaline.json contract.
+    pub fn debug_run_actions(&self) -> Vec<String> {
+        self.hosts
+            .get(&self.active_workspace)
+            .map(|h| h.project_config.scripts.run.iter().map(|a| a.name.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -376,6 +497,12 @@ impl OpalineApp {
     /// Configured provider ids — debug/test surface.
     pub fn provider_models(&self, id: &str) -> Vec<String> {
         self.config.provider(id).map(|p| p.models.clone()).unwrap_or_default()
+    }
+
+    /// The session's orchestration topology — solo, or who drives and who
+    /// executes. Tests assert the seeding; the composer reads the field.
+    pub fn arrangement(&self) -> &opaline_core::orchestra::Arrangement {
+        &self.arrangement
     }
 
     pub fn usage(&self) -> (u64, u64) {
@@ -481,6 +608,14 @@ impl OpalineApp {
         match (existing, items.is_empty()) {
             (Some(pos), true) => {
                 self.items.remove(pos);
+                // Removal shifts every later index — the per-author open
+                // bubbles ride positions, so they shift with it. (A bubble
+                // can never BE the removed row: Todos is not Assistant.)
+                for idx in self.open_bubbles.values_mut() {
+                    if *idx > pos {
+                        *idx -= 1;
+                    }
+                }
             }
             (Some(pos), false) => {
                 self.items[pos] = DisplayItem::Todos { items };
@@ -628,56 +763,181 @@ impl OpalineApp {
         }
     }
 
-    fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+    /// Map a duo chair ("a"/"b") to the model label the transcript
+    /// displays. Reads the session arrangement once per event — cheap
+    /// enough at event rates, honest when the arrangement never changes.
+    fn duo_label_of(&mut self, author: &str) -> String {
+        // Memoized per session: an arrangement never changes mid-session,
+        // and the uncached read cost a SQLite roundtrip on EVERY streaming
+        // delta — hundreds of point queries per second on the UI thread.
+        let key = self.session_id.clone();
+        if let Some(cached) = self.duo_labels.get(&(key.clone(), author.to_string())) {
+            return cached.clone();
+        }
+        let resolved = {
+            let ws_id = self.active_workspace.clone();
+            let cell = self
+                .hosts
+                .get(&ws_id)
+                .and_then(|host| {
+                    opaline_core::SessionStore::new(host.store.clone())
+                        .arrangement_cell(&self.session_id)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default();
+            match (opaline_core::orchestra::Arrangement::from_column(&cell), author) {
+                (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model,
+                (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model,
+                _ => author.to_string(),
+            }
+        };
+        self.duo_labels.insert((key, author.to_string()), resolved.clone());
+        resolved
+    }
+
+    pub(crate) fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+        // Duo streams arrive wrapped — peel the chair tag off and thread
+        // it through as raw authorship. Solo events are bare; their
+        // author is empty and every arm below behaves exactly as before.
+        let (author, event) = match event {
+            RuntimeEvent::Authored(author, inner) => (self.duo_label_of(&author), *inner),
+            bare => (String::new(), bare),
+        };
         self.scroll_needed = true;
         match event {
-            RuntimeEvent::TextDelta(delta) => match self.items.last_mut() {
-                Some(DisplayItem::Assistant { text, .. }) => text.push_str(&delta),
-                _ => self.items.push(DisplayItem::Assistant { text: delta, done: false }),
-            },
+            RuntimeEvent::Authored(..) => unreachable!("peeled above"),
+            RuntimeEvent::TextDelta(delta) => {
+                // Concurrent voices append to their OWN open bubble
+                // wherever it sits in the transcript — never to a bubble
+                // of another author, never a new bubble just because the
+                // partner's rows interleaved. Strict lane alternation used
+                // to shatter each voice into one bubble per lane-switch:
+                // 1-9 characters apiece, both lanes lossless yet completely
+                // unreadable (reproduced in duo_streaming_never_loses_a_delta).
+                // A bubble closes only at its OWN lane's boundaries —
+                // its tool calls, its turn end — never at foreign ones.
+                let open = self.open_bubbles.get(&author).copied().and_then(|idx| {
+                    match self.items.get(idx) {
+                        Some(DisplayItem::Assistant { author: a, done: false, .. }) if *a == author => Some(idx),
+                        _ => None,
+                    }
+                });
+                if let Some(idx) = open {
+                    if let Some(DisplayItem::Assistant { text, .. }) = self.items.get_mut(idx) {
+                        text.push_str(&delta);
+                    }
+                } else {
+                    self.items.push(DisplayItem::Assistant { text: delta, done: false, author: author.clone() });
+                    self.open_bubbles.insert(author.clone(), self.items.len() - 1);
+                }
+            }
             RuntimeEvent::ReasoningDelta(delta) => match self.items.last_mut() {
                 Some(DisplayItem::Reasoning { text }) => text.push_str(&delta),
                 _ => self.items.push(DisplayItem::Reasoning { text: delta }),
             },
-            RuntimeEvent::ToolCallStarted { name, args } => {
-                if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
-                    *done = true;
+            RuntimeEvent::ToolCallStarted { id, name, args } => {
+                // A tool boundary closes the bubble of the lane that acts,
+                // not whatever bubble happens to sit last — the partner's
+                // monologue is not interrupted by this lane's hands.
+                if let Some(idx) = self.open_bubbles.remove(&author) {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.get_mut(idx) {
+                        *done = true;
+                    }
+                }
+                if author.is_empty() {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
+                        *done = true;
+                    }
                 }
                 let summary = crate::transcript::summarize_args(&args);
-                self.items.push(DisplayItem::Tool { name, summary, status: ToolStatus::Running, preview: String::new() });
+                self.items.push(DisplayItem::Tool { call_id: id, name, summary, status: ToolStatus::Running, preview: String::new() });
             }
-            RuntimeEvent::ToolCompleted { name, preview, is_error, millis } => {
-                if let Some(DisplayItem::Tool { status, preview: p, .. }) = self.items.last_mut() {
+            RuntimeEvent::ToolCompleted { id, name, preview, is_error, millis } => {
+                // Pairing is by the provider's tool-call id, not position
+                // or name: parallel read batches and duo lanes interleave
+                // same-name completions in any order, and only the id
+                // survives the shuffle. The name-match fallback covers
+                // rows rebuilt from history, which never run anyway.
+                let row = self.items.iter_mut().rev().find(|it| {
+                    matches!(it, DisplayItem::Tool { call_id: c, status: ToolStatus::Running, .. } if *c == id)
+                    || matches!(it, DisplayItem::Tool { call_id: c, name: n, status: ToolStatus::Running, .. } if c.is_empty() && *n == name)
+                });
+                if let Some(DisplayItem::Tool { status, preview: p, .. }) = row {
                     *status = if is_error { ToolStatus::Errored } else { ToolStatus::Done };
                     *p = format!("{} ({}ms)", preview.lines().next().unwrap_or(""), millis);
                 }
                 if name == "todo_write" && !is_error {
                     self.refresh_todos_item();
                 }
+                if name == "delegate" && !is_error {
+                    // The ward finished — its segment is persisted now, so
+                    // the bare tool row becomes the nested block without
+                    // waiting for a session rebuild.
+                    let ws_id = self.active_workspace.clone();
+                    if let Some(host) = self.hosts.get(&ws_id) {
+                        let sessions = opaline_core::SessionStore::new(host.store.clone());
+                        let ward = sessions
+                            .load_messages(&format!("{}-ward", self.session_id))
+                            .unwrap_or_default();
+                        crate::transcript::stitch_delegations(&mut self.items, &ward);
+                    }
+                }
             }
-            RuntimeEvent::ToolDenied { name, reason } => {
-                self.items.push(DisplayItem::Tool { name, summary: String::new(), status: ToolStatus::Denied, preview: reason });
+            RuntimeEvent::ToolDenied { id, name, reason } => {
+                // A denial resolves the Running row the Started event
+                // already opened (execute_one announces the call before
+                // adjudication) — without this the row spun forever and a
+                // second row duplicated it. Only when no such row exists
+                // (events replayed, or a denial without a start) does the
+                // denial stand alone.
+                let row = self.items.iter_mut().rev().find(|it| {
+                    matches!(it, DisplayItem::Tool { call_id: c, status: ToolStatus::Running, .. } if *c == id)
+                });
+                if let Some(DisplayItem::Tool { status, preview, .. }) = row {
+                    *status = ToolStatus::Denied;
+                    *preview = reason;
+                } else {
+                    self.items.push(DisplayItem::Tool { call_id: id, name, summary: String::new(), status: ToolStatus::Denied, preview: reason });
+                }
             }
             RuntimeEvent::ToolPermissionAsked { .. } => {}
             RuntimeEvent::TurnStarted { seq } => {
+                self.open_turns = self.open_turns.saturating_add(1);
                 self.turn_active = true;
                 self.queued.clear();
                 self.status_line = format!("turn {seq} — работаю");
             }
             RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
                 self.refresh_sessions();
-                self.turn_active = false;
+                self.open_turns = self.open_turns.saturating_sub(1);
+                self.turn_active = self.open_turns > 0;
                 self.usage.input += usage.input;
                 self.usage.output += usage.output;
                 self.usage.cache_read += usage.cache_read;
                 self.usage.cache_write += usage.cache_write;
                 self.status_line = format!("готов — {stop_reason}");
-                if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
-                    *done = true;
+                if let Some(idx) = self.open_bubbles.remove(&author) {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.get_mut(idx) {
+                        *done = true;
+                    }
                 }
+                if author.is_empty() {
+                    if let Some(DisplayItem::Assistant { done, .. }) = self.items.last_mut() {
+                        *done = true;
+                    }
+                }
+                // The studio's live loop: browser previews reload and the
+                // design panel re-shoots in the agent's rhythm. No-op for
+                // non-studio workspaces by construction inside.
+                self.studio_after_turn();
+            }
+            RuntimeEvent::SystemNote(text) => {
+                self.items.push(DisplayItem::System { text });
             }
             RuntimeEvent::Interrupted => {
                 self.items.push(DisplayItem::System { text: "— прервано —".into() });
+                self.open_turns = 0;
                 self.turn_active = false;
                 // Interrupt discards the queue in the core — the strip
                 // reflects that honestly instead of promising work that
@@ -695,7 +955,8 @@ impl OpalineApp {
             }
             RuntimeEvent::Error(e) => {
                 self.items.push(DisplayItem::System { text: format!("ошибка: {e}") });
-                self.turn_active = false;
+                self.open_turns = self.open_turns.saturating_sub(1);
+                self.turn_active = self.open_turns > 0;
             }
             RuntimeEvent::Compacted { before_messages, after_messages } => {
                 self.items.push(DisplayItem::System {
@@ -879,7 +1140,7 @@ impl OpalineApp {
         let wake = wiring.wake.clone();
         self.settings.status.insert(provider_id.clone(), "проверяю…".into());
         wiring.tokio.spawn(async move {
-            let outcome = opaline_providers::registry::fetch_models(&entry.base_url, entry.api_key.as_deref())
+            let outcome = opaline_providers::registry::fetch_models_for_kind(entry.kind.wire_key(), &entry.base_url, entry.api_key.as_deref())
                 .await
                 .map_err(|e| format!("{e:#}"));
             let event = if fetch_models {
@@ -890,6 +1151,19 @@ impl OpalineApp {
             let _ = tx.send(event);
             wake();
         });
+    }
+
+    /// One click → the detached updater takes over: wait for this process
+    /// to exit, pull, rebuild the release binaries, relaunch. This process
+    /// must be gone before the build starts (cargo cannot relink a
+    /// running exe) — quitting is the caller's move on success.
+    fn begin_self_update(&mut self) -> Result<(), String> {
+        let repo = crate::update::self_update_repo().ok_or_else(|| {
+            "рядом с исполняемым файлом нет git-копии — установленная копия обновляется установщиком".to_string()
+        })?;
+        crate::update::spawn_self_update(&repo)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
     }
 
     /// Probe the well-known local inference servers. Dead ports on
@@ -905,30 +1179,33 @@ impl OpalineApp {
         let tx = self.settings_tx.clone();
         let wake = wiring.wake.clone();
         wiring.tokio.spawn(async move {
-            let candidates = [
-                ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
-                ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
-                ("llama-server", "llama-server (llama.cpp)", "http://127.0.0.1:8080/v1"),
-                ("lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"),
-            ];
             let mut found = Vec::new();
-            for (id, title, base_url) in candidates {
-                let probe = opaline_providers::registry::fetch_models(base_url, None);
-                if let Ok(Ok(models)) = tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+            for (id, title, base_url) in LOCAL_CANDIDATES {
+                let probe = opaline_providers::registry::fetch_models_with_hint(base_url, None);
+                if let Ok(Ok((models, hint))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), probe).await
+                {
                     if !models.is_empty() {
                         found.push(settings::LocalCandidate {
                             id: id.into(),
-                            title: title.into(),
+                            // The server's own announcement wins over the
+                            // port guess — that is how an engine on a
+                            // custom port is still named right.
+                            title: hint.unwrap_or(title).to_string(),
                             base_url: base_url.into(),
                             models,
                         });
                     }
                 }
             }
-            // TensorHive picks the first free port in 8489..=8509 when its
-            // GUI spawns the engine (mobile/src-tauri/src/engine.rs), so one
-            // fixed URL cannot find it. Dead loopback ports refuse instantly;
-            // the short timeout guards a port that accepts but never answers.
+            // Onyxine (formerly TensorHive) picks the first free port in
+            // 8489..=8509 when its GUI spawns the engine, so one fixed URL
+            // cannot find it. Dead loopback ports refuse instantly; the
+            // short timeout guards a port that accepts but never answers.
+            // Existing user configs keyed on the legacy "tensorhive" id are
+            // NOT broken by this rename: a configured provider carries its
+            // own base_url, the id is only a label — the scan merely offers
+            // the canonical name to new configurations.
             for port in 8489u16..=8509 {
                 let base_url = format!("http://127.0.0.1:{port}/v1");
                 let probe = opaline_providers::registry::fetch_models(&base_url, None);
@@ -937,8 +1214,8 @@ impl OpalineApp {
                 {
                     if !models.is_empty() {
                         found.push(settings::LocalCandidate {
-                            id: "tensorhive".into(),
-                            title: "TensorHive".into(),
+                            id: "onyxine".into(),
+                            title: "Onyxine".into(),
                             base_url,
                             models,
                         });
@@ -951,6 +1228,33 @@ impl OpalineApp {
         });
     }
 }
+
+/// The well-known local inference endpoints the probe scans, in scan
+/// order — every documented default port the ecosystem actually uses.
+/// Port → title is the GUESS; a server that announces itself through
+/// `owned_by` in its own /models response overrides it (see
+/// `registry::engine_hint`), so a nonstandard port is still named right.
+/// Shared ports carry both names: 8080 is the legacy llama.cpp default
+/// AND Strata's model-server default; 8000 is vLLM's default, under which
+/// disk-streaming engines (Colibri) and Kolibri setups usually serve.
+/// llama.cpp carries both of its own defaults: 9931 since v0.7.0 — what
+/// the Microsoft Store "llama.cpp Server" build and any fresh download
+/// serve — and 8080 for older builds still in the wild. Onyxine is
+/// scanned separately over its dynamic range (8489..=8509).
+pub(crate) const LOCAL_CANDIDATES: [(&str, &str, &str); 12] = [
+    ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),
+    ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+    ("lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    ("jan", "Jan", "http://127.0.0.1:1337/v1"),
+    ("llama.cpp", "llama.cpp", "http://127.0.0.1:9931/v1"),
+    ("llama.cpp", "llama.cpp / Strata", "http://127.0.0.1:8080/v1"),
+    ("vllm", "vLLM", "http://127.0.0.1:8000/v1"),
+    ("koboldcpp", "KoboldCpp", "http://127.0.0.1:5001/v1"),
+    ("text-gen-webui", "text-generation-webui", "http://127.0.0.1:5000/v1"),
+    ("gpt4all", "GPT4All", "http://127.0.0.1:4891/v1"),
+    ("litellm", "LiteLLM", "http://127.0.0.1:4000/v1"),
+    ("sglang", "SGLang", "http://127.0.0.1:30000/v1"),
+];
 
 impl App for OpalineApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -1027,6 +1331,19 @@ impl App for OpalineApp {
         if self.poll_previews() {
             ui.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        // The deferred send fires when its attachments are ready — never
+        // while any chip is still Processing (send_input would refuse),
+        // never without a session to carry it.
+        if self.deferred_send.is_some()
+            && !self.attachments.iter().any(|a| matches!(a.status, AttachmentStatus::Processing))
+            && self.active_control().is_some()
+        {
+            let text = self.deferred_send.take().unwrap_or_default();
+            if !text.is_empty() {
+                self.input = text;
+                self.send_input(false);
+            }
+        }
         if let Some(paths) = ui.file_dialog_result("attach") {
             let paths: Vec<std::path::PathBuf> = paths.to_vec();
             self.attach_paths(paths);
@@ -1061,6 +1378,12 @@ impl App for OpalineApp {
         }
 
         self.poll_studio();
+        if self.poll_game3d() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if self.poll_video() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
 
         // Interactions inside the views set intents; state changes happen
         // after the declarations, when no borrows are live.
@@ -1069,16 +1392,22 @@ impl App for OpalineApp {
             self.editors = Some(opaline_fleet::editor::detect_editors());
         }
 
+        self.normalize_view_mode();
+
         // Responsive shell: the inspector steps aside first, then the
         // sidebar folds to a rail; explicit choices win over the width.
         let (win_w, _) = ui.window_size();
+        let design_mode = self.view_mode == ViewMode::Design && !self.vault_open && self.studio.is_none();
         let editor_mode = self.view_mode == ViewMode::Editor && !self.vault_open && self.studio.is_none();
+        let video_mode = self.view_mode == ViewMode::Video && !self.vault_open && self.studio.is_none();
+        let game3d_mode = self.view_mode == ViewMode::Game3d && !self.vault_open && self.studio.is_none();
+        let docked_mode = design_mode || editor_mode || video_mode || game3d_mode;
         let inspector_open = self.inspector_pref.unwrap_or(win_w >= crate::theme::AUTO_INSPECTOR_MIN)
             && !self.vault_open
-            && !editor_mode;
-        // The editor wants width: below 1500px it folds the sidebar to the
-        // rail on its own, unless the user chose otherwise.
-        let rail_threshold = if editor_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
+            && !docked_mode;
+        // The docked work surfaces want width: below 1500px they fold the
+        // sidebar to the rail on their own, unless the user chose otherwise.
+        let rail_threshold = if docked_mode { 1500.0 } else { crate::theme::AUTO_RAIL_MAX };
         let rail = !self.sidebar_pref.unwrap_or(win_w > rail_threshold);
         let empty_chat = self
             .items
@@ -1105,6 +1434,12 @@ impl App for OpalineApp {
                             crate::studio_view::studio_page(ui, self, &mut it, page);
                         } else if editor_mode {
                             crate::editor::editor_view(ui, self, &mut it);
+                        } else if design_mode {
+                            crate::design::design_view(ui, self, &mut it);
+                        } else if video_mode {
+                            crate::video_editor::video_view(ui, self, &mut it);
+                        } else if game3d_mode {
+                            crate::game3d_editor::game3d_view(ui, self, &mut it);
                         } else if empty_chat {
                             crate::shell::hero(ui, self, &mut it);
                         } else {
@@ -1169,6 +1504,44 @@ impl App for OpalineApp {
 
         if let Some(choice) = intents.appearance {
             it.appearance = Some(choice);
+        }
+
+        // Update confirmation — modal, exactly like the settings dialog.
+        // Confirm hands off to the detached updater and exits this
+        // process; the build needs the exe unlocked, and the new copy
+        // relaunches itself when ready.
+        if it.update_ask && !ui.is_dialog_open(crate::update::DIALOG_KEY) {
+            ui.open_dialog(crate::update::DIALOG_KEY);
+        }
+        let behind_count = match &self.update {
+            crate::update::UpdateState::Behind { count, .. } => Some(*count),
+            _ => None,
+        };
+        if let Some(count) = behind_count {
+            let upd = crate::update::render_confirm(ui, count);
+            if upd.close || ui.dialog_dismissed(crate::update::DIALOG_KEY) {
+                ui.close_dialog(crate::update::DIALOG_KEY);
+            }
+            if upd.install {
+                ui.close_dialog(crate::update::DIALOG_KEY);
+                match self.begin_self_update() {
+                    Ok(()) => ui.quit(),
+                    Err(e) => {
+                        self.items.push(DisplayItem::System {
+                            text: format!("обновление не запустилось: {e} — открываю GitHub"),
+                        });
+                        self.scroll_needed = true;
+                        if let crate::update::UpdateState::Behind { url, .. } = &self.update {
+                            crate::markdown::open_url(url);
+                        }
+                    }
+                }
+            }
+        } else if ui.is_dialog_open(crate::update::DIALOG_KEY) {
+            // The chip exists only while an update is known; if the state
+            // moved on while the dialog sat open, close it rather than
+            // leave a confirm for a phantom update.
+            ui.close_dialog(crate::update::DIALOG_KEY);
         }
 
         // Command palette (ctrl+k) — fast travel and common actions.
@@ -1349,6 +1722,27 @@ impl App for OpalineApp {
         if let Some((provider, model)) = it.selection.take() {
             self.apply_selection(provider, model);
         }
+        // The design view's actions — scaffold, shot, quick actions, system
+        // switch — ride the same post-declaration application pass.
+        if it.scaffold_design {
+            self.scaffold_design_project();
+        }
+        if it.design_shot {
+            let root = self.workspace_path.clone();
+            self.design_shot(&root);
+        }
+        if let Some(text) = it.quick_action.take() {
+            self.input = text;
+            if self.active_control().is_some() {
+                self.send_input(false);
+            }
+        }
+        if it.design_annotate_submit {
+            self.submit_annotations();
+        }
+        if let Some(id) = it.switch_system.take() {
+            self.switch_design_system(&id);
+        }
         // Mentor change: persisted in the user config, then the driver
         // rebuilds — the consult tool and its prompt section are baked in
         // at assembly, exactly like provider/model/effort.
@@ -1363,6 +1757,13 @@ impl App for OpalineApp {
                 }
             }
         }
+        // Arrangement change: the session row is the truth, the config
+        // remembers the choice for future new sessions, the driver
+        // rebuilds — the topology is baked into the assembly exactly like
+        // provider/model/effort.
+        if let Some(arr) = it.arrangement.take() {
+            self.apply_arrangement(arr);
+        }
         // Effort follows the same rule as provider/model: the session row
         // remembers, the driver rebuilds — a resume must not silently
         // change how the session thinks.
@@ -1373,6 +1774,9 @@ impl App for OpalineApp {
                 let _ = sessions.update_effort(&self.session_id, &self.effort);
             }
             self.apply_effort();
+        }
+        if let Some(preset) = intents.prefill_provider {
+            self.prefill_provider_form(preset);
         }
         if intents.add {
             self.add_provider_from_form();
@@ -1391,6 +1795,9 @@ impl App for OpalineApp {
             self.settings.probe_done = false;
             self.spawn_local_probe();
         }
+        if intents.save_devin_key {
+            self.save_devin_key_everywhere();
+        }
         if let Some(idx) = intents.add_local {
             if let Some(cand) = self.settings.local_candidates.get(idx).cloned() {
                 // Id collision means the user already has a provider with
@@ -1407,8 +1814,12 @@ impl App for OpalineApp {
                     kind: opaline_core::config::ProviderKind::OpenAiCompatible,
                     base_url: cand.base_url,
                     api_key: None,
+                    key_source: None,
                     models: cand.models,
+                    free_models: Vec::new(),
+                    paid_models: Vec::new(),
                     enabled: true,
+                    text_tools: false, context_window_tokens: None,
                 });
                 if self.config.default_provider.is_none() {
                     self.config.default_provider = Some(id.clone());
@@ -1438,13 +1849,304 @@ impl App for OpalineApp {
             }
         }
     }
+
+    /// The shot surface of the design studio: base pixels composited
+    /// with the annotation badges, resized for the panel once per
+    /// revision and cached — scrolling repaints must never recompress
+    /// a megapixel image per frame.
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+        if tag != SHOT_AREA_TAG {
+            return;
+        }
+        let Some((root, bmp)) = &self.studio_state.shot else { return };
+        if root != &self.workspace_path {
+            return;
+        }
+        let (img_w, img_h) = bmp.size();
+        let disp_w = rect.w.max(1.0).round() as u32;
+        let disp_h = rect.h.max(1.0).round() as u32;
+        // Browse mode shows the page, not the marks: annotations pin to
+        // image pixels, and a live page scrolls under them — burned-in
+        // badges over scrolled content are coordinates lying in plain
+        // sight. They come back in annotate mode, where the freeze
+        // doctrine keeps the page still under them. The slice feeds the
+        // hash too: hidden marks compose to the exact pixels of no marks,
+        // so the shared cache entry is pixel-truth, not a collision.
+        let anns: &[crate::annotate::Annotation] = if self.studio_state.browse_mode && self.studio_state.live.is_some() {
+            &[]
+        } else {
+            &self.studio_state.annotations
+        };
+        let rev = crate::annotate::composite_revision(
+            self.studio_state.shot_generation,
+            anns,
+            rect.w,
+            rect.h,
+        );
+        // The streaming law, measured: a Triangle resample of one
+        // megapixel frame costs 442ms — two fps, the scroll lag the user
+        // measured. Stream frames are video-like content: exact match
+        // blits directly, any mismatch scales nearest through cpui (the
+        // optimized crate — memcpy-scale cost, single-digit ms). The
+        // Triangle path below survives ONLY for annotated pixels, which
+        // are rare and revision-cached — never per stream frame.
+        if anns.is_empty() {
+            let clip = frame.bounds();
+            if disp_w == img_w && disp_h == img_h {
+                frame.pixels((rect.x, rect.y), img_w, img_h, bmp.rgba(), clip);
+            } else {
+                frame.pixels_scaled(rect, img_w, img_h, bmp.rgba(), clip);
+            }
+        } else {
+        let hit = self.studio_state.ann_composite.as_ref().map(|(r, _, _, _)| *r == rev).unwrap_or(false);
+        if !hit {
+            let base = bmp.rgba();
+            let composited = crate::annotate::render_annotations(
+                base,
+                img_w as usize,
+                img_h as usize,
+                anns,
+            );
+            // Downscale with a real filter — pixels_scaled is unfiltered
+            // nearest, which reads as noise on a halved screenshot. The
+            // resize cost is paid once per revision, not per frame.
+            let pixels = (|| {
+                let src = image::RgbaImage::from_raw(img_w, img_h, composited)?;
+                let dst = image::imageops::resize(&src, disp_w, disp_h, image::imageops::FilterType::Triangle);
+                Some(dst.into_raw())
+            })();
+            if let Some(pixels) = pixels {
+                self.studio_state.ann_composite = Some((rev, pixels, disp_w, disp_h));
+            }
+        }
+        if let Some((_, pixels, w, h)) = &self.studio_state.ann_composite {
+            let clip = frame.bounds();
+            frame.pixels((rect.x, rect.y), *w, *h, pixels, clip);
+        }
+        }
+        // Vector overlays — everything that moves at pointer rate. The
+        // pixel composite is stable across a drag; these strokes are
+        // the honest live feedback without a megapixel reburn per frame.
+        let sx = rect.w / img_w.max(1) as f32;
+        let sy = rect.h / img_h.max(1) as f32;
+        let to_panel = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
+        let accent = cpui::Color::hex(0xff7828);
+        if let Some(drag) = self.studio_state.ann_drag {
+            // The stroke helper: one rectangle as four thin fills.
+            let stroke = |frame: &mut cpui::Frame<'_>, ax: f32, ay: f32, bx: f32, by: f32, t: f32, c: cpui::Color| {
+                let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
+                frame.rect(cpui::Rect::new(ax, ay, w, t), c);
+                frame.rect(cpui::Rect::new(ax, by - t, w, t), c);
+                frame.rect(cpui::Rect::new(ax, ay, t, h), c);
+                frame.rect(cpui::Rect::new(bx - t, ay, t, h), c);
+            };
+            match drag {
+                crate::annotate::AnnDrag::Region { start, cur } => {
+                    let (ax, ay) = to_panel(start.0.min(cur.0), start.1.min(cur.1));
+                    let (bx, by) = to_panel(start.0.max(cur.0), start.1.max(cur.1));
+                    stroke(frame, ax, ay, bx, by, 2.0, accent);
+                }
+                crate::annotate::AnnDrag::Move { rect, start, cur } => {
+                    // The explode preview: the ghost stays where the
+                    // element was (thin, half strength reads as dimmer),
+                    // the live copy rides the pointer displaced exactly
+                    // by the gesture.
+                    let dx = cur.0 - start.0;
+                    let dy = cur.1 - start.1;
+                    let (gx, gy) = to_panel(rect.0, rect.1);
+                    let (gx2, gy2) = to_panel(rect.2, rect.3);
+                    stroke(frame, gx, gy, gx2, gy2, 1.0, accent);
+                    let (ax, ay) = to_panel(rect.0 + dx, rect.1 + dy);
+                    let (bx, by) = to_panel(rect.2 + dx, rect.3 + dy);
+                    stroke(frame, ax, ay, bx, by, 2.0, accent);
+                }
+            }
+        }
+        // The smart-select hover: the candidate under the pointer,
+        // outlined thicker — the precision the user is about to grab.
+        if let Some((x1, y1, x2, y2)) = self.studio_state.smart_hover {
+            let (ax, ay) = to_panel(x1, y1);
+            let (bx, by) = to_panel(x2, y2);
+            let (w, h) = ((bx - ax).max(1.0), (by - ay).max(1.0));
+            let t = 3.0;
+            let hover = cpui::Color::hex(0x4da3ff);
+            frame.rect(cpui::Rect::new(ax, ay, w, t), hover);
+            frame.rect(cpui::Rect::new(ax, by - t, w, t), hover);
+            frame.rect(cpui::Rect::new(ax, ay, t, h), hover);
+            frame.rect(cpui::Rect::new(bx - t, ay, t, h), hover);
+        }
+    }
 }
 
 impl OpalineApp {
+    /// The annotation strip's submit: the annotated shot is written to
+    /// disk at IMAGE resolution (the agent can re-read the file, the
+    /// attachment carries the vision), the structured feedback rides as
+    /// text — deferred behind the attachment's worker so the send never
+    /// dies on the still-processing refusal. Annotations clear at submit:
+    /// they live in the message now, and the auto-shot freeze lifts for
+    /// the agent's next turn.
+    pub(crate) fn submit_annotations(&mut self) {
+        if self.studio_state.annotations.is_empty() {
+            return;
+        }
+        let Some((root, bmp)) = &self.studio_state.shot else { return };
+        if root != &self.workspace_path {
+            return;
+        }
+        let (img_w, img_h) = bmp.size();
+        let composited = crate::annotate::render_annotations(
+            bmp.rgba(),
+            img_w as usize,
+            img_h as usize,
+            &self.studio_state.annotations,
+        );
+        let dir = self.workspace_path.join(".opaline").join("shots");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.items.push(DisplayItem::System { text: format!("разметка: каталог снимков не создан: {e}") });
+            self.scroll_needed = true;
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("annotated-{stamp}.png"));
+        let written = image::RgbaImage::from_raw(img_w, img_h, composited)
+            .map(|img| img.save(&path));
+        match written {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                self.items.push(DisplayItem::System { text: format!("разметка: снимок не записан: {e}") });
+                self.scroll_needed = true;
+                return;
+            }
+            None => {
+                self.items.push(DisplayItem::System { text: "разметка: пиксели снимка повреждены".into() });
+                self.scroll_needed = true;
+                return;
+            }
+        }
+        let viewport = self.studio_state.design_viewport;
+        let mut text = crate::annotate::compile_feedback(&self.studio_state.annotations, viewport);
+        text.push_str(&format!("
+Размеченный снимок: {} — приложен картинкой и лежит файлом, можно перечитать.", path.display()));
+        self.studio_state.annotations.clear();
+        self.studio_state.ann_drag = None;
+        self.attach_paths(vec![path]);
+        self.deferred_send = Some(text);
+    }
+
+    /// Fill the ordinary add-provider form from a subscription preset.
+    /// The write still belongs to `add_provider_from_form` — this action
+    /// only saves the user the kind/base-url transcription, never creates
+    /// a provider behind their back.
+    fn prefill_provider_form(&mut self, preset: &ProviderPreset) {
+        let Some(kind) = parse_provider_kind(preset.kind) else {
+            self.settings
+                .status
+                .insert("form".into(), format!("в шаблоне {} неизвестный тип {}", preset.id, preset.kind));
+            self.settings.scroll_form_pending = true;
+            return;
+        };
+        self.settings.form_id = preset.id.to_string();
+        self.settings.form_kind = kind;
+        self.settings.form_url = preset.base_url.to_string();
+        self.settings.form_key.clear();
+        self.settings
+            .status
+            .insert("form".into(), format!("вставьте ключ: {}", preset.api_key_hint));
+        self.settings.scroll_form_pending = true;
+    }
+
+    /// One cog_ token, two surfaces: the windsurf provider entry (swe
+    /// models as a first-class driver) and the devin MCP server (cloud
+    /// session delegation). The settings row must never make the user
+    /// understand that split — the save writes both, and both success and
+    /// failure are reported in one status line.
+    fn save_devin_key_everywhere(&mut self) {
+        let key = self.settings.devin_key.trim().to_string();
+        if key.is_empty() {
+            self.settings.status.insert("devin".into(), "ключ пустой".into());
+            return;
+        }
+        if !key.starts_with("cog_") {
+            self.settings.status.insert("devin".into(), "похоже, не тот ключ — devin выдаёт cog_…".into());
+            return;
+        }
+
+        // Surface 1: the windsurf provider entry — create or rekey.
+        if let Some(entry) = self.config.providers.iter_mut().find(|p| p.kind == opaline_core::config::ProviderKind::Windsurf) {
+            entry.api_key = Some(key.clone());
+        } else {
+            self.config.providers.push(opaline_core::config::ProviderEntry {
+                id: "windsurf".into(),
+                kind: opaline_core::config::ProviderKind::Windsurf,
+                base_url: "https://server.codeium.com".into(),
+                api_key: Some(key.clone()),
+                key_source: None,
+                models: Vec::new(),
+                free_models: Vec::new(),
+                paid_models: Vec::new(),
+                enabled: true,
+                text_tools: false, context_window_tokens: None,
+            });
+        }
+        let _ = self.config.save();
+
+        // Surface 2: the devin MCP server — the delegation core plus the
+        // deepwiki research four; the other 23 tools are org-admin noise
+        // that costs prompt context on every turn.
+        let spec = opaline_tools::mcp_client::McpServerSpec {
+            url: Some("https://mcp.devin.ai/mcp".into()),
+            headers: [("Authorization".to_string(), format!("Bearer {key}"))].into_iter().collect(),
+            timeout_secs: Some(600),
+            tools: [
+                "devin_session_create",
+                "devin_session_interact",
+                "devin_session_events",
+                "devin_session_gather",
+                "devin_session_search",
+                "ask_wiki_question",
+                "read_wiki_contents",
+                "read_wiki_structure",
+                "list_wiki_repos",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        let write = match &self.mcp_path_override {
+            Some(path) => opaline_tools::mcp_client::upsert_mcp_server_at(path, "devin", &spec),
+            None => opaline_tools::mcp_client::upsert_user_mcp_server("devin", &spec),
+        };
+        match write {
+            Ok(()) => {
+                self.settings.devin_mcp_mounted = Some(true);
+                lines.push("mcp — после перезапуска".to_string());
+            }
+            Err(e) => lines.push(format!("mcp.json не записался: {e:#}")),
+        }
+        lines.push("swe — каталог обновляется…".to_string());
+        self.settings.status.insert("devin".into(), lines.join("; "));
+        self.settings.devin_key.clear();
+        // The catalog fetch doubles as the live key check — a bad key
+        // surfaces in the provider row status within seconds.
+        self.spawn_settings_work("windsurf".into(), true);
+    }
+
     fn add_provider_from_form(&mut self) {
         let id = self.settings.form_id.trim().to_string();
         let url = self.settings.form_url.trim().to_string();
-        if id.is_empty() || url.is_empty() {
+        // Windsurf's and opencode's hosts are fixed — an empty url means
+        // "the default cloud", so demanding one would be pure confusion.
+        let needs_url = !matches!(
+            self.settings.form_kind,
+            opaline_core::config::ProviderKind::Windsurf | opaline_core::config::ProviderKind::OpenCode
+        );
+        if id.is_empty() || (needs_url && url.is_empty()) {
             self.settings.status.insert("form".into(), "нужны id и base url".into());
             return;
         }
@@ -1458,13 +2160,18 @@ impl OpalineApp {
             kind: self.settings.form_kind,
             base_url: url,
             api_key: if key.is_empty() { None } else { Some(key) },
+            key_source: None,
             models: Vec::new(),
+            free_models: Vec::new(),
+            paid_models: Vec::new(),
             enabled: true,
+            text_tools: false, context_window_tokens: None,
         });
         if self.config.default_provider.is_none() {
             self.config.default_provider = Some(id.clone());
         }
         let _ = self.config.save();
+        self.settings.status.remove("form");
         self.settings.form_id.clear();
         self.settings.form_url.clear();
         self.settings.form_key.clear();
@@ -1535,21 +2242,22 @@ pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
     }
 }
 
-pub(crate) fn system_prompt(mode: PermissionMode) -> String {
-    let base = "You are opaline, an agentic development tool operating in a workspace directory.
+// The system prompt is authored ONCE in opaline_core::prompt — both
+// frontends consume it, because a behavioral contract in two copies is a
+// drift race. Sessions are composed in wiring.rs.
 
-Working discipline:
-- Prefer tools over guessing: read files before editing them, run tests to verify changes.
-- Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
-- Exploring unfamiliar code: start with code_gather or code_search — they understand the codebase semantically and through the call graph, replacing grep chains and sequential file reads. Use code_impact before editing a function anything else calls.
-- edit_file requires exact strings: include enough surrounding context for uniqueness.
-- Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
-- Be concise in your final answers: report what changed and what you verified.";
-    if mode == PermissionMode::Plan {
-        format!("{base}
-
-Plan mode is active. The session is read-only: write and destructive tools are denied by the permission engine. Your job is to explore — read files, search, run read-only shell commands — and produce a concrete, step-by-step implementation plan as your final answer. Do not attempt writes; when a step would require one, describe it in the plan instead. The plan should name exact files, exact changes, and verification commands, so executing it later is mechanical.")
-    } else {
-        base.into()
+impl Drop for OpalineApp {
+    fn drop(&mut self) {
+        // Concat backends own child processes whose stdin/stdout tasks live
+        // on the app runtime. They must be dropped BEFORE the wiring field's
+        // runtime teardown begins, or concat.exe can hold the pipes open and
+        // turn application/test shutdown into a permanent wait.
+        self.video_editor.projects.clear();
+        self.video_editor.backend_pool.shutdown_blocking();
+        // Same ordering for the game studio's editors: the shared pool holds
+        // pulsar_engine processes (each hundreds of MB) that kill_on_drop
+        // cannot reap once the runtime is gone — synchronous start_kill is
+        // the only kill that lands here.
+        opaline_game3d::supervise::shared_pool().shutdown_blocking();
     }
 }

@@ -220,3 +220,76 @@ fn pixel_analysis_detects_blank_vs_content() {
     assert!(!stats.monochrome, "a gradient is far from monochrome: {}", stats.unique_colors_estimate);
     assert!(stats.unique_colors_estimate > 8, "rich content buckets richly");
 }
+
+// ─── the device frame: honest viewport rendering for the design view ───
+
+#[tokio::test]
+async fn device_frame_wraps_loopback_targets_and_refuses_the_outside_world() {
+    let server = PreviewServer::start().await.unwrap();
+
+    // A loopback target passes and the iframe is real.
+    let url = server.frame_url("http://127.0.0.1:4310/", 390);
+    let raw = reqwest_get(&url).await;
+    assert!(raw.contains("<iframe"), "the wrapper carries the iframe");
+    assert!(raw.contains("width:390px"), "the viewport width is real");
+
+    // An external target is refused — the frame is not an SSRF door.
+    let url = server.frame_url("http://example.com/", 390);
+    let (status, _) = fetch(&url).await;
+    assert_eq!(status, 403, "non-loopback targets are refused");
+}
+
+/// The live-reload channel end-to-end: an open SSE stream receives a pulse
+/// when the studio pokes — the exact path the desktop wires on turn end.
+/// Until the poke existed in the product this test is the channel's proof
+/// of life; a bridge nobody pokes is decoration.
+#[tokio::test(flavor = "multi_thread")]
+async fn poke_reload_reaches_open_sse_stream() {
+    let server = PreviewServer::start().await.unwrap();
+    let port = server.port;
+
+    // Open the SSE stream over raw TCP — the honest transport again.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+    stream
+        .write_all(b"GET /__reload/proj HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Read the headers off, then poke from another task and watch bytes.
+    let server = std::sync::Arc::new(server);
+    let srv = server.clone();
+    let poked = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        srv.poke_reload("proj");
+        // And a foreign project — must NOT arrive on this stream.
+        srv.poke_reload("other");
+    });
+
+    let mut buf = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        let mut chunk = [0u8; 512];
+        let n = match tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => 0,
+        };
+        if n == 0 {
+            if buf.windows(6).any(|w| w == b"reload") {
+                break;
+            }
+            continue;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(6).any(|w| w == b"reload") {
+            break;
+        }
+    }
+    let _ = poked.await;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.contains("reload"),
+        "the poke must reach the open stream as an SSE frame, got: {}",
+        &text[..text.len().min(400)]
+    );
+}

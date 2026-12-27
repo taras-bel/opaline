@@ -37,6 +37,7 @@ pub struct Intents {
     pub open_settings: bool,
     pub selection: Option<(String, String)>,
     pub mentor: Option<opaline_core::config::MentorSelection>,
+    pub arrangement: Option<opaline_core::orchestra::Arrangement>,
     pub send: bool,
     pub submitted: bool,
     pub stop: bool,
@@ -53,6 +54,17 @@ pub struct Intents {
     pub open_palette: bool,
     pub studio_page: Option<crate::studio_view::StudioPage>,
     pub view_mode: Option<crate::app::ViewMode>,
+    pub update_ask: bool,
+    /// The design view's actions: scaffold the project on the picked
+    /// stack, take a preview shot, fire a quick action into the chat,
+    /// switch the design system.
+    pub scaffold_design: bool,
+    pub design_shot: bool,
+    pub quick_action: Option<String>,
+    /// The annotation strip's submit: compile the feedback, attach the
+    /// annotated shot, send — the whole visual-feedback round in one intent.
+    pub design_annotate_submit: bool,
+    pub switch_system: Option<String>,
 }
 
 pub const LANES: [Lane; 5] = [Lane::InProgress, Lane::Review, Lane::Backlog, Lane::Done, Lane::Canceled];
@@ -419,13 +431,28 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                 });
             });
 
-            // Chat or editor — the workspace as a conversation, or as code
-            // with the conversation docked (RSCode's layout, natively).
+            // Chat plus the workspace's own work surface: code gets the
+            // IDE, a studio project gets its native workbench. Offering
+            // another surface would open a dead/foreign view.
             if !app.vault_open && app.studio.is_none() {
+                let surface = app.active_workspace_surface();
                 let mut mode = app.view_mode;
                 let changed = ui.segmented(&mut mode).small().aria_label("Вид").children(|g| {
                     g.item(crate::app::ViewMode::Chat, "Чат").icon(IconName::MessageSquare);
-                    g.item(crate::app::ViewMode::Editor, "Редактор").icon(IconName::Code);
+                    match surface {
+                        crate::app::WorkspaceSurface::Design => {
+                            g.item(crate::app::ViewMode::Design, "Дизайн").icon(IconName::Palette);
+                        }
+                        crate::app::WorkspaceSurface::Video => {
+                            g.item(crate::app::ViewMode::Video, "Видео").icon(IconName::Film);
+                        }
+                        crate::app::WorkspaceSurface::Game3d => {
+                            g.item(crate::app::ViewMode::Game3d, "Игра").icon(IconName::Package);
+                        }
+                        crate::app::WorkspaceSurface::Code => {
+                            g.item(crate::app::ViewMode::Editor, "IDE").icon(IconName::Code);
+                        }
+                    }
                 });
                 if changed {
                     it.view_mode = Some(mode);
@@ -434,10 +461,11 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
             if let Some(fps) = app.fps_text.as_deref().filter(|s| !s.is_empty()) {
                 widgets::chip(ui, fps, Some(tk.success));
             }
-            // Upstream commits this build lacks — information where the
-            // eye already is, a click away from the compare page. The
-            // tooltip carries the update path because opaline ships as
-            // source: pull, rebuild.
+            // Upstream commits this build lacks — one click away from
+            // being installed: the chip opens the confirm dialog and the
+            // detached updater pulls, rebuilds and relaunches on its own.
+            // Only source builds offer this (there must be a repo above
+            // the exe); an installed copy still goes to the compare page.
             if let crate::update::UpdateState::Behind { count, url } = &app.update {
                 let label = format!("обновление · {count}");
                 if ui
@@ -445,10 +473,14 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                     .icon(IconName::ArrowUp)
                     .small()
                     .outline()
-                    .tooltip(format!("На GitHub {count} нов. коммитов — git pull && cargo build --release"))
+                    .tooltip(format!("Обновить: {count} нов. коммитов — pull, сборка и перезапуск автоматически"))
                     .clicked()
                 {
-                    crate::markdown::open_url(url);
+                    if crate::update::self_update_repo().is_some() {
+                        it.update_ask = true;
+                    } else {
+                        crate::markdown::open_url(url);
+                    }
                 }
             }
             if app.turn_active {
@@ -755,6 +787,31 @@ pub fn permission_card(ui: &mut Ui<'_>, req: &crate::bridge::PermissionRequest, 
                     ui.text(&req.explanation).mono().text_size(12).line_height(18).selectable();
                 });
             }
+            // The full action, always (O3-01): shell commands whole —
+            // hidden tails are how a truncated rendering rides an allow —
+            // other tools as complete pretty JSON. Bounded height with
+            // scroll so a 400-line command does not eat the window, but
+            // nothing is ever elided from reach.
+            let full_detail = permission_detail(&req.args);
+            if !full_detail.is_empty() && full_detail != req.explanation {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(if req.args.get("command").is_some() { "Полная команда" } else { "Полные аргументы" })
+                        .text_size(11)
+                        .text_color(tk.faint);
+                    // Height tracks content up to the cap — a two-line
+                    // command must not render as a void, a 400-line one
+                    // must not eat the window.
+                    let lines = full_detail.lines().count().max(1) as f32;
+                    let detail_h = (lines * 17.0 + 16.0).min(140.0);
+                    ui.column().w_fill().rounded(8).bg(tk.code).border(1, tk.code_border).children(|ui| {
+                        ui.scroll().w_fill().h(detail_h).children(|ui| {
+                            ui.column().w_fill().px(10).py(8).children(|ui| {
+                                ui.text(&full_detail).mono().text_size(12).line_height(17).selectable();
+                            });
+                        });
+                    });
+                });
+            }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.spacer();
                 if ui.button("Отклонить").outline().clicked() {
@@ -765,6 +822,17 @@ pub fn permission_card(ui: &mut Ui<'_>, req: &crate::bridge::PermissionRequest, 
                 }
             });
         });
+}
+
+/// What the permission card shows beyond the summary: the shell command
+/// WHOLE, or the complete pretty-printed arguments for other tools.
+/// Never truncated — the summary exists for scanning, this exists for
+/// deciding, and a hidden tail is how truncation rides an allow (O3-01).
+pub(crate) fn permission_detail(args: &serde_json::Value) -> String {
+    args.get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string_pretty(args).unwrap_or_default())
 }
 
 // ───────────────────────────── composer ─────────────────────────────
@@ -798,10 +866,18 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
         .map(|(p, _)| p.clone())
         .or_else(|| providers.first().map(|(id, _)| id.clone()))
         .unwrap_or_default();
+    // The combobox label is the FULL id, not short_model: filtering matches
+    // against the label, and a truncated label would hide any model whose
+    // distinguishing middle got cut — a real failure mode at 300+ entries.
+    // Sorted so families cluster when browsing the unfiltered list.
     let models: Vec<(String, String)> = app
         .config
         .provider(&selected_provider)
-        .map(|p| p.models.iter().map(|m| (m.clone(), short_model(m))).collect())
+        .map(|p| {
+            let mut v: Vec<(String, String)> = p.models.iter().map(|m| (m.clone(), m.clone())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        })
         .unwrap_or_default();
     let selected_model = app
         .selection
@@ -884,14 +960,42 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             } else {
                 "Опишите задачу… @ — упомянуть файл"
             };
-            it.submitted = ui
+            // A multiline textarea never reports `submitted` — cpui's editor
+            // turns Enter into the newline itself and claims the key, so the
+            // global key_pressed is silent too. The submit is read off the
+            // widget-routed Enter instead: plain Enter sends, Shift+Enter
+            // keeps the newline the hint line promises.
+            let before = app.input.clone();
+            let area = ui
                 .textarea(&mut app.input)
                 .placeholder(placeholder)
                 .multiline(2)
                 .max_rows(10)
                 .unframed()
-                .w_fill()
-                .submitted();
+                .w_fill();
+            let resp = area.response();
+            let enter = ui.key_pressed_on(&resp, cpui::Key::Enter) && !ui.input().shift;
+            it.submitted = resp.submitted() || enter;
+            if enter {
+                // The editor has already inserted the newline at the caret.
+                // On send the field is cleared anyway; when the send is
+                // refused (empty text) or the caret sat mid-text, the stray
+                // newline must not survive into what the user sees or sends.
+                // Undo it only when it is exactly the one '\n' the key added.
+                let after = std::mem::take(&mut app.input);
+                let common = before
+                    .bytes()
+                    .zip(after.bytes())
+                    .take_while(|(b, a)| b == a)
+                    .count();
+                let mut restored = after.clone();
+                restored.replace_range(common..common + 1, "");
+                if after.len() == before.len() + 1 && restored == before {
+                    app.input = restored;
+                } else {
+                    app.input = after;
+                }
+            }
             // Controls wrap in their own area; the send/stop cluster sits
             // outside it, so no model name — however long — can push the
             // primary action off the card.
@@ -900,20 +1004,106 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 if icon_button(ui, IconName::Paperclip, "Прикрепить файл") {
                     it.attach = true;
                 }
-                if !providers.is_empty() {
-                    let mut current_provider = selected_provider.clone();
-                    ui.select(&mut current_provider, &providers).small().w(124);
-                    if current_provider != selected_provider {
-                        if let Some(model) = app.config.provider(&current_provider).and_then(|p| p.models.first()) {
-                            it.selection = Some((current_provider.clone(), model.clone()));
+                // The orchestration mode switcher: one select, and the
+                // pickers after it reshape to the topology — solo keeps
+                // the single cascade, mentor replaces it with the driver
+                // and ward pair, duo with the two peer chairs.
+                use opaline_core::orchestra::{Arrangement, ModelRef};
+                let mode_entries = [
+                    ("solo".to_string(), "Соло".to_string()),
+                    ("mentor".to_string(), "Ментор".to_string()),
+                    ("duo".to_string(), "Дуо".to_string()),
+                ];
+                let mut mode_value = match &app.arrangement {
+                    Arrangement::Mentor { .. } => "mentor".to_string(),
+                    Arrangement::Duo { .. } => "duo".to_string(),
+                    _ => "solo".to_string(),
+                };
+                let mode_before = mode_value.clone();
+                ui.select(&mut mode_value, &mode_entries).small().w(104);
+                if mode_value != mode_before {
+                    let fallback = ModelRef::new(selected_provider.clone(), selected_model.clone());
+                    let next = if mode_value == "mentor" {
+                        // Sensible slots: the config's last mentor pair if
+                        // there is one, else the current selection in both —
+                        // the user refines from there, never types an id.
+                        match &app.config.arrangement {
+                            Some(Arrangement::Mentor { driver, ward }) => Arrangement::Mentor { driver: driver.clone(), ward: ward.clone() },
+                            _ => Arrangement::Mentor { driver: fallback.clone(), ward: fallback },
                         }
+                    } else if mode_value == "duo" {
+                        match &app.config.arrangement {
+                            Some(Arrangement::Duo { a, b }) => Arrangement::Duo { a: a.clone(), b: b.clone() },
+                            _ => Arrangement::Duo { a: fallback.clone(), b: fallback },
+                        }
+                    } else {
+                        Arrangement::Solo
+                    };
+                    it.arrangement = Some(next);
+                }
+                let groups: Vec<crate::widgets::CascadeProvider> = app
+                    .config
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(crate::widgets::cascade_group)
+                    .collect();
+                let mentor_pair = match &app.arrangement {
+                    Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
+                    _ => None,
+                };
+                let duo_pair = match &app.arrangement {
+                    Arrangement::Duo { a, b } => Some((a.clone(), b.clone())),
+                    _ => None,
+                };
+                if let Some((a, b)) = duo_pair {
+                    // Duo: two peer cascades — no hierarchy, the letters
+                    // are just chairs. Picking either slot preserves the other.
+                    let a_trigger = format!("A: {}/{}", a.provider, a.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &a_trigger, 180, "Напарница A") {
+                        it.arrangement = Some(Arrangement::Duo {
+                            a: ModelRef::new(p, m),
+                            b: b.clone(),
+                        });
                     }
-                    if !models.is_empty() {
-                        let mut current_model = selected_model.clone();
-                        ui.select(&mut current_model, &models).small().w(200);
-                        if current_model != selected_model {
-                            it.selection = Some((current_provider.clone(), current_model.clone()));
-                        }
+                    let b_trigger = format!("B: {}/{}", b.provider, b.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &b_trigger, 180, "Напарница B") {
+                        it.arrangement = Some(Arrangement::Duo {
+                            a: a.clone(),
+                            b: ModelRef::new(p, m),
+                        });
+                    }
+                } else if let Some((driver, ward)) = mentor_pair {
+                    // Mentor mode: two cascades, role-prefixed so neither
+                    // trigger is ambiguous — Водитель drives, Подопечная
+                    // executes.
+                    let d_trigger = format!("В: {}/{}", driver.provider, driver.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &d_trigger, 190, "Водитель — сильная модель") {
+                        it.arrangement = Some(Arrangement::Mentor {
+                            driver: ModelRef::new(p, m),
+                            ward: ward.clone(),
+                        });
+                    }
+                    let w_trigger = format!("П: {}/{}", ward.provider, ward.model);
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &w_trigger, 190, "Подопечная — исполнитель") {
+                        it.arrangement = Some(Arrangement::Mentor {
+                            driver: driver.clone(),
+                            ward: ModelRef::new(p, m),
+                        });
+                    }
+                } else if !providers.is_empty() {
+                    // One cascade picker replaces the provider+model pair:
+                    // providers as rows, each opening its models beside —
+                    // free block first, then paid — and a filter input on
+                    // top, because typing two letters is the only
+                    // navigation that scales at 300+ catalogs.
+                    let trigger = if selected_model.is_empty() {
+                        selected_provider.clone()
+                    } else {
+                        format!("{selected_provider}/{selected_model}")
+                    };
+                    if let Some((p, m)) = crate::widgets::cascade_model_picker(ui, &groups, &trigger, 200, "Провайдер и модель") {
+                        it.selection = Some((p, m));
                     }
                 }
                 ui.select(&mut app.mode, &MODES).small().w(132);
@@ -924,10 +1114,12 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     ("high".to_string(), "Усилие: высокое"),
                 ];
                 ui.select(&mut app.effort, &efforts).small().w(140);
-                // The mentor — second brain of the session. Values are
-                // indices into `keys` because model ids carry colons of
-                // their own; index 0 is always "off".
-                {
+                // The consult-mentor — the solo arrangement's second brain,
+                // hidden in mentor mode where the inverse topology is the
+                // driver itself and the row would configure nothing.
+                // Values are indices into `keys` because model ids carry
+                // colons of their own; index 0 is always "off".
+                if matches!(app.arrangement, Arrangement::Solo) {
                     use opaline_core::config::MentorSelection;
                     let clis = app.cli_mentors.get_or_insert_with(opaline_core::detect_cli_mentors).clone();
                     let mut keys: Vec<MentorSelection> = vec![MentorSelection::Off];
@@ -936,18 +1128,33 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         for m in &p.models {
                             keys.push(MentorSelection::Provider { provider: p.id.clone(), model: m.clone() });
                             let idx = (keys.len() - 1).to_string();
-                            options.push((idx, format!("M: {}/{}", p.id, short_model(m))));
+                            // Full id, not short_model — same filtering-fidelity reason as the
+                            // model combobox: the query matches against this label.
+                            options.push((idx, format!("M: {}/{}", p.id, m)));
                         }
                     }
                     for c in &clis {
-                        keys.push(MentorSelection::Cli { cli: c.id.clone() });
-                        let idx = (keys.len() - 1).to_string();
-                        options.push((idx, format!("M: {} ·cli", c.id)));
+                        // A bare catalog-carrying harness row would be ambiguous:
+                        // its default is already one of the catalog choices. Only
+                        // catalog-less harnesses keep the harness-default entry.
+                        if c.models.is_empty() {
+                            keys.push(MentorSelection::Cli { cli: c.id.clone(), model: None });
+                            let idx = (keys.len() - 1).to_string();
+                            options.push((idx, format!("M: {} ·cli", c.id)));
+                            continue;
+                        }
+                        for model in &c.models {
+                            keys.push(MentorSelection::Cli { cli: c.id.clone(), model: Some((*model).to_string()) });
+                            let idx = (keys.len() - 1).to_string();
+                            options.push((idx, format!("M: {}/{} ·cli", c.id, model)));
+                        }
                     }
                     let cur = keys.iter().position(|k| *k == app.mentor_in_driver).unwrap_or(0).to_string();
                     let mut picked = cur.clone();
-                    ui.select(&mut picked, &options).small().w(150);
-                    if picked != cur {
+                    // Same scale problem as the model picker, squared: the
+                    // list is providers × models, so one large catalog
+                    // multiplies into hundreds of rows.
+                    if ui.combobox(&mut picked, &options).small().w(150).changed() {
                         if let Some(sel) = picked.parse::<usize>().ok().and_then(|i| keys.get(i)).cloned() {
                             it.mentor = Some(sel);
                         }
@@ -1121,8 +1328,11 @@ enum PaletteAction {
     Vault,
     Studios,
     Review,
-    Editor,
     Chat,
+    Editor,
+    Design,
+    Video,
+    Game3d,
     Settings,
     Inspector,
     Theme,
@@ -1176,13 +1386,19 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
             entries.push(PaletteEntry::Session { id: s.id.clone(), title });
         }
     }
+    let mode_action = match app.active_workspace_surface() {
+        crate::app::WorkspaceSurface::Design => ("Режим дизайна", IconName::Palette, PaletteAction::Design),
+        crate::app::WorkspaceSurface::Video => ("Режим видео", IconName::Film, PaletteAction::Video),
+        crate::app::WorkspaceSurface::Game3d => ("Режим игры", IconName::Package, PaletteAction::Game3d),
+        crate::app::WorkspaceSurface::Code => ("Режим IDE", IconName::Code, PaletteAction::Editor),
+    };
     let actions = [
         ("Новая сессия", IconName::Edit, PaletteAction::NewSession),
         ("Новый workspace", IconName::Plus, PaletteAction::NewWorkspace),
         ("Знания", IconName::Lightbulb, PaletteAction::Vault),
         ("Студии", IconName::Palette, PaletteAction::Studios),
         ("Ревью изменений", IconName::ShieldCheck, PaletteAction::Review),
-        ("Режим редактора", IconName::Code, PaletteAction::Editor),
+        mode_action,
         ("Режим чата", IconName::MessageSquare, PaletteAction::Chat),
         ("Настройки", IconName::Settings, PaletteAction::Settings),
         ("Инспектор: показать / скрыть", IconName::PanelRight, PaletteAction::Inspector),
@@ -1285,6 +1501,9 @@ pub fn palette(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                 PaletteAction::Studios => it.studio_page = Some(crate::studio_view::StudioPage::Hub),
                 PaletteAction::Review => it.studio_page = Some(crate::studio_view::StudioPage::Review),
                 PaletteAction::Editor => it.view_mode = Some(crate::app::ViewMode::Editor),
+                PaletteAction::Design => it.view_mode = Some(crate::app::ViewMode::Design),
+                PaletteAction::Video => it.view_mode = Some(crate::app::ViewMode::Video),
+                PaletteAction::Game3d => it.view_mode = Some(crate::app::ViewMode::Game3d),
                 PaletteAction::Chat => it.view_mode = Some(crate::app::ViewMode::Chat),
                 PaletteAction::Settings => it.open_settings = true,
                 PaletteAction::Inspector => it.toggle_inspector = true,

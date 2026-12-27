@@ -10,7 +10,6 @@ use std::sync::Mutex;
 use cpui::{App, Ui, Waker};
 
 use crate::install::{self, Log, Options, Summary};
-use crate::theme;
 use crate::widgets;
 
 #[derive(PartialEq)]

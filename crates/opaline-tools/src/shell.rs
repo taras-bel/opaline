@@ -17,6 +17,18 @@ pub struct Shell {
     pub default_timeout: Duration,
 }
 
+/// Hard capture floor for shell output collection, independent of the small
+/// model-visible cap. The final display cap is 8KB, but evidence keeps a
+/// useful diagnostic excerpt; it must still be finite. Without a floor the
+/// reader tasks collect the entire lifetime output of a noisy process into
+/// memory before cap_output ever gets a chance to truncate it — the audit's
+/// `yes` failure mode.
+const SHELL_CAPTURE_CAP: usize = 256 * 1024;
+/// Model-supplied timeouts are a resource-control surface too. Long builds
+/// legitimately need minutes, but no tool call needs an unbounded or
+/// multi-hour sleep that can pin a session forever.
+const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 impl Default for Shell {
     fn default() -> Self {
         Shell { default_timeout: Duration::from_secs(120) }
@@ -41,10 +53,15 @@ impl Tool for Shell {
                  in later calls. Set sandbox=true to run inside an isolated Linux \
                  container instead (kern): the workspace is mounted at /ws and the command is \
                  Linux sh inside the container — NOT the Windows toolchain, cargo/git/npm of the \
-                 host are not in there. Use the sandbox for untrusted or portable payloads \
+                 host are not in there. Isolation scope, honestly: kern isolates Linux processes \
+                 and egress-filtered network, but /ws is still your workspace — mounted READ-ONLY \
+                 for commands that only read, read-write otherwise, so a sandboxed write can \
+                 still reach workspace files, and commands on the Windows HOST are not isolated \
+                 at all. Use the sandbox for untrusted or portable payloads \
                  (scripts you wrote, downloaded code), the host for the machine's own builds. \
-                 egress restricts outbound network to a comma-separated domain allowlist when \
-                 sandboxed."
+                 egress requests outbound network when sandboxed, but the effective network is \
+                 governed by the user's sandbox policy: omitted egress is denied by default, and \
+                 requested hosts outside the user allowlist are blocked rather than silently allowed."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -52,8 +69,9 @@ impl Tool for Shell {
                     "command": {"type": "string", "description": "The command line to execute"},
                     "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000},
                     "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
-                    "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Use python:3-slim etc. when the payload needs a runtime"},
-                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound allowlist, e.g. \"pypi.org,files.pythonhosted.org\". Omit for unrestricted"}
+                    "sandbox_workspace": {"type": "string", "enum": ["ro", "rw"], "description": "Sandbox only: workspace mount mode. Default ro for read-only commands, rw otherwise"},
+                    "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Custom images must already be cached locally; the agent cannot trigger registry pulls because image references are a network egress channel. Use python:3-slim etc. only after the user has pulled it outside the agent"},
+                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound request, e.g. \"pypi.org,files.pythonhosted.org\". Effective egress is the intersection with the user's sandbox allowlist; omitting it does not grant unrestricted network"}
                 },
                 "required": ["command"]
             }),
@@ -61,10 +79,7 @@ impl Tool for Shell {
     }
 
     fn risk(&self, args: &Value) -> RiskClass {
-        args.get("command")
-            .and_then(Value::as_str)
-            .map(classify_command)
-            .unwrap_or(RiskClass::Write)
+        crate::sandbox_policy::effective_shell_profile(args, &crate::sandbox_policy::user_sandbox_policy()).risk
     }
 
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
@@ -75,21 +90,39 @@ impl Tool for Shell {
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .map(Duration::from_millis)
-            .unwrap_or(self.default_timeout);
+            .unwrap_or(self.default_timeout)
+            .min(MAX_SHELL_TIMEOUT);
+
+        // The profile is computed once for this execution and passed into
+        // argv construction. `risk()` and the permission card use the same
+        // pure computation; a model-controlled combination like
+        // `sandbox_workspace` on a host command is rejected here rather than
+        // silently creating false isolation expectations.
+        let profile = crate::sandbox_policy::effective_shell_profile(&args, &crate::sandbox_policy::user_sandbox_policy());
+        if let Some(error) = &profile.argument_error {
+            return Ok(error_output(format!("invalid shell sandbox arguments: {error}")));
+        }
 
         // Shell selection: POSIX sh everywhere it exists — including Windows
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
         // badly that agents burn tool calls fighting it (observed live on
         // Kimi). Probe once per process; fall back to cmd without it.
-        let sandbox = args.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
-        let mut child = if sandbox {
-            match sandbox_command(command, &args, ctx) {
+        let mut child = if profile.sandbox {
+            match sandbox_command(command, &args, ctx, &profile) {
                 Ok(cmd) => cmd,
                 Err(msg) => return Ok(error_output(msg)),
             }
         } else {
             shell_command(command)
         };
+        // O3-16: scrub credential-shaped variables BEFORE anything else —
+        // the command being approved is `npm test`, not the exfiltration,
+        // and a child printing `env` must find nothing worth stealing.
+        // The overrides below re-add their own non-secret variables after.
+        let scrubbed = crate::child_env::apply_scrubbed_env(&mut child);
+        if !scrubbed.is_empty() {
+            eprintln!("[shell] child env scrubbed of credential material: {}", scrubbed.join(", "));
+        }
         child
             .current_dir(&ctx.cwd)
             .stdout(std::process::Stdio::piped())
@@ -110,22 +143,19 @@ impl Tool for Shell {
             Err(e) => return Ok(error_output(format!("failed to start command: {e}"))),
         };
         let pid = spawned.id().unwrap_or(0);
+        // Dying-with-us is the job object's contract, not the timeout
+        // path's: even an ungraceful opaline death takes this tree down.
+        crate::process_tree::assign_to_kill_job(pid);
         // Manual output collection — wait_with_output would consume the
         // child handle, and with it the ability to kill the process tree
         // while it is still a tree.
         let mut stdout_pipe = spawned.stdout.take().expect("stdout piped");
         let mut stderr_pipe = spawned.stderr.take().expect("stderr piped");
         let stdout_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
-            buf
+            read_limited(stdout_pipe, SHELL_CAPTURE_CAP).await
         });
         let stderr_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
-            buf
+            read_limited(stderr_pipe, SHELL_CAPTURE_CAP).await
         });
 
         enum Outcome {
@@ -188,6 +218,35 @@ impl Tool for Shell {
     }
 }
 
+/// Read a child pipe up to a finite capture floor; beyond the cap the
+/// bytes are drained and DISCARDed, never accumulated. Draining matters as
+/// much as bounding: stopping consumption leaves the child blocked on a
+/// full pipe until the timeout kills it, turning every legitimately
+/// chatty-but-finite command (a verbose build) into a spurious timeout.
+/// Memory stays capped at `cap`; the child never blocks on us.
+async fn read_limited<R>(mut pipe: R, cap: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(cap.min(8192));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                // else: drained and discarded — see the doc comment.
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
 /// kern binary resolution, external-binary discipline: explicit env,
 /// PATH, then the documented install dir. No managed install — kern owns
 /// its distro and self-update; opaline drives whatever is there.
@@ -233,6 +292,58 @@ fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Build kern argv from the already-computed profile. This helper is pure
+/// except for the generated box name inputs, which makes the security-critical
+/// shape testable without spawning a sandbox: workspace mode, network mode,
+/// and every egress entry have already been decided by `effective_shell_profile`.
+fn kern_argv(
+    name: &str,
+    image: &str,
+    mount: &str,
+    command: &str,
+    profile: &crate::sandbox_policy::ShellProfile,
+) -> Vec<String> {
+    let mut argv = vec![
+        "box".to_string(),
+        name.to_string(),
+        "--image".to_string(),
+        image.to_string(),
+        // Image pulls happen outside the box's filtering proxy. A custom
+        // image reference is therefore a model-controlled network egress
+        // channel (a fake registry/repository can beacon or carry encoded
+        // data), so custom images run only when the user has already cached
+        // them. The fixed default remains convenient: pulling exactly
+        // `alpine`/`alpine:latest` discloses no model-chosen payload.
+        "--pull".to_string(),
+        if matches!(image, "alpine" | "alpine:latest") { "missing".to_string() } else { "never".to_string() },
+        "-v".to_string(),
+        mount.to_string(),
+        "-w".to_string(),
+        "/ws".to_string(),
+    ];
+    match &profile.effective_egress {
+        crate::sandbox_policy::EgressDecision::DenyAll => {
+            argv.push("--net".to_string());
+            argv.push("none".to_string());
+        }
+        crate::sandbox_policy::EgressDecision::AllowList(hosts) => {
+            if hosts.is_empty() {
+                argv.push("--net".to_string());
+                argv.push("none".to_string());
+            } else {
+                argv.push("--egress-allow".to_string());
+                argv.push(hosts.join(","));
+            }
+        }
+        crate::sandbox_policy::EgressDecision::Unrestricted | crate::sandbox_policy::EgressDecision::NotApplicable => {}
+    }
+    argv.push("--".to_string());
+    argv.push("sh".to_string());
+    argv.push("-c".to_string());
+    argv.push(command.to_string());
+    argv
+}
+
 /// Build the sandboxed execution: the host command never runs — kern.exe
 /// is the process we spawn, and it carries the command as a single
 /// `sh -c` argv entry inside the box. No shell parsing anywhere in the
@@ -243,7 +354,11 @@ fn sandbox_command(
     command: &str,
     args: &Value,
     ctx: &ToolContext,
+    profile: &crate::sandbox_policy::ShellProfile,
 ) -> Result<tokio::process::Command, String> {
+    if let Some(error) = &profile.argument_error {
+        return Err(format!("invalid shell sandbox arguments: {error}"));
+    }
     let Some(kern) = resolve_kern() else {
         return Err("sandbox requested but kern is not installed — install from https://getkern.dev \
              (irm https://getkern.dev/install.ps1 | iex) or set OPALINE_KERN"
@@ -261,31 +376,35 @@ fn sandbox_command(
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let name = format!("opaline-sb-{}-{nanos}", std::process::id());
-
-    let mut argv = vec![
-        "box".to_string(),
-        name,
-        "--image".to_string(),
-        image.to_string(),
-        "-v".to_string(),
-        format!("{ws}:/ws"),
-        "-w".to_string(),
-        "/ws".to_string(),
-    ];
-    if let Some(egress) = args.get("egress").and_then(Value::as_str) {
-        if !egress.trim().is_empty() {
-            argv.push("--egress-allow".to_string());
-            argv.push(egress.to_string());
-        }
-    }
-    argv.push("--".to_string());
-    argv.push("sh".to_string());
-    argv.push("-c".to_string());
-    argv.push(command.to_string());
+    let mount = if profile.mount_ro { format!("{ws}:/ws:ro") } else { format!("{ws}:/ws") };
+    let argv = kern_argv(&name, image, &mount, command, profile);
 
     let mut cmd = tokio::process::Command::new(kern);
     cmd.args(&argv);
     Ok(cmd)
+}
+
+/// Viability probe for a POSIX shell candidate: run `exit 0` and require a
+/// success exit within a short deadline. Runs on a detached thread because
+/// std::process has no timed wait; a candidate that hangs the probe times
+/// out to `false` and the thread is simply abandoned (it dies with the
+/// process, and the candidate is never retried thanks to the OnceLock).
+fn probe_shell(candidate: &str) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cand = candidate.to_string();
+    std::thread::spawn(move || {
+        let ok = std::process::Command::new(&cand)
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
 }
 
 fn shell_command(command: &str) -> tokio::process::Command {
@@ -295,7 +414,11 @@ fn shell_command(command: &str) -> tokio::process::Command {
         static SH: OnceLock<Option<String>> = OnceLock::new();
         let sh = SH.get_or_init(|| {
             for candidate in ["sh.exe", "bash.exe"] {
-                if which_exists(candidate) {
+                // Existence is not viability: a broken WSL relay shim named
+                // sh.exe can sit in PATH passing every file-exists probe
+                // while failing every actual exec. Probe by running the
+                // cheapest possible command once (cached for the process).
+                if which_exists(candidate) && probe_shell(candidate) {
                     return Some(candidate.to_string());
                 }
             }
@@ -366,17 +489,196 @@ fn which_exists(program: &str) -> bool {
 /// Split a command line into pipeline segments on `|`, `&&`, `||`, `;`
 /// outside quotes. Each segment is classified independently; the worst class
 /// wins.
+///
+/// Two pre-checks run BEFORE any segment analysis, because they defeat the
+/// segment model itself:
+///
+/// 1. Command substitution — `$(...)`, backticks, `<(...)`. The splitter
+///    does not see inside them, so `echo $(rm -rf /)` would classify as the
+///    first token (`echo` → Read) while the substitution executes with full
+///    shell power. ANY substitution outside single quotes therefore forces
+///    the floor to Write: substitution is execution, and execution of
+///    uninspectable content is never a read. (Inside single quotes the
+///    substitution does not expand in POSIX sh — cmd.exe never expands them
+///    at all, so they are literal text there too.)
+/// 2. Interpreter-escape shapes — `bash -c "..."`, `python -c`, `powershell
+///    -Command`, `cmd /c` — hand a STRING to a nested interpreter, and the
+///    classifier cannot see inside the string without reimplementing the
+///    nested parser. These are handled in classify_segment as their own
+///    shapes; destructive keywords inside the payload still surface because
+///    the payload tokens are scanned as part of the segment.
 pub fn classify_command(command: &str) -> RiskClass {
+    classify_command_depth(command, 0)
+}
+
+/// The depth guard is a fail-CLOSED boundary, not a silent pass: a command
+/// nested deeper than the classifier can see is uninspectable execution,
+/// and uninspectable execution is never a read.
+fn classify_command_depth(command: &str, depth: u8) -> RiskClass {
+    if depth >= 4 {
+        return RiskClass::Write;
+    }
     let mut worst = RiskClass::Read;
-    for segment in split_segments(command) {
-        let class = classify_segment(segment.trim());
+    if has_command_substitution(command) {
+        worst = RiskClass::Write;
+    }
+    let segments = split_segments(command);
+    let pipe_has_fetcher = segments.iter().any(|s| segment_is_network_fetch(s));
+    let pipe_has_stdin_interpreter = segments.iter().any(|s| segment_is_stdin_interpreter(s));
+    for segment in &segments {
+        let mut class = classify_segment_depth(segment.trim(), depth);
         if class > worst {
             worst = class;
         }
     }
+    // curl|sh is the canonical supply-chain footgun: remote bytes executed
+    // sight-unseen. Either half alone is Write-class; together they are the
+    // destructive composite — the pipe is a single action, not two.
+    if pipe_has_fetcher && pipe_has_stdin_interpreter && worst < RiskClass::Destructive {
+        worst = RiskClass::Destructive;
+    } else if pipe_has_stdin_interpreter && worst < RiskClass::Write {
+        worst = RiskClass::Write;
+    }
     worst
 }
 
+/// True when the segment is curl/wget/iwr fetching remote content — the
+/// fetch half of the pipe-into-shell composite.
+fn segment_is_network_fetch(segment: &str) -> bool {
+    let Ok(tokens) = tokenize(segment) else { return false };
+    let Some(prog) = tokens.first() else { return false };
+    matches!(prog_base(prog).as_str(), "curl" | "wget" | "iwr" | "invoke-webrequest" | "fetch")
+}
+
+/// True when the segment is an interpreter reading its program from stdin —
+/// bare `sh`/`bash`/`python`/`python -` as a pipe destination. Arguments
+/// make a script path or -c payload, both of which the segment classifier
+/// handles on its own; this shape is only the stdin case.
+fn segment_is_stdin_interpreter(segment: &str) -> bool {
+    let Ok(tokens) = tokenize(segment) else { return false };
+    let argv = strip_wrappers(&tokens);
+    let Some(prog) = argv.first() else { return false };
+    let base = prog_base(prog);
+    let is_interp = matches!(
+        base.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "python" | "python3" | "python.exe"
+        | "node" | "perl" | "ruby" | "php" | "pwsh" | "powershell"
+    );
+    if !is_interp {
+        return false;
+    }
+    // No arguments at all, or the lone "-" stdin marker: the program is
+    // whatever the pipe feeds — definitionally uninspectable.
+    argv.len() == 1 || (argv.len() == 2 && argv[1] == "-")
+}
+
+/// Extract live substitution payloads as command lines so their contents are
+/// classified too. The alternative — treating substitution as opaque — is the
+/// `echo $(rm -rf /)` read-bypass: the outer command was harmless-looking
+/// while the nested command did the damage. Single quotes are literal in
+/// POSIX sh and are therefore ignored. Extraction is intentionally shallow:
+/// the payload is scanned as a command line, quote-balancing inside is the
+/// recursive classifier's own problem.
+fn substitution_payloads(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'`' if !in_single => {
+                if let Some(end) = segment[i + 1..].find('`') {
+                    out.push(segment[i + 1..i + 1 + end].to_string());
+                    i += end + 1;
+                }
+            }
+            b'$' if !in_single => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    let mut depth = 1;
+                    let mut j = i + 2;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        out.push(segment[i + 2..j - 1].to_string());
+                        i = j - 1;
+                    }
+                }
+            }
+            b'<' | b'>' if !in_single && !in_double => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    let mut depth = 1;
+                    let mut j = i + 2;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        out.push(segment[i + 2..j - 1].to_string());
+                        i = j - 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// True when the command contains a live substitution construct — `$(...)`,
+/// backticks, or process substitution `<(...)`/`>(...)` — outside single
+/// quotes. Single-quoted text is literal in POSIX sh and cmd.exe does no
+/// substitution at all, so `'$(x)'` is harmless. The check is quote-aware
+/// rather than a blunt substring search because echoing a literal dollar
+/// sign in single quotes is a read and must stay one.
+fn has_command_substitution(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => i += 1,
+            b'`' if !in_single => return true,
+            b'$' if !in_single => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    return true;
+                }
+            }
+            b'<' | b'>' if !in_single && !in_double => {
+                // Process substitution <(...) / >(...) — POSIX-only, but the
+                // cost of a false positive is one permission prompt while the
+                // cost of a false negative is execution.
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Command separation is quote-aware and covers the full operator set:
+/// `\n` included, because `echo ok\nrm -rf x` is two commands to every
+/// shell on earth and was one segment to the old splitter.
 fn split_segments(command: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0;
@@ -388,10 +690,10 @@ fn split_segments(command: &str) -> Vec<&str> {
         match bytes[i] {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
-            b'|' | b'&' | b';' if !in_single && !in_double => {
+            b'\n' | b'|' | b'&' | b';' if !in_single && !in_double => {
                 segments.push(&command[start..i]);
                 // Skip the operator itself (&& and || are two bytes).
-                if i + 1 < bytes.len() && bytes[i + 1] == bytes[i] && bytes[i] != b';' {
+                if i + 1 < bytes.len() && bytes[i + 1] == bytes[i] && bytes[i] != b';' && bytes[i] != b'\n' {
                     i += 1;
                 }
                 start = i + 1;
@@ -405,27 +707,280 @@ fn split_segments(command: &str) -> Vec<&str> {
     segments
 }
 
-fn classify_segment(segment: &str) -> RiskClass {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    let Some(&prog) = tokens.first() else {
-        return RiskClass::Read;
-    };
-    let prog_base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
-    let args: Vec<&str> = tokens.iter().skip(1).copied().collect();
+/// POSIX-ish word splitting with quote removal: the single most important
+/// primitive the old classifier lacked. `split_whitespace` left the quote
+/// characters glued to the words, so `git push "--force"` never matched the
+/// force flag and `bash -c 'payload'` never yielded a clean payload string.
+/// Returns Err on an unclosed quote — the caller treats that as
+/// uninspectable, and uninspectable is never a read.
+fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut cur_started = false;
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            } else {
+                cur.push(b as char);
+            }
+        } else if in_double {
+            match b {
+                b'"' => in_double = false,
+                b'\\' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'\\' | b'$' | b'`') => {
+                    cur.push(bytes[i + 1] as char);
+                    i += 1;
+                }
+                _ => cur.push(b as char),
+            }
+        } else {
+            match b {
+                b'\'' => {
+                    in_single = true;
+                    cur_started = true;
+                }
+                b'"' => {
+                    in_double = true;
+                    cur_started = true;
+                }
+                b'\\' if i + 1 < bytes.len() => {
+                    cur.push(bytes[i + 1] as char);
+                    cur_started = true;
+                    i += 1;
+                }
+                b' ' | b'\t' => {
+                    if cur_started || !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                        cur_started = false;
+                    }
+                }
+                // Redirect and pipe operators are their own tokens even
+                // when glued to a word: `echo x>file` is a write in every
+                // shell. fd prefixes (2>) reattach in the redirect scan.
+                b'>' | b'<' => {
+                    if cur_started || !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                        cur_started = false;
+                    }
+                    let mut op = String::new();
+                    op.push(b as char);
+                    if i + 1 < bytes.len() && bytes[i + 1] == b {
+                        op.push(b as char);
+                        i += 1;
+                    }
+                    tokens.push(op);
+                }
+                _ => {
+                    cur.push(b as char);
+                    cur_started = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double {
+        return Err(());
+    }
+    if cur_started || !cur.is_empty() {
+        tokens.push(cur);
+    }
+    // Reattach fd prefixes: the token sequence [..., "2", ">", ...] where
+    // "2" ends the previous word is the fd-redirect shape. Folding it into
+    // the operator keeps the later redirect analysis trivial.
+    let mut folded: Vec<String> = Vec::new();
+    for tok in tokens {
+        if matches!(tok.as_str(), ">" | ">>" | "<" | "<<") {
+            if let Some(prev) = folded.last() {
+                if prev.len() == 1 && prev.chars().next().unwrap().is_ascii_digit() {
+                    let fd = folded.pop().unwrap();
+                    folded.push(format!("{fd}{tok}"));
+                    continue;
+                }
+            }
+        }
+        folded.push(tok);
+    }
+    Ok(folded)
+}
 
-    match prog_base {
-        // Explicitly destructive programs.
-        "mkfs" | "dd" | "format" | "diskpart" | "fdisk" | "shred" => return RiskClass::Destructive,
+/// Wrapper programs whose first real argument is the actual command —
+/// `env rm -rf /` used to classify as READ because `env` sat in the
+/// read-list, the single worst hole in the old table. Stripping is
+/// iterative (`env nice command rm …` strips all three) and skips each
+/// wrapper's own options: env's VAR=value assignments and flags, nice's
+/// adjustment, anything until the first non-option non-assignment token.
+fn strip_wrappers(tokens: &[String]) -> &[String] {
+    let mut rest = tokens;
+    loop {
+        let Some(prog) = rest.first() else { return rest };
+        match prog_base(prog).as_str() {
+            "env" => {
+                let mut skip = 1;
+                while skip < rest.len() {
+                    let t = &rest[skip];
+                    if t.contains('=') && !t.starts_with('-') {
+                        skip += 1;
+                    } else if t.starts_with('-') {
+                        // -i/-0/-u NAME — -u eats the next token too.
+                        skip += if t == "-u" { 2 } else { 1 };
+                    } else {
+                        break;
+                    }
+                }
+                if skip >= rest.len() {
+                    return rest;
+                }
+                rest = &rest[skip..];
+            }
+            "nice" => {
+                let mut skip = 1;
+                while skip < rest.len() && rest[skip].starts_with('-') {
+                    skip += if rest[skip] == "-n" { 2 } else { 1 };
+                }
+                if skip >= rest.len() {
+                    return rest;
+                }
+                rest = &rest[skip..];
+            }
+            "command" | "time" | "nohup" | "stdbuf" => {
+                let mut skip = 1;
+                while skip < rest.len() && rest[skip].starts_with('-') {
+                    skip += 1;
+                }
+                if skip >= rest.len() {
+                    return rest;
+                }
+                rest = &rest[skip..];
+            }
+            _ => return rest,
+        }
+    }
+}
+
+fn prog_base(prog: &str) -> String {
+    prog.rsplit(['/', '\\']).next().unwrap_or(prog).to_ascii_lowercase()
+}
+
+/// Scan the token stream for write redirections: `>`, `>>`, `2>`, `2>>`,
+/// `&>`, `<>` — anything that targets a file for writing. Their presence
+/// floors the segment at Write no matter how read-shaped the program is:
+/// `echo x > ~/.bashrc` is not a read because echo is a read.
+fn has_write_redirect(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(t.as_str(), ">" | ">>" | "&>" | "<>")
+            || t.ends_with('>') && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            || t == "&>"
+    })
+}
+
+/// Non-operator argument tokens: redirects and their targets are not argv.
+/// The redirect target itself is irrelevant to the class — writing is
+/// writing — so the scan simply drops operator+target pairs.
+fn argv_without_redirects(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for (i, t) in tokens.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let is_redirect = matches!(t.as_str(), ">" | ">>" | "<" | "<<" | "&>" | "<>")
+            || t.ends_with('>') && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if is_redirect {
+            // Heredoc << is followed by a delimiter word, not a file — but
+            // for argv purposes both shapes consume one following token.
+            if i + 1 < tokens.len() {
+                skip_next = true;
+            }
+            continue;
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
+fn classify_segment_depth(segment: &str, depth: u8) -> RiskClass {
+    let tokens = match tokenize(segment) {
+        Ok(t) => t,
+        // Fail-closed: an unclosed quote means the classifier cannot even
+        // tokenize honestly. Uninspectable is never a read.
+        Err(()) => return RiskClass::Write,
+    };
+    if tokens.is_empty() {
+        return RiskClass::Read;
+    }
+    let mut class = RiskClass::Read;
+    if has_write_redirect(&tokens) {
+        class = RiskClass::Write;
+    }
+    let argv_flat = argv_without_redirects(&tokens);
+    let argv = strip_wrappers(&argv_flat);
+    if argv.is_empty() {
+        return class;
+    }
+    let base = prog_base(&argv[0]);
+    let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
+    let prog_class = classify_program(&base, &args, depth);
+    if prog_class > class {
+        class = prog_class;
+    }
+    // Substitution payloads recurse — their content is execution too.
+    if depth < 4 {
+        for payload in substitution_payloads(segment) {
+            let nested = classify_command_depth(&payload, depth + 1);
+            if nested > class {
+                class = nested;
+            }
+        }
+    }
+    class
+}
+
+fn classify_program(base: &str, args: &[&str], depth: u8) -> RiskClass {
+    match base {
+        "mkfs" | "dd" | "format" | "diskpart" | "fdisk" | "shred" | "format-volume" | "clear-disk" => {
+            return RiskClass::Destructive
+        }
         _ => {}
     }
 
     let has = |flag: &str| args.iter().any(|a| *a == flag);
-    let has_prefix = |pre: &str| args.iter().any(|a| a.starts_with(pre));
     let joined = args.join(" ");
 
-    match prog_base {
-        "rm" | "del" | "rmdir" | "rd" => {
-            if has("-rf") || has("-fr") || has("-r") && has("-f") || has("/s") || joined.contains("-rf") {
+    match base {
+        "rm" => {
+            // Recursive deletion is mass destruction with or without -f —
+            // the model can pipe `yes` past -i, so interactivity flags are
+            // no mitigation. Clustered forms (-rf, -fr, -ri) count too.
+            let recursive = args.iter().any(|a| {
+                if a.starts_with("--") {
+                    *a == "--recursive"
+                } else if a.starts_with('-') && !a.starts_with("--") {
+                    a.contains('r') || a.contains('R')
+                } else {
+                    false
+                }
+            });
+            if recursive {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "del" | "erase" => {
+            if args.iter().any(|a| a.eq_ignore_ascii_case("/s")) {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "rmdir" | "rd" => {
+            if args.iter().any(|a| a.eq_ignore_ascii_case("/s")) || has("-r") || has("-rf") {
                 RiskClass::Destructive
             } else {
                 RiskClass::Write
@@ -433,8 +988,6 @@ fn classify_segment(segment: &str) -> RiskClass {
         }
         "git" => classify_git(&args),
         "gh" => {
-            // PR/issue creation is outward-facing but not destructive; repo
-            // deletion is.
             if args.first() == Some(&"repo") && args.get(1) == Some(&"delete") {
                 RiskClass::Destructive
             } else {
@@ -443,17 +996,13 @@ fn classify_segment(segment: &str) -> RiskClass {
         }
         "sudo" | "su" | "doas" => RiskClass::Destructive,
         "chmod" | "chown" | "icacls" => {
-            if has("-R") || has_prefix("/t") {
+            if has("-R") || args.iter().any(|a| a.starts_with('-') && a.contains('R')) {
                 RiskClass::Destructive
             } else {
                 RiskClass::Write
             }
         }
-        "curl" | "wget" | "iwr" | "Invoke-WebRequest" => {
-            // Piping remote content into a shell is the classic supply-chain
-            // footgun; downloads alone are writes.
-            RiskClass::Write
-        }
+        "curl" | "wget" | "iwr" | "invoke-webrequest" => RiskClass::Write,
         "psql" | "mysql" | "sqlite3" | "sqlcmd" => {
             let upper = joined.to_uppercase();
             if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("TRUNCATE") {
@@ -464,32 +1013,228 @@ fn classify_segment(segment: &str) -> RiskClass {
                 RiskClass::Read
             }
         }
-        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "grep" | "rg" | "find" | "fd" | "which"
+        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "grep" | "rg" | "which"
         | "where" | "echo" | "pwd" | "cd" | "wc" | "sort" | "uniq" | "diff" | "file" | "stat"
-        | "tree" | "env" | "printenv" | "uname" | "hostname" | "whoami" | "date" | "true" | "false" => {
+        | "tree" | "printenv" | "uname" | "hostname" | "whoami" | "date" | "true" | "false" => {
             RiskClass::Read
         }
-        "cargo" | "npm" | "pip" | "python" | "python3" | "node" | "rustc" | "go" | "javac" | "java"
-        | "make" | "cmake" | "swift" | "dotnet" => {
-            // Build tools mostly write build artifacts — reversible writes.
+        // NOTE: `env` is deliberately NOT in the read list — it is a wrapper
+        // stripped above; reaching this table means bare `env`, which prints
+        // the environment. That is a read.
+        "env" => {
+            if args.is_empty() {
+                RiskClass::Read
+            } else {
+                RiskClass::Write
+            }
+        }
+        "cargo" | "npm" | "pip" | "rustc" | "go" | "javac" | "java"
+        | "make" | "cmake" | "swift" | "dotnet" => RiskClass::Write,
+        "kill" | "killall" | "pkill" | "taskkill" | "stop-process" => RiskClass::Write,
+        "set-content" | "out-file" | "add-content" | "copy-item" | "move-item" | "rename-item" => {
             RiskClass::Write
         }
-        "kill" | "killall" | "pkill" | "taskkill" => RiskClass::Write,
+        "invoke-expression" | "iex" | "eval" | "source" | "." => {
+            // Eval shapes execute uninspectable strings — Write floor always.
+            RiskClass::Write
+        }
+        "remove-item" | "ri" | "del.exe" => {
+            let recursive = args.iter().any(|a| a.eq_ignore_ascii_case("-recurse") || a.eq_ignore_ascii_case("-r"));
+            let force = args.iter().any(|a| a.eq_ignore_ascii_case("-force") || a.eq_ignore_ascii_case("-f"));
+            if recursive && force {
+                RiskClass::Destructive
+            } else if recursive {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell"
+        | "powershell.exe" | "pwsh.exe" | "cmd" | "cmd.exe" => {
+            // Proper tokenization is what makes this honest: the payload of
+            // `bash -c 'rm -rf /'` arrives as ONE clean token, so recursion
+            // classifies the nested command line exactly as if it were typed
+            // directly — no keyword guessing, no quote debris.
+            let payload = extract_interpreter_payload(base, &args);
+            match payload {
+                Some(p) if depth < 4 => {
+                    let nested = classify_command_depth(&p, depth + 1);
+                    // The floor applies regardless: even a read inside an
+                    // interpreter carries the write-class cost of the wrapper
+                    // shell itself — but never inflate a read payload past
+                    // Write just for being nested.
+                    if nested < RiskClass::Write {
+                        RiskClass::Write
+                    } else {
+                        nested
+                    }
+                }
+                // Depth exhausted or no payload visible: uninspectable
+                // execution — fail closed at Write, scan for the visible
+                // destructive shapes on top.
+                _ => {
+                    let upper = joined.to_uppercase();
+                    let payload_destructive = [
+                        "RM -RF", "REMOVE-ITEM", "FORMAT ", "MKFS", "SHRED", "DISKPART",
+                        "DROP TABLE", "DROP DATABASE", "RESET --HARD", "PUSH --FORCE", "PUSH -F",
+                        "CLEAN -FD", "DEL /S", "RD /S", "RMDIR /S",
+                    ]
+                    .iter()
+                    .any(|needle| upper.contains(needle));
+                    if payload_destructive {
+                        RiskClass::Destructive
+                    } else {
+                        RiskClass::Write
+                    }
+                }
+            }
+        }
+        "python" | "python3" | "python.exe" | "node" | "node.exe" | "perl" | "ruby" | "php"
+        | "lua" | "deno" | "bun" => {
+            let has_eval = args.iter().any(|a| {
+                *a == "-c" || *a == "-e" || a.starts_with("--eval") || a.starts_with("--print")
+            });
+            let upper = joined.to_uppercase();
+            let payload_destructive = [
+                "RM -RF", "REMOVE-ITEM", "FORMAT ", "MKFS", "SHRED", "DISKPART",
+                "DROP TABLE", "DROP DATABASE", "RESET --HARD", "PUSH --FORCE", "PUSH -F",
+                "CLEAN -FD", "DEL /S", "RD /S", "RMDIR /S", "OS.SYSTEM", "SHUTIL.RMTREE",
+                "SUBPROCESS", "CHILD_PROCESS",
+            ]
+            .iter()
+            .any(|needle| upper.contains(needle));
+            if payload_destructive && has_eval {
+                RiskClass::Destructive
+            } else {
+                RiskClass::Write
+            }
+        }
+        "find" | "fd" => {
+            if has("-delete") {
+                return RiskClass::Destructive;
+            }
+            // -exec payloads are commands hidden behind a read-shaped
+            // program: `-exec rm` destroys, `-exec cat` reads. Extract argv
+            // up to the `;`/`+` terminator and classify the payload itself.
+            for (i, a) in args.iter().enumerate() {
+                if matches!(*a, "-exec" | "-execdir") {
+                    let payload: Vec<&str> = args[i + 1..]
+                        .iter()
+                        .take_while(|t| **t != ";" && **t != "+" && **t != "{}")
+                        .copied()
+                        .collect();
+                    if let Some((prog, prest)) = payload.split_first() {
+                        let pbase = prog_base(prog);
+                        let pclass = classify_program(&pbase, prest, depth + 1);
+                        // Multiplication is the qualifier the single command
+                        // lacks: the payload runs once per MATCHED FILE, so
+                        // `find . -exec rm {}` deletes an entire wildcard
+                        // class of files — mass deletion even though one bare
+                        // `rm` is only a write. Deletion-shaped payloads are
+                        // therefore Destructive; other mutating payloads stay
+                        // at their own class, and the machinery itself never
+                        // drops below Write.
+                        let deletion = matches!(pbase.as_str(), "rm" | "remove-item" | "ri" | "shred" | "del" | "rmdir" | "rd");
+                        return if pclass >= RiskClass::Write && deletion {
+                            RiskClass::Destructive
+                        } else if pclass > RiskClass::Write {
+                            pclass
+                        } else {
+                            RiskClass::Write
+                        };
+                    }
+                    return RiskClass::Write;
+                }
+            }
+            RiskClass::Read
+        }
+        "xargs" => {
+            // xargs builds its argv from stdin — structurally uninspectable
+            // in one pass. The visible command part is classified; the floor
+            // is Write because the feed is unknown.
+            RiskClass::Write
+        }
         _ => RiskClass::Write,
     }
 }
 
+/// The nested command line of `bash -c X` / `sh -c X` / `cmd /c X` /
+/// `powershell -Command X` — after proper tokenization the payload is one
+/// clean token. Returns None when the shape is absent (bare interpreter
+/// launch, script path execution — both uninspectable by construction).
+fn extract_interpreter_payload(base: &str, args: &[&str]) -> Option<String> {
+    match base {
+        "cmd" | "cmd.exe" => args
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))
+            .and_then(|i| {
+                // cmd.exe treats the rest of the line as the command, not one
+                // token — `cmd /c del /s x` executes `del /s x`, and taking
+                // only the first token classified the deletion as bare `del`.
+                if i + 1 < args.len() {
+                    Some(args[i + 1..].join(" "))
+                } else {
+                    None
+                }
+            }),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => args
+            .iter()
+            .position(|a| {
+                a.eq_ignore_ascii_case("-command") || a.eq_ignore_ascii_case("-c")
+            })
+            .and_then(|i| {
+                // Everything after -Command is the payload — powershell
+                // semantics, not one token.
+                if i + 1 < args.len() {
+                    Some(args[i + 1..].join(" "))
+                } else {
+                    None
+                }
+            }),
+        _ => args
+            .iter()
+            .position(|a| *a == "-c")
+            .and_then(|i| args.get(i + 1).map(|s| s.to_string())),
+    }
+}
+
 fn classify_git(args: &[&str]) -> RiskClass {
-    let Some(&sub) = args.first() else {
+    // Global options precede the subcommand: `git -C dir push --force` was
+    // classified on `-C` as the subcommand — a clean bypass. Skip `-C dir`,
+    // `-c key=val`, `--git-dir=…`, `--work-tree=…` and their separated forms.
+    let mut rest_args: &[&str] = args;
+    loop {
+        match rest_args.first() {
+            Some(&"-C") | Some(&"-c") => {
+                rest_args = if rest_args.len() > 2 { &rest_args[2..] } else { &[] };
+            }
+            Some(a) if a.starts_with("--git-dir") || a.starts_with("--work-tree") => {
+                rest_args = if a.contains('=') {
+                    &rest_args[1..]
+                } else if rest_args.len() > 2 {
+                    &rest_args[2..]
+                } else {
+                    &[]
+                };
+            }
+            _ => break,
+        }
+    }
+    let Some(&sub) = rest_args.first() else {
         return RiskClass::Read;
     };
-    let rest: Vec<&str> = args.iter().skip(1).copied().collect();
+    let rest: Vec<&str> = rest_args.iter().skip(1).copied().collect();
     let has = |flag: &str| rest.iter().any(|a| *a == flag);
-    let has_prefix = |pre: &str| rest.iter().any(|a| a.starts_with(pre));
+    // Clustered short flags: `-fv` is force+verbose and used to slip past
+    // the exact-match `-f` check. For force-sensitive subcommands any short
+    // cluster containing the letter counts — false positives cost a prompt.
+    let cluster_has = |letter: char| {
+        rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.len() > 2 && a[1..].contains(letter))
+    };
 
     match sub {
         "push" => {
-            if has("--force") || has("-f") || has_prefix("--force") {
+            if has("--force") || has("-f") || has("--force-with-lease") || cluster_has('f') {
                 RiskClass::Destructive
             } else {
                 RiskClass::Write
@@ -520,6 +1265,17 @@ fn classify_git(args: &[&str]) -> RiskClass {
                 RiskClass::Read
             }
         }
+        "remote" => {
+            // `git remote` and `git remote -v` read; everything else —
+            // add/set-url/rm/rename — rewrites where pushes go, which is
+            // exactly as write-shaped as the push itself.
+            let mutating = rest.iter().any(|a| matches!(*a, "set-url" | "add" | "rm" | "remove" | "rename" | "set-head" | "set-branches" | "prune"));
+            if mutating {
+                RiskClass::Write
+            } else {
+                RiskClass::Read
+            }
+        }
         "branch" | "tag" => {
             if rest.iter().any(|a| a.starts_with('-') && (a.contains('d') || a.contains('D'))) {
                 RiskClass::Write
@@ -528,7 +1284,7 @@ fn classify_git(args: &[&str]) -> RiskClass {
             }
         }
         "status" | "log" | "diff" | "show" | "blame" | "grep" | "ls-files" | "ls-tree" | "rev-parse"
-        | "describe" | "remote" | "stash" | "shortlog" | "whatchanged" | "rev-list" | "config" => {
+        | "describe" | "stash" | "shortlog" | "whatchanged" | "rev-list" | "config" => {
             // `git config` writes when given a value; reads when only a key.
             if sub == "config" && rest.len() >= 2 && !rest.iter().any(|a| a.starts_with("--get") || a.starts_with("--list") || *a == "-l") {
                 RiskClass::Write
@@ -587,4 +1343,131 @@ mod tests {
         // The pipe inside quotes must not split; echo is Read.
         assert_eq!(classify_command("echo 'a|b'"), RiskClass::Read);
     }
+
+    #[test]
+    fn substitution_payload_is_scanned_for_destructive_commands() {
+        // A substitution is never invisible: even if the outer command is a
+        // read, the payload is itself a command line and is classified.
+        assert_eq!(classify_command("echo $(rm -rf /)"), RiskClass::Destructive);
+        assert_eq!(classify_command("echo `rm -rf /`"), RiskClass::Destructive);
+        assert_eq!(classify_command("cat <(rm -rf /)"), RiskClass::Destructive);
+        // Substitution without obvious destructive payload still cannot be a
+        // read — an unseen command executes.
+        assert_eq!(classify_command("echo $(date)"), RiskClass::Write);
+        // Single quotes are literal in POSIX sh: no substitution happens.
+        assert_eq!(classify_command("echo '$(rm -rf /)'"), RiskClass::Read);
+    }
+
+    #[test]
+    fn interpreter_payload_is_scanned_as_a_command_line() {
+        assert_eq!(classify_command("bash -c 'rm -rf /'"), RiskClass::Destructive);
+        assert_eq!(classify_command("sh -c \"rm -rf /\""), RiskClass::Destructive);
+        assert_eq!(classify_command("python -c \"import os; os.system('rm -rf /')\""), RiskClass::Destructive);
+        assert_eq!(classify_command("powershell -Command Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+    }
+
+    #[test]
+    fn find_delete_and_windows_remove_item_are_destructive() {
+        assert_eq!(classify_command("find . -name target -delete"), RiskClass::Destructive);
+        assert_eq!(classify_command("powershell -Command Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("pwsh -c Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        // Bare PowerShell removal commands are recognized case-insensitively,
+        // including the built-in `ri` alias. Recursive/forced mass removal is
+        // destructive; plain single-file removal is still a write.
+        assert_eq!(classify_command("Remove-Item -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("remove-item -recurse -force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("ri -Recurse -Force x"), RiskClass::Destructive);
+        assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
+    }
+
+    fn profile_for(args: Value, mode: crate::sandbox_policy::SandboxEgressPolicy, allow: &[&str]) -> crate::sandbox_policy::ShellProfile {
+        crate::sandbox_policy::effective_shell_profile(
+            &args,
+            &crate::sandbox_policy::SandboxPolicy {
+                egress_policy: mode,
+                egress_allow: allow.iter().map(|s| s.to_string()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn kern_argv_denies_network_by_default_and_mounts_reads_ro() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &["pypi.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(argv.windows(2).any(|w| w[0] == "--net" && w[1] == "none"), "deny-all must be explicit kern argv: {argv:?}");
+        assert!(!argv.iter().any(|arg| arg == "--egress-allow"), "omitted model egress cannot become an allowlist: {argv:?}");
+        assert!(argv.iter().any(|arg| arg == "/mnt/d/ws:/ws:ro"), "read mount lost :ro: {argv:?}");
+    }
+
+    #[test]
+    fn kern_argv_user_allowlist_is_the_default_only_in_user_allowlist_mode() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::UserAllowlist,
+            &["pypi.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        let pos = argv.iter().position(|arg| arg == "--egress-allow").expect("user allowlist missing");
+        assert_eq!(argv[pos + 1], "pypi.org");
+        assert!(!argv.windows(2).any(|w| w[0] == "--net" && w[1] == "none"), "user allowlist must not collapse into deny-all: {argv:?}");
+    }
+
+    #[test]
+    fn kern_argv_never_pulls_a_model_chosen_custom_image() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        let custom = kern_argv("box-name", "evil.example/repository:encoded-payload", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(custom.windows(2).any(|w| w[0] == "--pull" && w[1] == "never"), "custom image must not trigger registry egress: {custom:?}");
+        let default = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(default.windows(2).any(|w| w[0] == "--pull" && w[1] == "missing"), "fixed default image lost its pull convenience: {default:?}");
+    }
+
+    #[test]
+    fn kern_argv_rw_mount_only_when_profile_says_so() {
+        let rw = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true, "sandbox_workspace": "rw"}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        assert_eq!(rw.risk, RiskClass::Write);
+        let rw_argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws", "cat README.md", &rw);
+        assert!(rw_argv.iter().any(|arg| arg == "/mnt/d/ws:/ws"), "approved rw mount missing: {rw_argv:?}");
+        assert!(!rw_argv.iter().any(|arg| arg == "/mnt/d/ws:/ws:ro"), "rw mount wrongly narrowed after approval: {rw_argv:?}");
+
+        let ro = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        assert_eq!(ro.risk, RiskClass::Read);
+        assert!(ro.mount_ro);
+    }
+
+    #[test]
+    fn kern_argv_never_contains_raw_model_egress_or_flag_like_entries() {
+        let profile = profile_for(
+            serde_json::json!({
+                "command": "cat README.md",
+                "sandbox": true,
+                "egress": "pypi.org, evil.com, pypi.org.evil.tld, -flag"
+            }),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &["pypi.org", "files.pythonhosted.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        let egress_pos = argv.iter().position(|arg| arg == "--egress-allow").expect("approved intersection missing");
+        assert_eq!(argv[egress_pos + 1], "pypi.org");
+        for forbidden in ["evil.com", "pypi.org.evil.tld", "-flag"] {
+            assert!(!argv.iter().any(|arg| arg == forbidden), "raw model egress reached kern argv: {argv:?}");
+        }
+        assert_eq!(profile.risk, RiskClass::Write, "outside/invalid egress request must raise the permission class");
+    }
+
 }

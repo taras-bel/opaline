@@ -1,0 +1,33 @@
+/* Terra — sun-baked paper, clay and moss. The :root contract: pasted
+   verbatim into every app's token stylesheet. */
+:root {
+  /* identity — paper, loam, terracotta */
+  --bg: #f4efe7;
+  --fg: #2b2118;
+  --accent: #9a4a1f;
+  --accent-on: #f4efe7;
+  --font-display: "Libre Caslon Text", Georgia, "Times New Roman", serif;
+  --font-body: "Karla", "Segoe UI", system-ui, sans-serif;
+
+  /* structure — easy scale, soft rhythm, reading measure */
+  --text-sm: 0.85rem;
+  --text-base: 1.05rem;
+  --text-lg: 1.4rem;
+  --text-xl: 2.6rem;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-4: 16px;
+  --space-8: 32px;
+  --radius-md: 10px;
+  --container-max: 720px;
+
+  /* slots — the same materials, weathered */
+  --surface: #eae2d4;
+  --fg-2: #52443a;
+  --muted: #8a7a6c;
+  --border: #d9cdb9;
+
+  /* semantic — garden inks */
+  --success: #2f6d3f;
+  --danger: #a03030;
+}

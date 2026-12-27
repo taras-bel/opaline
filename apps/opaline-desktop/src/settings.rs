@@ -7,6 +7,7 @@
 
 use cpui::Ui;
 use opaline_core::config::{OpalineConfig, ProviderEntry, ProviderKind};
+use opaline_core::subscriptions::{HarnessSurfaces, ProviderPreset};
 use std::collections::HashMap;
 
 pub struct SettingsState {
@@ -24,6 +25,21 @@ pub struct SettingsState {
     /// The probe runs once per dialog opening; probing again is a click.
     pub probe_done: bool,
     pub probing: bool,
+    /// Detected subscription harnesses, cached after the first scan —
+    /// detection probes the filesystem and must never run per frame.
+    /// Tests inject the rows because the host machine's installs are not
+    /// snapshot-stable data.
+    pub subscriptions: Option<Vec<HarnessSurfaces>>,
+    /// Set by the preset action; the next declaration scrolls the existing
+    /// add-provider form into view instead of opening a parallel one.
+    pub scroll_form_pending: bool,
+    /// The devin key being typed in the subscriptions row — one cog_ token
+    /// feeds BOTH surfaces (windsurf swe models + the devin mcp server), so
+    /// the row writes both rather than making the user understand that.
+    pub devin_key: String,
+    /// Whether ~/.opaline/mcp.json carries the devin server — filesystem
+    /// truth cached once per dialog opening, never read per frame.
+    pub devin_mcp_mounted: Option<bool>,
 }
 
 /// A local OpenAI-compatible server found alive on a well-known port:
@@ -50,6 +66,10 @@ impl SettingsState {
             local_candidates: Vec::new(),
             probe_done: false,
             probing: false,
+            subscriptions: None,
+            scroll_form_pending: false,
+            devin_key: String::new(),
+            devin_mcp_mounted: None,
         }
     }
 }
@@ -74,9 +94,15 @@ pub struct Intents {
     pub save_key: Option<String>,
     pub add_local: Option<usize>,
     pub reprobe: bool,
+    /// A subscription preset whose values go into the existing add form —
+    /// the action never writes a provider entry itself.
+    pub prefill_provider: Option<&'static ProviderPreset>,
     pub close: bool,
     /// "system" | "light" | "dark" — the appearance picker's choice.
     pub appearance: Option<&'static str>,
+    /// The devin row's key save — writes both the windsurf provider entry
+    /// and the mcp.json server in one action.
+    pub save_devin_key: bool,
 }
 
 impl Intents {
@@ -89,8 +115,10 @@ impl Intents {
             save_key: None,
             add_local: None,
             reprobe: false,
+            prefill_provider: None,
             close: false,
             appearance: None,
+            save_devin_key: false,
         }
     }
 }
@@ -104,7 +132,7 @@ pub fn render_dialog(
     let tk = crate::theme::tokens(ui);
     let t = ui.theme();
     ui.dialog(DIALOG_KEY).title("Настройки").children(|ui| {
-        ui.scroll().w_fill().h(460).children(|ui| {
+        let (_, settings_scroll) = ui.scroll().w_fill().h(460).children_with_response(|ui| {
             ui.column().w_fill().gap(10).pr(6).children(|ui| {
                 // ── Appearance ──
                 crate::widgets::section_label(ui, "Оформление");
@@ -120,6 +148,71 @@ pub fn render_dialog(
                 });
                 if changed {
                     intents.appearance = Some(appearance);
+                }
+
+                // ── Subscriptions ──
+                // Detection is the mentor scan plus fixed-install probes:
+                // cheap, but filesystem IO all the same. Cache it exactly
+                // like the mentor picker does — never per frame.
+                crate::widgets::section_label(ui, "Подписки");
+                {
+                    let subscriptions = state
+                        .subscriptions
+                        .get_or_insert_with(opaline_core::subscriptions::detect_subscriptions);
+                    if subscriptions.is_empty() {
+                        ui.text("CLI-агенты не найдены. Установленные claude, codex, qwen, zcode и другие появятся здесь автоматически.")
+                            .text_size(12)
+                            .text_color(tk.faint)
+                            .line_height(18);
+                    }
+                    for harness in subscriptions.iter() {
+                        render_subscription_row(ui, harness, config, &mut intents);
+                    }
+                }
+
+                // ── Devin: one cog_ token, two surfaces ──
+                // The windsurf provider (swe models) and the devin MCP
+                // server share the same personal access token. The row
+                // exists whether or not anything is configured yet —
+                // unlike harness rows, there is nothing to detect: the
+                // subscription is the account, not an install.
+                {
+                    let mcp_mounted = *state
+                        .devin_mcp_mounted
+                        .get_or_insert_with(|| opaline_tools::mcp_client::user_mcp_server_spec("devin").is_some());
+                    let swe_configured = config.providers.iter().any(|p| p.kind == ProviderKind::Windsurf);
+                    ui.row()
+                        .w_fill()
+                        .p(10)
+                        .gap(10)
+                        .items_center()
+                        .rounded(10)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            ui.icon(cpui::IconName::Zap).size(16).text_color(tk.accent);
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text("Devin — swe-модели + облачные сессии").text_sm().font_semibold();
+                                ui.text("один cog_ ключ открывает и провайдера windsurf (swe-2.1 бесплатно), и mcp-инструменты devin. Минтится в Devin → Settings → Devin API.")
+                                    .text_size(12)
+                                    .text_color(tk.faint)
+                                    .line_height(16);
+                            });
+                            if swe_configured {
+                                crate::widgets::icon_chip(ui, cpui::IconName::Check, "swe", Some(tk.success));
+                            }
+                            if mcp_mounted {
+                                crate::widgets::icon_chip(ui, cpui::IconName::Check, "mcp", Some(tk.success));
+                            }
+                        });
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text_input(&mut state.devin_key).w_fill().placeholder("cog_ ключ — пишется в оба места разом…").password();
+                        if ui.button("сохранить").small().primary().clicked() {
+                            intents.save_devin_key = true;
+                        }
+                    });
+                    if let Some(status) = state.status.get("devin") {
+                        ui.text(status).text_size(12).text_color(tk.warning);
+                    }
                 }
 
                 // ── Providers ──
@@ -197,6 +290,8 @@ pub fn render_dialog(
                             (ProviderKind::OpenAiCompatible, "openai-compatible"),
                             (ProviderKind::Anthropic, "anthropic"),
                             (ProviderKind::Gemini, "gemini"),
+                            (ProviderKind::Windsurf, "windsurf — swe (devin token)"),
+                            (ProviderKind::OpenCode, "opencode — go subscription"),
                         ];
                         ui.field("тип").children(|ui| {
                             ui.select(&mut state.form_kind, &kinds).w_fill();
@@ -219,6 +314,10 @@ pub fn render_dialog(
                     });
             });
         });
+        if state.scroll_form_pending {
+            ui.scroll_to_end(&settings_scroll);
+            state.scroll_form_pending = false;
+        }
         ui.row().w_fill().pt(10).children(|ui| {
             ui.spacer();
             if ui.button("Закрыть").outline().clicked() {
@@ -227,6 +326,78 @@ pub fn render_dialog(
         });
     });
     intents
+}
+
+fn render_subscription_row(
+    ui: &mut Ui<'_>,
+    harness: &HarnessSurfaces,
+    config: &OpalineConfig,
+    intents: &mut Intents,
+) {
+    let tk = crate::theme::tokens(ui);
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(7)
+        .rounded(10)
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.icon(cpui::IconName::CreditCard).size(15).text_color(tk.accent);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(harness.label.as_str()).text_sm().font_semibold().truncate();
+                    ui.text(catalog_summary(&harness.models)).text_size(12).text_color(tk.faint).truncate();
+                });
+                if harness.mentor {
+                    crate::widgets::icon_chip(ui, cpui::IconName::Check, "ментор", Some(tk.success));
+                }
+                // Honest sign-in grading (O4-05): "credential file present"
+                // is evidence, "unknown" is never an accusation — keychain
+                // and env-var sign-ins are invisible to a file probe.
+                match harness.auth {
+                    opaline_core::subscriptions::AuthStatus::Authenticated => {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Check, "вход выполнен", Some(tk.success));
+                    }
+                    opaline_core::subscriptions::AuthStatus::Unknown => {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Info, "вход неизвестен", None);
+                    }
+                }
+            });
+            if let Some(preset) = harness.provider_preset {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(preset.label).text_size(12).text_color(tk.faint).truncate();
+                    ui.spacer();
+                    if config.providers.iter().any(|p| p.id == preset.id) {
+                        crate::widgets::icon_chip(ui, cpui::IconName::Check, "провайдер добавлен", Some(tk.success));
+                    } else if ui.button("добавить провайдера z.ai").icon(cpui::IconName::Plus).small().primary().clicked() {
+                        intents.prefill_provider = Some(preset);
+                    }
+                });
+            }
+        });
+}
+
+/// Catalogs are advisory data: show enough examples to recognize the
+/// family and keep the count honest, instead of dumping a drifting vendor
+/// list into a settings row.
+fn catalog_summary(models: &[String]) -> String {
+    if models.is_empty() {
+        return "модели: каталог не задан".into();
+    }
+    let shown = models
+        .iter()
+        .take(2)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = models.len().saturating_sub(2);
+    if rest == 0 {
+        format!("модели: {shown}")
+    } else {
+        format!("модели: {shown} · ещё {rest}")
+    }
 }
 
 fn render_provider_row(
@@ -285,11 +456,10 @@ fn render_provider_row(
 }
 
 pub fn kind_name(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::OpenAiCompatible => "openai-compatible",
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::Gemini => "gemini",
-    }
+    // One source of truth: the enum's own wire key in opaline-core. This
+    // used to be a parallel match — exactly the duplication that lets a
+    // new kind compile here and silently not dispatch at runtime.
+    kind.wire_key()
 }
 
 pub fn kind_wire_name(kind: ProviderKind) -> &'static str {

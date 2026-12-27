@@ -19,9 +19,15 @@ opaline-storage = { path = "../opaline-storage" }
 opaline-vault = { path = "../opaline-vault" }
 opaline-skills = { path = "../opaline-skills" }
 opaline-providers = { path = "../opaline-providers" }
+reqwest.workspace = true
+futures.workspace = true
 globset = "0.4"
 base64 = "0.23.1"
+ipnet = "2.12.3"
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_Foundation"] }

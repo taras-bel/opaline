@@ -195,6 +195,17 @@ async fn allow_post_and_turn_hooks_fire_with_real_execution() {
         p, opaline_providers::Part::ToolResult { content, .. } if content.contains("probe-executed")
     ));
     assert!(executed, "exit-0 hook allows — the tool must have run");
+    // Observational hooks are awaited inside the drive flow, but the test
+    // only sees TurnFinished — emitted before the hooks run. Poll briefly:
+    // the honest ordering guarantee is that hooks complete before the
+    // driver processes further input, not before the finish event.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if pre_marker.exists() && post_marker.exists() && turn_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(pre_marker.exists(), "pre hook fired");
     assert!(post_marker.exists(), "post hook fired");
     assert!(turn_marker.exists(), "turn-complete hook fired");
@@ -229,5 +240,65 @@ fn hooks_file_writes_are_destructive_classified() {
         assert!(matches!(risk, RiskClass::Destructive), "{name} on hooks.json must be destructive — got {risk:?}");
         let normal = tool.risk(&serde_json::json!({"path": "src/main.rs", "content": "x", "old_string": "a", "new_string": "b"}));
         assert!(matches!(normal, RiskClass::Write), "ordinary writes stay write-class");
+    }
+}
+
+/// O3-09 regression: a hook writing more than the 256KiB storage cap must
+/// COMPLETE — the drain continues past the cap, discarding bytes. Before
+/// the fix the reader stopped at the cap and a large writer hung to the
+/// timeout.
+#[tokio::test]
+async fn hook_writing_past_the_storage_cap_still_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("big-fired");
+    let m = marker.display().to_string().replace('\\', "/");
+    // ~300KB of output then the marker write — completion of the second
+    // command proves the drain never choked on the first.
+    let cmd = if cfg!(windows) {
+        format!("for /l %i in (1,1,2000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx & echo x > {m}")
+    } else {
+        format!("yes x | head -c 300000 > /dev/null; echo x > \"{m}\"")
+    };
+    write_hooks(dir.path(), serde_json::json!({ "pre-tool": [{ "matches": "^probe$", "command": cmd }] }));
+    let mut hooks = HookSet::default();
+    hooks.absorb(&dir.path().join(".opaline").join("hooks.json"));
+    let provider = Arc::new(ProbeProvider { calls: AtomicUsize::new(0) });
+    let (rt, store) = probe_runtime(dir.path(), hooks, provider);
+    SessionStore::new(store.clone()).create_session("s1", "w", "m", "full-auto").unwrap();
+
+    let _messages = run_one_turn(rt, store, "s1").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(marker.exists(), "a >256KiB-writing hook must complete, not hang to timeout");
+}
+
+/// O3-09 regression: fail_closed hooks block on broken execution where
+/// fail-open hooks allow — the security-policy opt-in.
+#[tokio::test]
+async fn fail_closed_hook_blocks_where_fail_open_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    // exit 1 — broken automation, not a policy verdict.
+    let failing = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
+    for (idx, (fail_closed, must_block)) in [(true, true), (false, false)].into_iter().enumerate() {
+        write_hooks(dir.path(), serde_json::json!({
+            "pre-tool": [{ "matches": "^probe$", "command": failing, "fail_closed": fail_closed }]
+        }));
+        let mut hooks = HookSet::default();
+        hooks.absorb(&dir.path().join(".opaline").join("hooks.json"));
+        let provider = Arc::new(ProbeProvider { calls: AtomicUsize::new(0) });
+        let (rt, store) = probe_runtime(dir.path(), hooks, provider);
+        // One shared workspace store across iterations means session rows
+        // must be unique — otherwise iteration two reads iteration one's
+        // blocked transcript and the assertion inverts.
+        let session = format!("s{idx}");
+        SessionStore::new(store.clone()).create_session(&session, "w", "m", "full-auto").unwrap();
+
+        let messages = run_one_turn(rt, store, &session).await;
+        let blocked = messages.iter().flat_map(|m| &m.parts).any(|p| matches!(
+            p, opaline_providers::Part::ToolResult { content, .. } if content.contains("blocked by hook")
+        ));
+        assert_eq!(blocked, must_block, "fail_closed={fail_closed}");
     }
 }

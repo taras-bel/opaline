@@ -60,7 +60,7 @@ fn send(fleet_dir: &Path, address: &str, message: &str, budget: Duration, what: 
 #[ignore = "live memory verification: real inference"]
 fn knowledge_crosses_workspaces() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the memory scenario");
+        live_skip("OPALINE_API_KEY not set — the memory scenario");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -139,4 +139,16 @@ fn knowledge_crosses_workspaces() {
         read_out.chars().take(2000).collect::<String>()
     );
     println!("== MEMORY SCENARIO COMPLETE: knowledge crossed workspaces through the shared vault");
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

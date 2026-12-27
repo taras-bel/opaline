@@ -25,7 +25,8 @@ target/release/opaline.exe --help       # the headless runtime
 
 **Agent runtime, in-process.** Streaming tool-calling loop with compaction,
 steering, interruption and supervision — no external server, no plumbing.
-Verified against live inference, never mocks.
+Behavior verified against live inference; wire shapes pinned by fixtures
+(see Verification discipline below for the honest split).
 
 **Any provider, including free local ones.** OpenAI, Anthropic, Google, xAI
 and any OpenAI-compatible endpoint. One-click discovery of local inference:
@@ -70,7 +71,23 @@ without file:line evidence die in validation, not in the report.
 
 **Sandboxed execution.** The shell tool can run commands inside kern, a
 minimal WSL2 isolation layer with an egress allowlist enforced through a
-filtering proxy — the agent works, the network perimeter holds.
+filtering proxy — the agent works, the network perimeter holds. Sandbox
+network policy is user-owned in `~/.opaline/config.json`; the model can only
+narrow it, never widen it:
+
+```json
+{
+  "sandbox": {
+    "egress_policy": "user-allowlist",
+    "egress_allow": ["pypi.org", "files.pythonhosted.org"]
+  }
+}
+```
+
+`egress_policy` is `deny-by-default` (the safe default), `user-allowlist`,
+or `unrestricted` for users who explicitly accept open outbound network.
+Agent-selected custom sandbox images must already be cached locally: registry
+pulls are network egress too, so only the fixed default image may pull itself.
 
 **Subagents, hooks, tasks.** Delegate subtasks behind a context firewall;
 automate on runtime events with blocking pre-tool hooks that explain
@@ -98,7 +115,6 @@ processes, never in the UI process.
 |---|---|
 | `apps/opaline-desktop` | The native GUI — control tower, transcript, composer, studios |
 | `apps/opaline-cli` | Headless runtime driver: `run`, `verify`, `eval`, `serve`, `review`, … |
-| `apps/opaline-gui` | Legacy egui shell (superseded by opaline-desktop) |
 | `crates/opaline-core` | Agent runtime: driver loop, tools surface, permissions, mentor mode |
 | `crates/opaline-providers` | Provider abstraction + streaming wire codecs |
 | `crates/opaline-tools` | Tool implementations: shell, files, browser, MCP client, containers |
@@ -118,7 +134,7 @@ processes, never in the UI process.
 [latest release](https://github.com/taras-bel/opaline/releases) and run it.
 The CLI and desktop are embedded in the installer itself; the wizard places
 them with the studios content, writes shortcuts, extends the user PATH, and
-then downloads the managed tooling (obscura browser, ffmpeg, tensorhive)
+then downloads the managed tooling (obscura browser, ffmpeg, onyxine)
 through the freshly installed CLI — a clean machine ends up with the full
 battery in one pass. Headless mode for scripted setups:
 `opaline-setup --install-to <dir> [--no-shortcuts] [--no-path] [--tools]`.
@@ -137,7 +153,7 @@ behind it. `--no-tools` skips the downloads, `--tag vX` pins a release.
 ```powershell
 opaline browser-install      # the agent's web tools
 opaline ffmpeg-install       # video-studio render backend (windows)
-opaline tensorhive-install   # local inference engine
+opaline onyxine-install   # local inference engine
 ```
 
 ## Building
@@ -170,18 +186,27 @@ opaline reflect       # distill a finished session into the vault
 opaline promote       # promote a vault procedure into a project skill
 opaline serve         # fleet state as HTTP+JSON on loopback
 opaline mcp           # the fleet exposed to external agents over MCP stdio
-opaline browser-install / ffmpeg-install / tensorhive-install / editor-install  # managed tooling
+opaline browser-install / ffmpeg-install / onyxine-install / editor-install  # managed tooling
 opaline workspace / repo                                       # fleet management
 ```
 
 ## Verification discipline
 
-This project does not mock its way to green. Unit tests cover pure logic;
-behavior is verified against real inference on real endpoints. GUI rendering
-is pinned by snapshot tests — real widgets rendered headlessly and compared
-pixel-wise against committed references. Eval criteria are written down
-before the run and never edited after. `AGENTS.md` is the operational memory
-of hard-won lessons and is part of the engineering surface.
+The honest version, because the short one ("never mocks") was a lie of
+omission: **unit tests pin pure logic and wire shapes** — classifiers,
+serializers, journal math, codec framing — using scripted in-process
+providers and socket-level fixtures where the edge under test is OUR half
+of a spec-defined wire. **Product behavior and provider caprices are
+verified against live inference** on real endpoints (Docker Model Runner
+and Kimi are the working paths). **A skipped live test is never
+verification** — live scenarios print an `OPALINE-SKIP` marker when their
+key or tool is missing, CI lists exactly what went unverified, and
+`OPALINE_LIVE_STRICT=1` turns any missing live environment into a loud
+failure instead of a green 0.00s run. GUI rendering is pinned by snapshot
+tests — real widgets rendered headlessly and compared pixel-wise against
+committed references. Eval criteria are written down before the run and
+never edited after. `AGENTS.md` is the operational memory of hard-won
+lessons and is part of the engineering surface.
 
 ## License
 

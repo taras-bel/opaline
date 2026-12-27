@@ -38,15 +38,24 @@ impl Tool for EvidenceFetch {
         };
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8192) as usize;
-        match ctx.evidence.fetch(id, offset, limit) {
-            Ok(Some(text)) => Ok(cap_output(
+        match ctx.evidence.fetch_for_session(&ctx.session_id, id, offset, limit) {
+            Ok(opaline_storage::evidence::EvidenceFetch::Found(text)) => Ok(cap_output(
                 format!("[evidence #{id} bytes {offset}..{}]\n{text}", offset + text.len()),
                 SEARCH_CAP,
                 &format!("evidence_fetch:{id}"),
                 ctx,
                 false,
             )),
-            Ok(None) => Ok(error_output(format!("no evidence with id {id}"))),
+            // Missing covers never-existed and foreign alike — one face,
+            // because existence across the session boundary is not the
+            // model's business. Evicted is the honest dead end: the row
+            // was real, retention took it, guessing is over.
+            Ok(opaline_storage::evidence::EvidenceFetch::Missing) => {
+                Ok(error_output(format!("no evidence with id {id} in this session")))
+            }
+            Ok(opaline_storage::evidence::EvidenceFetch::Evicted) => Ok(error_output(format!(
+                "evidence #{id} was evicted by retention — the bytes are gone for good; re-derive them from the original tool if it is rerunnable"
+            ))),
             Err(e) => Ok(error_output(format!("evidence fetch failed: {e}"))),
         }
     }

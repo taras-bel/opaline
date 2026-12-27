@@ -142,7 +142,7 @@ fn detection_finds_clis_on_path() {
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let ext = if cfg!(windows) { ".cmd" } else { "" };
-    for name in ["qwen", "opencode"] {
+    for name in ["qwen", "opencode", "claude"] {
         std::fs::write(bin.join(format!("{name}{ext}")), b"@rem fake").unwrap();
     }
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -152,9 +152,16 @@ fn detection_finds_clis_on_path() {
     let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
     assert!(ids.contains(&"qwen"), "qwen detected: {ids:?}");
     assert!(ids.contains(&"opencode"), "opencode detected: {ids:?}");
-    assert!(!ids.contains(&"claude"), "absent binaries stay absent: {ids:?}");
+    assert!(!ids.contains(&"aider"), "absent binaries stay absent: {ids:?}");
     let qwen = found.iter().find(|c| c.id == "qwen").unwrap();
     assert!(!qwen.stdin_prompt, "qwen takes a positional prompt");
+
+    // detection propagates the table's model-selection surface into the
+    // mentor — the picker and the injection both read it from here
+    let claude = found.iter().find(|c| c.id == "claude").unwrap();
+    assert_eq!(claude.model_mech, opaline_core::ModelMech::Flag("--model"));
+    assert!(claude.models.contains(&"sonnet"), "the curated catalog rides detection: {:?}", claude.models);
+    assert!(claude.models.contains(&"opus"), "the curated catalog rides detection: {:?}", claude.models);
 }
 
 // ---------- 2. provider mentor shape ----------
@@ -202,6 +209,8 @@ async fn cli_consult_trailing_arg_and_placeholder() {
         args: vec!["run".into()],
         env: vec![],
         stdin_prompt: false,
+        model_mech: opaline_core::ModelMech::Fixed,
+        models: vec![],
     };
     let mentor = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli), label: "t".into() };
     // a MULTILINE question on purpose: cmd.exe treats raw newlines as
@@ -221,6 +230,8 @@ async fn cli_consult_trailing_arg_and_placeholder() {
         args: vec!["-p".into(), "{prompt}".into()],
         env: vec![],
         stdin_prompt: false,
+        model_mech: opaline_core::ModelMech::Fixed,
+        models: vec![],
     };
     let mentor2 = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli2), label: "t2".into() };
     let out2 = mentor2.consult("placeholder-question", "").await.unwrap();
@@ -240,6 +251,8 @@ async fn cli_consult_stdin_shape() {
         args: vec![],
         env: vec![],
         stdin_prompt: true,
+        model_mech: opaline_core::ModelMech::Fixed,
+        models: vec![],
     };
     let mentor = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli), label: "t3".into() };
     let out = mentor.consult("stdin-question", "").await.unwrap();

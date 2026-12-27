@@ -5,6 +5,11 @@
 //! closes the output-cap loop. Tools never decide permissions themselves —
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
+pub mod ast_grep;
+pub mod child_env;
+pub mod process_tree;
+pub mod sandbox_policy;
+
 pub mod browser;
 pub mod container;
 pub mod cqs;
@@ -19,6 +24,7 @@ pub mod search;
 pub mod shell;
 
 pub use framework::{cap_output, error_output, render, RiskClass, Tool, ToolContext, ToolOutput};
+pub use sandbox_policy::{effective_shell_profile, user_sandbox_policy, EgressDecision, SandboxEgressPolicy, SandboxPolicy, ShellProfile};
 pub use shell::classify_command;
 
 use std::sync::Arc;
@@ -42,5 +48,7 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(cqs::CodeSearch),
         Arc::new(cqs::CodeGather),
         Arc::new(cqs::CodeImpact),
+        Arc::new(ast_grep::AstSearch),
+        Arc::new(ast_grep::AstReplace),
     ]
 }

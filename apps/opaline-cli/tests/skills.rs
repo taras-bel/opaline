@@ -56,7 +56,7 @@ fn send(fleet_dir: &Path, address: &str, session: &str, message: &str, budget: D
 #[ignore = "live skills verification: real inference"]
 fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the skills scenario");
+        live_skip("OPALINE_API_KEY not set — the skills scenario");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -183,7 +183,7 @@ fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
 #[ignore = "live contract verification: real inference"]
 fn contract_enforcement_produces_the_mandatory_output() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the contract scenario");
+        live_skip("OPALINE_API_KEY not set — the contract scenario");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -207,7 +207,13 @@ fn contract_enforcement_produces_the_mandatory_output() {
         "Dependencies audit",
         "Use whenever auditing or inventorying the project's dependencies or toolchain requirements.",
         "Analyze what this project depends on: read every manifest and config present,          and write your dependency analysis as a prose answer in the chat — cover what          each dependency is for and whether it looks necessary.",
+        &[],
+        "1.0",
+        "medium",
+        "10m",
+        "approved",
         &["verification-receipt.txt".into()],
+        &[],
     )
     .unwrap();
     git(&repo, &["add", "."]);
@@ -250,4 +256,16 @@ output tail:
     let slugs = std::fs::read_to_string(&record).unwrap();
     assert!(slugs.contains("deps-audit"), "the activation record names the skill: {slugs}");
     println!("== CONTRACT SCENARIO COMPLETE: mandatory output enforced (confrontation: {confronted})");
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

@@ -21,15 +21,17 @@ pub struct Anthropic {
     base_url: String,
     api_key: String,
     version: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl Anthropic {
     pub fn new(api_key: impl Into<String>) -> Self {
         Anthropic {
-            client: Client::builder().build().expect("reqwest client builds"),
+            client: crate::client_builder().build().expect("reqwest client builds"),
             base_url: "https://api.anthropic.com/v1".into(),
             api_key: api_key.into(),
             version: "2023-06-01".into(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -38,8 +40,42 @@ impl Anthropic {
         self
     }
 
+    /// Gateways fronting the messages wire sometimes need their own headers
+    /// on top of the anthropic ones — opencode's session affinity is one.
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((key.into(), value.into()));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn body(req: &CompletionRequest) -> Value {
-        let messages: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
+        // Anthropic requires alternating roles AND every tool_result of a
+        // batch packed into the FIRST user message after the tool_use —
+        // one canonical Role::Tool message per result would emit one user
+        // wire message PER RESULT, which is neither alternating nor packed.
+        // Normalization (normalize_for_wire) guarantees the results sit
+        // contiguously with any trailing user note right behind them, so
+        // merging consecutive same-role wire messages yields exactly the
+        // shape the API demands: tool_result blocks first, text after.
+        let serialized: Vec<Value> = req.messages.iter().filter_map(serialize_message).collect();
+        let mut messages: Vec<Value> = Vec::with_capacity(serialized.len());
+        for msg in serialized {
+            let role = msg["role"].as_str().unwrap_or("").to_string();
+            if let Some(last) = messages.last_mut() {
+                if last["role"].as_str() == Some(role.as_str()) {
+                    let mut incoming = msg["content"].as_array().cloned().unwrap_or_default();
+                    if let Some(existing) = last["content"].as_array_mut() {
+                        existing.append(&mut incoming);
+                        continue;
+                    }
+                }
+            }
+            messages.push(msg);
+        }
         let tools: Vec<Value> = req
             .tools
             .iter()
@@ -63,7 +99,30 @@ impl Anthropic {
         if !tools.is_empty() {
             body["tools"] = tools.into();
         }
-        if let Some(temp) = req.temperature {
+        // Effort → extended-thinking budget (O4-02). The mapping numbers
+        // are judgment calls pinned in one place: Anthropic's floor is
+        // 1024 budget tokens, and max_tokens must EXCEED the budget or
+        // the API rejects the request outright — so the floor moves with
+        // the budget, never silently below it.
+        let thinking_budget = req.effort.as_deref().map(|e| match e {
+            "low" => 2048u32,
+            "high" => 32_000,
+            // medium and every unknown spelling land here — an effort the
+            // user set must do something, never silently nothing.
+            _ => 10_000,
+        });
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            let floor = budget + 1024;
+            let current = body["max_tokens"].as_u64().unwrap_or(0) as u32;
+            if current < floor {
+                body["max_tokens"] = json!(floor);
+            }
+            // Extended thinking is incompatible with temperature on this
+            // wire — the API hard-errors when both ride, and thinking is
+            // the setting the user explicitly asked for.
+            body.as_object_mut().map(|o| o.remove("temperature"));
+        } else if let Some(temp) = req.temperature {
             body["temperature"] = temp.into();
         }
         body
@@ -74,56 +133,73 @@ impl Anthropic {
         req: CompletionRequest,
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>> {
         let body = Self::body(&req);
-        let response = self
+        let mut http = self
             .client
             .post(format!("{}/messages", self.base_url))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", &self.version)
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        for (k, v) in &self.extra_headers {
+            http = http.header(k, v);
+        }
+        let response = http
             .json(&body)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("anthropic request failed: {e}"))?;
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("anthropic completion failed with {status}: {}", &text[..text.len().min(500)]);
-        }
+            return Err(crate::retry::http_status_error(status.as_u16(), &headers, crate::truncate_on_boundary(&text, 500)));
+            }
 
         let mut byte_stream = response.bytes_stream();
         let stream = stream! {
+            // Strict Anthropic SSE codec (O4-07). Frame parsing is
+            // line-oriented: lines end at \n with an optional \r stripped,
+            // a blank line terminates the frame, multiple `data:` lines
+            // concatenate with \n per the SSE spec, and `:`-prefixed
+            // comment lines (keep-alive pings) are ignored. The previous
+            // windows(2) `\n\n` splitter silently died on CRLF servers
+            // and overwrote multi-line data.
             let mut buf: Vec<u8> = Vec::new();
-            // Anthropic streaming state: blocks indexed, input usage arrives
-            // first, output usage at the end.
-            let mut block_index = 0usize;
+            let mut frame_lines: Vec<String> = Vec::new();
+            // Block bookkeeping: which indexes are tool_use — ToolCallEnd
+            // fires only for them (text/thinking blocks get none).
+            let mut tool_blocks: std::collections::HashSet<usize> = std::collections::HashSet::new();
             let mut input_usage = 0u64;
             let mut cache_read = 0u64;
             let mut cache_write = 0u64;
-            while let Some(chunk) = byte_stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
-                        return;
-                    }
-                };
-                buf.extend_from_slice(&chunk);
-                while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-                    let event_bytes: Vec<u8> = buf.drain(..pos + 2).collect();
-                    let event_text = String::from_utf8_lossy(&event_bytes);
+            let mut output_usage = 0u64;
+            let mut usage_emitted = false;
+            let mut saw_message_stop = false;
+            // The stop_reason arrives on message_delta, the completion end
+            // on message_stop — keep the reason for the Done that the spec
+            // pairs with it.
+            let mut stop_reason: Option<String> = None;
+
+            macro_rules! handle_frame {
+                ($lines:expr) => {{
                     let mut event_type = "";
-                    let mut data = "";
-                    for line in event_text.lines() {
+                    let mut data_parts: Vec<&str> = Vec::new();
+                    for line in $lines.iter() {
+                        if line.starts_with(':') {
+                            continue; // comment / keep-alive ping
+                        }
                         if let Some(t) = line.strip_prefix("event:") {
                             event_type = t.trim();
                         } else if let Some(d) = line.strip_prefix("data:") {
-                            data = d.trim();
+                            // strip exactly one leading space per SSE spec,
+                            // not arbitrary whitespace
+                            data_parts.push(d.strip_prefix(' ').unwrap_or(d));
                         }
                     }
-                    if data.is_empty() {
+                    if data_parts.is_empty() {
                         continue;
                     }
-                    let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+                    let data = data_parts.join("\n");
+                    let Ok(value) = serde_json::from_str::<Value>(&data) else { continue };
                     match event_type {
                         "message_start" => {
                             if let Some(u) = value.pointer("/message/usage") {
@@ -134,11 +210,12 @@ impl Anthropic {
                         }
                         "content_block_start" => {
                             if let Some(block) = value.get("content_block") {
-                                block_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                    tool_blocks.insert(index);
                                     let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                     let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                    yield ProviderEvent::ToolCallStart { index: block_index, id, name };
+                                    yield ProviderEvent::ToolCallStart { index, id, name };
                                 }
                             }
                         }
@@ -169,31 +246,93 @@ impl Anthropic {
                         }
                         "content_block_stop" => {
                             let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            yield ProviderEvent::ToolCallEnd { index };
+                            // Only tool blocks produce ToolCallEnd — text and
+                            // thinking blocks have no tool lifecycle to close,
+                            // and emitting one plants a phantom call in the
+                            // assembler downstream.
+                            if tool_blocks.remove(&index) {
+                                yield ProviderEvent::ToolCallEnd { index };
+                            }
                         }
                         "message_delta" => {
-                            let output = value.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            yield ProviderEvent::Usage(Usage {
-                                input: input_usage,
-                                output,
-                                cache_read,
-                                cache_write,
-                            });
-                            if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                                yield ProviderEvent::Done { stop_reason: reason.to_string() };
+                            // output_tokens accumulate across deltas — the
+                            // last value is the total, never a sum of parts.
+                            if let Some(o) = value.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                                output_usage = o;
                             }
+                            if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                                stop_reason = Some(reason.to_string());
+                            }
+                        }
+                        "message_stop" => {
+                            saw_message_stop = true;
+                            if !usage_emitted {
+                                usage_emitted = true;
+                                // Anthropic's input_tokens EXCLUDES cache
+                                // reads/writes — already the additive
+                                // contract, pass through unchanged.
+                                yield ProviderEvent::Usage(Usage {
+                                    input: input_usage,
+                                    output: output_usage,
+                                    cache_read,
+                                    cache_write,
+                                });
+                            }
+                            yield ProviderEvent::Done {
+                                stop_reason: stop_reason.clone().unwrap_or_else(|| "end_turn".into()),
+                            };
                         }
                         "error" => {
                             let msg = value.pointer("/error/message").and_then(Value::as_str).unwrap_or("anthropic stream error");
-                            // 529/overloaded and 5xx are retryable; the wire
-                            // carries the type in error.type.
                             let etype = value.pointer("/error/type").and_then(Value::as_str).unwrap_or("");
                             let retryable = matches!(etype, "overloaded_error" | "api_error");
                             yield ProviderEvent::Error { message: msg.to_string(), retryable };
                         }
                         _ => {}
                     }
+                }};
+            }
+
+            let mut stream_broken = false;
+            'pump: while let Some(chunk) = byte_stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        yield ProviderEvent::Error { message: format!("stream read error: {e}"), retryable: true };
+                        stream_broken = true;
+                        break 'pump;
+                    }
+                };
+                buf.extend_from_slice(&chunk);
+                // Drain complete lines; a line is complete at \n. UTF-8
+                // safety: multi-byte characters never contain a \n byte,
+                // so splitting on raw bytes and validating per line is
+                // correct even when a chunk cuts a character in half.
+                while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let line = line.trim_end_matches('\n').trim_end_matches('\r').to_string();
+                    if line.is_empty() {
+                        // frame boundary
+                        if !frame_lines.is_empty() {
+                            let lines = std::mem::take(&mut frame_lines);
+                            handle_frame!(lines);
+                        }
+                    } else {
+                        frame_lines.push(line);
+                    }
                 }
+            }
+
+            // Stream end honesty (O4-07): message_stop is the only valid
+            // finish. EOF after it is clean; EOF WITHOUT it — tcp cut,
+            // proxy timeout, server crash — is an error, never a silent
+            // success. A mid-frame corpse in the buffer is the same cut.
+            if !stream_broken && !saw_message_stop {
+                yield ProviderEvent::Error {
+                    message: "stream ended before message_stop".into(),
+                    retryable: true,
+                };
             }
         };
         Ok(Box::pin(stream))
@@ -230,6 +369,13 @@ fn serialize_message(m: &Message) -> Option<Value> {
                     "source": {"type": "base64", "media_type": mime, "data": data},
                 }));
             }
+            // Reasoning never re-enters the wire: extended-thinking blocks
+            // are signature-bearing, and opaline's canonical history does
+            // not preserve signatures — re-sending stripped or modified
+            // thinking is exactly what Anthropic rejects. Dropping them is
+            // the documented honest degradation (O4-02): thinking still
+            // happens server-side per turn, it simply does not round-trip,
+            // which is legal outside strict tool-loop verification.
             Part::Reasoning { .. } => {}
         }
     }
@@ -275,6 +421,12 @@ mod tests {
     }
 
     #[test]
+    fn with_base_url_overrides_default_and_trims_trailing_slash() {
+        let provider = Anthropic::new("k").with_base_url("https://api.z.ai/api/anthropic/");
+        assert_eq!(provider.base_url, "https://api.z.ai/api/anthropic");
+    }
+
+    #[test]
     fn body_requires_max_tokens_and_lifts_system() {
         let req = CompletionRequest {
             model: "claude-test".into(),
@@ -287,4 +439,56 @@ mod tests {
         assert!(body["max_tokens"].as_u64().unwrap() > 0);
         assert_eq!(body["stream"], true);
     }
+
+    fn body_req() -> CompletionRequest {
+        CompletionRequest {
+            model: "claude-test".into(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn effort_becomes_thinking_budget_with_max_tokens_floor() {
+        let low = Anthropic::body(&CompletionRequest { effort: Some("low".into()), ..body_req() });
+        assert_eq!(low["thinking"]["type"], "enabled");
+        assert_eq!(low["thinking"]["budget_tokens"], 2048);
+        assert!(low["max_tokens"].as_u64().unwrap() >= 2048 + 1024, "floor clears the budget");
+
+        let high = Anthropic::body(&CompletionRequest { effort: Some("high".into()), ..body_req() });
+        assert_eq!(high["thinking"]["budget_tokens"], 32_000);
+        assert!(high["max_tokens"].as_u64().unwrap() >= 33_024, "the default 8192 widened past the budget");
+
+        // unrecognized effort still does something — never silent nothing
+        let odd = Anthropic::body(&CompletionRequest { effort: Some("xmedium".into()), ..body_req() });
+        assert_eq!(odd["thinking"]["budget_tokens"], 10_000);
+
+        // explicit max_tokens wins when it already clears the budget
+        let explicit = Anthropic::body(&CompletionRequest {
+            effort: Some("low".into()),
+            max_tokens: Some(20_000),
+            ..body_req()
+        });
+        assert_eq!(explicit["max_tokens"], 20_000);
+    }
+
+    #[test]
+    fn temperature_drops_when_thinking_enabled() {
+        let body = Anthropic::body(&CompletionRequest {
+            effort: Some("low".into()),
+            temperature: Some(0.7),
+            ..body_req()
+        });
+        assert!(body.get("temperature").is_none(), "thinking+temperature 400s on this wire");
+
+        // without effort temperature rides normally
+        let plain = Anthropic::body(&CompletionRequest { temperature: Some(0.7), ..body_req() });
+        assert!((plain["temperature"].as_f64().unwrap() - 0.7).abs() < 0.001);
+        assert!(plain.get("thinking").is_none(), "no bogus thinking default");
+    }
+
 }

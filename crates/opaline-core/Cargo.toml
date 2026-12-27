@@ -20,7 +20,16 @@ opaline-vault = { path = "../opaline-vault" }
 regex.workspace = true
 rusqlite.workspace = true
 sha2 = "0.10"
+fastrand = "2"
+toml_edit = "0.25"
+
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
+similar = "2.7.0"
 
 [dev-dependencies]
 tempfile = "3"
+opaline-skills = { path = "../opaline-skills" }
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }

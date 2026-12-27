@@ -60,6 +60,57 @@ pub struct ToolContext {
     pub evidence: EvidenceStore,
 }
 
+/// Explicit-secret path filter — the one restriction on otherwise-open
+/// reads. Reading outside the workspace is legitimate development work
+/// (registries, system files, reference checkouts), but credential material
+/// is different: once read it enters the transcript, and the transcript
+/// goes to the model provider. The list is deliberately narrow and
+/// conservative — false positives cost a tool error, false negatives cost
+/// a key.
+///
+/// Covered: ssh/gnupg/cloud-cli credential directories, `.env` files
+/// anywhere, key material filenames, netrc/git-credentials, and opaline's
+/// own config while keys may still sit in it plaintext (pre-O3-10).
+pub fn is_secret_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    // Credential directories, matched by path component so both home-rooted
+    // and nested forms are caught.
+    const SECRET_DIRS: &[&str] = &[
+        "/.ssh/", "/.gnupg/", "/.aws/", "/.azure/", "/.kube/",
+        "/.docker/", "/.config/gh/", "/.opaline/",
+    ];
+    for dir in SECRET_DIRS {
+        if lower.contains(dir) {
+            // .opaline holds session transcripts (already provider-bound)
+            // alongside the config — only the config carries key material.
+            if *dir == "/.opaline/" && !lower.ends_with("config.json") && !lower.contains("/.opaline/config") {
+                continue;
+            }
+            if *dir == "/.docker/" && !lower.ends_with("config.json") {
+                continue;
+            }
+            return true;
+        }
+    }
+
+    // Secret-bearing files wherever they live.
+    if name == ".env" || name.starts_with(".env.") {
+        return true;
+    }
+    if matches!(name.as_str(), ".netrc" | ".git-credentials" | "credentials" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    false
+}
+
 impl ToolContext {
     /// Resolve a possibly-relative path against the workspace root.
     pub fn resolve(&self, path: &str) -> PathBuf {
@@ -76,10 +127,105 @@ impl ToolContext {
     /// elsewhere both count as escapes. Reads are unrestricted — the agent
     /// legitimately reads registries and system files; writes are not,
     /// because the workspace is the unit of isolation and rollback.
+    /// Component-wise path resolution through the real filesystem — the fix
+    /// for the `link/../pwn` escape. Lexical `..`-cancellation is only valid
+    /// when the popped component is a REAL directory: where `link` is a
+    /// symlink to /outside/child, the kernel resolves `link/../pwn` to
+    /// /outside/pwn while lexical math calls it ws/pwn. This resolver
+    /// canonicalizes every existing prefix before applying `..`, verifies
+    /// the FINAL canonical target against the workspace root, and fails
+    /// closed on anything it cannot prove:
+    ///
+    /// - `..` after a nonexistent component is rejected (ambiguous — the
+    ///   missing directory could BE a symlink by open-time);
+    /// - any component that exists per symlink_metadata but cannot be
+    ///   canonicalized (dangling symlink) is rejected — a write through it
+    ///   lands wherever the dead link points;
+    /// - an unresolvable workspace root rejects everything.
+    ///
+    /// The caller MUST open the returned path, never the original string —
+    /// checking one path and opening another is the classic TOCTOU shape
+    /// even before symlinks enter the picture. Residual risk documented:
+    /// a hostile local process racing symlink swaps between check and open
+    /// is outside the threat model (the adversary here is model-generated
+    /// paths, not a local attacker).
+    pub fn resolve_confined(&self, path: &str) -> Result<PathBuf, String> {
+        use std::path::Component;
+        let canonical_root = std::fs::canonicalize(&self.cwd)
+            .map_err(|e| format!("workspace root cannot be canonicalized: {e}"))?;
+        let input = self.resolve(path);
+
+        let mut resolved = PathBuf::new();
+        let mut nonexistent_tail = false;
+        for comp in input.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    resolved.push(comp.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if nonexistent_tail {
+                        return Err(
+                            "'..' after a nonexistent component is ambiguous traversal".into()
+                        );
+                    }
+                    // Canonicalize BEFORE popping: the parent of a symlink is
+                    // the parent of its target, not of the link name — the
+                    // exact arithmetic the lexical check got wrong.
+                    if resolved.symlink_metadata().is_ok() {
+                        resolved = std::fs::canonicalize(&resolved)
+                            .map_err(|e| format!("cannot canonicalize {}: {e}", resolved.display()))?;
+                    }
+                    if !resolved.pop() {
+                        return Err("traversal above the filesystem root".into());
+                    }
+                }
+                Component::Normal(name) => {
+                    resolved.push(name);
+                    if nonexistent_tail {
+                        continue;
+                    }
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => resolved = canon,
+                        Err(_) => {
+                            if resolved.symlink_metadata().is_ok() {
+                                // Exists but won't canonicalize — a dangling
+                                // symlink. Writes through it land wherever the
+                                // dead target points, and that destination is
+                                // unverifiable by construction.
+                                return Err(format!(
+                                    "'{}' is a dangling or unresolvable link — target cannot be verified",
+                                    resolved.display()
+                                ));
+                            }
+                            // Genuine first nonexistent component: everything
+                            // past here is purely lexical, and no symlinks can
+                            // hide in names that do not exist yet.
+                            nonexistent_tail = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Final boundary verdict. The existing prefix of `resolved` is fully
+        // canonical by construction and the tail is nonexistent-name lexical
+        // appends, so starts_with is honest in both cases.
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "'{}' escapes the workspace — confined to the workspace root",
+                path
+            ));
+        }
+        Ok(resolved)
+    }
+
     pub fn escapes_workspace(&self, path: &str) -> bool {
         let resolved = self.resolve(path);
-        // Lexical normalization: both paths are made absolute-ish here; the
-        // workspace root itself is canonicalized by the runtime at open.
+        // Lexical normalization catches plain `..` traversal before any
+        // filesystem access. It is necessary but not sufficient: a symlink
+        // inside the workspace can point outside it while remaining
+        // lexically inside, so existing paths are canonicalized below.
         let normalize = |p: &std::path::Path| {
             let mut out = std::path::PathBuf::new();
             for comp in p.components() {
@@ -94,7 +240,35 @@ impl ToolContext {
         };
         let target = normalize(&resolved);
         let root = normalize(&self.cwd);
-        !target.starts_with(&root)
+        if !target.starts_with(&root) {
+            return true;
+        }
+
+        // Canonicalize the workspace root once. If even the root cannot be
+        // canonicalized, fail closed for mutation: confinement cannot be
+        // proven against a path the filesystem itself cannot resolve.
+        let canonical_root = match std::fs::canonicalize(&self.cwd) {
+            Ok(p) => p,
+            Err(_) => return true,
+        };
+
+        // `canonicalize(target)` fails for not-yet-created files, which are
+        // the common write_file case. Walk up to the nearest existing ancestor
+        // and canonicalize THAT: this catches symlinked parent directories
+        // (link-out/file.txt where link-out already exists) without requiring
+        // the final file to exist. If no ancestor can be canonicalized, fail
+        // closed rather than trusting a lexical path the filesystem disputes.
+        let mut probe = target.clone();
+        loop {
+            match std::fs::canonicalize(&probe) {
+                Ok(canonical_target) => return !canonical_target.starts_with(&canonical_root),
+                Err(_) => {
+                    if !probe.pop() {
+                        return true;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -105,6 +279,17 @@ pub trait Tool: Send + Sync {
     /// Classify a concrete call before it runs. Default: read-only.
     fn risk(&self, _args: &Value) -> RiskClass {
         RiskClass::Read
+    }
+    /// Whether concurrent execution beside other calls of the same batch
+    /// is side-effect-safe (O5-07). Permission risk and parallel safety
+    /// are different questions: `task` is `Read`-classified because the
+    /// delegation itself performs no direct action, yet it spawns an
+    /// agent that writes — two of them in one poll both edit the
+    /// workspace AND can collide on a time-derived child session id.
+    /// Default preserves O1-11 behavior for honest reads; tools that
+    /// mutate shared state despite a `Read` risk class override to false.
+    fn parallel_safe(&self, args: &Value) -> bool {
+        self.risk(args) == RiskClass::Read
     }
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput>;
 }
@@ -187,4 +372,157 @@ pub fn error_output(message: impl Into<String>) -> ToolOutput {
 /// carries on the wire.
 pub fn render(out: &ToolOutput) -> String {
     out.content.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(root: &std::path::Path) -> ToolContext {
+        let store = opaline_storage::Store::open_memory().expect("memory store");
+        ToolContext {
+            cwd: root.to_path_buf(),
+            session_id: "test".into(),
+            turn_seq: 0,
+            evidence: opaline_storage::EvidenceStore::new(store),
+        }
+    }
+
+    #[test]
+    fn lexical_escape_detection_catches_dotdot() {
+        let cwd = if cfg!(windows) { PathBuf::from(r"C:\ws") } else { PathBuf::from("/ws") };
+        let ctx_cwd = cwd.clone();
+        let resolved = ctx_cwd.join("../outside.txt");
+        let normalize = |p: &std::path::Path| {
+            let mut out = std::path::PathBuf::new();
+            for comp in p.components() {
+                match comp {
+                    std::path::Component::ParentDir => { out.pop(); }
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            out
+        };
+        assert!(!normalize(&resolved).starts_with(normalize(&cwd)));
+    }
+    #[test]
+    fn symlink_inside_workspace_pointing_outside_counts_as_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = root.join("link-out");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&outside, &link).expect("symlink dir");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink dir");
+        let ctx = test_ctx(&root);
+        assert!(ctx.escapes_workspace("link-out/file.txt"), "symlink escape must be detected");
+        assert!(!ctx.escapes_workspace("inside/file.txt"), "ordinary nested writes stay allowed");
+    }
+
+    fn link_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        // ws/link -> outside/child — the shape behind the `link/../pwn`
+        // escape: the kernel resolves `..` against the TARGET's parent,
+        // lexical math resolves it against the link's parent.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("child")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside.join("child"), root.join("link")).expect("symlink dir");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(outside.join("child"), root.join("link")).expect("symlink dir");
+        (tmp, root, outside)
+    }
+
+    #[test]
+    fn link_dotdot_traversal_is_denied() {
+        // THE headline O3-05 case: `link/../pwn` lexically cancels to
+        // ws/pwn while the kernel writes outside/pwn.
+        let (_tmp, root, _outside) = link_fixture();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("link/../pwn");
+        assert!(res.is_err(), "link/../pwn must be denied, got {:?}", res.map(|p| p.display().to_string()));
+    }
+
+    #[test]
+    fn real_dir_dotdot_stays_allowed() {
+        // `subdir/../file` through a REAL directory is honest arithmetic —
+        // the fix must not regress ordinary writes into noise.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("subdir/../file.txt");
+        assert!(res.is_ok(), "real-dir .. must stay allowed: {:?}", res.err());
+    }
+
+    #[test]
+    fn dangling_symlink_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(root.join("no-such-target"), root.join("dead")).expect("symlink");
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("dead")).expect("symlink");
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("dead").is_err(), "dangling symlink targets are unverifiable");
+        assert!(ctx.resolve_confined("dead/file.txt").is_err());
+    }
+
+    #[test]
+    fn dotdot_after_nonexistent_component_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("nosuch/../file.txt").is_err());
+    }
+
+    #[test]
+    fn fresh_nonexistent_tail_is_allowed() {
+        // write_file's common case: creating new/dir/file where nothing of
+        // the tail exists yet. Nonexistent names cannot be symlinks.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        let res = ctx.resolve_confined("new/dir/file.txt");
+        assert!(res.is_ok(), "fresh tails must pass: {:?}", res.err());
+    }
+
+    #[test]
+    fn secret_paths_are_flagged_and_ordinary_reads_are_not() {
+        use std::path::Path;
+        // credential material
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.ssh/id_rsa")));
+        assert!(crate::framework::is_secret_path(Path::new("C:/Users/u/.ssh/config")));
+        assert!(crate::framework::is_secret_path(Path::new("/proj/.env")));
+        assert!(crate::framework::is_secret_path(Path::new("/proj/.env.local")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.aws/credentials")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.netrc")));
+        assert!(crate::framework::is_secret_path(Path::new("/x/id_ed25519")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.opaline/config.json")));
+        assert!(crate::framework::is_secret_path(Path::new("/home/u/.docker/config.json")));
+        // ordinary development reads must not trip the filter — noise here
+        // trains users to dismiss the boundary entirely
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/src/main.rs")));
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/.opaline/transcript-s1.json")));
+        assert!(!crate::framework::is_secret_path(Path::new("/etc/passwd")));
+        assert!(!crate::framework::is_secret_path(Path::new("/proj/environment.txt")));
+    }
+
+    #[test]
+    fn plain_escape_is_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_ctx(&root);
+        assert!(ctx.resolve_confined("../outside.txt").is_err());
+        assert!(ctx.resolve_confined("sub/../../outside.txt").is_err());
+    }
 }

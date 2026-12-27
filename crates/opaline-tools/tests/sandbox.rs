@@ -7,6 +7,43 @@
 use opaline_tools::framework::{Tool, ToolContext};
 use opaline_tools::shell::Shell;
 
+/// These live tests share one process-wide environment because the sandbox
+/// policy intentionally honors operator/test env overrides. Serialize the
+/// whole file rather than letting one network-policy phase leak into a
+/// concurrent mount test.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct EnvRestore(Vec<(&'static str, Option<String>)>);
+
+impl EnvRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        Self(keys.iter().map(|key| (*key, std::env::var(key).ok())).collect())
+    }
+
+    fn set(&self, key: &'static str, value: &str) {
+        unsafe { std::env::set_var(key, value) };
+    }
+
+    fn remove(&self, key: &'static str) {
+        unsafe { std::env::remove_var(key) };
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, old) in &self.0 {
+            match old {
+                Some(value) => unsafe { std::env::set_var(*key, value) },
+                None => unsafe { std::env::remove_var(*key) },
+            }
+        }
+    }
+}
+
 fn ctx(tmp: &tempfile::TempDir) -> ToolContext {
     ToolContext {
         cwd: tmp.path().to_path_buf(),
@@ -28,13 +65,17 @@ fn kern_available() -> bool {
             .map(|l| std::path::Path::new(&l).join("kern").join("kern.exe").exists())
             .unwrap_or(false);
     if !ok {
-        eprintln!("kern not installed — skipping sandbox tests");
+        if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+            panic!("OPALINE_LIVE_STRICT=1 but kern is not installed");
+        }
+        eprintln!("OPALINE-SKIP: kern not installed — sandbox live tests unverified");
     }
     ok
 }
 
 #[tokio::test]
 async fn sandbox_executes_in_linux_not_windows() {
+    let _env_guard = env_lock();
     if !kern_available() {
         return;
     }
@@ -54,6 +95,7 @@ async fn sandbox_executes_in_linux_not_windows() {
 
 #[tokio::test]
 async fn workspace_mount_carries_writes_back_to_host() {
+    let _env_guard = env_lock();
     if !kern_available() {
         return;
     }
@@ -81,6 +123,7 @@ async fn workspace_mount_carries_writes_back_to_host() {
 
 #[tokio::test]
 async fn host_beyond_the_mount_is_invisible() {
+    let _env_guard = env_lock();
     if !kern_available() {
         return;
     }
@@ -109,6 +152,7 @@ async fn host_beyond_the_mount_is_invisible() {
 
 #[tokio::test]
 async fn verbatim_canonical_workspace_paths_mount_correctly() {
+    let _env_guard = env_lock();
     if !kern_available() {
         return;
     }
@@ -142,22 +186,104 @@ async fn verbatim_canonical_workspace_paths_mount_correctly() {
 }
 
 #[tokio::test]
-async fn egress_allowlist_is_enforced() {
+async fn explicit_ro_mount_rejects_writes_then_rw_control_succeeds() {
+    let _env_guard = env_lock();
     if !kern_available() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = ctx(&tmp);
-    // wget is busybox-built into alpine. The allowlist names example.com
-    // only: a fetch there passes the proxy, anything else is refused —
-    // the refusal is kern's proxy, so this test proves enforcement rather
-    // than configuration.
+
+    // The write shape is intentional: the only difference between the two
+    // runs is the user-visible mount mode. If the file appears after the
+    // first run, `:ro` is decorative rather than enforced.
+    let ro = Shell::default()
+        .execute(
+            serde_json::json!({
+                "command": "echo ro-write > /ws/ro-proof.txt",
+                "sandbox": true,
+                "sandbox_workspace": "ro"
+            }),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(ro.is_error, "the ro write must fail inside the box, not merely leave no file: {}", ro.content);
+    assert!(
+        ro.content.contains("Read-only") || ro.content.contains("can't create"),
+        "the failure must be the kernel-enforced read-only mount, not sandbox startup: {}",
+        ro.content
+    );
+    assert!(
+        !tmp.path().join("ro-proof.txt").exists(),
+        "write escaped an explicitly read-only workspace mount: {}",
+        ro.content
+    );
+
+    let rw = Shell::default()
+        .execute(
+            serde_json::json!({
+                "command": "echo rw-write > /ws/ro-proof.txt",
+                "sandbox": true
+            }),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!rw.is_error, "rw control write errored: {}", rw.content);
+    assert_eq!(std::fs::read_to_string(tmp.path().join("ro-proof.txt")).unwrap().trim(), "rw-write");
+}
+
+#[tokio::test]
+async fn egress_user_policy_intersection_is_enforced() {
+    let _env_guard = env_lock();
+    if !kern_available() {
+        return;
+    }
+    let config_tmp = tempfile::tempdir().unwrap();
+    let env = EnvRestore::capture(&[
+        "OPALINE_CONFIG_DIR",
+        "OPALINE_SANDBOX_EGRESS_POLICY",
+        "OPALINE_SANDBOX_EGRESS_ALLOW",
+    ]);
+    env.set("OPALINE_CONFIG_DIR", &config_tmp.path().to_string_lossy());
+    env.remove("OPALINE_SANDBOX_EGRESS_POLICY");
+    env.remove("OPALINE_SANDBOX_EGRESS_ALLOW");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    // Default policy first: even a well-formed model egress request is not
+    // a network grant. `neverssl.com` would be reachable in the positive
+    // control below, so `default-blocked` is evidence of policy rather
+    // than of a dead fixture host.
+    let denied = Shell::default()
+        .execute(
+            serde_json::json!({
+                "command": "wget -q -T 10 -O /dev/null http://neverssl.com && echo default-LEAKED || echo default-blocked",
+                "sandbox": true,
+                "egress": "neverssl.com",
+                "timeout_ms": 60000
+            }),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        denied.content.contains("default-blocked") && !denied.content.contains("default-LEAKED"),
+        "model egress must not grant network under the fail-closed default: {}",
+        denied.content
+    );
+
+    // Operator/test override simulates the user config. The model asks for
+    // both hosts, but only the user-approved intersection reaches kern.
+    env.set("OPALINE_SANDBOX_EGRESS_POLICY", "user-allowlist");
+    env.set("OPALINE_SANDBOX_EGRESS_ALLOW", "neverssl.com");
     let out = Shell::default()
         .execute(
             serde_json::json!({
-                "command": "wget -q -T 10 -O /dev/null http://example.com && echo allowed-ok || echo allowed-FAIL; wget -q -T 10 -O /dev/null http://detectportal.firefox.com && echo other-LEAKED || echo other-blocked",
+                "command": "wget -q -T 10 -O /dev/null http://neverssl.com && echo allowed-ok || echo allowed-FAIL; wget -q -T 10 -O /dev/null http://detectportal.firefox.com && echo other-LEAKED || echo other-blocked",
                 "sandbox": true,
-                "egress": "example.com",
+                "egress": "neverssl.com,detectportal.firefox.com,-flag",
                 "timeout_ms": 60000
             }),
             &mut ctx,
@@ -166,12 +292,12 @@ async fn egress_allowlist_is_enforced() {
         .unwrap();
     assert!(
         out.content.contains("allowed-ok"),
-        "the allowlisted host must be reachable: {}",
+        "the user-allowlisted host must be reachable: {}",
         out.content
     );
     assert!(
         out.content.contains("other-blocked") && !out.content.contains("other-LEAKED"),
-        "a host outside the allowlist must be refused by the proxy: {}",
+        "a model-requested host outside the user allowlist must be refused by the proxy: {}",
         out.content
     );
 }

@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod compile;
+pub mod concat;
 pub mod ffmpeg;
 pub mod keyframe;
 pub mod time;

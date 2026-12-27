@@ -156,16 +156,68 @@ window.__ogame = {
 Это тот же evidence-gate-подход панели ревью: машина проверяет байты,
 не мнения.
 
-### 4.2 Пакет дизайн-системы
+### 4.2 Пакет дизайн-системы — формат v1 (по контракту OpenDesign)
 
 ```
 studios/design-systems/<slug>/
-  manifest.json        id, имя, категория, превью-страницы
-  DESIGN.md            проза системы — для агента
-  tokens.css           :root-контракт — вставляется в артефакты verbatim
-  components.html      самодостаточная фикстура компонентов на var(--…)
+  manifest.json        format "opaline-design-system/v1": id, name, category,
+                       description, source{type,origin} — provenance,
+                       files{design,tokens,components?,usage?,tailwind?}
+  DESIGN.md            проза системы — написана ДЛЯ агента
+  tokens.css           :root-контракт — 22 обязательных токена
+  components.html      опционально: фикстура компонентов на var(--…)
+  USAGE.md             опционально: как применять систему в КОДЕ (маппинг
+                       классов на компоненты стека, голос, motion-контракт)
+  tailwind-v4.css      опционально: вывод токенов для tailwind-проектов
   preview/             страницы превью для галереи
 ```
+
+Схема совместима со старыми пакетами (манифест без `format` читается как
+канонический расклад). Пользовательский уровень —
+`%APPDATA%/opaline/design-systems/<slug>/` — затеняет встроенный по id.
+Встроенные: **alchemy** (editorial), **onyx** (брутализм, жёсткие
+переходы), **terra** (тёплый editorial).
+
+### 4.2а Скаффолд приложений — полноценные сайты на стеке пользователя
+
+Дизайн-проект с `domain.stack = {frontend, backend}` — это не один HTML-файл,
+а скомпилированное приложение. `opaline_design::scaffold` поднимает скелет
+в момент создания проекта (порты вшиты: dev-сервер на порту workspace,
+api на +1):
+
+- **фронтенды**: SolidJS (рекомендация), React, Vue, Vanilla Vite, Next.js —
+  все с TypeScript, vitest-смоуками, сборкой;
+- **бэкенды**: без (статика), Hono, Express — каждый с dev-скриптом и
+  примером `/api`, vite-прокси `/api` настроен;
+- **контракт уже вшит**: `src/tokens.css` из системы, жёсткие переходы
+  через view-transition API (`lib/transitions.ts` + css), медиа-вставки
+  (`public/media/*.mp4` из видеостудии, `public/models/*.glb` через
+  three.js), студийный хук `window.__ostudio` в точке входа;
+- **opaline.json** несёт dev/build/test — панель «Запуск» гоняет весь цикл.
+
+Композер для приложений (`compose_app_prompt`): устав приложения →
+дизайн-система с USAGE.md → контракт приложения (build+test обязательны,
+токены через var(--…), переходы, медиа, хук не удалять).
+
+Проверки собранного проекта (`design_checks` по стеку): npm install
+выполнен, build/test объявлены, токены системы в src/tokens.css, хук
+установлен, **сборка свежее кода** (mtime dist/ против src/).
+
+### 4.2б Режим «Дизайн» в воркспейсе
+
+Переключатель шапки зависит от типа воркспейса: design-студия — «Чат |
+Дизайн», обычный воркспейс (включая видео- и игровые студии) — «Чат | IDE».
+Встроенная IDE-поверхность держит дерево, вкладки и git-изменения; RSCode
+остаётся внешней поверхностью для тяжёлого редактирования, а переходы из
+ревью открывают файл в нём на нужной строке. Вид по образцу OpenDesign:
+слева проект (стек-чипы или пикеры до скаффолда, дизайн-система с
+переключением на лету, проверки, быстрые задачи), в центре
+**превью-канвас** — честный скриншот реального браузера на выбранном
+вьюпорте (390/768/1280, через device-frame роут сервера превью), справа
+причаленный чат. Быстрые задачи — one-click инструкции, уходящие в чат
+(мобильный вид, сетка, контраст, видео-секция, 3D-вставка). Переключение
+дизайн-системы у скаффолданного проекта переписывает src/tokens.css — сайт
+перекрашивается без единой правки кода.
 
 ### 4.3 Craft
 
@@ -341,6 +393,89 @@ ffmpeg 9.1 установлен в managed bin, `opaline ffmpeg-install` в CLI.
 Не построено: alpha-автоматизация, кейфрейм-позиции оверлеев (expressions),
 типографика через design-студию, file-input прогон на реальных медиа,
 агентская поверхность (инструменты студии), game-capture → трейлер артерия.
+
+---
+
+# Видеостудия: Concat как движок, opaline как редактор
+
+Дата обновления: 25.12.2026. Этот раздел описывает АКТУАЛЬНУЮ архитектуру.
+Нижележащий openshot/ffmpeg-текст остаётся историей и описанием legacy-компилятора;
+новый редактор не читает и не пишет `timeline.json`.
+
+## Решение
+
+Concat (jub0t/Concat, AGPL) — внешний движок редактирования и рендера. Opaline —
+единственный GUI: вся поверхность нативная cpui, без встраивания Slint/GPUI/wgpu
+и без копирования AGPL-кода. Процессная граница та же по смыслу, что у RSCode:
+специализированный backend живет снаружи, продуктовый интерфейс принадлежит opaline.
+
+## Установка и resolution
+
+- `opaline concat-install` — Windows x86_64 MSI из официального релиза,
+  SHA256 из `SHA256SUMS`, administrative extraction MSI через `msiexec /a`
+  (без системной регистрации), установка в `%APPDATA%/opaline/bin/concat`. Concat НЕ один portable exe: DLL обязаны
+  лежать рядом, поэтому managed install — каталог, а не файл.
+- Resolution: `OPALINE_CONCAT` → managed install → well-known system install →
+  PATH probe через `--version`.
+- Backend запускается только как `concat --mcp headless`; протокол —
+  newline-delimited JSON-RPC MCP поверх stdio, structuredContent является
+  машинным результатом.
+
+## Project layout и единственный writer
+
+- Рабочий проект Concat скрыт в `<workspace>/.concat/edit`. Это каталог:
+  `concat.json` — manifest/settings, `project.concat` — timeline document,
+  `concat.lock` — lock. Пользовательский workspace остаётся местом медиа и
+  экспортов, engine state не замусоривает корень.
+- `CONCAT_MCP_ROOTS=<workspace>` обязателен: записи backend ограничены
+  workspace. Поэтому UI-export наружу идёт в два шага — Concat пишет скрытый
+  файл внутри workspace, opaline копирует результат в явно выбранный пользователем
+  внешний путь. Agent-export наружу запрещён по workspace-write discipline.
+- Один Concat project НЕЛЬЗЯ открывать двумя Concat-процессами. GUI и agent tools
+  обязаны идти через один `ConcatBackendPool`/`ConcatClient`. Не монтировать Concat
+  второй раз через `.opaline/mcp.json` и не спавнить его из agent tools.
+- Shutdown ordering критичен: клиенты Concat сбрасываются до teardown tokio runtime,
+  иначе concat.exe держит stdio pipes и закрытие приложения/теста зависает.
+
+## Что уже делает нативный редактор
+
+- async lifecycle без блокировки UI: open/create, ошибки установки/запуска,
+  summary, engine-rendered preview frame в cpui Bitmap
+- timeline в секундах: seek по ruler/empty lane, выбор клипа, drag-move,
+  trim обеих кромок, undo/redo/save, dirty state
+- media import через системный file dialog, добавление media на timeline,
+  титры, split/duplicate/delete
+- export с progress/cancel; внешний путь копируется после завершения; agent export
+  тоже отменяется при interrupt, а не остаётся невидимой фоновой нагрузкой
+
+## Agent-facing facade
+
+Видеопроект получает 12 `video_*` tools в session driver: read/probe/import,
+apply_edit/add_clips/add_title/set_format, undo/redo/save, preview, export. Это НЕ монтирование
+всех ~47 MCP tools upstream — полный набор стоил бы слишком много контекста.
+`video_apply_edit` сохраняет доступ к полной алгебре правок через `op` и atomic
+`batch`. Tools открывают backend лениво через тот же pool, поэтому правки агента
+немедленно появляются в редакторе, а `video_save` делает их durable.
+
+## Legacy `timeline.json`
+
+`timeline.json` — старый ffmpeg-studio формат. Он не является live project Concat.
+При его наличии редактор показывает migration warning; агент может читать файл как
+reference, но обязан собирать монтаж заново через video_* tools. Автоматической
+миграции пока нет — семантика моделей различается (frames/layers против seconds/tracks),
+и молчаливый псевдоперенос хуже честного предупреждения.
+
+## Verification
+
+- `cargo test -p opaline-desktop concat_client::tests --lib` — live backend tests
+  пропускаются только если Concat не установлен; на этой машине они реально открывают
+  проект, импортируют PNG, редактируют, рендерят preview и mp4.
+- `cargo test -p opaline-desktop video_tools::tests --lib` — live facade roundtrip:
+  import → clips → title → preview image → save → export mp4 через shared pool.
+- `concat_client::tests::live_backend_pool_reuses_one_connection_per_workspace`
+  лочит ключевой invariant: повторный open возвращает тот же `Arc<McpConnection>`,
+  а не второй backend. Отдельные live tests проверяют export cancel и то, что
+  preview `maxWidth/maxHeight` реально ограничивает возвращённые пиксели.
 
 ---
 

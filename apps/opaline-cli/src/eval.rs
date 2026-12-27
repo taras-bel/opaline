@@ -7,7 +7,6 @@
 
 use anyhow::Context;
 use opaline_core::{AgentRuntime, ApproveAll, PermissionEngine, PermissionMode, RuntimeEvent};
-use opaline_providers::OpenAiCompatible;
 use opaline_storage::Store;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,16 @@ impl Criterion {
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n { s.to_string() } else { format!("{}…", &s[..n]) }
+    if s.len() <= n {
+        return s.to_string();
+    }
+    // Byte-safe cut: criterion text can carry multibyte content, and a panic
+    // inside the eval reporter would hide the very failure being reported.
+    let mut end = n;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 struct RunRecord {
@@ -66,6 +74,7 @@ struct RunRecord {
 pub async fn run_eval(
     file: &Path,
     base_url: &str,
+    kind: &str,
     model: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<bool> {
@@ -97,8 +106,7 @@ pub async fn run_eval(
         model,
         &eval.mode,
     )?;
-    let provider: Arc<dyn opaline_providers::Provider> =
-        Arc::new(OpenAiCompatible::new(base_url, api_key));
+    let provider: Arc<dyn opaline_providers::Provider> = crate::cli_provider(kind, base_url, api_key)?;
     let mode = match eval.mode.as_str() {
         "readonly" | "read-only" => PermissionMode::ReadOnly,
         "ask" => PermissionMode::Ask,
@@ -115,7 +123,7 @@ pub async fn run_eval(
         workspace.clone(),
     ));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (control, handle) = runtime.run(session_id, crate::system_prompt(), tx).await;
+    let (control, handle) = runtime.run(session_id, opaline_core::prompt::system_prompt(mode), tx).await;
     control.send(eval.task.clone());
 
     let mut record = RunRecord {
@@ -129,7 +137,7 @@ pub async fn run_eval(
     while let Some(ev) = rx.recv().await {
         match ev {
             RuntimeEvent::TextDelta(t) => record.final_text.push_str(&t),
-            RuntimeEvent::ToolCallStarted { name, args } => {
+            RuntimeEvent::ToolCallStarted { name, args, .. } => {
                 record.tool_calls += 1;
                 record.tools_used.push(name.clone());
                 if name == "shell" {
@@ -195,6 +203,7 @@ fn check(criterion: &Criterion, workspace: &PathBuf, record: &RunRecord) -> bool
 pub async fn run_eval_path(
     path: &Path,
     base_url: &str,
+    kind: &str,
     model: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
@@ -215,7 +224,7 @@ pub async fn run_eval_path(
     files.sort();
     let mut failed = Vec::new();
     for file in &files {
-        if !run_eval(file, base_url, model, api_key.clone()).await? {
+        if !run_eval(file, base_url, kind, model, api_key.clone()).await? {
             failed.push(file.display().to_string());
         }
     }

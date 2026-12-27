@@ -1,0 +1,54 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Opaline Skill Frontmatter Schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable skill name"
+    },
+    "description": {
+      "type": "string",
+      "description": "Human-readable description"
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[a-z0-9-]+$"
+      },
+      "description": "Tags for categorization. Optional, defaults to empty array"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$",
+      "description": "Semantic version, e.g. \"1.0\" or \"2.3.1\". Defaults to \"1.0\""
+    },
+    "complexity": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "Skill complexity rating. Defaults to \"medium\""
+    },
+    "estimated_time": {
+      "type": "string",
+      "pattern": "^\\d+m$",
+      "description": "Estimated execution time, e.g. \"5m\", \"15m\", \"30m\". Defaults to \"10m\""
+    },
+    "state": {
+      "type": "string",
+      "enum": ["draft", "experimental", "approved", "deprecated"],
+      "description": "Skill state in lifecycle. Defaults to \"approved\""
+    },
+    "requires": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Mandatory workspace-relative paths or globs"
+    }
+  }
+}

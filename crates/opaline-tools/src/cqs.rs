@@ -76,7 +76,8 @@ pub fn resolve_cqs() -> Option<PathBuf> {
 
 const MISSING_CQS_MSG: &str = "cqs binary not found — the code-intelligence tools drive it as an external \
      binary (OPALINE_CQS env, PATH, or the managed %APPDATA%/opaline/bin install). \
-     Download: https://github.com/jamie8johnson/cqs/releases";
+     Install it with `opaline cqs-install` (checksum-verified), or manually from \
+     https://github.com/jamie8johnson/cqs/releases";
 
 /// One cqs subprocess with a hard deadline. Same discipline as the browser
 /// runner: manual capture, kill on deadline, never let grandchildren hold

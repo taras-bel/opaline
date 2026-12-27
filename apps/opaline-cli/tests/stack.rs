@@ -105,7 +105,7 @@ fn wait_bounded(mut child: std::process::Child, budget: Duration, what: &str) ->
 #[ignore = "milestone verification: real GitHub, one inference round"]
 fn stacked_prs_retarget_bottom_up() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the stack scenario");
+        live_skip("OPALINE_API_KEY not set — the stack scenario");
         return;
     }
     let run_id = format!("{}{}", std::process::id(), &opaline_fleet::model::now_millis() % 100000);
@@ -291,4 +291,16 @@ fn stacked_prs_retarget_bottom_up() {
     let final_contents = std::fs::read_to_string(clone.join("layer1.txt")).unwrap();
     assert!(final_contents.contains("revised"), "main carries the revised layer 1");
     println!("== STACK SCENARIO COMPLETE: 3-layer stack, agent-targeted PR, bottom-up retargeting, restack cascade");
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

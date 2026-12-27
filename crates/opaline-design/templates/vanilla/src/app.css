@@ -1,0 +1,41 @@
+/* App-level styles. Everything here references the token contract —
+   a raw hex in this file is a contract violation the inspector flags.
+   The view-transition rules carry the system's motion signature. */
+@import "./lib/transitions.css";
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  line-height: 1.6;
+}
+
+.page {
+  max-width: var(--container-max);
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-4);
+  display: grid;
+  gap: var(--space-8);
+}
+
+.nav {
+  display: flex;
+  gap: var(--space-4);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.nav a {
+  color: var(--fg-2);
+  text-decoration: none;
+  padding: var(--space-1) var(--space-2);
+}
+
+.nav a.active,
+.nav a:hover {
+  color: var(--accent);
+}

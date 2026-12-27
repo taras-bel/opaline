@@ -84,7 +84,7 @@ fn must(out: std::process::Output, what: &str) -> String {
 #[ignore = "milestone verification: real tokens, real GitHub, tens of minutes"]
 fn helmor_scenario_end_to_end() {
     if std::env::var("OPALINE_API_KEY").map(|k| k.is_empty()).unwrap_or(true) {
-        eprintln!("OPALINE_API_KEY not set — skipping the Helmor scenario");
+        live_skip("OPALINE_API_KEY not set — the Helmor scenario");
         return;
     }
     let run_id = format!("{}{}", std::process::id(), &opaline_fleet::model::now_millis() % 100000);
@@ -324,4 +324,16 @@ stderr: {}",
     );
 
     println!("== HELMOR SCENARIO COMPLETE: 3 parallel workspaces, agent-resolved conflict, 3 merged PRs, auto-archive, evidence receipt");
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
 }

@@ -3,6 +3,7 @@
 //! preview server, and the verification harness. Domain logic lives in
 //! opaline-design and opaline-game; this crate is the chassis both ride.
 
+pub mod live;
 pub mod preview;
 pub mod project;
 pub mod registry;

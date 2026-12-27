@@ -109,7 +109,7 @@ impl FleetStore {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "busy_timeout", 5000u32)?;
         let conn = Arc::new(Mutex::new(conn));
-        migrate(&conn.lock().unwrap())?;
+        migrate(&conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))?;
         Ok(FleetStore { conn })
     }
 
@@ -117,7 +117,7 @@ impl FleetStore {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let conn = Arc::new(Mutex::new(conn));
-        migrate(&conn.lock().unwrap())?;
+        migrate(&conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))?;
         Ok(FleetStore { conn })
     }
 
@@ -128,7 +128,7 @@ impl FleetStore {
         let path_str = canonical.display().to_string();
         let default_branch = crate::git::default_branch(&canonical).unwrap_or_else(|| "main".into());
         let (forge, forge_api, forge_slug) = crate::git::detect_forge(&canonical).unwrap_or_default();
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "INSERT OR IGNORE INTO repos (id, name, path, default_branch, forge, forge_api, forge_slug, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![id, name, path_str, default_branch, forge, forge_api, forge_slug, now_millis()],
@@ -138,7 +138,7 @@ impl FleetStore {
     }
 
     pub fn repo(&self, id: &str) -> anyhow::Result<Option<Repo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos WHERE id = ?1",
         )?;
@@ -150,7 +150,7 @@ impl FleetStore {
     }
 
     pub fn repo_by_path(&self, path: &str) -> anyhow::Result<Option<Repo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos WHERE path = ?1",
         )?;
@@ -162,7 +162,7 @@ impl FleetStore {
     }
 
     pub fn repos(&self) -> anyhow::Result<Vec<Repo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, path, default_branch, forge, forge_api, forge_slug, created_at, archive_on_merge FROM repos ORDER BY name",
         )?;
@@ -177,7 +177,7 @@ impl FleetStore {
     // ── Workspaces ───────────────────────────────────────────────────
 
     pub fn insert_workspace(&self, ws: &Workspace) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "INSERT INTO workspaces (id, repo_id, name, kind, status, path, branch, auto_branch,
                                     archived_commit, lane, pinned, unread, parent_id, port, created_at, archived_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
@@ -191,7 +191,7 @@ impl FleetStore {
     }
 
     pub fn workspace(&self, id: &str) -> anyhow::Result<Option<Workspace>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(&format!("{} WHERE id = ?1", WORKSPACE_SELECT))?;
         let mut rows = stmt.query([id])?;
         match rows.next()? {
@@ -201,7 +201,7 @@ impl FleetStore {
     }
 
     pub fn workspace_by_name(&self, repo_id: &str, name: &str) -> anyhow::Result<Option<Workspace>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(&format!("{} WHERE repo_id = ?1 AND name = ?2", WORKSPACE_SELECT))?;
         let mut rows = stmt.query(rusqlite::params![repo_id, name])?;
         match rows.next()? {
@@ -213,7 +213,7 @@ impl FleetStore {
     /// Everything not deleted, pinned first then newest-first — the sidebar
     /// order. Archived workspaces stay listed: restore is a first-class path.
     pub fn workspaces(&self) -> anyhow::Result<Vec<Workspace>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(&format!(
             "{} ORDER BY pinned DESC, archived_at = 0 DESC, created_at DESC",
             WORKSPACE_SELECT
@@ -231,7 +231,7 @@ impl FleetStore {
     }
 
     pub fn set_status(&self, id: &str, status: WorkspaceStatus) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET status = ?2 WHERE id = ?1",
             rusqlite::params![id, status.name()],
         )?;
@@ -241,7 +241,7 @@ impl FleetStore {
     /// Archive bookkeeping in one write: status, the commit restore will
     /// need, and the timestamp the ordering depends on.
     pub fn mark_archived(&self, id: &str, commit: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET status = 'archived', archived_commit = ?2, archived_at = ?3 WHERE id = ?1",
             rusqlite::params![id, commit, now_millis()],
         )?;
@@ -251,7 +251,7 @@ impl FleetStore {
     /// Restore flips the workspace back to life; the path and branch are
     /// rewritten because recreation may land on a fresh worktree path.
     pub fn mark_restored(&self, id: &str, path: &str, branch: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET status = 'ready', path = ?2, branch = ?3, archived_at = 0 WHERE id = ?1",
             rusqlite::params![id, path, branch],
         )?;
@@ -259,7 +259,7 @@ impl FleetStore {
     }
 
     pub fn set_lane(&self, id: &str, lane: Lane) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET lane = ?2 WHERE id = ?1",
             rusqlite::params![id, lane.name()],
         )?;
@@ -267,7 +267,7 @@ impl FleetStore {
     }
 
     pub fn set_unread(&self, id: &str, unread: bool) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET unread = ?2 WHERE id = ?1",
             rusqlite::params![id, unread as i64],
         )?;
@@ -275,7 +275,7 @@ impl FleetStore {
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET pinned = ?2 WHERE id = ?1",
             rusqlite::params![id, pinned as i64],
         )?;
@@ -286,7 +286,7 @@ impl FleetStore {
     /// layer (§2.5): once layer N is in main, layer N+1 diffs against main,
     /// not against a merged branch that will never move again.
     pub fn set_parent(&self, id: &str, parent_id: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute(
             "UPDATE workspaces SET parent_id = ?2 WHERE id = ?1",
             rusqlite::params![id, parent_id],
         )?;
@@ -298,7 +298,7 @@ impl FleetStore {
     /// and archived workspaces keep their ports — reuse invites two
     /// restored siblings colliding.
     pub fn allocate_port(&self) -> anyhow::Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let max: i64 = conn.query_row("SELECT COALESCE(MAX(port), 0) FROM workspaces", [], |r| r.get(0))?;
         Ok(if max == 0 { 4100 } else { max + 1 })
     }
@@ -306,7 +306,7 @@ impl FleetStore {
     /// Permanent deletion — the doc is explicit that delete is forever and
     /// confirmed, unlike archive which is a reversible shelving.
     pub fn delete_workspace(&self, id: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
         Ok(())
     }
 }

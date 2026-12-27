@@ -11,6 +11,21 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Byte-safe truncation for error-path excerpts — upstream error bodies
+/// carry multibyte content and a naive slice panics inside it, burying the
+/// real error under the slicing panic. Same lesson as the providers crate;
+/// duplicated in miniature because fleet has no dependency on providers.
+fn trunc_boundary(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// A pull/merge request as the fleet sees it — just enough for ship state
 /// and actions, not a mirror of the API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,7 +183,7 @@ impl Forge for GitHubForge {
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            anyhow::bail!("create PR failed ({status}): {}", &text[..text.len().min(400)]);
+            anyhow::bail!("create PR failed ({status}): {}", trunc_boundary(&text, 400));
         }
         let value: serde_json::Value = serde_json::from_str(&text)?;
         self.parse_pr(&value).await
@@ -209,7 +224,7 @@ impl Forge for GitHubForge {
             .await?;
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("merge failed: {}", &text[..text.len().min(300)]);
+            anyhow::bail!("merge failed: {}", trunc_boundary(&text, 300));
         }
         Ok(())
     }
@@ -225,7 +240,7 @@ impl Forge for GitHubForge {
             .await?;
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("retarget failed: {}", &text[..text.len().min(300)]);
+            anyhow::bail!("retarget failed: {}", trunc_boundary(&text, 300));
         }
         Ok(())
     }

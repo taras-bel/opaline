@@ -1,0 +1,18 @@
+{
+  "format": "opaline-design-system/v1",
+  "id": "onyx",
+  "name": "Onyx",
+  "category": "Brutalist",
+  "description": "Near-black planes, bone type, one acid accent. Hard cuts between pages, zero-radius geometry — for products that want to feel decisive, engineered, and loud without shouting.",
+  "source": {
+    "type": "bundled",
+    "origin": "opaline bundled — authored for this repo"
+  },
+  "files": {
+    "design": "DESIGN.md",
+    "tokens": "tokens.css",
+    "components": "components.html",
+    "usage": "USAGE.md"
+  },
+  "preview": []
+}

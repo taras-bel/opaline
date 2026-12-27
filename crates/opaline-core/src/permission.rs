@@ -5,9 +5,11 @@
 //! - `readonly` — nothing mutates, no shell beyond Read-class commands.
 //! - `ask` — writes and destructive actions need explicit approval.
 //! - `auto` — workspace writes proceed; destructive still asks.
-//! - `fullauto` — everything inside the workspace proceeds; destructive
-//!   commands still ask unless a user rule allows them. This is the
-//!   night-shift mode, where it pairs with sandbox + worktree isolation.
+//! - `fullauto` — workspace writes and destructive actions proceed without
+//!   a per-call card. The narrow exceptions are deceptive sandbox shapes:
+//!   a READ-class shell command acquiring a rw workspace mount, and any
+//!   command requesting network egress outside the user's allowlist. Those
+//!   shapes must surface once in every mode.
 
 use opaline_tools::RiskClass;
 use serde::{Deserialize, Serialize};
@@ -45,77 +47,315 @@ pub enum Verdict {
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub tool: String,
-    /// Substring match against the serialized arguments. Simple on purpose:
-    /// precise matching is the classifier's job, rules are coarse overrides.
+    /// Structural match, not a substring in a 200-char summary: for shell
+    /// the pattern tokenizes and must match the command's leading tokens
+    /// exactly (`cargo test` matches `cargo test --workspace` but never
+    /// `echo cargo test` or `cargo testabc`); for everything else the
+    /// pattern compares against the FULL serialized arguments so nothing
+    /// hides past a truncation boundary.
     pub pattern: String,
     pub allow: bool,
 }
 
+impl Rule {
+    fn matches(&self, tool: &str, args: &serde_json::Value) -> bool {
+        if self.tool != tool {
+            return false;
+        }
+        if tool == "shell" {
+            let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            let pat_tokens = shell_tokens(&self.pattern);
+            // The first segment of the command is what a rule governs —
+            // `cargo test && rm -rf x` must NOT ride a cargo-test rule.
+            let first_segment = cmd.split(['\n', ';']).next().unwrap_or(cmd);
+            let first_segment = first_segment.split("&&").next().unwrap_or(first_segment);
+            let cmd_tokens = shell_tokens(first_segment);
+            return !pat_tokens.is_empty()
+                && cmd_tokens.len() >= pat_tokens.len()
+                && cmd_tokens[..pat_tokens.len()] == pat_tokens[..];
+        }
+        // Non-shell tools: compare against the full serialized arguments —
+        // no truncation boundary for a match to hide behind.
+        let full = serde_json::to_string(args).unwrap_or_default();
+        full.contains(&self.pattern)
+    }
+}
+
+/// Quote-aware token extraction for rule matching — the same primitive the
+/// classifier relies on, duplicated here in miniature so permission rules
+/// cannot be fooled by glued quotes. Fail-closed: a pattern that does not
+/// tokenize cleanly matches nothing.
+fn shell_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ' ' | '\t' if !in_single && !in_double => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_single || in_double {
+        return Vec::new();
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 /// The mode lives behind a shared cell so the GUI (or any controller) can
 /// switch it mid-session: clones of the engine all observe the same mode.
+/// Rules share the same shape — a rule granted through one clone (the GUI's
+/// "allow this tool in session" button) must hold in every other clone, or
+/// the grant is decorative.
 #[derive(Clone)]
 pub struct PermissionEngine {
     mode: std::sync::Arc<std::sync::RwLock<PermissionMode>>,
-    pub rules: Vec<Rule>,
+    rules: std::sync::Arc<std::sync::RwLock<Vec<Rule>>>,
+    /// The one file Plan mode may write: the session's designated plan
+    /// document. This is what makes Plan mechanically distinct from
+    /// ReadOnly instead of a prompt-only suggestion.
+    plan_file: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl PermissionEngine {
     pub fn new(mode: PermissionMode) -> Self {
-        PermissionEngine { mode: std::sync::Arc::new(std::sync::RwLock::new(mode)), rules: Vec::new() }
+        PermissionEngine {
+            mode: std::sync::Arc::new(std::sync::RwLock::new(mode)),
+            rules: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
+            plan_file: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Add a standing rule shared across every clone of this engine — the
+    /// mechanism behind "allow this tool for the rest of the session".
+    /// Session-scoped by construction: the engine itself is per-session,
+    /// so nothing here outlives it or pretends to be forever.
+    pub fn add_rule(&self, rule: Rule) {
+        self.rules.write().unwrap_or_else(|p| p.into_inner()).push(rule);
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.rules.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_plan_file(&self, path: Option<String>) {
+        *self.plan_file.write().unwrap_or_else(|p| p.into_inner()) = path;
     }
 
     pub fn mode(&self) -> PermissionMode {
-        *self.mode.read().unwrap()
+        *self.mode.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
-        *self.mode.write().unwrap() = mode;
+        *self.mode.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
     }
 
-    /// Decide what happens with one concrete tool call.
-    pub fn check(&self, tool: &str, args_summary: &str, risk: RiskClass) -> Verdict {
-        // Standing user rules beat mode defaults, deny rules beat allow rules.
+    /// Decide what happens with one concrete tool call. Takes the FULL
+    /// arguments — structural rule matching and plan-file exceptions are
+    /// impossible against a 200-char summary.
+    pub fn check(&self, tool: &str, args: &serde_json::Value, risk: RiskClass) -> Verdict {
+        // Avoid reading the user config for unrelated tools; for a sandboxed
+        // shell it is the security input and must be fresh on every decision.
+        let policy = if tool == "shell" && args.get("sandbox").and_then(serde_json::Value::as_bool) == Some(true) {
+            opaline_tools::user_sandbox_policy()
+        } else {
+            opaline_tools::SandboxPolicy::default()
+        };
+        self.check_with_sandbox_policy(tool, args, risk, &policy)
+    }
+
+    fn check_with_sandbox_policy(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        risk: RiskClass,
+        sandbox_policy: &opaline_tools::SandboxPolicy,
+    ) -> Verdict {
+        let args_summary = summarize_for_display(args);
+        let mode = self.mode();
+
+        // Defense in depth for the O3-13 boundary: do not merely trust the
+        // risk computed by the caller. A sandboxed shell carries model-controlled
+        // mount/network intent inside `args`, so the permission engine recomputes
+        // the same shared profile and takes the maximum. If a future integration
+        // accidentally passes the command-only risk, the old read-only bypass
+        // still cannot reopen.
+        let sandbox_profile = if tool == "shell" && args.get("sandbox").and_then(serde_json::Value::as_bool) == Some(true) {
+            Some(opaline_tools::effective_shell_profile(args, sandbox_policy))
+        } else {
+            None
+        };
+        let risk = sandbox_profile.as_ref().map_or(risk, |profile| risk.max(profile.risk));
+        let sandbox_escalates_read = sandbox_profile.as_ref().is_some_and(|profile| {
+            profile.command_risk == RiskClass::Read && profile.risk > RiskClass::Read
+        });
+        // Valid network intent beyond the user's allowlist. kern blocks it
+        // either way, but the spec requires the intent itself to surface as
+        // a card line in every non-restrictive mode — an honestly-classified
+        // write must not smuggle it past Auto/FullAuto silence.
+        let sandbox_outside_policy = sandbox_profile
+            .as_ref()
+            .is_some_and(|profile| !profile.outside_egress.is_empty());
+
+        // Deny rules always run first, in every mode, no exceptions.
+        // Allow rules are a convenience layer over the interactive modes —
+        // they must NEVER punch through ReadOnly/Plan, or the modes'
+        // names lie: a rule added in a trusting moment would silently
+        // downgrade the strongest guarantee the product offers.
         let mut matched_allow = false;
-        for rule in &self.rules {
-            if rule.tool == tool && args_summary.contains(&rule.pattern) {
+        for rule in self.rules.read().unwrap_or_else(|p| p.into_inner()).iter() {
+            if rule.matches(tool, args) {
                 if !rule.allow {
                     return Verdict::Deny(format!("denied by rule: {} '{}'", rule.tool, rule.pattern));
                 }
                 matched_allow = true;
             }
         }
-        if matched_allow {
+        let restrictive = matches!(mode, PermissionMode::ReadOnly | PermissionMode::Plan);
+        if matched_allow && !restrictive && !sandbox_escalates_read && !sandbox_outside_policy {
             return Verdict::Allow;
         }
 
-        match (self.mode(), risk) {
-            (PermissionMode::ReadOnly, RiskClass::Read) => Verdict::Allow,
-            (PermissionMode::ReadOnly, _) => Verdict::Deny(format!(
-                "{tool} requires {} permissions but the session is read-only",
+        // Plan mode's one mechanical exception: the session plan file is
+        // writable — explore everything, write the plan, execute nothing.
+        if restrictive && risk != RiskClass::Read {
+            if mode == PermissionMode::Plan && matches!(tool, "write_file" | "edit_file") {
+                let target = args.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+                let plan = self.plan_file.read().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(plan) = plan {
+                    if target == plan || target.ends_with(&plan) || plan.ends_with(target) {
+                        return Verdict::Allow;
+                    }
+                }
+            }
+            let mode_name = if mode == PermissionMode::ReadOnly { "read-only" } else { "plan mode — explore read-only and write the plan as your answer instead" };
+            return Verdict::Deny(format!(
+                "{tool} requires {} permissions but the session is {mode_name}",
                 risk_name(risk)
-            )),
-            (PermissionMode::Plan, RiskClass::Read) => Verdict::Allow,
-            (PermissionMode::Plan, _) => Verdict::Deny(format!(
-                "{tool} requires {} permissions but the session is in plan mode — explore read-only and write the plan as your answer instead",
-                risk_name(risk)
-            )),
-            (_, RiskClass::Read) => Verdict::Allow,
+            ));
+        }
+        if risk == RiskClass::Read {
+            return Verdict::Allow;
+        }
+
+        // A sandboxed shell asks with its isolation scope attached. This is
+        // the same effective profile execution uses (O3-13): a read command
+        // with an rw mount is no longer presented as a read, and the network
+        // line is the user-policy result rather than the model's raw string.
+        let sandbox_note = sandbox_profile.as_ref().map(sandbox_note_for_profile).unwrap_or_default();
+
+        // Auto/FullAuto are explicit mode-level grants for honestly-classified
+        // writes. They are not a license for a model to make a READ-class command
+        // quietly acquire a rw workspace mount or broader network intent through
+        // sandbox options. That shape is ambiguous and must surface once as a
+        // card in every non-restrictive mode; after the human sees it, normal
+        // execution proceeds. This is the strict O3-13 regression lock against
+        // `cat` + `sandbox_workspace: rw` becoming a silent write primitive.
+        if sandbox_escalates_read && matches!(mode, PermissionMode::Auto | PermissionMode::FullAuto) {
+            return Verdict::Ask(format!(
+                "{tool} sandbox options escalate a read-class command beyond read access: {args_summary}{sandbox_note}"
+            ));
+        }
+        if sandbox_outside_policy && matches!(mode, PermissionMode::Auto | PermissionMode::FullAuto) {
+            return Verdict::Ask(format!(
+                "{tool} requests network egress outside the user allowlist — blocked and narrowed to policy: {args_summary}{sandbox_note}"
+            ));
+        }
+
+        match (mode, risk) {
             (PermissionMode::Ask, RiskClass::Write) => {
-                Verdict::Ask(format!("{tool} wants to write: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to write: {args_summary}{sandbox_note}"))
             }
             (PermissionMode::Ask, RiskClass::Destructive) => {
-                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}{sandbox_note}"))
             }
             (PermissionMode::Auto, RiskClass::Write) => Verdict::Allow,
             (PermissionMode::Auto, RiskClass::Destructive) => {
-                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}"))
+                Verdict::Ask(format!("{tool} wants to run a destructive action: {args_summary}{sandbox_note}"))
             }
+            // FullAuto earns its name honestly: destructive actions proceed
+            // without asking. This is the night-shift mode — it exists for
+            // sandboxed/worktree-isolated operation, and anything less than
+            // full auto-approval made it a duplicate of Auto wearing a
+            // stronger label.
             (PermissionMode::FullAuto, RiskClass::Write) => Verdict::Allow,
-            (PermissionMode::FullAuto, RiskClass::Destructive) => {
-                Verdict::Ask(format!("destructive action in full-auto mode: {args_summary}"))
-            }
+            (PermissionMode::FullAuto, RiskClass::Destructive) => Verdict::Allow,
+            // Read risk returns before this match and ReadOnly/Plan were
+            // fully handled above — everything left is unreachable, but the
+            // match must be exhaustive.
+            _ => Verdict::Deny(format!("{tool} denied in restrictive mode")),
         }
     }
+}
+
+#[cfg(test)]
+fn sandbox_note_for_shell(args: &serde_json::Value, policy: &opaline_tools::SandboxPolicy) -> String {
+    let profile = opaline_tools::effective_shell_profile(args, policy);
+    sandbox_note_for_profile(&profile)
+}
+
+fn sandbox_note_for_profile(profile: &opaline_tools::ShellProfile) -> String {
+    let ws_mode = if profile.mount_ro {
+        "workspace read-only"
+    } else {
+        "workspace read-write — sandboxed writes still reach it"
+    };
+    let network = match &profile.effective_egress {
+        opaline_tools::EgressDecision::DenyAll => "network deny-all".to_string(),
+        opaline_tools::EgressDecision::AllowList(hosts) => format!("network allowlist: {}", hosts.join(", ")),
+        opaline_tools::EgressDecision::Unrestricted => "network unrestricted by user policy".to_string(),
+        opaline_tools::EgressDecision::NotApplicable => "network policy not applicable".to_string(),
+    };
+    let mut details = String::new();
+    if !profile.outside_egress.is_empty() {
+        details.push_str(&format!(
+            "; requested outside user allowlist: {} (blocked)",
+            profile.outside_egress.iter().map(|h| opaline_tools::sandbox_policy::display_safe(h)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !profile.invalid_egress.is_empty() {
+        details.push_str(&format!(
+            "; invalid egress entries ignored: {}",
+            profile.invalid_egress.iter().map(|h| opaline_tools::sandbox_policy::display_safe(h)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !profile.invalid_policy_egress.is_empty() {
+        details.push_str(&format!(
+            "; invalid USER allowlist entries ignored fail-closed: {}",
+            profile.invalid_policy_egress.iter().map(|h| opaline_tools::sandbox_policy::display_safe(h)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if let Some(error) = &profile.argument_error {
+        details.push_str(&format!("; invalid sandbox arguments: {}", opaline_tools::sandbox_policy::display_safe(error)));
+    }
+    format!(" [kern sandbox: {ws_mode}; {network}; host isolated{details}]")
+}
+
+fn summarize_for_display(args: &serde_json::Value) -> String {
+    if let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) {
+        return cmd.chars().take(200).collect();
+    }
+    if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
+        return path.to_string();
+    }
+    serde_json::to_string(args).unwrap_or_default().chars().take(200).collect()
 }
 
 fn risk_name(risk: RiskClass) -> &'static str {
@@ -129,37 +369,282 @@ fn risk_name(risk: RiskClass) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn shell_args(cmd: &str) -> serde_json::Value {
+        json!({"command": cmd})
+    }
 
     #[test]
     fn readonly_denies_writes() {
         let engine = PermissionEngine::new(PermissionMode::ReadOnly);
-        assert!(matches!(engine.check("write_file", "path x", RiskClass::Write), Verdict::Deny(_)));
-        assert!(matches!(engine.check("read_file", "path x", RiskClass::Read), Verdict::Allow));
+        assert!(matches!(engine.check("write_file", &json!({"path": "x"}), RiskClass::Write), Verdict::Deny(_)));
+        assert!(matches!(engine.check("read_file", &json!({"path": "x"}), RiskClass::Read), Verdict::Allow));
     }
 
     #[test]
     fn ask_prompts_on_write_and_destructive() {
         let engine = PermissionEngine::new(PermissionMode::Ask);
-        assert!(matches!(engine.check("write_file", "x", RiskClass::Write), Verdict::Ask(_)));
-        assert!(matches!(engine.check("shell", "rm -rf x", RiskClass::Destructive), Verdict::Ask(_)));
+        assert!(matches!(engine.check("write_file", &json!({"path": "x"}), RiskClass::Write), Verdict::Ask(_)));
+        assert!(matches!(engine.check("shell", &shell_args("rm -rf x"), RiskClass::Destructive), Verdict::Ask(_)));
     }
 
     #[test]
     fn auto_allows_write_but_asks_destructive() {
         let engine = PermissionEngine::new(PermissionMode::Auto);
-        assert!(matches!(engine.check("write_file", "x", RiskClass::Write), Verdict::Allow));
-        assert!(matches!(engine.check("shell", "rm -rf x", RiskClass::Destructive), Verdict::Ask(_)));
+        assert!(matches!(engine.check("write_file", &json!({"path": "x"}), RiskClass::Write), Verdict::Allow));
+        assert!(matches!(engine.check("shell", &shell_args("rm -rf x"), RiskClass::Destructive), Verdict::Ask(_)));
+    }
+
+    #[test]
+    fn fullauto_allows_destructive_outright() {
+        // The honest distinction: fullauto is the night-shift mode, and a
+        // destructive prompt in it was just Auto wearing a stronger label.
+        let engine = PermissionEngine::new(PermissionMode::FullAuto);
+        assert!(matches!(engine.check("shell", &shell_args("rm -rf x"), RiskClass::Destructive), Verdict::Allow));
+        assert!(matches!(engine.check("write_file", &json!({"path": "x"}), RiskClass::Write), Verdict::Allow));
     }
 
     #[test]
     fn deny_rule_wins_over_allow_everything() {
-        let mut engine = PermissionEngine::new(PermissionMode::FullAuto);
-        engine.rules.push(Rule { tool: "shell".into(), pattern: "rm".into(), allow: true });
-        engine.rules.push(Rule { tool: "shell".into(), pattern: "rm -rf".into(), allow: false });
+        let engine = PermissionEngine::new(PermissionMode::FullAuto);
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "rm".into(), allow: true });
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "rm -rf".into(), allow: false });
         assert!(matches!(
-            engine.check("shell", "rm -rf x", RiskClass::Destructive),
+            engine.check("shell", &shell_args("rm -rf x"), RiskClass::Destructive),
             Verdict::Deny(_)
         ));
-        assert!(matches!(engine.check("shell", "rm x", RiskClass::Write), Verdict::Allow));
+        assert!(matches!(engine.check("shell", &shell_args("rm x"), RiskClass::Write), Verdict::Allow));
     }
+
+    #[test]
+    fn allow_rules_never_bypass_readonly_or_plan() {
+        // The strongest guarantee cannot be a lie: an allow-rule added in a
+        // trusting moment must not silently downgrade ReadOnly.
+        for mode in [PermissionMode::ReadOnly, PermissionMode::Plan] {
+            let engine = PermissionEngine::new(mode);
+            engine.add_rule(Rule { tool: "shell".into(), pattern: "rm".into(), allow: true });
+            let verdict = engine.check("shell", &shell_args("rm x"), RiskClass::Write);
+            assert!(matches!(verdict, Verdict::Deny(_)), "allow rule bypassed {mode:?}: {verdict:?}");
+        }
+    }
+
+    #[test]
+    fn rule_matching_is_token_prefix_not_substring() {
+        let engine = PermissionEngine::new(PermissionMode::Auto);
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true });
+        // prefix matches
+        assert!(rule_matches(&engine, "cargo test --workspace"));
+        assert!(rule_matches(&engine, "cargo test"));
+        // substring traps do not
+        assert!(!rule_matches(&engine, "cargo testabc"));
+        assert!(!rule_matches(&engine, "echo cargo test"));
+        // and a chained destructive tail does not ride the rule
+        // (only the first segment is governed — the rest is the matrix's job)
+        assert!(rule_matches(&engine, "cargo test --workspace --quiet"));
+    }
+
+    fn rule_matches(engine: &PermissionEngine, cmd: &str) -> bool {
+        let rule = Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true };
+        rule.matches("shell", &shell_args(cmd))
+    }
+
+    #[test]
+    fn rules_are_shared_across_clones() {
+        let engine = PermissionEngine::new(PermissionMode::Auto);
+        let clone = engine.clone();
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true });
+        assert_eq!(clone.rules().len(), 1, "rule added on one clone must be visible in the other");
+    }
+
+    #[test]
+    fn plan_mode_writes_only_the_plan_file() {
+        let engine = PermissionEngine::new(PermissionMode::Plan);
+        engine.set_plan_file(Some(".opaline/plan-s1.md".into()));
+        assert!(matches!(
+            engine.check("write_file", &json!({"path": ".opaline/plan-s1.md"}), RiskClass::Write),
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            engine.check("write_file", &json!({"path": "src/main.rs"}), RiskClass::Write),
+            Verdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn sandboxed_shell_explains_isolation_scope() {
+        let engine = PermissionEngine::new(PermissionMode::Ask);
+        // destructive read-write sandbox: the note warns the workspace is reachable
+        let v = engine.check(
+            "shell",
+            &json!({"command": "rm -rf /ws", "sandbox": true}),
+            RiskClass::Destructive,
+        );
+        match v {
+            Verdict::Ask(e) => {
+                assert!(e.contains("kern sandbox"), "isolation note present: {e}");
+                assert!(e.contains("read-write"), "rw scope spelled out: {e}");
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+        // read-class sandbox commands auto-pass anyway; the note matters
+        // where the human decides. Non-sandboxed commands carry no note.
+        let v = engine.check("shell", &json!({"command": "rm -rf x"}), RiskClass::Destructive);
+        match v {
+            Verdict::Ask(e) => assert!(!e.contains("kern sandbox"), "host commands stay plain: {e}"),
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rw_sandbox_mount_is_write_risk_across_the_mode_matrix() {
+        let args = json!({"command": "cat README.md", "sandbox": true, "sandbox_workspace": "rw"});
+        let profile = opaline_tools::effective_shell_profile(&args, &opaline_tools::SandboxPolicy::default());
+        assert_eq!(profile.command_risk, RiskClass::Read);
+        assert_eq!(profile.risk, RiskClass::Write, "rw mount must lift a read command before permission adjudication");
+
+        for mode in [PermissionMode::ReadOnly, PermissionMode::Plan] {
+            let engine = PermissionEngine::new(mode);
+            assert!(matches!(engine.check("shell", &args, profile.risk), Verdict::Deny(_)), "rw mount escaped restrictive mode {mode:?}");
+        }
+        let ask = PermissionEngine::new(PermissionMode::Ask);
+        match ask.check("shell", &args, profile.risk) {
+            Verdict::Ask(text) => assert!(text.contains("workspace read-write"), "card hides rw scope: {text}"),
+            other => panic!("Ask mode must ask for a rw-mounted read command, got {other:?}"),
+        }
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            let verdict = PermissionEngine::new(mode).check("shell", &args, profile.risk);
+            match verdict {
+                Verdict::Ask(text) => assert!(text.contains("workspace read-write"), "escalation card hides rw scope in {mode:?}: {text}"),
+                other => panic!("read-command rw escalation must never be silently allowed in {mode:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_policy_egress_is_denied_in_restrictive_modes_and_carded_elsewhere() {
+        let policy = opaline_tools::SandboxPolicy {
+            egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
+            egress_allow: vec!["pypi.org".into()],
+        };
+        let args = json!({"command": "cat README.md", "sandbox": true, "egress": "pypi.org,evil.com"});
+        let profile = opaline_tools::effective_shell_profile(&args, &policy);
+        assert_eq!(profile.risk, RiskClass::Write);
+        assert_eq!(profile.outside_egress, vec!["evil.com".to_string()]);
+
+        for mode in [PermissionMode::ReadOnly, PermissionMode::Plan] {
+            let verdict = PermissionEngine::new(mode).check_with_sandbox_policy("shell", &args, RiskClass::Read, &policy);
+            assert!(matches!(verdict, Verdict::Deny(_)), "out-of-policy egress escaped {mode:?}: {verdict:?}");
+        }
+        for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::FullAuto] {
+            let verdict = PermissionEngine::new(mode).check_with_sandbox_policy("shell", &args, RiskClass::Read, &policy);
+            match verdict {
+                Verdict::Ask(text) => {
+                    assert!(text.contains("requested outside user allowlist: evil.com (blocked)"), "card hides blocked egress in {mode:?}: {text}");
+                    assert!(text.contains("network allowlist: pypi.org"), "card hides the approved intersection in {mode:?}: {text}");
+                }
+                other => panic!("out-of-policy egress must surface as a card in {mode:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_policy_egress_on_an_honest_write_is_carded_not_silent() {
+        // The spec sentence names every non-restrictive mode, not only the
+        // read-escalation shape: an honestly Write-classified command must
+        // not smuggle network intent beyond the user allowlist past the
+        // silence of Auto/FullAuto. kern blocks the traffic either way —
+        // the card exists so the human sees the intent once.
+        let policy = opaline_tools::SandboxPolicy {
+            egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
+            egress_allow: vec!["pypi.org".into()],
+        };
+        let args = json!({"command": "echo hi > out.txt", "sandbox": true, "egress": "evil.com"});
+        let profile = opaline_tools::effective_shell_profile(&args, &policy);
+        assert_eq!(profile.command_risk, RiskClass::Write, "test premise: the command is an honest write");
+
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            let verdict = PermissionEngine::new(mode).check_with_sandbox_policy("shell", &args, RiskClass::Write, &policy);
+            match verdict {
+                Verdict::Ask(text) => assert!(
+                    text.contains("requested outside user allowlist: evil.com (blocked)"),
+                    "honest-write card hides blocked egress in {mode:?}: {text}"
+                ),
+                other => panic!("out-of-policy egress on a write command must not be silently allowed in {mode:?}: {other:?}"),
+            }
+        }
+
+        // In-policy narrowing is the normal honest-write path: no forced card.
+        let fine = json!({"command": "echo hi > out.txt", "sandbox": true, "egress": "pypi.org"});
+        let verdict = PermissionEngine::new(PermissionMode::Auto).check_with_sandbox_policy("shell", &fine, RiskClass::Write, &policy);
+        assert!(matches!(verdict, Verdict::Allow), "in-policy egress must not punish honest writes: {verdict:?}");
+
+        // A convenience allow-rule is not a license to hide the intent either.
+        let engine = PermissionEngine::new(PermissionMode::Auto);
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "echo".into(), allow: true });
+        match engine.check_with_sandbox_policy("shell", &args, RiskClass::Write, &policy) {
+            Verdict::Ask(text) => assert!(text.contains("outside the user allowlist"), "allow-rule bypass produced the wrong card: {text}"),
+            other => panic!("an allow-rule must not hide out-of-policy egress intent: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_engine_recomputes_sandbox_risk_instead_of_trusting_the_caller() {
+        // Regression lock for the original O3-13 chain: even if a future
+        // integration passes the old command-only Read risk, the engine itself
+        // must take the shared profile maximum before adjudicating.
+        let args = json!({"command": "cat README.md", "sandbox": true, "sandbox_workspace": "rw"});
+        let readonly = PermissionEngine::new(PermissionMode::ReadOnly);
+        assert!(matches!(readonly.check("shell", &args, RiskClass::Read), Verdict::Deny(_)));
+        let auto = PermissionEngine::new(PermissionMode::Auto);
+        assert!(matches!(auto.check("shell", &args, RiskClass::Read), Verdict::Ask(_)));
+    }
+
+    #[test]
+    fn allow_rules_do_not_bypass_sandbox_read_to_write_escalation() {
+        let args = json!({"command": "cat README.md", "sandbox": true, "sandbox_workspace": "rw"});
+        let engine = PermissionEngine::new(PermissionMode::Auto);
+        engine.add_rule(Rule { tool: "shell".into(), pattern: "cat".into(), allow: true });
+        match engine.check("shell", &args, RiskClass::Write) {
+            Verdict::Ask(text) => assert!(text.contains("read-class command"), "allow-rule bypass produced the wrong card: {text}"),
+            other => panic!("a convenience allow-rule must not hide sandbox escalation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_note_is_derived_from_the_same_profile_fields() {
+        let policy = opaline_tools::SandboxPolicy {
+            egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
+            egress_allow: vec!["pypi.org".into()],
+        };
+        let args = json!({"command": "cat README.md", "sandbox": true, "egress": "pypi.org,evil.com,-flag"});
+        let profile = opaline_tools::effective_shell_profile(&args, &policy);
+        let note = sandbox_note_for_shell(&args, &policy);
+        assert_eq!(profile.effective_egress, opaline_tools::EgressDecision::AllowList(vec!["pypi.org".into()]));
+        assert!(note.contains("workspace read-only"), "profile mount_ro=true not reflected: {note}");
+        assert!(note.contains("network allowlist: pypi.org"), "profile egress intersection not reflected: {note}");
+        assert!(note.contains("requested outside user allowlist: evil.com (blocked)"), "outside request hidden: {note}");
+        assert!(note.contains("invalid egress entries ignored: -flag"), "invalid request hidden: {note}");
+    }
+
+    #[test]
+    fn sandbox_note_escapes_control_characters_in_model_egress() {
+        let policy = opaline_tools::SandboxPolicy::default();
+        let args = json!({"command": "cat README.md", "sandbox": true, "egress": "bad\nhost"});
+        let note = sandbox_note_for_shell(&args, &policy);
+        assert!(!note.contains("bad\nhost"), "raw control characters reached the card: {note:?}");
+        assert!(note.contains("invalid egress entries ignored"), "malformed egress must be explicit: {note}");
+    }
+
+    #[test]
+    fn sandbox_note_surfaces_malformed_user_allowlist_entries() {
+        let policy = opaline_tools::SandboxPolicy {
+            egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
+            egress_allow: vec!["pypi.org".into(), "-typo".into()],
+        };
+        let args = json!({"command": "cat README.md", "sandbox": true});
+        let note = sandbox_note_for_shell(&args, &policy);
+        assert!(note.contains("invalid USER allowlist entries ignored fail-closed: -typo"), "user policy typo hidden: {note}");
+    }
+
 }

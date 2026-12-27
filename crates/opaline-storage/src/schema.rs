@@ -106,6 +106,102 @@ const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL
     );
     "#,
+    // v5 — the orchestration arrangement of the session: empty is solo,
+    // anything else is the serde-json of the Arrangement enum. Text, not
+    // normalized columns, because the arrangement is one atomic fact —
+    // nobody ever queries "all sessions whose ward is X" in sql.
+    r#"
+    ALTER TABLE sessions ADD COLUMN arrangement TEXT NOT NULL DEFAULT '';
+    "#,
+    // v6 — per-message authorship for multi-agent transcripts: empty is
+    // the natural author of the role (the session's model for assistant,
+    // the user for user), anything else names the actual speaker — duo
+    // renders "windsurf/swe-2-1" over its half of the rows. Default-empty
+    // means every pre-existing row is already correct without backfill.
+    r#"
+    ALTER TABLE messages ADD COLUMN author TEXT NOT NULL DEFAULT '';
+    "#,
+    // v7 — compaction snapshots: the compacted working transcript as it
+    // stood at compaction time, keyed one-per-session and replaced on
+    // every later compaction. The raw messages table stays the append-only
+    // audit — the snapshot is the RESTART view, so a resumed session keeps
+    // its compressed context instead of resurrecting the full history and
+    // immediately overflowing again. up_to_message_id is the raw-store
+    // boundary the snapshot covers; anything newer loads raw behind it.
+    r#"
+    CREATE TABLE compaction_snapshots (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        up_to_message_id INTEGER NOT NULL,
+        messages_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    "#,
+    // v8 — evidence isolation and honest retention. Pins protect the ids
+    // compaction tombstones actively reference: a row the model is about
+    // to be pointed at must not evaporate under FIFO pressure mid-turn.
+    // The evictions journal is what lets a fetch distinguish "never
+    // existed" from "evicted by retention" — emptiness used to answer
+    // both, and a silent lie at retrieval time is worse than a loud miss.
+    r#"
+    CREATE TABLE evidence_pins (
+        evidence_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (evidence_id, session_id)
+    );
+    CREATE TABLE evidence_evictions (
+        evidence_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL,
+        byte_len INTEGER NOT NULL,
+        evicted_at INTEGER NOT NULL
+    );
+    "#,
+    // vN — security triage ledger (O5-09): runs, findings, per-vote rows.
+    // payload_json is redacted upstream before insert — secrets never
+    // reach these columns. votes carry the individual (finding, index)
+    // key so an interrupted tally never repays completed votes.
+    r#"
+    CREATE TABLE sec_runs (
+        id TEXT PRIMARY KEY,
+        workspace_hash TEXT NOT NULL,
+        scope_label TEXT NOT NULL DEFAULT '',
+        threat_model_sha256 TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'static',
+        phase_done INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE sec_findings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES sec_runs(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        rule_id TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL,
+        line INTEGER NOT NULL DEFAULT 0,
+        redacted_title TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'candidate',
+        severity_inputs_json TEXT,
+        severity_final TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_sec_findings_run ON sec_findings(run_id, status);
+    CREATE UNIQUE INDEX idx_sec_findings_fp ON sec_findings(run_id, fingerprint);
+
+    CREATE TABLE sec_votes (
+        finding_id TEXT NOT NULL REFERENCES sec_findings(id) ON DELETE CASCADE,
+        vote_index INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        threat_model_conflict INTEGER NOT NULL DEFAULT 0,
+        raw_json TEXT NOT NULL DEFAULT '',
+        parse_error INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        UNIQUE(finding_id, vote_index)
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {

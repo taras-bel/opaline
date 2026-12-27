@@ -26,6 +26,12 @@ impl SessionStore {
         SessionStore { store }
     }
 
+    /// Escape hatch for queries the typed API does not shape — the duo
+    /// freshness SQL joins messages against turns in one statement.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn create_session(&self, id: &str, workspace: &str, model: &str, mode: &str) -> anyhow::Result<()> {
         self.create_session_full(id, workspace, model, "", mode)
     }
@@ -83,6 +89,28 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The orchestration arrangement cell — raw text, empty for solo.
+    /// Parsing lives in `orchestra::Arrangement::from_column`; storage
+    /// stays dumb about the shape so a future arrangement variant is a
+    /// core change, not a schema change.
+    pub fn arrangement_cell(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.store.lock();
+        let mut stmt = conn.prepare("SELECT arrangement FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query([session_id])?;
+        match rows.next()? {
+            Some(row) => row.get(0).map(Some).map_err(Into::into),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_arrangement(&self, session_id: &str, cell: &str) -> anyhow::Result<()> {
+        self.store.lock().execute(
+            "UPDATE sessions SET arrangement = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![session_id, cell, now_millis()],
+        )?;
+        Ok(())
+    }
+
     pub fn open_turn(&self, session_id: &str, seq: i64) -> anyhow::Result<()> {
         self.store.lock().execute(
             "INSERT INTO turns (session_id, seq, status, started_at) VALUES (?1, ?2, 'running', ?3)",
@@ -122,34 +150,74 @@ impl SessionStore {
     }
 
     pub fn append_message(&self, session_id: &str, turn_seq: i64, message: &Message) -> anyhow::Result<()> {
+        self.append_message_authored(session_id, turn_seq, message, "")
+    }
+
+    /// The general form: `author` names the actual speaker when it is not
+    /// the natural one for the role — duo tags each assistant row with the
+    /// model that produced it. Empty keeps the row indistinguishable from
+    /// everything written before the column existed.
+    pub fn append_message_authored(&self, session_id: &str, turn_seq: i64, message: &Message, author: &str) -> anyhow::Result<()> {
         let role = serde_json::to_string(&message.role)?;
         let parts = serde_json::to_string(&message.parts)?;
         self.store.lock().execute(
-            "INSERT INTO messages (session_id, turn_seq, role, parts, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![session_id, turn_seq, role.trim_matches('"'), parts, now_millis()],
+            "INSERT INTO messages (session_id, turn_seq, role, parts, author, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![session_id, turn_seq, role.trim_matches('"'), parts, author, now_millis()],
         )?;
         Ok(())
     }
 
     /// Load the full message history of a session, ordered by insertion.
     pub fn load_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
+        Ok(self.load_messages_authored(session_id)?.into_iter().map(|(m, _)| m).collect())
+    }
+
+    /// The authored form: each message paired with its author cell —
+    /// empty for natural authorship. Duo rendering and the mirrored
+    /// projection both key off this.
+    pub fn load_messages_authored(&self, session_id: &str) -> anyhow::Result<Vec<(Message, String)>> {
+        let (messages, problems) = self.load_messages_resilient(session_id)?;
+        if let Some(first) = problems.into_iter().next() {
+            return Err(anyhow::anyhow!(first));
+        }
+        Ok(messages)
+    }
+
+    /// The resilient form: rows whose stored JSON no longer deserializes
+    /// (part-shape drift across versions, a torn write) are SKIPPED, not
+    /// fatal. Partial memory serves the model better than the alternative
+    /// the strict form actually produced at every call site — the error
+    /// met `unwrap_or_default` and the session continued with TOTAL
+    /// amnesia, silently. Corruption is still never invisible: the
+    /// problems vector names each lost row so the runtime can say out
+    /// loud what happened. SQL-level failures (a dead database) still
+    /// error — there is no honest transcript without a readable store.
+    pub fn load_messages_resilient(&self, session_id: &str) -> anyhow::Result<(Vec<(Message, String)>, Vec<String>)> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare(
-            "SELECT role, parts FROM messages WHERE session_id = ?1 ORDER BY id",
+            "SELECT id, role, parts, author FROM messages WHERE session_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([session_id], |row| {
-            let role: String = row.get(0)?;
-            let parts: String = row.get(1)?;
-            Ok((role, parts))
+            let id: i64 = row.get(0)?;
+            let role: String = row.get(1)?;
+            let parts: String = row.get(2)?;
+            let author: String = row.get(3)?;
+            Ok((id, role, parts, author))
         })?;
         let mut out = Vec::new();
+        let mut problems = Vec::new();
         for row in rows {
-            let (role, parts) = row?;
-            let role = serde_json::from_str(&format!("\"{role}\""))?;
-            let parts = serde_json::from_str(&parts)?;
-            out.push(Message { role, parts });
+            let (id, role, parts, author) = row?;
+            let parsed = serde_json::from_str::<opaline_providers::Role>(&format!("\"{role}\""))
+                .and_then(|role| serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).map(|parts| (role, parts)));
+            match parsed {
+                Ok((role, parts)) => out.push((Message { role, parts }, author)),
+                Err(e) => problems.push(format!(
+                    "message row {id} of session {session_id} failed to deserialize and was dropped from the transcript: {e}"
+                )),
+            }
         }
-        Ok(out)
+        Ok((out, problems))
     }
 
     /// Sessions of this workspace, most recently active first, each with a
@@ -212,6 +280,25 @@ impl SessionStore {
         )?;
         Ok(seq)
     }
+
+    /// Open a turn and allocate its sequence atomically — one INSERT
+    /// under the write lock, so concurrent drivers (the duo pair) can
+    /// never read the same MAX+1 and collide on UNIQUE(session_id, seq).
+    /// Returns the allocated seq. Solo paths keep next_turn_seq+open_turn
+    /// because they never race; anything concurrent MUST use this.
+    pub fn open_turn_atomic(&self, session_id: &str) -> anyhow::Result<i64> {
+        let lock = self.store.lock();
+        lock.execute(
+            "INSERT INTO turns (session_id, seq, status, started_at)              SELECT ?1, COALESCE(MAX(seq), 0) + 1, 'running', ?2 FROM turns WHERE session_id = ?1",
+            rusqlite::params![session_id, now_millis()],
+        )?;
+        let seq: i64 = lock.query_row(
+            "SELECT seq FROM turns WHERE id = last_insert_rowid()",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +324,31 @@ mod tests {
         assert_eq!(list[0].id, "b");
         assert_eq!(list[0].first_user_preview.as_deref(), Some("hello from b"));
         assert_eq!(list[1].first_user_preview.as_deref(), Some("hello from a"));
+    }
+
+    #[test]
+    fn arrangement_roundtrips_and_defaults_empty() {
+        use crate::orchestra::{Arrangement, ModelRef};
+        let store = opaline_storage::Store::open_memory().unwrap();
+        let sessions = SessionStore::new(store);
+        sessions.create_session("a", "/w", "m", "ask").unwrap();
+
+        // A fresh row reads as solo — the migration default is the
+        // behavior sessions always had.
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(Arrangement::from_column(&cell), Arrangement::Solo);
+
+        let duo = Arrangement::Duo {
+            a: ModelRef::new("windsurf", "swe-2-1"),
+            b: ModelRef::new("opencode", "glm-5-free"),
+        };
+        sessions.update_arrangement("a", &duo.to_column()).unwrap();
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(Arrangement::from_column(&cell), duo);
+
+        // Back to solo writes the empty cell, not a json null.
+        sessions.update_arrangement("a", &Arrangement::Solo.to_column()).unwrap();
+        let cell = sessions.arrangement_cell("a").unwrap().unwrap();
+        assert_eq!(cell, "");
     }
 }

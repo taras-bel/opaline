@@ -36,10 +36,10 @@ pub enum RuntimeEvent {
     TurnStarted { seq: i64 },
     TextDelta(String),
     ReasoningDelta(String),
-    ToolCallStarted { name: String, args: Value },
+    ToolCallStarted { id: String, name: String, args: Value },
     ToolPermissionAsked { name: String, explanation: String, granted: bool },
-    ToolCompleted { name: String, preview: String, is_error: bool, millis: u128 },
-    ToolDenied { name: String, reason: String },
+    ToolCompleted { id: String, name: String, preview: String, is_error: bool, millis: u128 },
+    ToolDenied { id: String, name: String, reason: String },
     TurnFinished { seq: i64, usage: Usage, stop_reason: String },
     Interrupted,
     SteeringInjected { text: String },
@@ -50,6 +50,15 @@ pub enum RuntimeEvent {
     Error(String),
     /// Emitted when compaction drops or summarizes history.
     Compacted { before_messages: usize, after_messages: usize },
+    /// Structure, not conversation: orchestration-level notes the
+    /// transcript should show as dividers — handoff outcomes, consensus,
+    /// budget exhaustion. Duo emits these; solo never does.
+    SystemNote(String),
+    /// Concurrent duos run two event streams at once — the wrapper
+    /// carries which chair spoke so the interface never garbles two
+    /// voices into one bubble. Solo and mentor never wrap: their events
+    /// arrive bare exactly as before.
+    Authored(String, Box<RuntimeEvent>),
 }
 
 #[async_trait::async_trait]
@@ -107,6 +116,12 @@ pub struct AgentRuntime {
     /// thesis, and a harness that rewrites the transcript under a model
     /// curating it itself is two gardeners fighting over one plot.
     auto_compact: bool,
+    /// See `with_author` — stamped on every persisted message.
+    author: String,
+    /// Idle-stream budget override — None reads OPALINE_STREAM_IDLE_SECS
+    /// or the 120s default. Runtime-configurable because env mutation in
+    /// tests is a race; the knob is genuinely per-session.
+    stream_idle: Option<std::time::Duration>,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -144,7 +159,9 @@ impl UserInput {
 #[derive(Clone)]
 pub struct ConversationControl {
     pub inbox: mpsc::UnboundedSender<UserInput>,
-    interrupt: Arc<AtomicBool>,
+    /// Crate-visible: the duo orchestrator builds its own control with
+    /// the same shape as the runtime's driver — one flag, one inbox.
+    pub(crate) interrupt: Arc<AtomicBool>,
 }
 
 impl ConversationControl {
@@ -191,7 +208,18 @@ impl AgentRuntime {
             transcript_editing: false,
             auto_compact: true,
             hooks: HookSet::default(),
+            author: String::new(),
+            stream_idle: None,
         }
+    }
+
+    /// Duo authorship: every message this runtime persists carries the
+    /// tag, so the shared transcript can be projected from either side
+    /// and rendered with honest attribution. Empty means natural
+    /// authorship — the solo/mentor default, zero cost there.
+    pub fn with_author(mut self, author: impl Into<String>) -> Self {
+        self.author = author.into();
+        self
     }
 
     pub fn with_hooks(mut self, hooks: HookSet) -> Self {
@@ -209,9 +237,39 @@ impl AgentRuntime {
         self
     }
 
+    /// Per-runtime idle-stream budget: how long a completion may go
+    /// completely silent before the connection is declared dead. Overrides
+    /// the env/default chain — the test-clean configuration path.
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle = Some(timeout);
+        self
+    }
+
     pub fn with_context_window(mut self, bytes: usize) -> Self {
         self.context_window = bytes;
         self
+    }
+
+    /// Apply a user-declared context budget when one exists; None (or a
+    /// degenerate zero) keeps the conservative default. The wiring knows
+    /// the provider entry; the runtime should not have to.
+    pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
+        if let Some(b) = bytes.filter(|b| *b > 0) {
+            self.context_window = b;
+        }
+        self
+    }
+
+    /// The projection budget for duo handoffs — the same bytes-as-tokens
+    /// guard the compaction trigger uses.
+    pub fn context_window_bytes(&self) -> usize {
+        self.context_window
+    }
+
+    /// Session rows need the workspace path — the duo orchestrator
+    /// ensures its own session and reads it from here.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.workspace
     }
 
     pub fn with_transcript_editing(mut self, enabled: bool) -> Self {
@@ -305,7 +363,7 @@ impl AgentRuntime {
         // A driver starting means nothing from before is actually running —
         // sweep the corpses before the transcript rebuild reads them.
         let _ = sessions.interrupt_stale_turns(&session_id);
-        let mut history: Vec<Message> = sessions.load_messages(&session_id).unwrap_or_default();
+        let mut history: Vec<Message> = load_history_loudly(&sessions, &session_id, &events);
         // Transcript self-editing: the projection lives for the driver's
         // whole lifetime — created once, shared across every turn. Per-turn
         // creation would re-baseline the file and clobber edits in flight.
@@ -334,8 +392,34 @@ impl AgentRuntime {
         // silently undo the model's own context curation.
         if self.transcript_editing {
             let path = crate::transcript_edit::TranscriptProjection::path_for(&self.workspace, &session_id);
-            if let Some(edited) = crate::transcript_edit::load_edited(&path) {
+            if let Some((edited, watermark)) = crate::transcript_edit::load_edited_with_meta(&path) {
                 history = edited;
+                // Crash-window reconciliation: rows written to the
+                // append-only audit AFTER the projection's last stamp are
+                // reality the projection never saw — physically executed
+                // tool results most of all. Replacing history wholesale
+                // would silently eat them; append them instead, in order,
+                // parsed through the same role/parts path as the loader.
+                if let Some(wm) = watermark {
+                    let surplus: Vec<Message> = {
+                        let conn = sessions.store().lock();
+                        let mut stmt = conn
+                            .prepare("SELECT role, parts FROM messages WHERE session_id = ?1 AND id > ?2 ORDER BY id")
+                            .unwrap();
+                        stmt.query_map(rusqlite::params![session_id, wm], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .unwrap()
+                        .filter_map(|row| row.ok())
+                        .filter_map(|(role, parts)| {
+                            let role = serde_json::from_str::<opaline_providers::Role>(&format!("\"{role}\"")).ok()?;
+                            let parts = serde_json::from_str::<Vec<opaline_providers::Part>>(&parts).ok()?;
+                            Some(Message { role, parts })
+                        })
+                        .collect()
+                    };
+                    history.extend(surplus);
+                }
             }
         }
         let mut projection = if self.transcript_editing {
@@ -418,7 +502,7 @@ impl AgentRuntime {
 
             match result {
                 Ok((usage, stop)) => {
-                    sessions.close_turn(&session_id, seq, "done", usage)?;
+                    sessions.close_turn(&session_id, seq, honest_turn_status(&stop), usage)?;
                     let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
                     if !self.hooks.is_empty() {
                         let payload = serde_json::json!({
@@ -428,7 +512,7 @@ impl AgentRuntime {
                             "session_id": session_id,
                             "workspace": self.workspace,
                         });
-                        self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload);
+                        self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload).await;
                         // The loop-closing half: inject-capable hooks that
                         // failed yield fix-me tasks. They ride as queued
                         // input — the NEXT turn, first in line — and the
@@ -441,18 +525,20 @@ impl AgentRuntime {
                         let failures = if matches!(stop.as_str(), "interrupted" | "leash-limit") {
                             Vec::new()
                         } else {
-                            self.hooks.injections(&payload)
+                            self.hooks.injections(&payload).await
                         };
                         if !failures.is_empty() && quality_chain >= 2 {
                             let _ = events.send(RuntimeEvent::Error(
                                 "quality gate still failing after two repair rounds — stopping the loop here; this needs a human decision".into()
                             ));
-                        } else {
+                        } else if !failures.is_empty() {
+                            // The leash counts REPAIR ROUNDS, not failing
+                            // hooks: two gates red on the same turn are one
+                            // round — their tasks merge into a single repair
+                            // turn at the drain above, so charging two
+                            // against the budget would halve it silently.
+                            quality_chain += 1;
                             for (command, output) in failures {
-                                if quality_chain >= 2 {
-                                    break;
-                                }
-                                quality_chain += 1;
                                 let task = format!(
                                     "[opaline quality gate] `{command}` failed after your turn — fix the root cause, then it re-verifies automatically:
 ```
@@ -468,13 +554,30 @@ impl AgentRuntime {
                 Err(e) => {
                     sessions.close_turn(&session_id, seq, "error", Usage::default())?;
                     let _ = events.send(RuntimeEvent::Error(format!("{e:#}")));
-                    let note = Message::user(format!(
+                    // One Started, exactly one Finished — the projected path
+                    // documents the invariant and honors it; the drive loop
+                    // used to skip the emission here, leaking every errored
+                    // turn as forever-open in the UI and hanging any waiter
+                    // keyed on TurnFinished.
+                    let _ = events.send(RuntimeEvent::TurnFinished { seq, usage: Usage::default(), stop_reason: "error".into() });
+                    // Deterministic-unrecoverable errors never heal by
+                    // re-asking the model: a context-exhausted transcript
+                    // overflows again on the very next establishment, so
+                    // injecting the acknowledge-and-continue note would loop
+                    // the same rejection forever — the exact infinite
+                    // overflow cycle O4-08 forbids, one level up. The honest
+                    // end is the error event above plus silence: the human
+                    // sees what happened and decides.
+                    let recoverable = !e.to_string().starts_with("context exhausted");
+                    if recoverable {
+                        let note = Message::user(format!(
                         "[opaline runtime — not the user] turn {seq} died before completing: {e:#}. \
                          Partial work may exist; the evidence index holds what tools produced. \
                          Acknowledge briefly and continue the task."
                     ));
                     let _ = sessions.append_message(&session_id, seq, &note);
-                    history = sessions.load_messages(&session_id).unwrap_or_default();
+                    history = load_history_loudly(&sessions, &session_id, &events);
+                    }
                 }
             }
 
@@ -491,8 +594,10 @@ impl AgentRuntime {
     }
 
     /// One delegated turn for the subagent machinery: no inbox, no
-    /// steering, no multi-turn loop — exactly one user prompt in, the
-    /// final assistant report out. Runs entirely on the caller's future,
+    /// steering, no multi-turn loop — one user prompt in, the final
+    /// assistant report out. Resuming: an existing session id continues
+    /// its transcript with full memory, a fresh one starts empty.
+    /// Runs entirely on the caller's future,
     /// which is what makes interruption structurally clean: dropping the
     /// future drops the child with it, so orphaned subagents are
     /// impossible by construction. Events sink into a void channel; the
@@ -516,43 +621,172 @@ impl AgentRuntime {
             &self.model,
             "delegated",
         );
-        let mut history: Vec<Message> = Vec::new();
-        let seq = sessions.next_turn_seq(session_id)?;
-        sessions.open_turn(session_id, seq)?;
-        let user_msg = Message::user(prompt);
-        sessions.append_message(session_id, seq, &user_msg)?;
-        history.push(user_msg);
-
+        // Resume semantics: an existing session's transcript IS the
+        // starting context — the mentor's ward must remember its own work
+        // and its own mistakes across delegations, and a one-shot child
+        // simply finds nothing. Goldfish delegation would make the ward
+        // topology pointless.
         let (_void_tx, mut void_inbox) = mpsc::unbounded_channel();
         drop(_void_tx);
         let interrupt = Arc::new(AtomicBool::new(false));
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let mut held = Vec::new();
 
-        let result = self
-            .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
-            .await;
+        let mut history: Vec<Message> = load_history_loudly(&sessions, session_id, &events_tx);
 
+        // Quality gates ride delegation too: a silently gate-failing
+        // subagent is the same unfinished work as in interactive drive,
+        // just better hidden. The leash is the same two repair rounds —
+        // a delegated agent arguing with a linter past that is a budget
+        // fire, not diligence. Aborted turns (interrupted, leash-limited)
+        // skip the gates exactly as in drive: gates judge finished work.
+        let mut total_usage = Usage::default();
+        let mut repair_rounds = 0usize;
+        let mut pending_input = prompt.to_string();
+        let mut turn_error: Option<anyhow::Error> = None;
+
+        loop {
+            let seq = sessions.next_turn_seq(session_id)?;
+            sessions.open_turn(session_id, seq)?;
+            let user_msg = Message::user(&pending_input);
+            sessions.append_message(session_id, seq, &user_msg)?;
+            history.push(user_msg);
+
+            let result = self
+                .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
+                .await;
+
+            match result {
+                Ok((usage, stop)) => {
+                    total_usage.input += usage.input;
+                    total_usage.output += usage.output;
+                    total_usage.cache_read += usage.cache_read;
+                    total_usage.cache_write += usage.cache_write;
+                    sessions.close_turn(session_id, seq, honest_turn_status(&stop), usage)?;
+                    if self.hooks.is_empty() || matches!(stop.as_str(), "interrupted" | "leash-limit") {
+                        break;
+                    }
+                    let payload = serde_json::json!({
+                        "event": "turn-complete",
+                        "turn_seq": seq,
+                        "stop_reason": stop,
+                        "session_id": session_id,
+                        "workspace": self.workspace,
+                    });
+                    self.hooks.fire(crate::hooks::HookEvent::TurnComplete, None, &payload).await;
+                    let failures = self.hooks.injections(&payload).await;
+                    if failures.is_empty() {
+                        break;
+                    }
+                    if repair_rounds >= 2 {
+                        // Out of rounds — the failure is part of the honest
+                        // record either way: it stays visible in the
+                        // transcript and the parent's report extraction
+                        // reads what the agent actually wrote last.
+                        break;
+                    }
+                    repair_rounds += 1;
+                    pending_input = failures
+                        .iter()
+                        .map(|(command, output)| format!(
+                            "[opaline quality gate] `{command}` failed after your turn — fix the root cause, then it re-verifies automatically:
+```
+{output}
+```"
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("
+
+");
+                }
+                Err(e) => {
+                    sessions.close_turn(session_id, seq, "error", Usage::default())?;
+                    turn_error = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = turn_error {
+            return Err(e);
+        }
+        // The report is the last assistant text in the persisted
+        // transcript — the store is the truth, never the stream.
+        let (rows, _) = sessions.load_messages_resilient(session_id).unwrap_or_default();
+        let messages: Vec<Message> = rows.into_iter().map(|(m, _)| m).collect();
+        let report = messages
+            .iter()
+            .rev()
+            .filter(|m| matches!(m.role, opaline_providers::Role::Assistant))
+            .flat_map(|m| m.parts.iter())
+            .find_map(|p| match p {
+                Part::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
+        Ok((report, total_usage))
+    }
+
+    /// Every message the runtime speaks in a turn persists through here —
+    /// the single place authorship is stamped. The stamp keys off the
+    /// ROLE, not the call site: user-role messages (steering injected
+    /// mid-turn, harness notes) are the user's channel even when the
+    /// runtime writes them, and stamping them with the model's tag would
+    /// lie in the duo rendering. Assistant and tool speech is the
+    /// runtime's own. Empty author is the solo/mentor default and writes
+    /// exactly what always was written.
+    fn persist(&self, sessions: &SessionStore, session_id: &str, seq: i64, msg: &Message) -> anyhow::Result<()> {
+        let author = if matches!(msg.role, opaline_providers::Role::User) { "" } else { self.author.as_str() };
+        sessions.append_message_authored(session_id, seq, msg, author)
+    }
+
+    /// The duo turn-level seam: one full turn into the shared session
+    /// with the history the CALLER constructed — the mirrored projection,
+    /// not the raw transcript. The orchestrator owns whose turn it is,
+    /// the projection, the round limit and the consensus logic; this is
+    /// exactly `run_delegated`'s level with the history source inverted.
+    ///
+    /// What the runtime still owns inside the turn: streaming, tool
+    /// execution with the shared permission engine, steering injection
+    /// from the inbox (the orchestrator passes the one user inbox through
+    /// whichever turn is active — at most one ever is), interruption on
+    /// the shared flag, and persistence of everything it speaks into the
+    /// shared session with its author tag. What it never does here:
+    /// compaction — the duo transcript is the shared truth and projection
+    /// truncation is the orchestrator's job, so auto_compact must be off
+    /// for duo runtimes by construction at the wiring.
+    pub async fn run_projected_turn(
+        &self,
+        session_id: &str,
+        system_prompt: &str,
+        projected_history: Vec<Message>,
+        inbox: &mut mpsc::UnboundedReceiver<UserInput>,
+        interrupt: &Arc<AtomicBool>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        held: &mut Vec<UserInput>,
+    ) -> anyhow::Result<(Usage, String)> {
+        let sessions = SessionStore::new(self.store.clone());
+        // Atomic allocation — duo sides open turns concurrently and the
+        // read-then-write pair would race the UNIQUE(session_id, seq).
+        let seq = sessions.open_turn_atomic(session_id)?;
+        let mut history = projected_history;
+        let result = self
+            .run_turn(session_id, seq, system_prompt, &mut history, inbox, interrupt, events, held, None)
+            .await;
+        // The projected path owns its own pairing: the multi-turn driver
+        // emits TurnFinished in its outer loop, but that loop is not what
+        // runs here — without this emission every duo turn leaks the UI's
+        // open-turn count and the interface never settles. One Started,
+        // exactly one Finished, on success and failure alike.
         match result {
-            Ok((usage, _stop)) => {
-                sessions.close_turn(session_id, seq, "done", usage)?;
-                // The report is the last assistant text in the persisted
-                // transcript — the store is the truth, never the stream.
-                let messages = sessions.load_messages(session_id).unwrap_or_default();
-                let report = messages
-                    .iter()
-                    .rev()
-                    .filter(|m| matches!(m.role, opaline_providers::Role::Assistant))
-                    .flat_map(|m| m.parts.iter())
-                    .find_map(|p| match p {
-                        Part::Text { text } if !text.trim().is_empty() => Some(text.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
-                Ok((report, usage))
+            Ok((usage, stop)) => {
+                sessions.close_turn(session_id, seq, honest_turn_status(&stop), usage)?;
+                let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
+                Ok((usage, stop))
             }
             Err(e) => {
                 sessions.close_turn(session_id, seq, "error", Usage::default())?;
+                let _ = events.send(RuntimeEvent::TurnFinished { seq, usage: Usage::default(), stop_reason: "error".into() });
                 Err(e)
             }
         }
@@ -578,11 +812,30 @@ impl AgentRuntime {
         let mut iterations = 0usize;
         let turn_start = std::time::Instant::now();
         let mut last_input_tokens = 0u64;
+        // The history byte-size at the moment that measurement was taken —
+        // the baseline the token-growth estimate hangs off. Zero means "no
+        // real measurement yet" and the trigger falls back to bytes.
+        let mut history_bytes_at_usage = 0usize;
         // Consecutive errored tool results — the measurable signal of
         // being stuck. When a mentor rides the toolset, the meter nudges
         // the executor toward it exactly when ignorance is visible.
         let mut error_streak = 0usize;
+        // O4-09: consecutive SCHEMA refusals per tool. Distinct from the
+        // error streak deliberately: a runtime error is the world's answer
+        // worth adapting to, a schema refusal is the model ignoring the
+        /// contract it can read — unbounded forgiveness there is a token
+        // furnace with a deterministic end.
+        let mut schema_strikes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let has_mentor = self.tools.iter().any(|t| t.name() == crate::mentor::CONSULT_TOOL_NAME);
+        // Consecutive retryable transport failures (truncated stream, idle
+        // socket). The budget resets on the first clean completion — only
+        // an endpoint that NEVER answers whole exhausts it.
+        let mut stream_retries = 0usize;
+        // Consecutive retryable ESTABLISHMENT failures (429/5xx before the
+        // first byte). The server-asked Retry-After wait is honored up to
+        // the parser's cap; without it the retry is a hot loop against an
+        // endpoint that just said it is drowning.
+        let mut establish_retries = 0usize;
 
         loop {
             iterations += 1;
@@ -598,7 +851,18 @@ impl AgentRuntime {
             }
 
             if self.auto_compact {
-                self.maybe_compact(session_id, seq, history, events).await?;
+                if self
+                    .maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens, history_bytes_at_usage)
+                    .await?
+                {
+                    // The measurement predates the compression — trusting
+                    // it now would retrigger compaction every iteration of
+                    // the same turn. Falling back to bytes for exactly one
+                    // call is the honest state; the next completion
+                    // re-anchors against the compressed transcript.
+                    last_input_tokens = 0;
+                    history_bytes_at_usage = 0;
+                }
             }
 
             // Transcript self-editing: adopt a valid edit before the call.
@@ -610,16 +874,16 @@ impl AgentRuntime {
                     crate::transcript_edit::AdoptOutcome::Adopted { messages, note } => {
                         *history = messages;
                         let msg = Message::user(note);
-                        sessions.append_message(session_id, seq, &msg)?;
+                        self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
                         // re-baseline so the note itself is part of the file
-                        let _ = proj.write(history);
+                        let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                     }
                     crate::transcript_edit::AdoptOutcome::Invalid { note } => {
                         let msg = Message::user(note);
-                        sessions.append_message(session_id, seq, &msg)?;
+                        self.persist(&sessions, session_id, seq, &msg)?;
                         history.push(msg);
-                        let _ = proj.write(history);
+                        let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                     }
                 }
             }
@@ -632,19 +896,55 @@ impl AgentRuntime {
             // mistake.) The file the model edits shows the transcript as
             // it was at the last call — tail preservation covers the rest.
             if let Some(proj) = projection.as_deref_mut() {
-                let _ = proj.write(history);
+                let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
             }
 
+            // The wire-grammar gate: canonical history may legally carry
+            // harness notes interleaved inside a tool batch (vision image
+            // messages land after THEIR result, mid-batch), but neither
+            // strict wire family accepts that ordering. Normalization is
+            // the single point where the transcript is reordered for the
+            // wire — content never changes, only placement. In-memory
+            // history keeps its canonical shape for the journal.
+            let normalized = opaline_providers::normalize_for_wire(history);
+            // The test-time tripwire, always on in debug builds: a
+            // normalized transcript that still violates the wire grammar
+            // means the NORMALIZER itself is buggy — no producer error can
+            // reach this point. Every runtime test in the workspace (vision,
+            // duo, compaction, freehand, review) exercises this assertion
+            // for free, which is the fleet-wide wire-strict coverage the
+            // hardening plan calls for, at the single point that cannot be
+            // bypassed. Release builds skip the scan entirely.
+            #[cfg(debug_assertions)]
+            {
+                let violations = opaline_providers::validate_wire_grammar(&normalized);
+                assert!(
+                    violations.is_empty(),
+                    "wire-grammar violation AFTER normalization — the normalizer is buggy, fix it rather than weakening this assertion: {}",
+                    violations.join("; ")
+                );
+            }
             let req = CompletionRequest {
                 model: self.model.clone(),
                 system: Some(system_prompt.to_string()),
-                messages: history.clone(),
+                messages: normalized,
                 tools: self.tools.iter().map(|t| t.spec()).collect(),
                 effort: self.effort.clone(),
                 max_tokens: None,
                 temperature: None,
             };
-            let mut stream = match self.provider.stream_completion(req).await {
+            // The connect is interruptible: a dead endpoint that never
+            // answers must not pin the turn after the human pressed Stop.
+            // No timeout here by design — prompt preprocessing on a slow
+            // local server legitimately takes tens of seconds before the
+            // first header byte, and only the human knows when to give up.
+            let connect_result = tokio::select! {
+                res = self.provider.stream_completion(req.clone()) => res,
+                _ = wait_for_interrupt(interrupt) => {
+                    return Ok((total_usage, "interrupted".into()));
+                }
+            };
+            let mut stream = match connect_result {
                 Ok(s) => s,
                 Err(e) => {
                     // The API as backstop validator: a rejected EDIT is not
@@ -653,24 +953,123 @@ impl AgentRuntime {
                     // with no edit in flight is the ordinary failure path.
                     let mut handled = false;
                     if let Some(proj) = projection.as_deref_mut() {
-                        if proj.edited_pending {
-                            let restored = proj.revert_to_last_good();
+                        if proj.edited_pending && is_shape_rejection(&e.to_string()) {
+                            let restored = proj.revert_to_last_good(history);
                             *history = restored;
                             let note = format!(
                                 "[opaline] the API rejected your edited transcript; the last accepted transcript was restored. Error: {}",
                                 e.to_string().chars().take(600).collect::<String>()
                             );
                             let msg = Message::user(note);
-                            sessions.append_message(session_id, seq, &msg)?;
+                            self.persist(&sessions, session_id, seq, &msg)?;
                             history.push(msg);
-                            let _ = proj.write(history);
+                            let _ = proj.write_stamped(history, store_watermark(&sessions, session_id));
                             handled = true;
                         }
                     }
-                    if !handled {
+                    if handled {
+                        continue;
+                    }
+                    // The provider says the transcript no longer fits — the
+                    // 100% case the estimate-based trigger can miss (a real
+                    // window smaller than the bytes-as-tokens guess). Compact
+                    // as hard as possible and retry once: the provider's own
+                    // rejection is the authoritative 100% signal, and a dead
+                    // turn helps no one.
+                    if self.auto_compact && is_context_overflow(&e.to_string()) {
+                        // O4-08: bounded retreat, not a single compaction
+                        // hail-mary. Compaction alone is blind to the case
+                        // the provider actually rejects on — a giant fresh
+                        // tool result in the protected tail — so each round
+                        // compacts AND elides the tail's oversized results
+                        // into evidence, with a tightening threshold. The
+                        // progress invariant is machine-checked: every round
+                        // must strictly shrink the serialized request or cut
+                        // at least one new block; a round that changes
+                        // nothing ends the retreat honestly instead of
+                        // looping the same rejection.
+                        let mut last_size = usize::MAX;
+                        let mut stream = None;
+                        let mut final_err = None;
+                        for round in 0..3usize {
+                            let threshold = [4000usize, 1500, 600][round];
+                            let (elided, saved) =
+                                self.compact_with_elision(session_id, seq, history, events, true, threshold).await?;
+                            let size: usize = history
+                                .iter()
+                                .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+                                .sum();
+                            if elided > 0 {
+                                let _ = events.send(RuntimeEvent::Error(format!(
+                                    "overflow retreat round {}: elided {elided} oversized tool outputs into evidence ({saved} bytes saved)",
+                                    round + 1
+                                )));
+                            }
+                            if size >= last_size && elided == 0 {
+                                final_err = Some(anyhow::anyhow!(
+                                    "context exhausted: retreat round {} made no progress ({size} bytes, {} messages) — refusing to loop the same rejection",
+                                    round + 1,
+                                    history.len()
+                                ));
+                                break;
+                            }
+                            last_size = size;
+                            // The request must be REBUILT from the compacted
+                            // history: retrying with the original req sends
+                            // the same oversized transcript straight back.
+                            let retry_req = CompletionRequest {
+                                messages: opaline_providers::normalize_for_wire(history),
+                                ..req.clone()
+                            };
+                            match self.provider.stream_completion(retry_req).await {
+                                Ok(s) => {
+                                    stream = Some(s);
+                                    break;
+                                }
+                                Err(e2) if is_context_overflow(&e2.to_string()) => {
+                                    final_err = Some(anyhow::anyhow!(
+                                        "context exhausted after {} retreat rounds ({size} bytes, {} messages remain): {e2:#}",
+                                        round + 1,
+                                        history.len()
+                                    ));
+                                    continue;
+                                }
+                                Err(e2) => {
+                                    final_err = Some(e2);
+                                    break;
+                                }
+                            }
+                        }
+                        match stream {
+                            Some(s) => s,
+                            None => return Err(final_err.unwrap_or_else(|| anyhow::anyhow!("context exhausted"))),
+                        }
+                    } else if let Some((status, retry_after)) = opaline_providers::retry::status_details(&e) {
+                        // Rate-limit and 5xx at establishment: nothing was
+                        // consumed, nothing persisted — sleeping the
+                        // server-asked wait and retrying is the honest
+                        // recovery. 4xx falls through to immediate failure:
+                        // a dead key or malformed request never heals by waiting.
+                        if (status == 429 || (500..=599).contains(&status)) && establish_retries < MAX_ESTABLISH_RETRIES {
+                            establish_retries += 1;
+                            let wait = retry_after.unwrap_or_else(|| std::time::Duration::from_secs(2u64.pow(establish_retries as u32)));
+                            let _ = events.send(RuntimeEvent::Error(format!(
+                                "completion rejected with {status} — waiting {}s{} before retry ({establish_retries}/{MAX_ESTABLISH_RETRIES})",
+                                wait.as_secs(),
+                                if retry_after.is_some() { " (server-asked)" } else { "" }
+                            )));
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait) => {}
+                                _ = wait_for_interrupt(interrupt) => {
+                                    return Ok((total_usage, "interrupted".into()));
+                                }
+                            }
+                            continue;
+                        }
+                        return Err(e);
+                    } else {
                         return Err(e);
                     }
-                    continue;
                 }
             };
 
@@ -679,13 +1078,33 @@ impl AgentRuntime {
             let mut reasoning = String::new();
             let mut calls: HashMap<usize, (String, String, String)> = HashMap::new(); // index -> (id, name, args)
             let mut stop_reason = "stop".to_string();
-            let mut stream_error: Option<String> = None;
+            let mut stream_error: Option<(String, bool)> = None;
 
-            while let Some(event) = stream.next().await {
-                if interrupt.load(Ordering::SeqCst) {
-                    drop(stream);
-                    return Ok((total_usage, "interrupted".into()));
-                }
+            // Every wait on the stream races two exits: the human's
+            // interrupt (a wedged socket that never delivers another event
+            // must not pin the turn after Stop — the flag check between
+            // events alone never fires while next() is parked) and an idle
+            // timeout (a stream gone silent mid-completion is a dead
+            // connection, not deep thought; the partial response is
+            // discarded and the completion transparently retried). The
+            // sleep is constructed inside select!, so the budget resets
+            // with every event — only TRUE silence trips it.
+            let idle = self.stream_idle.unwrap_or_else(stream_idle_timeout);
+            loop {
+                let event = tokio::select! {
+                    ev = stream.next() => ev,
+                    _ = wait_for_interrupt(interrupt) => {
+                        return Ok((total_usage, "interrupted".into()));
+                    }
+                    _ = tokio::time::sleep(idle) => {
+                        stream_error = Some((
+                            format!("stream idle for {}s with no events — treating as a dead connection", idle.as_secs()),
+                            true,
+                        ));
+                        break;
+                    }
+                };
+                let Some(event) = event else { break };
                 match event {
                     ProviderEvent::TextDelta(delta) => {
                         text.push_str(&delta);
@@ -715,15 +1134,41 @@ impl AgentRuntime {
                         // cached portion — pricing.rs subtracts it back
                         // out for billing, so it must not be re-added.)
                         last_input_tokens = u.input;
+                        history_bytes_at_usage = history
+                            .iter()
+                            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+                            .sum();
                     }
                     ProviderEvent::Done { stop_reason: r } => stop_reason = r,
-                    ProviderEvent::Error { message, .. } => stream_error = Some(message),
+                    ProviderEvent::Error { message, retryable } => stream_error = Some((message, retryable)),
                 }
             }
 
-            if let Some(err) = stream_error {
+            if let Some((err, retryable)) = stream_error {
+                // Mid-stream overflow: the partial response is discarded and
+                // the history unchanged, so compaction plus the next loop
+                // iteration is an honest retry.
+                if self.auto_compact && is_context_overflow(&err) {
+                    self.compact(session_id, seq, history, events, true).await?;
+                    continue;
+                }
+                // Retryable transport failure — truncated stream, dead
+                // connection, idle socket. Nothing was persisted, so the
+                // next iteration rebuilds the completion against the same
+                // history. The budget counts consecutive failures: an
+                // endpoint that never answers whole must fail loudly, not
+                // loop forever burning nothing but wall-clock.
+                if retryable && stream_retries < MAX_STREAM_RETRIES {
+                    stream_retries += 1;
+                    let _ = events.send(RuntimeEvent::Error(format!(
+                        "stream failed ({err}) — retrying the completion ({stream_retries}/{MAX_STREAM_RETRIES})"
+                    )));
+                    continue;
+                }
                 anyhow::bail!("provider error: {err}");
             }
+            stream_retries = 0;
+            establish_retries = 0;
 
             // Assemble the assistant message.
             let mut parts = Vec::new();
@@ -735,18 +1180,24 @@ impl AgentRuntime {
             }
             let mut ordered: Vec<(usize, (String, String, String))> = calls.into_iter().collect();
             ordered.sort_by_key(|(i, _)| *i);
-            let mut parsed_calls = Vec::new();
+            let mut parsed_calls: Vec<(String, String, Result<Value, String>)> = Vec::new();
             for (_, (id, name, args_raw)) in &ordered {
-                let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| {
-                    // Lenient: some local models emit malformed JSON — treat
-                    // it as an error result the model can recover from.
-                    Value::Object(serde_json::Map::new())
-                });
-                parsed_calls.push((id.clone(), name.clone(), args.clone()));
-                parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: args });
+                // Malformed arguments must NEVER execute. The old lenient
+                // path substituted an empty object and ran the tool anyway —
+                // for a tool whose parameters are all optional that is a
+                // real, unintended invocation (imagine an MCP tool defaulting
+                // its path to the whole workspace), and a truncated stream
+                // turned into exactly that. The wire still needs valid JSON
+                // on the assistant tool_call, so the empty object rides as a
+                // placeholder there — but the execution loop below answers
+                // the call with an honest error instead of running it.
+                let parsed = serde_json::from_str::<Value>(args_raw).map_err(|e| e.to_string());
+                let wire_args = parsed.clone().unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                parsed_calls.push((id.clone(), name.clone(), parsed));
+                parts.push(Part::ToolCall { id: id.clone(), name: name.clone(), arguments: wire_args });
             }
             let assistant = Message { role: opaline_providers::Role::Assistant, parts };
-            sessions.append_message(session_id, seq, &assistant)?;
+            self.persist(&sessions, session_id, seq, &assistant)?;
             history.push(assistant);
 
             // A completed call means the API accepted the transcript as
@@ -756,72 +1207,45 @@ impl AgentRuntime {
             }
 
             if parsed_calls.is_empty() {
+                // A text-only answer ends the turn ONLY if the human has
+                // not spoken in the meantime. A steer typed while the model
+                // wrote its final text means "redirect this work now", and
+                // ending the turn anyway converts "now" into "as a fresh
+                // turn afterwards" — a full extra roundtrip the human did
+                // not ask for. Inject and iterate instead; the leash caps
+                // the loop exactly as for tool batches.
+                if drain_mid_turn_input(&sessions, session_id, seq, inbox, held, events, history)? {
+                    continue;
+                }
                 return Ok((total_usage, stop_reason));
             }
 
-            // Execute the batch in order. Each tool races the interrupt
-            // flag: a sleep-60 must die when the human says stop, not run
-            // its full timeout — interruption is meaningless otherwise.
-            let mut interrupted_mid_batch = false;
-            for (id, name, args) in &parsed_calls {
-                if interrupted_mid_batch || interrupt.load(Ordering::SeqCst) {
-                    // Orphaned calls get honest results — never silence.
-                    // An assistant tool-call without its result is a
-                    // wire-level 400 on the NEXT completion (strict
-                    // providers reject unpaired calls outright), and a
-                    // model reading its transcript cannot tell a call that
-                    // never ran from one that did. The note says exactly
-                    // what happened; the pairing stays intact.
-                    interrupted_mid_batch = true;
-                    let note = "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.";
-                    let result_msg = Message::tool_result(id.clone(), note, true);
-                    sessions.append_message(session_id, seq, &result_msg)?;
-                    history.push(result_msg);
-                    continue;
-                }
-                // The uncertainty window, measured honestly: the flag is
-                // clear BEFORE the call — if it is set AFTER, the interrupt
-                // landed while the tool ran, and a mutating tool may have
-                // partially completed. False positives cost a verification
-                // read; false negatives cost the model assuming undone
-                // what is done — the asymmetry is the whole point (NOCA's
-                // uncertain_call_id, their best safety idea).
-                let risk = self.tools.iter().find(|t| t.name() == name).map(|t| t.risk(args));
-                let output = self.execute_one(session_id, seq, name, args, events, interrupt).await;
-                let uncertain = interrupt.load(Ordering::SeqCst)
-                    && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
-                let has_images = !output.images.is_empty();
-                let mut rendered = render(&output);
-                if uncertain {
-                    rendered = format!(
-                        "{rendered}
-
-[opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
-                    );
-                }
-                if output.is_error {
-                    error_streak += 1;
-                } else {
-                    error_streak = 0;
-                }
-                let result_msg = Message::tool_result(id.clone(), rendered, output.is_error);
-                sessions.append_message(session_id, seq, &result_msg)?;
-                history.push(result_msg);
-                // Vision channel: a tool that produced images (screenshots
-                // first among them) gets them to the model through the one
-                // wire shape every provider honors — image parts in a
-                // user-role message. The bracketed-note precedent of
-                // compaction/supervision applies: the annotation says where
-                // the image came from so the model does not hallucinate the
-                // provenance. This rides AFTER the tool result so the
-                // pairing of image to producing call is unambiguous.
-                if has_images {
-                    let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
-                    let msg = Message::user_with_images(note, output.images);
-                    sessions.append_message(session_id, seq, &msg)?;
-                    history.push(msg);
-                }
+            // Execute the batch. Two shapes sharing one ordered recording
+            // pass: sequential (the default — writes, mixed batches,
+            // anything that can ask permission) and parallel read-scan.
+            // The parallel shape is exact, not heuristic: permission
+            // checks are pure adjudication and Read is auto-allowed in
+            // every mode, so a batch the pre-scan approves contains no
+            // permission card, no mutation, no ordering hazard — only
+            // independent reads the model obviously intended together
+            // (the most common multi-call shape small models emit).
+            // Serializing those taxes exactly the workloads this runtime
+            // is built for.
+            if self.is_read_parallel_batch(&parsed_calls) {
+                self.execute_read_batch_parallel(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak, &mut schema_strikes).await?;
+            } else {
+                self.execute_batch_sequential(&parsed_calls, session_id, seq, events, interrupt, &sessions, history, &mut error_streak, &mut schema_strikes).await?;
             }
+            // O4-09 hard stop: three consecutive schema refusals of the
+            // same tool means the model is ignoring a contract it can
+            // read — the turn ends deterministically instead of burning
+            // iterations on a loop that has never once recovered.
+            if let Some((tool, _)) = schema_strikes.iter().find(|(_, n)| **n >= 3) {
+                return Err(anyhow::anyhow!(
+                    "tool-schema-retry-exhausted: {tool} — 3 consecutive schema rejections without a valid call; the turn stops here rather than looping. The schema violations above name the exact fields to fix."
+                ));
+            }
+
 
             // The meter — one compact status line per iteration, the
             // Freehand lesson: the model cannot manage what it cannot
@@ -855,44 +1279,349 @@ impl AgentRuntime {
                     ));
                 }
                 let msg = Message::user(meter);
-                sessions.append_message(session_id, seq, &msg)?;
+                self.persist(&sessions, session_id, seq, &msg)?;
                 history.push(msg);
             }
 
-            // Mid-turn input splits by intent: steering joins this turn at
-            // the tool boundary, queue-mode input is held untouched for the
-            // next one — redirecting work in flight is a choice the human
-            // makes, not the default accident of typing.
-            let mut steered: Vec<UserInput> = Vec::new();
-            while let Ok(input) = inbox.try_recv() {
-                match input.mode {
-                    InputMode::Steer => steered.push(input),
-                    InputMode::Queue => {
-                        let _ = events.send(RuntimeEvent::InputQueued { text: input.text.clone() });
-                        held.push(input);
-                    }
-                }
-            }
-            if !steered.is_empty() {
-                let joined = steered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
-                let images: Vec<(String, String)> = steered.into_iter().flat_map(|s| s.images).collect();
-                let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
-                let msg = if images.is_empty() {
-                    Message::user(joined)
-                } else {
-                    Message::user_with_images(joined, images)
-                };
-                sessions.append_message(session_id, seq, &msg)?;
-                history.push(msg);
-            }
+            // Steering joins the turn at the tool boundary — the model
+            // reads it before deciding its next action.
+            drain_mid_turn_input(&sessions, session_id, seq, inbox, held, events, history)?;
 
         }
+    }
+
+    /// Render, persist and integrate one tool result into the transcript —
+    /// the single recording path both batch shapes share: uncertainty
+    /// warning for interrupted mutations, the error-streak meter, the
+    /// vision image channel. Ordering is the caller's responsibility;
+    /// everything here is strictly per-call.
+    #[allow(clippy::too_many_arguments)]
+    fn record_tool_result(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        id: &str,
+        name: &str,
+        output: ToolOutput,
+        uncertain: bool,
+    ) -> anyhow::Result<()> {
+        let has_images = !output.images.is_empty();
+        let mut rendered = render(&output);
+        if uncertain {
+            rendered = format!(
+                "{rendered}\n\n[opaline] WARNING: this mutating call was interrupted mid-execution — it MAY OR MAY NOT have taken effect, partially or fully. Do not assume it is undone and do not assume it completed: verify the actual state before acting on either belief."
+            );
+        }
+        if output.is_error {
+            *error_streak += 1;
+        } else {
+            *error_streak = 0;
+        }
+        let result_msg = Message::tool_result(id.to_string(), rendered, output.is_error);
+        self.persist(sessions, session_id, seq, &result_msg)?;
+        history.push(result_msg);
+        // Vision channel: a tool that produced images (screenshots first
+        // among them) gets them to the model through the one wire shape
+        // every provider honors — image parts in a user-role message. The
+        // bracketed-note precedent of compaction/supervision applies: the
+        // annotation says where the image came from so the model does not
+        // hallucinate the provenance. This rides AFTER the tool result so
+        // the pairing of image to producing call is unambiguous — and the
+        // wire normalizer rehomes it out of the batch interior when a
+        // sibling result has not landed yet.
+        if has_images {
+            let note = format!("[opaline: image output from tool '{name}' — this is what the capture actually shows]");
+            let msg = Message::user_with_images(note, output.images);
+            self.persist(sessions, session_id, seq, &msg)?;
+            history.push(msg);
+        }
+        Ok(())
+    }
+
+    /// Answer one call that must not execute — malformed arguments, schema
+    /// rejection, or an interruption that orphaned it — with an honest
+    /// error result. Interruption skips never touch the error streak (not
+    /// the model's failure); arg-shape refusals always do (exactly the
+    /// model's failure, and the repair loop needs the meter).
+    fn record_skipped_call(
+        &self,
+        sessions: &SessionStore,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        id: &str,
+        note: String,
+        counts_as_model_error: bool,
+    ) -> anyhow::Result<()> {
+        if counts_as_model_error {
+            *error_streak += 1;
+        }
+        let result_msg = Message::tool_result(id.to_string(), note, true);
+        self.persist(sessions, session_id, seq, &result_msg)?;
+        history.push(result_msg);
+        Ok(())
+    }
+
+    /// Instant-disposition analysis shared by both batch shapes: parse and
+    /// schema outcomes decided before anything executes, so neither shape
+    /// can accidentally run a call that was meant to be refused.
+    /// Returns the refusal note for calls that must not execute, plus
+    /// whether the refusal is a SCHEMA validation failure — the class
+    /// the per-tool retry budget counts. Malformed JSON is the parser's
+    /// problem (O4-01), not the schema's.
+    fn pre_execution_refusal(&self, name: &str, args: &Result<Value, String>) -> Option<(String, bool)> {
+        let args = match args {
+            Ok(a) => a,
+            Err(parse_err) => {
+                return Some((
+                    format!(
+                        "[opaline] malformed tool arguments from the provider — the call was NOT executed. The arguments fragment is not valid JSON ({parse_err}). Resend the same call with valid JSON arguments."
+                    ),
+                    false,
+                ));
+            }
+        };
+        if let Some(tool) = self.tools.iter().find(|t| t.name() == name) {
+            let schema = tool.spec().parameters;
+            if let Err(problem) = validate_tool_args(&schema, args) {
+                return Some((
+                    format!(
+                        "[opaline] tool '{name}' arguments rejected before execution: {problem}. Nothing ran — resend with arguments that satisfy the schema."
+                    ),
+                    true,
+                ));
+            }
+        }
+        None
+    }
+
+    /// The exact parallel-eligibility scan: every surviving call is an
+    /// auto-allowed Read. Permission checks are pure adjudication, and
+    /// Read is auto-allowed in every mode — so a batch passing this scan
+    /// contains no permission card, no mutation, no write-ordering hazard.
+    /// Refused calls (parse/schema) are instant results that never execute;
+    /// they neither block nor benefit from parallelism. Unknown tools are
+    /// instant errors inside execute_one — same neutrality. Two or more
+    /// real executions are the bar: parallelism below that is bookkeeping
+    /// without payoff.
+    fn is_read_parallel_batch(&self, parsed_calls: &[(String, String, Result<Value, String>)]) -> bool {
+        let mut executable = 0usize;
+        for (_, name, args) in parsed_calls {
+            if self.pre_execution_refusal(name, args).is_some() {
+                continue;
+            }
+            let Ok(a) = args else { continue };
+            let Some(tool) = self.tools.iter().find(|t| t.name() == *name) else { continue };
+            let risk = tool.risk(a);
+            if !matches!(risk, RiskClass::Read) {
+                return false;
+            }
+            // O5-07: read-classified is not the same as side-effect-free —
+            // `task` spawns a writing agent, `skill_use` rewrites shared
+            // state. The tool itself answers whether concurrent polling is
+            // safe; the risk class only gates permission below.
+            if !tool.parallel_safe(a) {
+                return false;
+            }
+            if !matches!(self.permissions.check(name, a, risk), Verdict::Allow) {
+                return false;
+            }
+            executable += 1;
+        }
+        executable >= 2
+    }
+
+    /// Sequential batch execution — the default shape. Each tool races the
+    /// interrupt flag: a sleep-60 must die when the human says stop, not
+    /// run its full timeout. Orphaned calls get honest results, never
+    /// silence: an assistant tool-call without its result is a wire-level
+    /// 400 on the NEXT completion, and a model reading its transcript
+    /// cannot tell a call that never ran from one that did.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_batch_sequential(
+        &self,
+        parsed_calls: &[(String, String, Result<Value, String>)],
+        session_id: &str,
+        seq: i64,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        interrupt: &Arc<AtomicBool>,
+        sessions: &SessionStore,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        schema_strikes: &mut std::collections::HashMap<String, usize>,
+    ) -> anyhow::Result<()> {
+        let mut interrupted_mid_batch = false;
+        for (id, name, args) in parsed_calls {
+            if interrupted_mid_batch || interrupt.load(Ordering::SeqCst) {
+                interrupted_mid_batch = true;
+                self.record_skipped_call(
+                    sessions, session_id, seq, history, error_streak, id,
+                    "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened.".into(),
+                    false,
+                )?;
+                continue;
+            }
+            if let Some((note, is_schema)) = self.pre_execution_refusal(name, args) {
+                if is_schema {
+                    *schema_strikes.entry(name.clone()).or_insert(0) += 1;
+                }
+                self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note, true)?;
+                continue;
+            }
+            let args = args.as_ref().expect("refusal-free call has valid args");
+            // The uncertainty window, measured honestly: the flag is clear
+            // BEFORE the call — if it is set AFTER, the interrupt landed
+            // while the tool ran, and a mutating tool may have partially
+            // completed. False positives cost a verification read; false
+            // negatives cost the model assuming undone what is done — the
+            // asymmetry is the whole point (NOCA's uncertain_call_id).
+            let risk = self.tools.iter().find(|t| t.name() == name).map(|t| t.risk(args));
+            let output = self.execute_one(session_id, seq, id, name, args, events, interrupt).await;
+            let uncertain = interrupt.load(Ordering::SeqCst)
+                && matches!(risk, Some(opaline_tools::RiskClass::Write) | Some(opaline_tools::RiskClass::Destructive));
+            let succeeded = !output.is_error;
+            self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, uncertain)?;
+            if succeeded {
+                // a successful call of THIS tool proves the model can
+                // satisfy its schema — the strike count resets per-tool,
+                // never by a neighbor's success
+                schema_strikes.remove(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Parallel read-scan execution: all surviving calls are auto-allowed
+    /// Reads by the pre-scan — no permission card can fire mid-flight, no
+    /// mutation means no uncertainty window, and results record strictly
+    /// in batch order regardless of completion order. The fanout is capped
+    /// so a wide read batch does not open dozens of processes at once; the
+    /// cap rides FuturesUnordered's refill loop, so completed slots recycle
+    /// immediately. Interruption mid-flight keeps the results that already
+    /// completed (a finished read is information, discarding it helps no
+    /// one) and answers the rest honestly — reads leave no partial state
+    /// behind, so "interrupted" IS the whole truth for them.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_read_batch_parallel(
+        &self,
+        parsed_calls: &[(String, String, Result<Value, String>)],
+        session_id: &str,
+        seq: i64,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        interrupt: &Arc<AtomicBool>,
+        sessions: &SessionStore,
+        history: &mut Vec<Message>,
+        error_streak: &mut usize,
+        schema_strikes: &mut std::collections::HashMap<String, usize>,
+    ) -> anyhow::Result<()> {
+        const MAX_FANOUT: usize = 8;
+        use futures::stream::FuturesUnordered;
+
+        enum Slot {
+            Refused(String),
+            Executing,
+            Done(ToolOutput),
+            Interrupted,
+        }
+
+        let mut slots: Vec<Slot> = Vec::with_capacity(parsed_calls.len());
+        let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = (usize, ToolOutput)> + Send + '_>>> = FuturesUnordered::new();
+        let mut interrupted = interrupt.load(Ordering::SeqCst);
+
+        // Seed slots with instant dispositions; collect executable positions.
+        let mut executable_positions: Vec<usize> = Vec::new();
+        for (pos, (_, name, args)) in parsed_calls.iter().enumerate() {
+            if let Some((note, is_schema)) = self.pre_execution_refusal(name, args) {
+                if is_schema {
+                    *schema_strikes.entry(name.clone()).or_insert(0) += 1;
+                }
+                slots.push(Slot::Refused(note));
+            } else {
+                slots.push(Slot::Executing);
+                executable_positions.push(pos);
+            }
+        }
+
+        // Refill loop: keep up to MAX_FANOUT executions in flight, harvest
+        // completions in ANY order into their positional slots. The
+        // interrupt BREAKS the loop outright — results already harvested
+        // are kept (a finished read is information), everything still in
+        // flight is cancelled with the batch future. Reads leave no
+        // partial state, so cancellation is the whole truth; draining a
+        // wedged read instead would resurrect exactly the uninterruptible-
+        // hang the flag exists to kill.
+        let mut launched = 0usize;
+        while launched < executable_positions.len() || !in_flight.is_empty() {
+            while !interrupted && launched < executable_positions.len() && in_flight.len() < MAX_FANOUT {
+                let pos = executable_positions[launched];
+                let (id, name, args) = &parsed_calls[pos];
+                let args_ref = args.as_ref().expect("refusal-free call has valid args");
+                let fut = async move {
+                    let out = self.execute_one(session_id, seq, id, name, args_ref, events, interrupt).await;
+                    (pos, out)
+                };
+                in_flight.push(Box::pin(fut));
+                launched += 1;
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            tokio::select! {
+                harvested = in_flight.next() => {
+                    if let Some((pos, output)) = harvested {
+                        slots[pos] = Slot::Done(output);
+                    }
+                }
+                _ = wait_for_interrupt(interrupt) => {
+                    interrupted = true;
+                    break;
+                }
+            }
+        }
+        drop(in_flight);
+        if interrupt.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        // Ordered recording pass: results land in history strictly in
+        // batch order — the wire pairing does not care how they were
+        // produced, and the model reads a coherent transcript.
+        for (pos, (id, name, _)) in parsed_calls.iter().enumerate() {
+            match std::mem::replace(&mut slots[pos], Slot::Interrupted) {
+                Slot::Refused(note) => {
+                    self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note, true)?;
+                }
+                Slot::Done(output) => {
+                    // Reads never mutate — no uncertainty window exists,
+                    // even when the interrupt fired during the batch.
+                    let succeeded = !output.is_error;
+                    self.record_tool_result(sessions, session_id, seq, history, error_streak, id, name, output, false)?;
+                    if succeeded {
+                        schema_strikes.remove(name);
+                    }
+                }
+                Slot::Executing | Slot::Interrupted => {
+                    let note = if interrupted {
+                        "[opaline] this read was interrupted before completing — no result is available. Nothing it would have read has been seen; re-issue the call if the information is still needed."
+                    } else {
+                        "[opaline] this call was never executed — the turn was interrupted before it started. Nothing it would have done has happened."
+                    };
+                    self.record_skipped_call(sessions, session_id, seq, history, error_streak, id, note.into(), false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn execute_one(
         &self,
         session_id: &str,
         seq: i64,
+        id: &str,
         name: &str,
         args: &Value,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
@@ -904,17 +1633,54 @@ impl AgentRuntime {
                 self.tools.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
             ));
         };
-        let _ = events.send(RuntimeEvent::ToolCallStarted { name: name.into(), args: args.clone() });
+        let _ = events.send(RuntimeEvent::ToolCallStarted { id: id.into(), name: name.into(), args: args.clone() });
 
         let summary = summarize_args(args);
         let risk = tool.risk(args);
-        match self.permissions.check(name, &summary, risk) {
-            Verdict::Deny(reason) => {
-                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
-                return opaline_tools::error_output(format!("permission denied: {reason}"));
+        let verdict = self.permissions.check(name, args, risk);
+        if let Verdict::Deny(reason) = &verdict {
+            let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
+            return opaline_tools::error_output(format!("permission denied: {reason}"));
+        }
+
+        // Pre-tool hooks run BEFORE the human is asked (O3-09): automation
+        // is instant and free, the human's attention is neither. A hook
+        // that blocks must block before a card is ever shown — the old
+        // order had the human press Allow and the tool still die, spending
+        // attention on a decision that never took effect. The hook's
+        // stderr IS the denial reason: it must reach the model verbatim,
+        // because "do not commit on master" only changes behavior when the
+        // model reads it.
+        if !self.hooks.is_empty() {
+            let payload = serde_json::json!({
+                "event": "pre-tool",
+                "tool": name,
+                "args": args,
+                "session_id": session_id,
+                "turn_seq": seq,
+                "workspace": self.workspace,
+            });
+            if let Some(reason) = self.hooks.pre_tool(name, &payload).await {
+                let _ = events.send(RuntimeEvent::ToolDenied { id: id.into(), name: name.into(), reason: reason.clone() });
+                return opaline_tools::error_output(format!("blocked by hook: {reason}"));
             }
+        }
+
+        match verdict {
+            Verdict::Deny(_) => unreachable!("deny verdicts return above"),
             Verdict::Ask(explanation) => {
-                let granted = self.handler.ask(name, &explanation, args).await;
+                // The ask waits on the HUMAN, but the human's other control
+                // surface — Stop — must still cut through: a bare .await here
+                // means a turn holding an unanswered card ignores interruption
+                // entirely, and the user who pressed Stop watches the turn
+                // sit there until they also answer the card. Poll the flag
+                // alongside; interrupt while asking resolves as a decline,
+                // because granting silently in that state is the one outcome
+                // nobody asked for.
+                let granted = tokio::select! {
+                    answer = self.handler.ask(name, &explanation, args) => answer,
+                    _ = wait_for_interrupt(interrupt) => false,
+                };
                 let _ = events.send(RuntimeEvent::ToolPermissionAsked {
                     name: name.into(),
                     explanation: explanation.clone(),
@@ -927,32 +1693,28 @@ impl AgentRuntime {
             Verdict::Allow => {}
         }
 
-        // Pre-tool hooks — the user's automation can still block what the
-        // permission engine allowed. The hook's stderr IS the denial
-        // reason: it must reach the model verbatim, because "do not commit
-        // on master" only changes behavior when the model reads it.
-        if !self.hooks.is_empty() {
-            let payload = serde_json::json!({
-                "event": "pre-tool",
-                "tool": name,
-                "args": args,
-                "session_id": session_id,
-                "turn_seq": seq,
-                "workspace": self.workspace,
-            });
-            if let Some(reason) = self.hooks.pre_tool(name, &payload) {
-                let _ = events.send(RuntimeEvent::ToolDenied { name: name.into(), reason: reason.clone() });
-                return opaline_tools::error_output(format!("blocked by hook: {reason}"));
-            }
-        }
 
-        // Journal mutations before they happen.
+        // Journal mutations before they happen — but ONLY when the
+        // pre-state is honestly known. `.ok()` used to merge PermissionDenied
+        // with NotFound: an unreadable existing file journaled as "created
+        // by the agent", and rewind would then DELETE a user file. NotFound
+        // genuinely means creation; anything else means unrewindable, and
+        // an unrewindable mutation gets no row rather than a lying one.
+        let mut journal_row: Option<(i64, String)> = None;
         if matches!(risk, RiskClass::Write | RiskClass::Destructive) && matches!(name, "write_file" | "edit_file") {
             if let Some(rel) = args.get("path").and_then(Value::as_str) {
                 let full = self.workspace.join(rel);
-                let before = std::fs::read(&full).ok();
-                let journal = Journal::new(self.store.clone());
-                let _ = journal.record(session_id, seq, rel, name, before.as_deref());
+                let before = match std::fs::read(&full) {
+                    Ok(bytes) => Some(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                    Err(_) => None,
+                };
+                if let Some(before) = before {
+                    let journal = Journal::new(self.store.clone());
+                    if let Ok(id) = journal.record(session_id, seq, rel, name, before.as_deref()) {
+                        journal_row = Some((id, rel.to_string()));
+                    }
+                }
             }
         }
 
@@ -969,22 +1731,28 @@ impl AgentRuntime {
             // Poll the interrupt flag alongside the tool: cheap, portable,
             // and independent of whether the tool itself is cancellable —
             // the process is killed on drop either way (kill_on_drop).
-            let interrupted = interrupt.clone();
-            let watcher = async move {
-                while !interrupted.load(Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            };
             tokio::select! {
                 result = &mut execution => match result {
                     Ok(o) => o,
                     Err(e) => opaline_tools::error_output(format!("tool error: {e:#}")),
                 },
-                _ = watcher => opaline_tools::error_output("interrupted by user during execution"),
+                _ = wait_for_interrupt(interrupt) => opaline_tools::error_output("interrupted by user during execution"),
             }
         };
+        // Stamp the post-mutation hash: rewind's currency check compares
+        // against THIS, and without the stamp every journaled file is
+        // permanently unverifiable — unrewindable by design default.
+        if let Some((row_id, rel)) = journal_row {
+            if !output.is_error {
+                if let Ok(after) = std::fs::read(self.workspace.join(&rel)) {
+                    let journal = Journal::new(self.store.clone());
+                    let _ = journal.fill_after_hash(row_id, &after);
+                }
+            }
+        }
         let preview: String = output.content.chars().take(160).collect();
         let _ = events.send(RuntimeEvent::ToolCompleted {
+            id: id.into(),
             name: name.into(),
             preview,
             is_error: output.is_error,
@@ -1001,28 +1769,112 @@ impl AgentRuntime {
                 "turn_seq": seq,
                 "workspace": self.workspace,
             });
-            self.hooks.fire(crate::hooks::HookEvent::PostTool, Some(name), &payload);
+            self.hooks.fire(crate::hooks::HookEvent::PostTool, Some(name), &payload).await;
         }
         output
     }
 
     /// Structural compaction: when the serialized history approaches the
-    /// context budget, drop old tool excerpts. Nothing is lost — full bytes
-    /// live in the evidence index and retrieval is one tool call away.
+    /// context budget, shrink it. Two triggers, three escalating stages.
+    /// Triggers: the byte estimate (history plus the system prompt plus the
+    /// tool specs — the fixed overhead every request carries whether or not
+    /// the history is heavy), and the provider's own exact input count from
+    /// the last call — the one measurement no estimate beats, and the
+    /// honest signal when the real window is far smaller than the default
+    /// guess (CJK-heavy sessions, small free-tier models). Stages:
+    /// tombstones on old tool outputs and assistant text (lossless — full
+    /// bytes live in the evidence index); tombstones on old tool-call
+    /// ARGUMENTS and old reasoning (the exact parts the first stage missed
+    /// and the reason chats used to stay over budget after a "successful"
+    /// compaction: write payloads and reasoning mountains rode every later
+    /// request forever); and — emergency only — physically dropping the
+    /// oldest middle span, pressed into one summary note. A dead turn helps
+    /// no one; a dropped middle with a summary of it does.
     async fn maybe_compact(
         &self,
         session_id: &str,
         seq: i64,
         history: &mut Vec<Message>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
-    ) -> anyhow::Result<()> {
+        system_bytes: usize,
+        last_input_tokens: u64,
+        history_bytes_at_usage: usize,
+    ) -> anyhow::Result<bool> {
+        let overhead = system_bytes + self.tools_bytes();
         let size: usize = history
             .iter()
             .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
             .sum();
-        if size < self.context_window * 3 / 4 {
-            return Ok(());
+        let window_tokens = self.context_window / 4;
+
+        // The real measurement beats the byte estimate wherever it exists:
+        // last_input_tokens IS the exact previous request size — system,
+        // tools, history, everything, counted by the authority that will
+        // reject the next one. What the next request adds is only the
+        // history growth since that measurement, estimated from bytes.
+        // The byte estimate stays as the first-call fallback — before the
+        // first usage lands it is the only signal in the room.
+        if window_tokens > 0 && last_input_tokens > 0 {
+            let growth_bytes = size.saturating_sub(history_bytes_at_usage);
+            let growth_tokens = (growth_bytes / 4) as u64;
+            let projected = last_input_tokens + growth_tokens;
+            let emergency = projected >= (window_tokens * 7 / 8) as u64;
+            if projected < (window_tokens * 3 / 4) as u64 && !emergency {
+                return Ok(false);
+            }
+            self.compact(session_id, seq, history, events, emergency).await?;
+            return Ok(true);
         }
+
+        let budget = self.context_window.saturating_mul(3) / 4;
+        let emergency = size + overhead >= self.context_window
+            || (window_tokens > 0 && last_input_tokens >= (window_tokens * 7 / 8) as u64);
+        if size + overhead < budget && !emergency {
+            return Ok(false);
+        }
+        self.compact(session_id, seq, history, events, emergency).await?;
+        Ok(true)
+    }
+
+    /// Serialized size of the tool specs — the fixed part of every request
+    /// the history-side estimate must not ignore (an MCP toolset alone is
+    /// tens of thousands of tokens).
+    fn tools_bytes(&self) -> usize {
+        self.tools
+            .iter()
+            .map(|t| serde_json::to_string(&t.spec()).map(|s| s.len()).unwrap_or(0))
+            .sum()
+    }
+
+    /// The compaction itself. `emergency` = the wall is here or measured
+    /// imminent: after the tombstones, if the request would still not fit,
+    /// the middle span is dropped entirely. Emergency also fires from the
+    /// provider-rejection rescue path, where the provider itself is the
+    /// authority that 100% was reached.
+    async fn compact(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        emergency: bool,
+    ) -> anyhow::Result<()> {
+        // Default tail-elision floor for the scheduled/emergency paths
+        // driven by estimates. The provider-rejection retreat passes its
+        // own tightening floor per round.
+        self.compact_with_elision(session_id, seq, history, events, emergency, 4000).await?;
+        Ok(())
+    }
+
+    async fn compact_with_elision(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+        emergency: bool,
+        elide_floor: usize,
+    ) -> anyhow::Result<(usize, usize)> {
         let before = history.len();
         // Keep: the first user message (the task) and the newest third of
         // history. Everything in between gets its bulky parts replaced with
@@ -1033,7 +1885,15 @@ impl AgentRuntime {
             for part in msg.parts.iter_mut() {
                 match part {
                     Part::ToolResult { content, .. } if content.len() > 512 => {
-                        *content = "[compacted — full output is in the evidence index; use evidence_search/evidence_fetch]".into();
+                        // Preserve BEFORE cutting: results in the 512B..cap
+                        // band never spilled at execution time, so a bare
+                        // "in the evidence index" tombstone was a lie — the
+                        // bytes existed nowhere. The id rides the tombstone
+                        // so retrieval is a fetch, not a search-and-pray.
+                        *content = match self.preserve_evidence(session_id, seq, "compaction-result", content) {
+                            Some(id) => format!("[compacted — full output is evidence #{id}; use evidence_fetch with id {id}]"),
+                            None => "[compacted — evidence preservation FAILED; this output is unrecoverable]".into(),
+                        };
                     }
                     Part::Text { text } if text.len() > 2048 && matches!(msg.role, opaline_providers::Role::Assistant) => {
                         // Byte caps must land on char boundaries: truncate()
@@ -1045,28 +1905,469 @@ impl AgentRuntime {
                         text.truncate(boundary);
                         text.push_str("\n[compacted]");
                     }
+                    Part::ToolCall { name, arguments, .. } if serde_json::to_string(arguments).map(|s| s.len() > 512).unwrap_or(false) => {
+                        // Old write payloads are the quiet giant: a file
+                        // body posted once rides every later request
+                        // forever. A short preview keeps the shape of what
+                        // was written; the evidence index holds the rest.
+                        let full = serde_json::to_string(arguments).unwrap_or_default();
+                        let preview: String = full.chars().take(400).collect();
+                        // write_file/edit payloads are the irreplaceable
+                        // case: the file body exists ONLY here until the
+                        // write lands — cutting it without preservation
+                        // destroys user work product. Full bytes go to
+                        // evidence; the preview keeps shape, the id gives
+                        // retrieval.
+                        let source = format!("compaction-args-{name}");
+                        *arguments = match self.preserve_evidence(session_id, seq, &source, &full) {
+                            Some(id) => serde_json::json!({ "_compacted": preview, "_evidence_id": id }),
+                            None => serde_json::json!({ "_compacted": preview, "_evidence_lost": true }),
+                        };
+                    }
                     _ => {}
                 }
             }
+            // Old reasoning is re-derivable from its own conclusions (kept
+            // in the assistant text); carrying every turn's full thinking
+            // is how a reasoning model triple-fills the window. Recent
+            // reasoning stays — the tail is what the model builds on.
+            if !matches!(msg.role, opaline_providers::Role::User) {
+                msg.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+            }
         }
-        // Semantic layer: summarize what the compacted span accomplished, so
-        // the model keeps the plot even though the bulk is gone. Best-effort:
-        // a failed summary must never break the turn.
-        if let Some(summary) = self.summarize_span(history, split).await {
-            let note = format!(
-                "[summary of earlier work this session — details live in the evidence index]\n{summary}"
-            );
+        // Emergency: still over the wall after the tombstones — physically
+        // remove the middle span. The summary is built BEFORE the drop (it
+        // reads what is being dropped) and best-effort by contract: a
+        // failed summary must never break the turn.
+        let size_after: usize = history
+            .iter()
+            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        if emergency && split > 1 && size_after + self.tools_bytes() >= self.context_window.saturating_mul(3) / 4 {
+            // Align the cut to whole tool rounds: the arithmetic split can
+            // land inside a batch of tool results, and then the kept tail
+            // would open with results whose calls were just drained away —
+            // orphans the strict wire grammars reject outright (the second
+            // overflow retry would 400 for a NEW reason). Walk the boundary
+            // forward past the result group; the summary note still covers
+            // what the round contained, and a smaller valid transcript
+            // beats a larger invalid one. Tombstoning above deliberately
+            // uses the arithmetic split: it never removes messages, so it
+            // cannot orphan anything.
+            let mut drop_split = split;
+            while drop_split < history.len() && matches!(history[drop_split].role, opaline_providers::Role::Tool) {
+                drop_split += 1;
+            }
+            let summary = self.summarize_span(history, drop_split).await.unwrap_or_default();
+            let dropped = drop_split - 1;
+            // The drop is destruction, not truncation: every tool output
+            // and call argument still intact in the span — including the
+            // small ones the tombstone pass never touched — goes to
+            // evidence BEFORE the drain, or the note below lies about the
+            // index holding them. Tombstoned parts are already preserved
+            // (their replacements carry the id); the tombstone markers
+            // themselves must not be re-stored as content.
+            for msg in history.iter().take(drop_split).skip(1) {
+                for part in msg.parts.iter() {
+                    match part {
+                        Part::ToolResult { content, .. } if !content.starts_with("[compacted") => {
+                            let _ = self.preserve_evidence(session_id, seq, "compaction-drop-result", content);
+                        }
+                        Part::ToolCall { name, arguments, .. } if arguments.get("_compacted").is_none() => {
+                            if let Ok(full) = serde_json::to_string(arguments) {
+                                let _ = self.preserve_evidence(session_id, seq, &format!("compaction-drop-args-{name}"), &full);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            history.drain(1..drop_split);
+            let note = if summary.is_empty() {
+                format!("[{dropped} earlier messages were dropped because the context window filled; their outputs live in the evidence index — use evidence_search/evidence_fetch]")
+            } else {
+                format!("[summary of the {dropped} earlier messages dropped when the context window filled — details live in the evidence index]\n{summary}")
+            };
             if let Some(first) = history.first_mut() {
                 first.parts.push(Part::Text { text: note });
             }
         }
-        let after = history.len();
-        if before != after || size > 0 {
-            let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
+        // O4-08 tail elision BEFORE the snapshot write: the persisted
+        // restart view must carry the elision or the next resume
+        // resurrects the giant result and re-overflows identically.
+        // Emergency-only by design — routine compaction keeps fresh
+        // outputs the model is actively building on; the provider's own
+        // rejection is the authoritative signal that they do not fit.
+        let elision = if emergency {
+            self.elide_tail_tool_results(session_id, seq, history, elide_floor)
+        } else {
+            (0, 0)
+        };
+        // Persist the compacted working transcript: the raw store is the
+        // append-only audit and never loses a row, but the RESTART view
+        // must be this compressed one — otherwise every resume resurrects
+        // the full history and the window overflows again before the first
+        // new token. The boundary is the newest persisted message id the
+        // snapshot covers; anything appended later loads raw behind it.
+        // Best-effort like every compaction side effect: a storage hiccup
+        // must never break the turn in flight.
+        {
+            let conn = self.store.lock();
+            let boundary: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                    rusqlite::params![session_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let snapshot: Vec<serde_json::Value> = history
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "role": serde_json::to_string(&m.role).unwrap_or_default().trim_matches('"'),
+                        "parts": m.parts,
+                    })
+                })
+                .collect();
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let _ = conn.execute(
+                    "INSERT INTO compaction_snapshots (session_id, up_to_message_id, messages_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(session_id) DO UPDATE SET up_to_message_id = ?2, messages_json = ?3, created_at = ?4",
+                    rusqlite::params![session_id, boundary, json, opaline_storage::evidence::now_millis()],
+                );
+            }
         }
-        let _ = (session_id, seq); // persistence of compaction boundary arrives with M1's compaction milestone
-        Ok(())
+        let after = history.len();
+        let _ = events.send(RuntimeEvent::Compacted { before_messages: before, after_messages: after });
+        Ok(elision)
     }
+
+    /// Spill one blob into the evidence index during compaction, returning
+    /// the id the tombstone can honestly cite. Best-effort by contract: a
+    /// storage hiccup must never break the turn — the caller decides what
+    /// the tombstone says when preservation failed (the honest failure
+    /// marker, never the pointing-at-nothing lie). Dedup in the store
+    /// makes repeated preservation of identical content free.
+    /// O4-08: elide oversized tool_result bodies ANYWHERE in the working
+    /// transcript — including the protected newest tail compaction never
+    /// tombstones. Compaction's arithmetic keeps the newest third intact,
+    /// which is correct for continuity but blind to the case the provider
+    /// actually rejects on: one giant fresh grep/read in that tail. The
+    /// elision preserves full bytes in evidence first (pinned, fetchable),
+    /// replaces the body in place — never removes the part, so tool_use
+    /// ↔ tool_result parity is structurally untouchable — and leaves a
+    /// head+tail preview so the model keeps the shape of what it saw.
+    /// Returns (elided count, bytes saved).
+    fn elide_tail_tool_results(
+        &self,
+        session_id: &str,
+        seq: i64,
+        history: &mut Vec<Message>,
+        min_size: usize,
+    ) -> (usize, usize) {
+        const HEAD: usize = 200;
+        const TAIL: usize = 200;
+        let mut elided = 0usize;
+        let mut saved = 0usize;
+        for msg in history.iter_mut() {
+            for part in msg.parts.iter_mut() {
+                if let Part::ToolResult { content, .. } = part {
+                    // Already-elided markers and already-compacted
+                    // tombstones are never re-processed: re-preserving a
+                    // marker would store the marker, not the output.
+                    if content.len() < min_size
+                        || content.starts_with("[compacted")
+                        || content.contains("evidence_fetch")
+                    {
+                        continue;
+                    }
+                    let original_len = content.len();
+                    let head: String = content.chars().take(HEAD).collect();
+                    let tail: String = content.chars().skip(content.chars().count().saturating_sub(TAIL)).collect();
+                    let replacement = match self.preserve_evidence(session_id, seq, "overflow-elision", content) {
+                        Some(id) => format!(
+                            "[output elided — {original_len} chars total; full text: evidence_fetch id {id}]
+{head}
+…[{original_len} chars total]…
+{tail}"
+                        ),
+                        None => "[output elided — evidence preservation FAILED; this output is unrecoverable]".into(),
+                    };
+                    saved += original_len.saturating_sub(replacement.len());
+                    *content = replacement;
+                    elided += 1;
+                }
+            }
+        }
+        (elided, saved)
+    }
+
+    fn preserve_evidence(&self, session_id: &str, seq: i64, source: &str, content: &str) -> Option<i64> {
+        if content.is_empty() {
+            return None;
+        }
+        let store = opaline_storage::EvidenceStore::new(self.store.clone());
+        let reference = store.insert(session_id, seq, source, content).ok().map(|r| r.id);
+        // Pin what the tombstones reference: FIFO retention must evict
+        // genuinely dead weight, never the id the model is about to be
+        // pointed at — a stranded reference is the exact failure pinning
+        // exists to prevent, and repeat pins cost nothing.
+        if let Some(id) = reference {
+            let _ = store.pin(session_id, id);
+        }
+        reference
+    }
+
+}
+
+/// Maximum consecutive retryable establishment failures (429/5xx before
+/// the first byte). Two retries with backoff is long enough for a rate
+/// window to reset and short enough that a dead endpoint fails in human time.
+const MAX_ESTABLISH_RETRIES: usize = 2;
+
+/// Maximum consecutive retryable transport failures (truncated stream,
+/// dead socket, idle silence) a turn tolerates before giving up loudly.
+/// The budget resets on every clean completion — only an endpoint that
+/// never answers whole exhausts it.
+const MAX_STREAM_RETRIES: usize = 2;
+
+/// Does a provider error mean "the transcript no longer fits the window"?
+/// Every provider words it differently — these are the documented
+/// signatures, matched case-insensitively. Quota and billing phrasing is
+/// deliberately NOT matched: those are a different wall, and no amount of
+/// compaction helps there.
+
+/// Default idle-stream budget: no events at all for this long means the
+/// connection is dead in everything but TCP state. 120s covers slow local
+/// reasoning models (a thinking model still EMITS reasoning deltas — true
+/// silence is pathological); OPALINE_STREAM_IDLE_SECS overrides for
+/// pathological hardware.
+fn stream_idle_timeout() -> std::time::Duration {
+    let secs = std::env::var("OPALINE_STREAM_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Drain pending mid-turn input at a boundary where injection is legal:
+/// steering joins the running turn (its messages append to the in-memory
+/// history AND persist), queue-mode input is held untouched for the next
+/// turn — redirecting work in flight is a choice the human makes, not the
+/// default accident of typing. Returns true when steering was injected.
+fn drain_mid_turn_input(
+    sessions: &SessionStore,
+    session_id: &str,
+    seq: i64,
+    inbox: &mut mpsc::UnboundedReceiver<UserInput>,
+    held: &mut Vec<UserInput>,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+    history: &mut Vec<Message>,
+) -> anyhow::Result<bool> {
+    let mut steered: Vec<UserInput> = Vec::new();
+    while let Ok(input) = inbox.try_recv() {
+        match input.mode {
+            InputMode::Steer => steered.push(input),
+            InputMode::Queue => {
+                let _ = events.send(RuntimeEvent::InputQueued { text: input.text.clone() });
+                held.push(input);
+            }
+        }
+    }
+    if steered.is_empty() {
+        return Ok(false);
+    }
+    let joined = steered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("
+
+");
+    let images: Vec<(String, String)> = steered.into_iter().flat_map(|s| s.images).collect();
+    let _ = events.send(RuntimeEvent::SteeringInjected { text: joined.clone() });
+    let msg = if images.is_empty() {
+        Message::user(joined)
+    } else {
+        Message::user_with_images(joined, images)
+    };
+    // Steering is the HUMAN speaking mid-turn — authored so the duo
+    // projection prefixes it as the user instead of reading it as
+    // machinery. persist() keys the author off the role (user-role means
+    // machinery there), so the honest tag is written here explicitly.
+    sessions.append_message_authored(session_id, seq, &msg, "user")?;
+    history.push(msg);
+    Ok(true)
+}
+
+/// Resolves once the interrupt flag is set — the select! partner that
+/// turns "check the flag between events" into "react at the next await",
+/// so a parked read never outlives the human's Stop.
+async fn wait_for_interrupt(flag: &Arc<AtomicBool>) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Load a session transcript the way the runtime must: resilient to
+/// individual corrupt rows, loud about what was lost. Corruption surfaces
+/// twice — once for the human (the event stream) and once for the model
+/// (an in-memory bracketed harness note at the transcript tail, so it
+/// does not trust memories it cannot see). The note is deliberately NOT
+/// persisted: a session restarted twice must not compound it.
+/// The store watermark for transcript projections: MAX(message id) of
+/// the session, or None when the audit is empty. Rows beyond this id at
+/// restart time are the crash-window surplus the projection never saw.
+fn store_watermark(sessions: &SessionStore, session_id: &str) -> Option<i64> {
+    let conn = sessions.store().lock();
+    conn.query_row(
+        "SELECT MAX(id) FROM messages WHERE session_id = ?1",
+        rusqlite::params![session_id],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+fn load_history_loudly(
+    sessions: &SessionStore,
+    session_id: &str,
+    events: &mpsc::UnboundedSender<RuntimeEvent>,
+) -> Vec<Message> {
+    // The restart view honors compaction: a snapshot means the session
+    // was compressed mid-life, and resurrecting the raw full history
+    // would re-overflow the window before the first new token. The splice
+    // is snapshot-prefix + raw-tail-past-the-boundary; the raw store
+    // stays the untouched audit either way. Snapshot or tail rows that
+    // fail to parse are corruption-shaped — dropped loudly, never
+    // silently trusted.
+    let snapshot: Option<(i64, Vec<Message>)> = {
+        let conn = sessions.store().lock();
+        conn.query_row(
+            "SELECT up_to_message_id, messages_json FROM compaction_snapshots WHERE session_id = ?1",
+            rusqlite::params![session_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+        .and_then(|(boundary, json)| {
+            let parsed = serde_json::from_str::<Vec<serde_json::Value>>(&json).ok().and_then(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        let role = serde_json::from_str::<opaline_providers::Role>(&format!("\"{}\"", row.get("role")?.as_str()?)).ok()?;
+                        let parts = serde_json::from_value::<Vec<opaline_providers::Part>>(row.get("parts")?.clone()).ok()?;
+                        Some(Message { role, parts })
+                    })
+                    .collect::<Option<Vec<Message>>>()
+            });
+            parsed.map(|msgs| (boundary, msgs))
+        })
+    };
+    match sessions.load_messages_resilient(session_id) {
+        Ok((rows, problems)) => {
+            let mut messages: Vec<Message> = rows.into_iter().map(|(m, _)| m).collect();
+            if let Some((boundary, snapshot_messages)) = snapshot {
+                if problems.is_empty() {
+                    // No rows were dropped by the resilient loader, so the
+                    // surviving messages align 1:1 with the ordered ids —
+                    // positional splicing is exact.
+                    let ids: Vec<i64> = {
+                        let conn = sessions.store().lock();
+                        let mut stmt = conn.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id").unwrap();
+                        stmt.query_map(rusqlite::params![session_id], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect()
+                    };
+                    if ids.len() == messages.len() {
+                        let tail_start = ids.iter().position(|id| *id > boundary).unwrap_or(ids.len());
+                        let mut spliced = snapshot_messages;
+                        spliced.extend(messages.into_iter().skip(tail_start));
+                        messages = spliced;
+                    } else {
+                        messages = snapshot_messages;
+                    }
+                } else {
+                    // Corrupt rows shift positional alignment — the honest
+                    // answer is the snapshot alone rather than a graft at
+                    // a guessed position. The problems path below already
+                    // screams about the dropped rows.
+                    messages = snapshot_messages;
+                }
+            }
+            if !problems.is_empty() {
+                let summary = format!(
+                    "{} transcript row(s) of this session failed to load and were dropped",
+                    problems.len()
+                );
+                let _ = events.send(RuntimeEvent::Error(format!("{summary}: {}", problems.join("; "))));
+                messages.push(Message::user(format!(
+                    "[opaline] {summary} — the session continues with partial memory. \
+                     Anything you cannot see in this transcript did not happen as far as you know; \
+                     re-verify before building on assumptions about earlier work."
+                )));
+            }
+            messages
+        }
+        Err(e) => {
+            // A dead database is not amnesia-shaped corruption — there is
+            // no honest transcript to continue from, and the driver will
+            // fail the next persist loudly anyway. Empty memory with a
+            // screamed warning beats a silent lie.
+            let _ = events.send(RuntimeEvent::Error(format!(
+                "transcript store unreadable ({e:#}) — starting with empty memory"
+            )));
+            Vec::new()
+        }
+    }
+}
+
+/// The honest close-out status for a finished turn: the stop reason IS
+/// the status. "done" claims completion — an interrupted or leash-cut
+/// turn is neither, and the transcript browser has no business rendering
+/// them alike.
+fn honest_turn_status(stop: &str) -> &'static str {
+    match stop {
+        "interrupted" => "interrupted",
+        "leash-limit" => "leash-limit",
+        _ => "done",
+    }
+}
+
+/// Is this provider error plausibly caused by the transcript's CONTENT —
+/// the only errors for which reverting an in-flight edit makes sense.
+/// Network failures, rate limits and server crashes say nothing about the
+/// edit's validity: reverting on them destroys good work for a transport
+/// blip. The negative list wins over the positive — a 400-shaped message
+/// embedded in a timeout report is still a timeout.
+fn is_shape_rejection(err: &str) -> bool {
+    let e = err.to_lowercase();
+    const TRANSPORT: &[&str] = &[
+        "timeout", "timed out", "connection", "refused", "dns", "eof", "reset",
+        "429", "rate limit", "too many requests", "502", "503", "500 ", "unavailable",
+    ];
+    if TRANSPORT.iter().any(|t| e.contains(t)) {
+        return false;
+    }
+    e.contains("400") || e.contains("invalid") || is_context_overflow(err)
+}
+
+fn is_context_overflow(error: &str) -> bool {
+    let e = error.to_lowercase();
+    [
+        "context length",
+        "context_length",
+        "maximum context",
+        "context window",
+        "prompt is too long",
+        "input token count",
+        "too many input tokens",
+        "payload too large",
+        "request too large",
+        // llama.cpp verbatim: "request (N tokens) exceeds the available
+        // context size (M tokens)" — plus its structured type
+        // exceed_context_size_error when the JSON body rides the error
+        // chain. The LOCAL inference engine's wording is the one the
+        // emergency path cannot afford to miss.
+        "context size",
+        "context_size",
+    ]
+    .iter()
+    .any(|signature| e.contains(signature))
 }
 
 impl AgentRuntime {
@@ -1150,6 +2451,169 @@ fn summarize_args(args: &Value) -> String {
     }
 }
 
+/// Lightweight JSON-schema validation for tool arguments: required keys
+/// and primitive types only. Not a full validator — the goal is catching
+/// the two failure shapes local models actually produce (a missing
+/// mandatory field, a stringified scalar like count:"5") cheaply enough
+/// to run on every call, BEFORE anything executes. Compound types
+/// (oneOf/anyOf, arrays of types) pass — false acceptance is the design
+/// direction here, false rejection would break legitimate calls.
+/// O4-09: deep recursive validation against the supported JSON-Schema
+/// subset. The flat validator this replaces checked only top-level
+/// `required` and primitive `type` — a malformed nested argument went
+/// into execution and failed deep inside the tool with an error the
+/// model could not map back to its mistake. Violations are collected
+/// with their dotted/indexed paths and reported as a short structured
+/// list (capped — the feedback exists to guide the repair, not to dump
+/// the schema into context). A broken or absent schema degrades to
+/// permissive: schemas are authored by us, and a bug in one must not
+/// freeze the tool it describes.
+pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
+    if !args.is_object() {
+        return Err(format!("arguments must be a JSON object, got {}", json_kind(args)));
+    }
+    if !schema.is_object() {
+        return Ok(());
+    }
+    let mut violations = Vec::new();
+    validate_value(schema, args, "", &mut violations, 0);
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        let shown: Vec<String> = violations.iter().take(5).cloned().collect();
+        let more = violations.len().saturating_sub(5);
+        let suffix = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        Err(format!("{}{suffix}", shown.join("; ")))
+    }
+}
+
+fn validate_value(schema: &Value, value: &Value, path: &str, violations: &mut Vec<String>, depth: usize) {
+    // Pathological nesting is a model-emitted denial-of-service shape;
+    // beyond this depth the structure is wrong regardless of content.
+    if depth > 24 {
+        violations.push(format!("{path}: nesting deeper than 24 levels"));
+        return;
+    }
+    let here = if path.is_empty() { "<root>".to_string() } else { path.to_string() };
+
+    // enum first: membership is the tightest constraint and its failure
+    // message is the most actionable one.
+    if let Some(variants) = schema.get("enum").and_then(Value::as_array) {
+        if !variants.iter().any(|v| v == value) {
+            let readable: Vec<String> = variants.iter().take(6).map(|v| v.to_string()).collect();
+            violations.push(format!("{here}: expected one of [{}], got {}", readable.join(", "), json_kind(value)));
+            return;
+        }
+    }
+
+    // type — single string or union list, integral-float counts as integer
+    if let Some(type_spec) = schema.get("type") {
+        let matches_one = |declared: &str| -> bool {
+            match declared {
+                "string" => value.is_string(),
+                "integer" => {
+                    value.is_i64()
+                        || value.is_u64()
+                        || value.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite())
+                }
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "null" => value.is_null(),
+                _ => true,
+            }
+        };
+        let ok = match type_spec {
+            Value::String(declared) => matches_one(declared),
+            Value::Array(declared) => declared.iter().filter_map(Value::as_str).any(matches_one),
+            _ => true,
+        };
+        if !ok {
+            let want = match type_spec {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|"),
+                _ => "typed".into(),
+            };
+            violations.push(format!("{here}: expected {want}, got {}", json_kind(value)));
+            return; // type mismatch makes deeper checks noise
+        }
+    }
+
+    // numeric bounds
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
+            if n < min {
+                violations.push(format!("{here}: {n} below minimum {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
+            if n > max {
+                violations.push(format!("{here}: {n} above maximum {max}"));
+            }
+        }
+    }
+
+    // string bounds
+    if let Some(s) = value.as_str() {
+        if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) < min {
+                violations.push(format!("{here}: shorter than minLength {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maxLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) > max {
+                violations.push(format!("{here}: longer than maxLength {max}"));
+            }
+        }
+    }
+
+    // object recursion
+    if let Some(obj) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(key) {
+                    violations.push(format!("{here}: missing required field '{key}'"));
+                }
+            }
+        }
+        for (key, v) in obj {
+            let child_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+            match properties.and_then(|p| p.get(key)) {
+                Some(prop_schema) => validate_value(prop_schema, v, &child_path, violations, depth + 1),
+                None => {
+                    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                        violations.push(format!("{child_path}: not in schema (additionalProperties is false)"));
+                    }
+                }
+            }
+        }
+    }
+
+    // array recursion
+    if let Some(arr) = value.as_array() {
+        if let Some(item_schema) = schema.get("items") {
+            if item_schema.is_object() {
+                for (i, item) in arr.iter().enumerate() {
+                    validate_value(item_schema, item, &format!("{here}[{i}]"), violations, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 #[cfg(test)]
 mod compaction_tests {
     //! Regression for the Cyrillic compaction panic: byte-cap truncation
@@ -1189,9 +2653,10 @@ mod compaction_tests {
             "test-model",
             dir.path().to_path_buf(),
         )
-        // Tiny window: compaction fires on a small history — the test
-        // exercises the logic, not the default constant.
-        .with_context_window(4096);
+        // Window sized so the fixture sits between the 75% budget and the
+        // 100% wall: the tombstone path runs, the emergency drop — which
+        // would REMOVE the tombstoned messages — does not.
+        .with_context_window(16384);
 
         // "x" + 1024 Cyrillic 'а' (2 bytes each) = 2049 bytes where byte
         // 2048 is the SECOND byte of the final character — the exact input
@@ -1210,7 +2675,7 @@ mod compaction_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         // The regression assertion is that this RETURNS rather than
         // panicking — before the fix the driver died exactly here.
-        rt.maybe_compact("s", 1, &mut history, &events_tx).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
 
         let compacted_any = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.ends_with("[compacted]")))
@@ -1228,6 +2693,820 @@ mod compaction_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_tombstones_old_arguments_and_reasoning() {
+        // The quiet giants: a write_file payload and a reasoning mountain
+        // both live in history forever after the first-stage compaction —
+        // the exact reason chats stayed over budget and the turn died with
+        // the provider's context error anyway. 9 messages with keep_tail 4
+        // puts the giants in the old span while the tail stays whole; the
+        // size lands between the 75% budget and the 100% wall, so ONLY the
+        // tombstone stages run — the emergency drop is a separate test.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(32768);
+
+        let big_payload = "x".repeat(4000);
+        let big_reasoning = "ы".repeat(3000);
+        let mut history = vec![Message::user("задача")];
+        history.push(Message {
+            role: opaline_providers::Role::Assistant,
+            parts: vec![
+                Part::Reasoning { text: big_reasoning.clone() },
+                Part::ToolCall { id: "c1".into(), name: "write_file".into(), arguments: serde_json::json!({ "path": "f.txt", "content": big_payload }) },
+            ],
+        });
+        history.push(Message {
+            role: opaline_providers::Role::Tool,
+            parts: vec![Part::ToolResult { call_id: "c1".into(), content: big_payload.clone(), is_error: false }],
+        });
+        for i in 0..6 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::Reasoning { text: format!("r{i}{}", "ы".repeat(1000)) }],
+            });
+        }
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
+
+        let compacted_args = history.iter().any(|m| {
+            m.parts.iter().any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some()))
+        });
+        assert!(compacted_args, "old tool-call arguments tombstoned");
+        let old_reasoning_gone = history
+            .iter()
+            .take(5)
+            .all(|m| m.parts.iter().all(|p| !matches!(p, Part::Reasoning { .. })));
+        assert!(old_reasoning_gone, "old reasoning dropped, not carried forever");
+        let recent_reasoning_kept = history
+            .iter()
+            .skip(5)
+            .any(|m| m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })));
+        assert!(recent_reasoning_kept, "the tail keeps its recent reasoning");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "Compacted event emitted");
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_drops_the_middle_and_keeps_the_task() {
+        // 100% case: even after tombstones the history would not fit — the
+        // middle span is physically dropped, the task and the tail stay,
+        // and the dropped story is pressed into a note on the first message.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        // Small window so the tombstoned history still cannot fit.
+        .with_context_window(4096);
+
+        let chunk = "x".repeat(150);
+        let mut history = vec![Message::user("важная задача")];
+        for i in 0..30 {
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{chunk}"), // under the tombstone line — the drop itself is the mechanism under test
+                    is_error: false,
+                }],
+            });
+        }
+        let n_before = history.len();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        assert!(history.len() < n_before, "the middle span was physically dropped: {} -> {}", n_before, history.len());
+        assert_eq!(history[0].role, opaline_providers::Role::User, "the task survives");
+        let first_text = history[0]
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                Part::Text { text } if text.contains("dropped") => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the drop note is on the first message");
+        assert!(first_text.contains("evidence index"), "the note points at retrieval");
+        // Post-drop the next request fits the ordinary budget — the tail
+        // (recent results, kept whole by design) plus the task plus the note.
+        let size: usize = history
+            .iter()
+            .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        assert!(size < 4096 * 3 / 4, "post-drop history fits the budget: {size}");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "Compacted event emitted");
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_never_orphans_tool_results_at_the_cut() {
+        // The arithmetic split (len - max(len/3, 4)) lands INSIDE a tool
+        // round for most transcript shapes: drain(1..split) would keep a
+        // tail opening with results whose calls were just dropped — the
+        // strict wire grammars reject that outright and the overflow retry
+        // 400s for a brand-new reason. The cut must walk forward past the
+        // result group instead.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // 1 user + 12 rounds of (assistant call + one result) + trailing
+        // user = 26 messages; keep_tail = max(26/3, 4) = 8, arithmetic
+        // split = 18 — the RESULT of the call at 17, dead mid-round.
+        let chunk = "y".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for i in 0..12 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{chunk}"),
+                    is_error: false,
+                }],
+            });
+        }
+        history.push(Message::user("продолжай"));
+        assert_eq!(history.len(), 26, "fixture arithmetic changed — recheck the split position");
+        assert!(
+            matches!(history[18].role, opaline_providers::Role::Tool),
+            "arithmetic split must land on a result message — the bug position"
+        );
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        let violations = opaline_providers::validate_wire_grammar(&history);
+        assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
+        assert!(
+            !matches!(history.get(1).map(|m| &m.role), Some(opaline_providers::Role::Tool)),
+            "the kept tail must not open with an orphaned result"
+        );
+        // The cut walked FORWARD: the call at arithmetic-17 and its result
+        // at 18 dropped together — verify no surviving result lacks its
+        // call anywhere in the transcript (the grammar validator checks the
+        // opening; this sweeps the whole tail).
+        let call_ids: std::collections::HashSet<String> = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                Part::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolResult { call_id, .. } = part {
+                    assert!(call_ids.contains(call_id), "orphaned result {call_id} survived the cut");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emergency_compact_swallows_a_straddled_parallel_batch_whole() {
+        // Parallel batches are the O1 shape: one assistant message with
+        // several calls, then a contiguous group of results. A split
+        // landing on the MIDDLE result must drop the whole group — the
+        // calls and every sibling result — not just the prefix.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // Rounds of one assistant with THREE parallel calls + three
+        // results (4 messages per round). len = 1 + 6*4 + 1 = 26,
+        // keep_tail = 8, arithmetic split = 18. Round r occupies
+        // 1+4(r-1) .. 4+4(r-1): round 5 = 17(call) 18,19,20(results) —
+        // split 18 is the FIRST result of the straddled batch.
+        let chunk = "z".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for r in 0..6 {
+            let calls: Vec<Part> = (0..3)
+                .map(|k| Part::ToolCall {
+                    id: format!("r{r}c{k}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "f"}),
+                })
+                .collect();
+            history.push(Message { role: opaline_providers::Role::Assistant, parts: calls });
+            for k in 0..3 {
+                history.push(Message {
+                    role: opaline_providers::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call_id: format!("r{r}c{k}"),
+                        content: format!("{r}.{k}:{chunk}"),
+                        is_error: false,
+                    }],
+                });
+            }
+        }
+        history.push(Message::user("продолжай"));
+        assert_eq!(history.len(), 26, "fixture arithmetic changed — recheck the split position");
+        assert!(
+            matches!(history[18].role, opaline_providers::Role::Tool),
+            "arithmetic split must land inside the parallel batch"
+        );
+
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+
+        let violations = opaline_providers::validate_wire_grammar(&history);
+        assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
+        // No partial survival: either the batch round is whole in the tail
+        // or absent — a count of surviving r4-prefixed ids must be 0 or 3+3.
+        let surviving_r4_results = history
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter(|p| matches!(p, Part::ToolResult { call_id, .. } if call_id.starts_with("r4")))
+            .count();
+        assert!(
+            surviving_r4_results == 0 || surviving_r4_results == 3,
+            "the straddled batch must survive whole or not at all, got {surviving_r4_results} results"
+        );
+    }
+
+    /// Evidence rows reference sessions(id) — a bare compact() test has
+    /// no driver to ensure the row, so inserts would silently fail the FK.
+    fn ensure_session_row(store: &opaline_storage::Store, id: &str) {
+        store
+            .lock()
+            .execute(
+                "INSERT OR IGNORE INTO sessions (id, workspace, model, provider, permission_mode, created_at, updated_at) VALUES (?1, 'w', 'm', 'p', 'auto', 1, 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compaction_tombstones_carry_real_evidence_ids() {
+        // The 512B..8KB band never spilled at execution time, so the old
+        // "in the evidence index" tombstone pointed at nothing — the bytes
+        // existed nowhere. The tombstone must cite the id of the row the
+        // original was preserved into, and the fetch must return the exact
+        // original bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(16384);
+
+        let body = "q".repeat(2000); // above the tombstone floor, below the execution-time spill cap
+        let mut history = vec![Message::user("задача")];
+        for i in 0..8 {
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("marker-{i}:{body}"),
+                    is_error: false,
+                }],
+            });
+        }
+        ensure_session_row(&store, "sess-ev");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-ev", 1, &mut history, &events_tx, false).await.unwrap();
+
+        let evidence = opaline_storage::EvidenceStore::new(store.clone());
+        let mut verified = 0;
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolResult { content, .. } = part {
+                    if let Some(cap) = content.strip_prefix("[compacted — full output is evidence #") {
+                        let id: i64 = cap.split([';', ' ']).next().unwrap().parse().expect("tombstone carries a numeric id");
+                        let fetched = evidence.fetch(id, 0, 1 << 20).unwrap().expect("evidence row exists");
+                        assert!(fetched.starts_with("marker-"), "the original bytes are intact, got: {:.60}", fetched);
+                        assert!(fetched.len() > 2000, "the FULL output is preserved, not a preview: {} bytes", fetched.len());
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(verified >= 4, "the tombstoned middle rows all verify, got {verified}");
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_write_payload_arguments_byteperfect() {
+        // write_file payloads are the catastrophic case: the file body
+        // exists ONLY in the call arguments until the write lands — the
+        // old 400-char preview destroyed user work product beyond recovery.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(16384);
+
+        let file_body = "fn main() {}\n".repeat(1600); // ~22KB — the DoD size class
+        let original_args = serde_json::json!({"path": "src/main.rs", "content": file_body});
+        let original_json = serde_json::to_string(&original_args).unwrap();
+        let mut history = vec![Message::user("задача")];
+        for i in 0..8 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("w{i}"),
+                    name: "write_file".into(),
+                    arguments: original_args.clone(),
+                }],
+            });
+        }
+        ensure_session_row(&store, "sess-w");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-w", 1, &mut history, &events_tx, false).await.unwrap();
+
+        // Every tombstoned call carries a real evidence id, and the fetch
+        // returns the original arguments byte-for-byte.
+        let evidence = opaline_storage::EvidenceStore::new(store.clone());
+        let mut verified = 0;
+        for msg in &history {
+            for part in &msg.parts {
+                if let Part::ToolCall { arguments, .. } = part {
+                    if let Some(id) = arguments.get("_evidence_id").and_then(|v| v.as_i64()) {
+                        let fetched = evidence.fetch(id, 0, 1 << 20).unwrap().expect("evidence row exists");
+                        assert_eq!(fetched, original_json, "write payload preserved byte-perfect");
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(verified >= 4, "the write payloads in the compacted span all verify, got {verified}");
+        assert!(
+            history.iter().flat_map(|m| m.parts.iter()).any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some())),
+            "the arguments were actually compacted — the test is exercising the tombstone path"
+        );
+    }
+
+    #[tokio::test]
+    async fn emergency_drop_preserves_even_small_tool_outputs() {
+        // The drop is destruction: outputs UNDER the tombstone floor were
+        // never truncated in place, so the drain erased them without a
+        // trace while the note claimed the evidence index held them.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+
+        // Big enough results in the tail to force the drop; SMALL unique
+        // results in the middle — the exact bytes the drain used to erase.
+        let big = "y".repeat(800);
+        let mut history = vec![Message::user("задача")];
+        for i in 0..12 {
+            history.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            let content = if i < 6 { format!("small-unique-{i}:{}", "s".repeat(200)) } else { format!("{i}:{big}") };
+            history.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult { call_id: format!("c{i}"), content, is_error: false }],
+            });
+        }
+        history.push(Message::user("продолжай"));
+
+        ensure_session_row(&store, "sess-drop");
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        rt.compact("sess-drop", 1, &mut history, &events_tx, true).await.unwrap();
+        assert!(history.len() < 26, "the drop actually happened");
+
+        // Every small unique output is retrievable from evidence — query
+        // the index for each exact byte sequence.
+        let conn = store.lock();
+        for i in 0..6 {
+            let expected = format!("small-unique-{i}:{}", "s".repeat(200));
+            let found: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM evidence WHERE session_id = 'sess-drop' AND content = ?1",
+                    rusqlite::params![expected],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            assert!(found, "small output {i} preserved byte-perfect in evidence");
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_survives_restart_as_compressed_context() {
+        // The DoD shape: a long session compacts, the driver is recreated
+        // (restart), and the reloaded working history is the COMPRESSED
+        // one — tombstones and the drop note, not the resurrected raw
+        // flood — while the append-only audit in the store keeps every
+        // original row untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let sessions = crate::session::SessionStore::new(store.clone());
+        sessions.create_session("sess-persist", "w", "m", "auto").unwrap();
+
+        // A long raw session, persisted row by row the way the runtime does.
+        let big = "z".repeat(900);
+        let mut raw = vec![Message::user("первая задача — полная формулировка")];
+        for i in 0..12 {
+            raw.push(Message {
+                role: opaline_providers::Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("f{i}")}),
+                }],
+            });
+            raw.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult {
+                    call_id: format!("c{i}"),
+                    content: format!("{i}:{big}"),
+                    is_error: false,
+                }],
+            });
+        }
+        for m in &raw {
+            sessions.append_message("sess-persist", 1, m).unwrap();
+        }
+        let raw_count = raw.len();
+
+        // Load + compact as the live driver would.
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(4096);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut history = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(history.len(), raw_count, "pre-compaction load is the full raw transcript");
+        rt.compact("sess-persist", 1, &mut history, &events_tx, true).await.unwrap();
+        let compacted_len = history.len();
+        assert!(compacted_len < raw_count, "compaction shrank the working copy");
+
+        // The restart: a fresh load must produce the compressed view, not
+        // the raw flood.
+        let reloaded = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(
+            reloaded.len(),
+            compacted_len,
+            "the restart keeps the compressed context: {} vs raw {}",
+            reloaded.len(),
+            raw_count
+        );
+        // Emergency compaction drops the tombstoned middle wholesale —
+        // the restart marker is the drop NOTE pressed into the first
+        // message (tombstone-shaped evidence ids are pinned by the
+        // non-emergency tests above).
+        let noted = reloaded
+            .first()
+            .map(|m| {
+                m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("dropped")))
+            })
+            .unwrap_or(false);
+        assert!(noted, "the compaction note survived the restart");
+        // The bulk content of the dropped middle must NOT be back.
+        let resurrected = reloaded
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .any(|p| matches!(p, Part::ToolResult { content, .. } if content.starts_with("3:")));
+        assert!(!resurrected, "the compacted-away middle stays compacted after restart");
+
+        // The audit is untouched: every raw row still in the store.
+        let count: i64 = store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = 'sess-persist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count as usize, raw_count, "the append-only audit lost nothing");
+
+        // New work after the compaction loads raw behind the snapshot.
+        sessions.append_message("sess-persist", 2, &Message::user("новое сообщение после компакции")).unwrap();
+        let reloaded2 = load_history_loudly(&sessions, "sess-persist", &events_tx);
+        assert_eq!(reloaded2.len(), compacted_len + 1, "the post-compaction tail appends behind the snapshot");
+        let last = reloaded2.last().unwrap();
+        assert!(
+            last.parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("после компакции"))),
+            "the newest message is intact at the tail"
+        );
+    }
+
+    #[test]
+    fn shape_rejection_classifier_spares_transport_errors() {
+        // Network blips and rate limits say nothing about an edit's validity.
+        for transport in [
+            "connection refused",
+            "request timed out after 30s",
+            "429 too many requests",
+            "rate limit exceeded",
+            "502 bad gateway",
+            "error sending request: eof",
+        ] {
+            assert!(
+                !is_shape_rejection(transport),
+                "transport error must not trigger edit revert: {transport}"
+            );
+        }
+        for shape in [
+            "400 Bad Request: invalid messages",
+            "invalid_request_error",
+            "context length exceeded",
+        ] {
+            assert!(is_shape_rejection(shape), "shape error triggers revert: {shape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_measurement_drives_compaction_not_byte_estimates() {
+        // The byte estimate overestimates tokens ~4x by design — with the
+        // real measurement in hand it must stop being the authority. Two
+        // sides of the same coin:
+        // (a) byte size small, but measured tokens near the wall — compaction
+        //     MUST fire (the bytes were blind to the real pressure);
+        // (b) byte size enormous, but measured tokens comfortable — compaction
+        //     MUST NOT fire (the bytes were panicking over nothing).
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        ensure_session_row(&store, "sess-tok");
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(10_000 * 4); // 10k tokens in the byte scale
+
+        let mk_history = |n: usize, byte_size: usize| -> Vec<Message> {
+            let mut h = vec![Message::user("задача")];
+            for i in 0..n {
+                h.push(Message {
+                    role: opaline_providers::Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        call_id: format!("c{i}"),
+                        content: "x".repeat(byte_size),
+                        is_error: false,
+                    }],
+                });
+            }
+            h
+        };
+        let size_of = |h: &[Message]| -> usize {
+            h.iter().map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0)).sum()
+        };
+
+        // (a) small byte footprint, but the last measured request was 7.8k
+        // tokens of a 10k window — over the 75% proactive line.
+        let mut h_small = mk_history(3, 100);
+        let baseline = size_of(&h_small);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_small, &tx, 100, 7_800, baseline).await.unwrap();
+        let compacted = { let mut saw = false; while let Ok(ev) = rx.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(compacted, "real token pressure must trigger compaction even when bytes look tiny");
+
+        // (b) huge byte footprint — 60KB of history would trip the byte
+        // budget instantly — but measured tokens are 2k of 10k: the server
+        // itself said the request is comfortable, and the truth of tokens
+        // is that dense repetitive content compresses far past 4 chars.
+        let mut h_big = mk_history(30, 2000);
+        let baseline_big = size_of(&h_big);
+        let len_before = h_big.len();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_big, &tx2, 100, 2_000, baseline_big).await.unwrap();
+        let compacted2 = { let mut saw = false; while let Ok(ev) = rx2.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(!compacted2, "comfortable measured tokens must not compact on byte panic");
+        assert_eq!(h_big.len(), len_before, "history untouched");
+
+        // (c) growth since the measurement counts: tokens measured at 5k
+        // but the tail since grew by ~14KB — over 3k estimated new tokens —
+        // projection crosses the line.
+        let mut h_grow = mk_history(3, 100);
+        let base = size_of(&h_grow);
+        h_grow.push(Message {
+            role: opaline_providers::Role::Tool,
+            parts: vec![Part::ToolResult { call_id: "g".into(), content: "y".repeat(14_000), is_error: false }],
+        });
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        rt.maybe_compact("sess-tok", 1, &mut h_grow, &tx3, 100, 5_000, base).await.unwrap();
+        let compacted3 = { let mut saw = false; while let Ok(ev) = rx3.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
+        assert!(compacted3, "tail growth since the measurement must project into the budget");
+    }
+
+    #[tokio::test]
+    async fn compaction_invalidates_the_stale_measurement() {
+        // Regression lock for the retrigger loop: the measurement predates
+        // the compression, and trusting it again would compact on every
+        // iteration of the same turn. The caller resets to the byte
+        // fallback for exactly one call — asserted here as a contract
+        // documentation, since the reset lives at the turn loop.
+        // (The loop-level behavior is exercised by the scripted-provider
+        // drive tests; this test pins that maybe_compact reports honestly.)
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        ensure_session_row(&store, "sess-inv");
+        let rt = AgentRuntime::new(
+            Arc::new(ScriptedProvider),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        .with_context_window(10_000 * 4);
+
+        let mut h = vec![Message::user("задача")];
+        for i in 0..6 {
+            h.push(Message {
+                role: opaline_providers::Role::Tool,
+                parts: vec![Part::ToolResult { call_id: format!("c{i}"), content: "x".repeat(600), is_error: false }],
+            });
+        }
+        let size: usize = h.iter().map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0)).sum();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let did = rt.maybe_compact("sess-inv", 1, &mut h, &tx, 100, 9_000, size).await.unwrap();
+        assert!(did, "over-pressure reports the compaction it ran");
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let did2 = rt.maybe_compact("sess-inv", 1, &mut h, &tx2, 100, 0, 0).await.unwrap();
+        assert!(!did2, "with no measurement the small post-compaction bytes stay put");
+    }
+
+    #[test]
+    fn overflow_signatures_match_all_provider_wordings() {
+        for sample in [
+            "Error 400: This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens.",
+            "invalid_request_error: context_length_exceeded",
+            "400 prompt is too long: 250000 tokens > 200000 maximum",
+            "The input token count (130000) exceeds the maximum number of tokens allowed (128000).",
+            "request (15014 tokens) exceeds the available context size (8192 tokens), try increasing it",
+            "413 Payload Too Large",
+        ] {
+            assert!(is_context_overflow(sample), "must match: {sample}");
+        }
+        for not_overflow in [
+            "429 Too Many Requests: rate limited",
+            "quota exceeded for billing period",
+            "connection refused",
+            "invalid api key",
+        ] {
+            assert!(!is_context_overflow(not_overflow), "must NOT match (quota/net are different walls): {not_overflow}");
+        }
+    }
+
+    /// The rescue path end-to-end through the real drive loop: the provider
+    /// rejects the FIRST request with a context-overflow error — the
+    /// authoritative 100% signal our byte estimate can miss — the runtime
+    /// compacts hard and retries, and the turn completes instead of dying.
+    #[tokio::test]
+    async fn provider_overflow_error_triggers_compact_and_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OverflowOnce {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for OverflowOnce {
+            async fn stream_completion(&self, _req: CompletionRequest) -> anyhow::Result<EventStream> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    return Err(anyhow::anyhow!(
+                        "400 This model's maximum context length is 32768 tokens. However, your messages resulted in 40000 tokens."
+                    ));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    ProviderEvent::TextDelta("recovered".into()),
+                    ProviderEvent::Done { stop_reason: "end_turn".into() },
+                ])))
+            }
+            fn name(&self) -> &str {
+                "overflow-once"
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(OverflowOnce { calls: AtomicUsize::new(0) });
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let rt = AgentRuntime::new(
+            provider.clone(),
+            vec![],
+            store.clone(),
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        );
+        SessionStore::new(store.clone())
+            .create_session("s9", &dir.path().display().to_string(), "test-model", "full-auto")
+            .unwrap();
+
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        // run() takes the runtime by Arc — the driver task holds it.
+        let (control, handle) = Arc::new(rt).run("s9".into(), "system".into(), events_tx).await;
+        control.send("задача");
+        // Headless-send discipline: the driver idles for input otherwise.
+        drop(control);
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the turn finishes inside the timeout")
+            .unwrap()
+            .expect("the turn SUCCEEDS — the rescue turned the provider's rejection into a retry");
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "exactly one retry after the overflow");
+        let saw_compacted = {
+            let mut saw = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(ev, RuntimeEvent::Compacted { .. }) {
+                    saw = true;
+                }
+            }
+            saw
+        };
+        assert!(saw_compacted, "the Compacted event explains the seam to the UI");
     }
 }
 

@@ -56,7 +56,21 @@ pub struct SubagentTool {
     /// it) plus the subagent addendum — a child that cannot see the
     /// vault's lessons re-learns them at token cost.
     system_prompt: String,
+    /// The parent's prompt WITHOUT the generic subagent addendum — role
+    /// profiles replace the addendum with their own instructions, so the
+    /// raw base must survive separately.
+    base_system_prompt: String,
     hooks: crate::hooks::HookSet,
+    /// The parent provider entry's declared context budget — the child
+    /// runs on the same provider/model, so it inherits the same window.
+    context_window_bytes: Option<usize>,
+    /// Monotonic child counter — with turn_seq and the instance salt it
+    /// makes child session ids unique by construction, not by clock luck.
+    sub_counter: std::sync::atomic::AtomicUsize,
+    /// Random per-instance salt: two SubagentTool instances created for
+    /// the same parent session (rebuilds, clones) must still never mint
+    /// the same child id.
+    instance_salt: u64,
 }
 
 const ADDENDUM: &str = "\n\nYou are a SUBAGENT completing one delegated task inside a larger session. \
@@ -85,9 +99,20 @@ impl SubagentTool {
             handler,
             model,
             workspace,
+            base_system_prompt: system_prompt.clone(),
             system_prompt: format!("{system_prompt}{ADDENDUM}"),
             hooks,
+            context_window_bytes: None,
+            sub_counter: std::sync::atomic::AtomicUsize::new(0),
+            instance_salt: fastrand::u64(..),
         }
+    }
+
+    /// The parent provider's declared context budget, applied to every
+    /// child runtime this tool constructs.
+    pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
+        self.context_window_bytes = bytes;
+        self
     }
 }
 
@@ -115,6 +140,24 @@ impl Tool for SubagentTool {
                     "description": {
                         "type": "string",
                         "description": "Short label for the interface — what this subagent is doing"
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Role profile slug from .opaline/agents/ (or built-in: explore, implementer) — narrows the child's toolset structurally to the role's allow_tools"
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional further narrowing — tool names the child may use; can only RESTRICT beyond the profile, never widen"
+                    },
+                    "handoff": {
+                        "type": "object",
+                        "properties": {
+                            "goal": {"type": "string"},
+                            "deliverable": {"type": "string"},
+                            "constraints": {"type": "array", "items": {"type": "string"}}
+                        },
+                        "description": "Structured delegation card — goal, expected deliverable, hard constraints"
                     }
                 },
                 "required": ["prompt"]
@@ -128,18 +171,103 @@ impl Tool for SubagentTool {
         RiskClass::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        // `Read` risk notwithstanding, a child agent runs Write/Destructive
+        // tools in the shared workspace through the shared engine — two of
+        // them in one FuturesUnordered poll edit the same tree and, before
+        // the counter-based id, collided on a millisecond-derived child
+        // session id, mixing two transcripts into one SQLite session row
+        // (INSERT OR IGNORE swallowed the collision silently). Delegation
+        // is never a side-effect-free read.
+        false
+    }
+
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
             return Ok(opaline_tools::error_output("missing required argument: prompt"));
         };
         let description = args.get("description").and_then(Value::as_str).unwrap_or("subtask");
 
-        // Child session: real row, inspectable transcript. The counter is
-        // time-based because ctx carries no per-session sequence for this.
+        // O5-08: role profiles narrow the child STRUCTURALLY. The chain of
+        // ceilings, tightest first: the parent's own toolset is the hard
+        // outer bound nothing stretches; a profile intersects it down to
+        // the role's craft; `allowed_tools` in the call can only restrict
+        // further. A tool absent from the constructed vec does not exist
+        // for the child — no permission shortcut or prompt trick reaches it.
+        let (profiles, profile_problems) = crate::agent_profiles::load_profiles(&self.workspace);
+        let mut profile_instructions: Option<String> = None;
+        let mut ceiling: Option<Vec<String>> = None;
+        if let Some(slug) = args.get("profile").and_then(Value::as_str) {
+            match profiles.iter().find(|p| p.slug == slug) {
+                Some(profile) => {
+                    ceiling = Some(profile.allow_tools.clone());
+                    profile_instructions = Some(profile.instructions.clone());
+                }
+                None => {
+                    let available: Vec<&str> = profiles.iter().map(|p| p.slug.as_str()).collect();
+                    return Ok(opaline_tools::error_output(format!(
+                        "unknown subagent profile '{slug}'. Available: {}{}",
+                        if available.is_empty() { "(none)".into() } else { available.join(", ") },
+                        if profile_problems.is_empty() { String::new() } else { format!(" — also, broken profiles: {}", profile_problems.join("; ")) }
+                    )));
+                }
+            }
+        }
+        // Requested narrowing: every name must exist in the parent's set —
+        // an unknown name is almost always a hallucinated tool, and silently
+        // dropping it would let the parent believe the child had a gate it
+        // never did.
+        let mut requested: Option<Vec<String>> = None;
+        if let Some(arr) = args.get("allowed_tools").and_then(Value::as_array) {
+            let mut names = Vec::new();
+            for v in arr.iter().filter_map(Value::as_str) {
+                if !self.tools.iter().any(|t| t.name() == v) {
+                    return Ok(opaline_tools::error_output(format!(
+                        "allowed_tools names '{v}' which is not a tool the parent holds — narrowing cannot invent tools"
+                    )));
+                }
+                names.push(v.to_string());
+            }
+            requested = Some(names);
+        }
+        let parent_names: Vec<String> = self.tools.iter().map(|t| t.name().to_string()).collect();
+        let child_names = crate::agent_profiles::intersect_tool_names(
+            &parent_names,
+            ceiling.as_deref(),
+            requested.as_deref(),
+        );
+        let child_tools: Vec<Arc<dyn Tool>> = self
+            .tools
+            .iter()
+            .filter(|t| child_names.iter().any(|n| n == t.name()))
+            .cloned()
+            .collect();
+        if child_tools.is_empty() && (ceiling.is_some() || requested.is_some()) {
+            return Ok(opaline_tools::error_output(
+                "the profile/narrowing intersection leaves the child with zero tools — it could only hallucinate; refused",
+            ));
+        }
+        let system_prompt = match &profile_instructions {
+            Some(instructions) => format!("{}
+
+{instructions}", self.base_system_prompt),
+            None => self.system_prompt.clone(),
+        };
+        let prompt = crate::agent_profiles::render_handoff_prompt(prompt, args.get("handoff"));
+        let prompt = prompt.as_str();
+
+        // Child session: real row, inspectable transcript. Unique by
+        // construction — turn sequence plus a per-instance atomic counter,
+        // salted at creation with random bits so two SubagentTool instances
+        // (or two sessions sharing a prefix) cannot collide either. The
+        // millisecond-derived id this replaces put two parallel children
+        // into the same SQLite session row.
         let child_id = format!(
-            "{}-sub-{}",
+            "{}-sub-{}-{}-{:x}",
             ctx.session_id,
-            opaline_storage::evidence::now_millis() % 1_000_000
+            ctx.turn_seq,
+            self.sub_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            self.instance_salt
         );
         let sessions = SessionStore::new(self.store.clone());
         if let Err(e) = sessions.create_session(
@@ -153,19 +281,20 @@ impl Tool for SubagentTool {
 
         let runtime = AgentRuntime::new(
             self.provider.clone(),
-            self.tools.clone(),
+            child_tools,
             self.store.clone(),
             self.permissions.clone(),
             self.handler.clone(),
             self.model.clone(),
             self.workspace.clone(),
         )
-        .with_hooks(self.hooks.clone());
+        .with_hooks(self.hooks.clone())
+        .with_context_window_opt(self.context_window_bytes);
 
         // The whole design in one line: awaited directly on this future,
         // so dropping it (parent interrupted) kills the child with it.
         let outcome = runtime
-            .run_delegated(&child_id, &self.system_prompt, prompt)
+            .run_delegated(&child_id, &system_prompt, prompt)
             .await;
 
         match outcome {

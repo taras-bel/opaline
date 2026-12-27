@@ -6,6 +6,70 @@ use ignore::WalkBuilder;
 use opaline_providers::ToolSpec;
 use serde_json::{json, Value};
 
+
+/// Library-level content search — the mechanical pass other subsystems
+/// (variant search O5-10) ride on. Same walker semantics as the Grep
+/// tool: gitignore-aware, binary files skipped by utf8 failure. Returns
+/// (path, 1-based line, content) tuples capped at the given cap — deterministic
+/// order is NOT promised across filesystems, callers sort if they care.
+pub fn grep_paths(root: &std::path::Path, regex: &regex::Regex, cap: usize) -> Vec<(std::path::PathBuf, usize, String)> {
+    let mut matches: Vec<(std::path::PathBuf, usize, String)> = Vec::new();
+    let walker = WalkBuilder::new(root).hidden(false).build();
+    'outer: for entry in walker.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for (line_no, line) in content.lines().enumerate() {
+            if regex.is_match(line) {
+                matches.push((entry.path().to_path_buf(), line_no + 1, line.to_string()));
+                if matches.len() >= cap {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    matches
+}
+
+/// Library-level file discovery without a UTF-8 requirement. Isolated PoC
+/// copies need binary fixtures too; snapshot diffing uses text_file_paths.
+pub fn file_paths(root: &std::path::Path, cap: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+        if out.len() >= cap {
+            break;
+        }
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Library-level UTF-8 text file discovery with the same gitignore-aware
+/// walker semantics as grep. Security snapshotting uses this to build a
+/// manifest without shelling out or inventing a second ignore engine.
+pub fn text_file_paths(root: &std::path::Path, cap: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+        if out.len() >= cap {
+            break;
+        }
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if std::fs::read_to_string(entry.path()).is_ok() {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
 pub struct Grep;
 
 #[async_trait::async_trait]
@@ -39,7 +103,15 @@ impl Tool for Grep {
         };
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let glob_filter = args.get("glob").and_then(Value::as_str).map(str::to_string);
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(100) as usize;
+        // Result cardinality is user-visible output volume and scan work in
+        // one knob; the model cannot raise it without bound. 500 is generous
+        // for navigation while small enough to keep both memory and context
+        // bounded before the final presentation cap.
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(500) as usize;
 
         let regex = match regex::Regex::new(pattern) {
             Ok(r) => r,
@@ -125,7 +197,11 @@ impl Tool for Glob {
             return Ok(error_output("missing required argument: pattern"));
         };
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .min(500) as usize;
 
         let glob = match globset::GlobBuilder::new(pattern).literal_separator(false).build() {
             Ok(g) => g.compile_matcher(),

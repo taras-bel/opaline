@@ -179,18 +179,36 @@ pub struct PreviewJob {
     child: Child,
     path: PathBuf,
     started: Instant,
+    /// The worker's stdout, drained by a reader thread from birth. The
+    /// previous shape read the pipe only AFTER exit was observed — a
+    /// worker whose JSON outgrew the pipe buffer blocked mid-write, the
+    /// parent saw a "hung" worker, and the deadline killed a perfectly
+    /// healthy parse (image previews are the large ones). Draining
+    /// concurrently removes the deadlock; the buffer is the same bytes,
+    /// just collected by the thread instead of the poll.
+    out: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PreviewJob {
     pub fn spawn(exe: &Path, path: PathBuf) -> std::io::Result<PreviewJob> {
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .arg("--preview-one")
             .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(PreviewJob { child, path, started: Instant::now() })
+        let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let reader = child.stdout.take().map(|mut pipe| {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                *out.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = text;
+            })
+        });
+        Ok(PreviewJob { child, path, started: Instant::now(), out, reader })
     }
 
     pub fn path(&self) -> &Path {
@@ -204,10 +222,15 @@ impl PreviewJob {
     pub fn poll(&mut self) -> Option<(PathBuf, Result<Preview, String>)> {
         match self.child.try_wait() {
             Ok(Some(_status)) => {
-                let mut out = String::new();
-                if let Some(stdout) = &mut self.child.stdout {
-                    let _ = stdout.read_to_string(&mut out);
+                // The reader thread owns the pipe; joining it here is
+                // bounded by pipe EOF (the worker has exited, so EOF is
+                // immediate unless a grandchild inherited stdout — the
+                // worker spawns none). Then the drained buffer is the
+                // same document the old post-exit read produced.
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
                 }
+                let out = self.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
                 let result = match serde_json::from_str::<WorkerOutput>(out.trim()) {
                     Ok(parsed) if parsed.ok => parsed
                         .preview

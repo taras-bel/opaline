@@ -21,8 +21,12 @@ fn kimi_config() -> Option<OpalineConfig> {
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some(api_key),
+        key_source: None,
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
+        text_tools: false, context_window_tokens: None,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -36,9 +40,31 @@ fn kimi_config() -> Option<OpalineConfig> {
 /// %APPDATA% fleet belongs to the user, and parallel tests sharing one
 /// registry would race each other's rows.
 fn fleet_dir_for(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("opaline-test-fleet-{}-{}", std::process::id(), tag));
+    let dir = long_temp_dir().join(format!("opaline-test-fleet-{}-{}", std::process::id(), tag));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The CI runner's TEMP is the 8.3 short form (`C:\Users\RUNNER~1\...`)
+/// and node tooling resolves file URLs through the LONG form — the tilde
+/// ends up percent-encoded as %7E in vite's resolution and every scaffold
+/// test dies with a phantom "does the file exist?". Canonicalizing the
+/// (existing) temp root yields long names; the `\\?\` verbatim prefix is
+/// stripped because the same URL-parsing tooling chokes on it too. This
+/// is a real-user shape as much as a CI one: any Windows account whose
+/// profile path carries non-ASCII or long segments can end up with a
+/// short-name TEMP expansion.
+fn long_temp_dir() -> std::path::PathBuf {
+    let t = std::env::temp_dir();
+    let canon = std::fs::canonicalize(&t).unwrap_or(t);
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(stripped);
+        }
+    }
+    canon
 }
 
 /// Pump frames while real time passes, until the condition holds or the
@@ -82,7 +108,7 @@ fn type_and_click(harness: &mut Harness<OpalineApp>, text: &str, button: &str) {
 #[test]
 fn live_write_flow_with_permission_approval() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -133,7 +159,7 @@ fn live_write_flow_with_permission_approval() {
 #[test]
 fn live_interruption_stops_the_turn() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -162,7 +188,7 @@ fn live_interruption_stops_the_turn() {
 #[test]
 fn live_steering_reaches_the_agent_mid_turn() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -202,7 +228,7 @@ fn live_steering_reaches_the_agent_mid_turn() {
 #[test]
 fn live_sessions_switch_and_resume_history() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -257,7 +283,7 @@ fn live_provider_setup_through_the_ui_itself() {
     let api_key = match std::env::var("OPALINE_API_KEY") {
         Ok(k) => k,
         Err(_) => {
-            eprintln!("OPALINE_API_KEY not set — skipping live test");
+            live_skip("OPALINE_API_KEY not set — live GUI test");
             return;
         }
     };
@@ -321,7 +347,7 @@ fn live_provider_setup_through_the_ui_itself() {
 #[test]
 fn live_image_attachment_vision() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -399,7 +425,7 @@ fn live_image_attachment_vision() {
 #[test]
 fn live_parallel_workspaces_both_complete() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     // The launch dir is a REAL git repository — bootstrap imports it as a
@@ -599,8 +625,12 @@ three
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused".into()),
+        key_source: None,
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
+        text_tools: false, context_window_tokens: None,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -698,8 +728,12 @@ fn quick_switch_palette_jumps_between_workspaces() {
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused".into()),
+        key_source: None,
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
+        text_tools: false, context_window_tokens: None,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -788,8 +822,12 @@ fn run_scripts_stream_into_the_terminal_panel() {
         kind: ProviderKind::OpenAiCompatible,
         base_url: "https://api.moonshot.ai/v1".into(),
         api_key: Some("unused-in-this-test".into()),
+        key_source: None,
         models: vec!["kimi-k3".into()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
+        text_tools: false, context_window_tokens: None,
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -861,7 +899,7 @@ fn run_scripts_stream_into_the_terminal_panel() {
 #[test]
 fn live_queue_waits_for_the_turn_then_runs() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -914,7 +952,7 @@ fn live_queue_waits_for_the_turn_then_runs() {
 #[test]
 fn live_plan_mode_never_writes() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -962,7 +1000,7 @@ fn live_plan_mode_never_writes() {
 #[test]
 fn live_effort_session_completes_and_persists() {
     let Some(config) = kimi_config() else {
-        eprintln!("OPALINE_API_KEY not set — skipping live test");
+        live_skip("OPALINE_API_KEY not set — live GUI test");
         return;
     };
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -1077,9 +1115,22 @@ fn design_studio_project_checks_and_screenshot() {
     harness.click(Role::Button, "Создать проект");
     assert!(pump_until(&mut harness, Duration::from_secs(10), |app| app.debug_workspace_path().join("studio.json").exists()));
     let root = harness.app.debug_workspace_path();
-    let project = opaline_studio::project::StudioProject::open(&root).unwrap();
+    let mut project = opaline_studio::project::StudioProject::open(&root).unwrap();
     let system_id = project.manifest.design_system.clone().expect("the hub's chosen system is recorded");
     let system = opaline_desktop::studio_view::find_system(&system_id).expect("system resolves");
+
+    // This test exercises the LEGACY single-file shape: strip the stack
+    // the hub now scaffolds by default, so the artifact contract and its
+    // index.html checks apply. (The compiled path has its own live test —
+    // design_stack_scaffolds_builds_and_tests_end_to_end.)
+    project.manifest.domain = serde_json::json!({ "brief": project.manifest.domain["brief"].clone() });
+    std::fs::write(
+        root.join(opaline_studio::project::MANIFEST_FILE),
+        serde_json::to_string_pretty(&project.manifest).unwrap(),
+    ).unwrap();
+    std::fs::remove_file(root.join("package.json")).ok();
+    std::fs::remove_dir_all(root.join("src")).ok();
+    std::fs::remove_file(root.join("opaline.json")).ok();
 
     let html = format!(
         "<!doctype html><html><head><style>{}</style></head><body style=\"background:var(--bg, #f5efe6)\"><h1>The Marginalia Review</h1><script>window.__ostudio={{}};</script></body></html>",
@@ -1103,4 +1154,331 @@ fn design_studio_project_checks_and_screenshot() {
     }
     let shot = pump_until(&mut harness, Duration::from_secs(30), |app| app.studio_state.shot.is_some());
     assert!(shot, "screenshot never arrived: {:?}", harness.app.studio_state.shot_error);
+}
+
+/// The full compiled-design loop on a real machine: hub creation with the
+/// stack picked, the scaffold landing at creation, then npm install, the
+/// build and the tests — all through the run panel's own scripts — and
+/// the design checks going green on the real compiled app. Requires
+/// node+npm on PATH (a design workstation has them; CI skips honestly).
+#[test]
+fn design_stack_scaffolds_builds_and_tests_end_to_end() {
+    // Windows resolves npm via PATHEXT (npm.cmd) — spawn through cmd, the
+    // same way the run panel does.
+    let (npm_version, npm_ok) = match std::process::Command::new("cmd").args(["/c", "npm", "--version"]).output() {
+        Ok(out) if out.status.success() => (String::from_utf8_lossy(&out.stdout).trim().to_string(), true),
+        _ => (String::new(), false),
+    };
+    if !npm_ok {
+        eprintln!("npm not on PATH — the compiled-design loop skipped (node is a design workstation requirement)");
+        return;
+    }
+    eprintln!("npm {npm_version} — running install+build+test (minutes)");
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut config = OpalineConfig::default();
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-dstack-{}.json", std::process::id())));
+    let mut app = OpalineApp::new(workspace.path().to_path_buf(), config).with_fleet_dir(fleet_dir_for("design-stack"));
+    app.studio = Some(opaline_desktop::studio_view::StudioPage::Hub);
+    let mut harness = Harness::with(Setup::new().size(1600, 900), app);
+    harness.frame();
+    assert!(pump_until(&mut harness, Duration::from_secs(10), |a| !a.active_workspace_id().is_empty()));
+
+    // The real form: SolidJS + Hono (the picker's defaults are Solid/no
+    // backend — switch the backend to prove the picker drives the output).
+    harness.app.studio_state.form_name = "stack landing".into();
+    harness.app.studio_state.form_backend = "hono".into();
+    harness.frame();
+    harness.click(Role::Button, "Создать проект");
+    assert!(pump_until(&mut harness, Duration::from_secs(15), |a| {
+        a.debug_workspace_path().join("studio.json").exists()
+    }));
+    let root = harness.app.debug_workspace_path();
+
+    // The scaffold landed at creation, on the picked stack.
+    assert!(opaline_design::scaffold::is_scaffolded(&root), "package.json exists");
+    let pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["dependencies"]["solid-js"], "^1.9.0", "the frontend rides");
+    assert_eq!(pkg["dependencies"]["hono"], "^4.6.0", "the backend rides");
+    assert_eq!(pkg["scripts"]["dev:api"], "tsx watch server/index.ts", "the api script rides");
+    let dev = pkg["scripts"]["dev"].as_str().unwrap();
+    assert!(dev.contains("--port"), "the dev server port is baked: {dev}");
+
+    // The run panel must offer the scaffold's own scripts.
+    pump_until(&mut harness, Duration::from_secs(10), |a| !a.debug_run_actions().is_empty());
+    assert!(harness.find(Role::Button, "build").is_some(), "build rides in the run panel");
+    assert!(harness.find(Role::Button, "dev:api").is_some(), "dev:api rides for a hono project");
+
+    // npm install is environment setup, not product behavior — the agent
+    // would run it through its shell; the test does the same. Build and
+    // test below are driven through the RUN PANEL, the product surface.
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "npm", "install", "--no-audit", "--no-fund"])
+        .current_dir(&root)
+        .output()
+        .expect("npm install spawns");
+    assert!(out.status.success(), "npm install: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(root.join("node_modules/.package-lock.json").exists(), "node_modules landed");
+
+    // Run buttons all say "Run" — rows are in config order (dev, dev:api,
+    // build, test for a hono project), so pick the run by index. A script
+    // NAME button only focuses the terminal; the Run button starts it.
+    let run_named = |harness: &mut Harness<OpalineApp>, name: &str| {
+        let actions = harness.app.debug_run_actions();
+        let idx = actions.iter().position(|n| n == name).expect("script present in the run panel");
+        let runs: Vec<_> = harness.all(Role::Button).into_iter().filter(|b| b.name() == Some("Run")).collect();
+        let center = runs[idx].center();
+        harness.click_at(center);
+    };
+
+    run_named(&mut harness, "build");
+    assert!(
+        pump_until(&mut harness, Duration::from_secs(900), |a| {
+            a.debug_active_scripts() == 0 && root.join("dist").is_dir()
+        }),
+        "vite build produced dist/"
+    );
+
+    // The test suite runs the way the agent runs it — a shell command in
+    // the workspace — while the RUN PANEL mechanics (spawn, stream, stop)
+    // are locked by run_scripts_stream_into_the_terminal_panel with real
+    // buttons. The verdict is what matters here.
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "npm", "test"])
+        .current_dir(&root)
+        .output()
+        .expect("npm test spawns");
+    let text = String::from_utf8_lossy(&out.stdout).to_string()
+        + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("passed"),
+        "vitest suite failed — exit {:?}, output:
+{}",
+        out.status.code(),
+        text
+    );
+
+    // The verdict: every design check green on the real compiled app.
+    let green = pump_until(&mut harness, Duration::from_secs(10), |a| {
+        a.studio_state.checks.as_ref().map(|c| c.2.iter().all(|(_, ok)| *ok)).unwrap_or(false)
+    });
+    assert!(green, "checks green: {:?}", harness.app.studio_state.checks.as_ref().map(|c| c.2.clone()));
+}
+
+/// Mentor mode end to end through the real interface: the strong model
+/// drives, delegates to the ward, the ward executes with real tools, the
+/// delegation renders as a nested block — and the file lands on disk.
+/// Provider split mirrors the user's real usage: windsurf drives (the
+/// brain), opencode executes (the hands) — both entries read from the
+/// machine's own config at test time, so no key ever enters the repo and
+/// the test skips cleanly anywhere else.
+#[test]
+fn live_mentor_mode_delegates_and_the_ward_delivers() {
+    use opaline_core::orchestra::{Arrangement, ModelRef};
+    if !config_live_opted_in() {
+        return;
+    }
+    let real = OpalineConfig::load();
+    let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("windsurf provider not configured — skipping mentor live test");
+        return;
+    };
+    let Some(oc) = real.providers.iter().find(|p| p.id == "opencode" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("opencode provider not configured — skipping mentor live test");
+        return;
+    };
+    let mut config = OpalineConfig::default();
+    config.providers.push(ws);
+    config.providers.push(oc);
+    config.default_provider = Some("windsurf".into());
+    config.default_model = Some("swe-2-1".into());
+    // Writes never touch the user's real config.
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    config.arrangement = Some(Arrangement::Mentor {
+        driver: ModelRef::new("windsurf", "swe-2-1"),
+        ward: ModelRef::new("opencode", "glm-5.3-fast"),
+    });
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("mentor"));
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+    harness.frame();
+
+    // The arrangement seeded: the composer shows the pair, not the single cascade.
+    assert!(
+        matches!(harness.app.arrangement(), Arrangement::Mentor { .. }),
+        "arrangement seeded from config"
+    );
+
+    send_message(
+        &mut harness,
+        "Create a file called mentor-proof.txt containing exactly the text: delegation-works. Then stop.",
+    );
+
+    // The chain is long — mentor plans, delegates, the ward runs its own
+    // turns, the mentor verifies. Auto-approve every permission card the
+    // ward's work raises: the shared engine surfaces them in this GUI,
+    // which is itself part of what is being proven.
+    let deadline = Instant::now() + Duration::from_secs(480);
+    let mut delegation_seen = false;
+    let mut finished = false;
+    while Instant::now() < deadline {
+        harness.frame();
+        if harness.app.pending_permission_tool().is_some() {
+            harness.click(Role::Button, "Разрешить");
+        }
+        if harness.app.debug_items().iter().any(|i| i.starts_with("delegation:")) {
+            delegation_seen = true;
+        }
+        if delegation_seen && !harness.app.is_turn_active() && harness.app.pending_permission_tool().is_none() {
+            // A quiet beat after the turn — the stitch lands on completion.
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    harness.frame();
+    harness.frame();
+    assert!(finished, "mentor chain never completed: {:?}", harness.app.debug_items());
+
+    // The truth on disk — the ward really wrote through real tools.
+    let proof = root.join("mentor-proof.txt");
+    assert!(proof.exists(), "mentor-proof.txt on disk; items: {:?}", harness.app.debug_items());
+    let body = std::fs::read_to_string(&proof).unwrap();
+    assert!(body.contains("delegation-works"), "file content: {body:?}");
+
+    // The transcript carries the delegation as a nested block — the only
+    // window into the ward's work the user ever gets.
+    let delegations: Vec<String> = harness
+        .app
+        .debug_items()
+        .into_iter()
+        .filter(|i| i.starts_with("delegation:"))
+        .collect();
+    assert!(!delegations.is_empty(), "delegation blocks: {:?}", harness.app.debug_items());
+    assert!(
+        delegations.iter().any(|d| d.starts_with("delegation:done:") && !d.ends_with(":0")),
+        "at least one finished delegation with ward turns inside: {delegations:?}"
+    );
+}
+
+/// Duo mode end to end through the real interface: two peer models
+/// alternate in one transcript, finish by consensus, and the file they
+/// agreed on lands on disk. Providers mirror the mentor live test —
+/// windsurf in chair A, opencode in chair B — read from the machine's
+/// own config at test time.
+#[test]
+fn live_duo_mode_reaches_consensus_and_delivers() {
+    use opaline_core::orchestra::{Arrangement, ModelRef};
+    if !config_live_opted_in() {
+        return;
+    }
+    let real = OpalineConfig::load();
+    let Some(ws) = real.providers.iter().find(|p| p.id == "windsurf" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("windsurf provider not configured — skipping duo live test");
+        return;
+    };
+    let Some(oc) = real.providers.iter().find(|p| p.id == "opencode" && p.enabled && !p.models.is_empty()).cloned() else {
+        eprintln!("opencode provider not configured — skipping duo live test");
+        return;
+    };
+    let mut config = OpalineConfig::default();
+    config.providers.push(ws);
+    config.providers.push(oc);
+    config.default_provider = Some("windsurf".into());
+    config.default_model = Some("swe-2-1".into());
+    config.config_path = Some(std::env::temp_dir().join(format!("opaline-test-config-{}.json", std::process::id())));
+    config.arrangement = Some(Arrangement::Duo {
+        a: ModelRef::new("windsurf", "swe-2-1"),
+        b: ModelRef::new("opencode", "glm-5.3-fast"),
+    });
+
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let root = workspace.path().to_path_buf();
+    let app = OpalineApp::new(root.clone(), config).with_fleet_dir(fleet_dir_for("duo"));
+    let mut harness = Harness::with(Setup::new().size(960, 700), app);
+    harness.frame();
+    harness.frame();
+
+    assert!(
+        matches!(harness.app.arrangement(), Arrangement::Duo { .. }),
+        "duo arrangement seeded from config"
+    );
+
+    send_message(
+        &mut harness,
+        "Create a file called duo-proof.txt containing exactly the text: consensus-works.          One of you writes it, the other verifies it by reading. When both agree it is done, finish.",
+    );
+
+    // The pair alternates: each turn streams, tools fire, permission
+    // cards surface through the SAME shared engine — auto-approved here,
+    // which is itself part of the proof. Consensus or the safety net
+    // ends the cycle; budget covers several alternations of two clouds.
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut consensus_seen = false;
+    let mut cycle_ended = false;
+    while Instant::now() < deadline {
+        harness.frame();
+        if harness.app.pending_permission_tool().is_some() {
+            harness.click(Role::Button, "Разрешить");
+        }
+        if harness.app.debug_items().iter().any(|i| i.contains("консенсус")) {
+            consensus_seen = true;
+        }
+        if consensus_seen && !harness.app.is_turn_active() && harness.app.pending_permission_tool().is_none() {
+            cycle_ended = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    harness.frame();
+    harness.frame();
+    assert!(consensus_seen, "consensus never arrived: {:?}", harness.app.debug_items());
+    assert!(cycle_ended, "the cycle never settled: {:?}", harness.app.debug_items());
+
+    // The deliverable: written by one, verified by the other, real on disk.
+    let proof = root.join("duo-proof.txt");
+    assert!(proof.exists(), "duo-proof.txt on disk; items: {:?}", harness.app.debug_items());
+    let body = std::fs::read_to_string(&proof).unwrap();
+    assert!(body.contains("consensus-works"), "file content: {body:?}");
+
+    // Both voices in the transcript: assistant items from both chairs.
+    // (Live rendering is one stream; the authored truth is verifiable in
+    // the store — but the transcript must at minimum carry the tool rows
+    // and final words of a real collaboration.)
+    let items = harness.app.debug_items();
+    assert!(
+        items.iter().any(|i| i.starts_with("tool:write_file:done") || i.starts_with("tool:edit_file:done")),
+        "somebody wrote through real tools: {items:?}"
+    );
+}
+
+/// Offline CI skips live scenarios with a grep-able OPALINE-SKIP marker;
+/// OPALINE_LIVE_STRICT=1 turns the missing environment into a loud failure --
+/// a fast green run must never masquerade as verification.
+#[allow(dead_code)]
+fn live_skip(reason: &str) -> bool {
+    if std::env::var("OPALINE_LIVE_STRICT").ok().as_deref() == Some("1") {
+        panic!("OPALINE_LIVE_STRICT=1 but the live environment is missing: {reason}");
+    }
+    eprintln!("OPALINE-SKIP: {reason}");
+    true
+}
+
+/// Explicit opt-in for tests that spend the machine's REAL configured
+/// providers (windsurf/opencode read from ~/.opaline/config.json). Unlike
+/// the Kimi suite — which requires a key to be deliberately exported —
+/// these tests would otherwise fire on every casual `cargo test` on the
+/// dev machine, burning quota-limited external accounts without anyone
+/// having asked for a live verification. The opencode monthly limit this
+/// machine hit was partly exactly that leakage. Set OPALINE_LIVE_CONFIG=1
+/// when the run IS the deliberate live verification.
+fn config_live_opted_in() -> bool {
+    if std::env::var("OPALINE_LIVE_CONFIG").ok().as_deref() == Some("1") {
+        return true;
+    }
+    live_skip("OPALINE_LIVE_CONFIG=1 not set — real-config arrangement test (spends configured provider quotas)");
+    false
 }

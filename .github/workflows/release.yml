@@ -1,9 +1,15 @@
 name: release
 
 # Cut a release by pushing a tag:  git tag v0.1.0 && git push --tags
-# or run manually from the Actions tab. Tests are NOT in this pipeline —
-# they are owned by ci.yml; this pipeline's only job is portable binaries
-# for the bootstrap installer (install.ps1 / install.sh).
+# or run manually from the Actions tab.
+#
+# THE GATE: v0.1.0 shipped while CI was red because this pipeline used to
+# trust ci.yml to have run — it had, and it had FAILED, and the binaries
+# went out anyway. A release now builds only after the offline test suite
+# passes on all three operating systems inside THIS pipeline, and the tag
+# must match the workspace + installer crate versions. ci.yml still owns
+# per-commit verification; this duplication is the price of a release that
+# cannot be red-by-accident.
 on:
   push:
     tags: ["v*"]
@@ -13,7 +19,57 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: gate — tests pass (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Linux windowing/GL headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+      - name: Check all targets (libs, bins, tests, benches)
+        run: cargo check --workspace --all-targets
+      - name: Offline test suite
+        run: cargo test --workspace --no-fail-fast
+
+  version-check:
+    name: gate — tag matches crate versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag equals workspace and installer versions
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "not a tag push (manual run) — version match skipped"
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME#v}"
+          WS=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          INST=$(sed -n 's/^version = "\(.*\)"/\1/p' installer/Cargo.toml | head -1)
+          echo "tag=$TAG workspace=$WS installer=$INST"
+          if [ -z "$WS" ] || [ -z "$INST" ]; then
+            echo "::error::could not parse versions from Cargo.toml / installer/Cargo.toml"
+            exit 1
+          fi
+          if [ "$TAG" != "$WS" ] || [ "$TAG" != "$INST" ]; then
+            echo "::error::tag v$TAG mismatches workspace version $WS / installer version $INST — bump them together"
+            exit 1
+          fi
+
   build:
+    needs: [test, version-check]
     strategy:
       fail-fast: false
       matrix:

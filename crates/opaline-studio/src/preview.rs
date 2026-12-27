@@ -106,9 +106,46 @@ impl PreviewServer {
         async fn state_json(
             axum::extract::State(state): axum::extract::State<PreviewState>,
         ) -> axum::Json<serde_json::Value> {
-            let mounts = state.mounts.lock().unwrap();
+            let mounts = state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let ids: Vec<&String> = mounts.keys().collect();
             axum::Json(serde_json::json!({ "projects": ids, "service": "opaline-studio-preview" }))
+        }
+
+        // The device frame: a wrapper page that iframes a TARGET at a fixed
+        // width, so a screenshot of THIS page is an honest mobile/tablet
+        // rendering (CSS media queries fire on the iframe's real width).
+        // The target must be loopback — this server frames dev servers for
+        // the design view, and an arbitrary-URL iframe is an SSRF door.
+        async fn frame(
+            axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+        ) -> Response {
+            use axum::http::StatusCode;
+            let target = q.get("target").cloned().unwrap_or_default();
+            let width: u32 = q
+                .get("width")
+                .and_then(|w| w.parse().ok())
+                .unwrap_or(390)
+                .clamp(240, 2560);
+            let host_ok = target
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .map(|host_port| host_port.split(':').next().unwrap_or(host_port))
+                .map(|host| host == "127.0.0.1" || host == "localhost")
+                .unwrap_or(false);
+            if !host_ok {
+                return (StatusCode::FORBIDDEN, "frame target must be loopback").into_response();
+            }
+            let html = format!(
+                "<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;height:100%;\
+                 background:#111;display:flex;justify-content:center;}}\
+                 iframe{{width:{width}px;height:100vh;border:0;}}</style></head>\
+                 <body><iframe src='{target}'></iframe></body></html>"
+            );
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
+                html,
+            )
+                .into_response()
         }
 
         use axum::response::IntoResponse;
@@ -118,6 +155,7 @@ impl PreviewServer {
             .route("/p/{id}/{*path}", get(file))
             .route("/__reload/{id}", get(reload))
             .route("/__studio/state", get(state_json))
+            .route("/frame", get(frame))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("preview bind")?;
@@ -145,16 +183,27 @@ impl PreviewServer {
         if !root.is_dir() {
             anyhow::bail!("mount root {} is not a directory", root.display());
         }
-        self.state.mounts.lock().unwrap().insert(id.to_string(), Mount { root });
+        self.state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.to_string(), Mount { root });
         Ok(())
     }
 
     pub fn unmount(&self, id: &str) {
-        self.state.mounts.lock().unwrap().remove(id);
+        self.state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
     }
 
     pub fn project_url(&self, id: &str) -> String {
         format!("http://127.0.0.1:{}/p/{id}/", self.port)
+    }
+
+    /// The device-frame URL for a target (a dev server) at a viewport
+    /// width — what the design view screenshots for an honest mobile or
+    /// desktop rendering. Percent-encodes exactly what a URL needs here.
+    pub fn frame_url(&self, target: &str, width: u32) -> String {
+        let encoded = target
+            .replace('%', "%25")
+            .replace(':', "%3A")
+            .replace('/', "%2F");
+        format!("http://127.0.0.1:{}/frame?target={encoded}&width={width}", self.port)
     }
 
     /// Signal every open page of this project to reload. Called by the
@@ -175,7 +224,7 @@ impl Drop for PreviewServer {
 async fn serve_file(state: &PreviewState, id: &str, path: &str) -> axum::response::Response {
     use axum::response::IntoResponse;
     let root = {
-        let mounts = state.mounts.lock().unwrap();
+        let mounts = state.mounts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         mounts.get(id).map(|m| m.root.clone())
     };
     let Some(root) = root else {

@@ -84,6 +84,7 @@ fn run_browser(args: &[&str], timeout: Duration) -> anyhow::Result<std::process:
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    crate::process_tree::assign_to_kill_job(child.id());
     let start = std::time::Instant::now();
     loop {
         match child.try_wait()? {

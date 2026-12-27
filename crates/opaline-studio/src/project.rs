@@ -20,6 +20,11 @@ pub enum ProjectKind {
     Game,
     /// A video — `timeline.json` compiled to ffmpeg by opaline-video.
     Video,
+    /// A native 3D game — Pulsar-Native inside the workspace's hidden tree,
+    /// the asset chain (MaterialCraft/TextureCraft/SoundCraft/EffectCraft)
+    /// driving object production. Distinct from `Game`, which stays the
+    /// HTML/JS hook-contract kind.
+    Game3d,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

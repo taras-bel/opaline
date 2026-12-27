@@ -41,14 +41,14 @@ static STATE: RwLock<ModelState> = RwLock::new(ModelState::Cold);
 /// collapse onto the same attempt through the Loading state.
 pub fn warm() {
     {
-        let state = STATE.read().unwrap();
+        let state = STATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*state {
             ModelState::Ready(_) | ModelState::Failed | ModelState::Loading => return,
             ModelState::Cold => {}
         }
     }
     {
-        let mut state = STATE.write().unwrap();
+        let mut state = STATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*state {
             ModelState::Ready(_) | ModelState::Failed | ModelState::Loading => return,
             ModelState::Cold => {
@@ -64,7 +64,7 @@ pub fn warm() {
         options = options.with_cache_dir(dir);
     }
     let outcome = TextEmbedding::try_new(options);
-    let mut state = STATE.write().unwrap();
+    let mut state = STATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     match outcome {
         Ok(model) => *state = ModelState::Ready(Mutex::new(model)),
         Err(_) => *state = ModelState::Failed,
@@ -73,7 +73,7 @@ pub fn warm() {
 
 /// Embed only when the model is already warm — the search-path contract.
 fn with_ready<T>(f: impl FnOnce(&mut TextEmbedding) -> Option<T>) -> Option<T> {
-    let state = STATE.read().unwrap();
+    let state = STATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     match &*state {
         ModelState::Ready(m) => {
             let mut guard = m.lock().ok()?;
@@ -85,7 +85,7 @@ fn with_ready<T>(f: impl FnOnce(&mut TextEmbedding) -> Option<T>) -> Option<T> {
 
 /// Is the semantic half available right now?
 pub fn is_ready() -> bool {
-    matches!(&*STATE.read().unwrap(), ModelState::Ready(_))
+    matches!(&*STATE.read().unwrap_or_else(|poisoned| poisoned.into_inner()), ModelState::Ready(_))
 }
 
 /// Embed document texts (passage-prefixed per e5 discipline). None when

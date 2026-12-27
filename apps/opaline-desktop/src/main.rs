@@ -54,8 +54,12 @@ fn seed_from_env(config: &mut OpalineConfig) {
         kind: opaline_core::config::ProviderKind::OpenAiCompatible,
         base_url,
         api_key: Some(key),
+        key_source: None,
         models: vec![model.clone()],
+        free_models: Vec::new(),
+        paid_models: Vec::new(),
         enabled: true,
+        text_tools: false, context_window_tokens: None,
     });
     if config.default_provider.is_none() {
         config.default_provider = Some("env-seed".into());

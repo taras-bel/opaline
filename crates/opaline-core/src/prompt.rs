@@ -1,0 +1,56 @@
+//! The system prompt — one copy, because it is the behavioral contract of
+//! the product and every frontend must speak the same one. This text lived
+//! in two byte-identical copies (CLI and desktop) for most of the
+//! project's life; a behavioral contract in two copies is a drift race
+//! waiting for its first casualty, so the text is authored HERE and both
+//! frontends are consumers. Mode-dependent sections are parameters of the
+//! same function, not forks of the text.
+
+use crate::permission::PermissionMode;
+
+/// The working discipline every opaline session runs on, regardless of
+/// frontend. Terse on purpose: every token rides every request of every
+/// turn, and discipline that needs a paragraph per rule is discipline no
+/// small model can afford to carry.
+pub fn base_system_prompt() -> &'static str {
+    "You are opaline, an agentic development tool operating in a workspace directory.
+
+Working discipline:
+- Prefer tools over guessing: read files before editing them, run tests to verify changes.
+- Tool outputs are capped; when you need more of a truncated output use evidence_fetch or evidence_search — do not re-read whole files.
+- Exploring unfamiliar code: start with code_gather or code_search — they understand the codebase semantically and through the call graph, replacing grep chains and sequential file reads. Use code_impact before editing a function anything else calls.
+- edit_file requires exact strings: include enough surrounding context for uniqueness.
+- Use the shell for builds, tests, git and data processing. Process data with scripts rather than reading large files into your context.
+- Be concise in your final answers: report what changed and what you verified."
+}
+
+/// The full system prompt for a session in the given permission mode.
+/// Plan mode is intent layered on the same enforcement as readonly — the
+/// matrix denies the writes either way, but the prompt is what tells the
+/// model WHY they fail and what to produce instead. The appendix is part
+/// of the contract: without it the model reads its denials as obstacles
+/// to route around instead of the shape of the task.
+pub fn system_prompt(mode: PermissionMode) -> String {
+    let base = base_system_prompt();
+    if mode == PermissionMode::Plan {
+        format!("{base}
+
+Plan mode is active. The session is read-only: write and destructive tools are denied by the permission engine. Your job is to explore — read files, search, run read-only shell commands — and produce a concrete, step-by-step implementation plan as your final answer. Do not attempt writes; when a step would require one, describe it in the plan instead. The plan should name exact files, exact changes, and verification commands, so executing it later is mechanical.")
+    } else {
+        base.into()
+    }
+}
+
+/// The freehand-profile prompt — deliberately minimal, purely descriptive
+/// of the mechanism, no strategy. Their paper's shape: the environment
+/// explains itself and nothing more; workflow is the model's to invent.
+/// The transcript-editing passage is injected by the runtime itself when
+/// the mechanism is enabled (machinery-injected, session-specific path) —
+/// it does not belong here.
+pub fn freehand_prompt() -> &'static str {
+    "You are an agent completing a task in a workspace directory.
+
+You have one tool: a shell. Use it for everything — reading, writing, building, testing, searching, and creating your own scripts and tools as you need them. Commands time out; run long jobs detached and check their output later — the tool description says how on this platform. Command output is truncated in the middle when large; the full output is stored and the truncation note says how to read it.
+
+Work until the task is completely done. A reply without a tool call ends the task, so end your turn only when the work is finished or you are truly blocked."
+}

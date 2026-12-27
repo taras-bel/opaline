@@ -7,9 +7,9 @@
 //! Implemented as `impl OpalineApp` blocks — the methods are the app's,
 //! this module just keeps them out of the rendering code.
 
-use crate::app::{now_id, system_prompt, OpalineApp};
+use crate::app::{now_id, OpalineApp};
 use crate::bridge::{spawn_forwarder, GuiEvent, GuiPermissionHandler};
-use crate::transcript::{append_historical, DisplayItem};
+use crate::transcript::DisplayItem;
 use opaline_core::config::ProviderEntry;
 use opaline_core::{AgentRuntime, ConversationControl, PermissionEngine, SessionStore};
 use opaline_fleet::scripts::RunTable;
@@ -33,6 +33,11 @@ pub struct Wiring {
     pub events_tx: std_mpsc::Sender<GuiEvent>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub workspaces_root: PathBuf,
+    /// MCP mounts shared across driver rebuilds — a remote handshake is
+    /// seconds of network, and switch_session rebuilds the driver on
+    /// every switch, so without the pool each switch froze the UI thread
+    /// for the full handshake. One mount per unique spec set per process.
+    pub mcp_pool: opaline_tools::mcp_client::McpPool,
 }
 
 /// Everything the app knows about one fleet workspace beyond its registry
@@ -146,6 +151,7 @@ impl OpalineApp {
                 events_tx,
                 wake,
                 workspaces_root,
+                mcp_pool: opaline_tools::mcp_client::McpPool::default(),
             })
         })();
         match result {
@@ -297,6 +303,19 @@ impl OpalineApp {
         }
         self.active_workspace = workspace_id.to_string();
         self.workspace_path = PathBuf::from(&workspace.path);
+        // The annotation layer dies at the border: its coordinates are
+        // the truth of one workspace's shot — carried across, they would
+        // stamp foreign geometry onto another project's page.
+        self.studio_state.annotations.clear();
+        self.studio_state.ann_drag = None;
+        self.studio_state.smart_hover = None;
+        // The live browser dies at the border too — harder than the marks:
+        // it renders one workspace's server, and carried across it would
+        // show another project the previous project's page. The drop
+        // kills chromium; the next design_shot respawns on the new host.
+        self.studio_state.live = None;
+        self.studio_state.live_url = String::new();
+        self.studio_state.browse_down = false;
 
         // Sessions: resume the host's active session when it has one —
         // the driver and its transcript are exactly where the user left
@@ -389,11 +408,16 @@ impl OpalineApp {
             None => (String::new(), String::new()),
         };
 
+
         // Row creation + effort reconciliation, exactly the ordering the
         // M2 live test pinned: INSERT first, write-back after.
         let effort = {
             let Some(host) = self.hosts.get(&ws_id) else { return };
             let sessions = SessionStore::new(host.store.clone());
+            // Seeding is decided BEFORE the insert: a row that does not
+            // exist yet is the only kind that inherits the config default
+            // arrangement. Existing rows keep their truth, empty included.
+            let is_fresh = sessions.arrangement_cell(&session_id).ok().flatten().is_none();
             let _ = sessions.create_session_full(
                 &session_id,
                 &workspace_path.display().to_string(),
@@ -401,6 +425,11 @@ impl OpalineApp {
                 &provider_id,
                 crate::app::mode_name(self.mode),
             );
+            if is_fresh {
+                if let Some(default_arrangement) = &self.config.arrangement {
+                    let _ = sessions.update_arrangement(&session_id, &default_arrangement.to_column());
+                }
+            }
             let row_effort = sessions.effort(&session_id).ok().flatten().unwrap_or_default();
             let effort = if row_effort.is_empty() { self.effort.clone() } else { row_effort.clone() };
             if effort != row_effort {
@@ -411,9 +440,23 @@ impl OpalineApp {
         self.effort = effort.clone();
         self.effort_in_driver = effort.clone();
 
+        // The orchestration arrangement is a session fact, read after the
+        // seeding above so a fresh row already carries it: the cell IS the
+        // truth, empty means solo. An existing empty cell is a session
+        // that IS solo — including the deliberate switch-back — and must
+        // not resurrect the config default.
+        let arrangement = self
+            .hosts
+            .get(&ws_id)
+            .and_then(|h| SessionStore::new(h.store.clone()).arrangement_cell(&session_id).ok().flatten())
+            .map(|cell| opaline_core::orchestra::Arrangement::from_column(&cell))
+            .unwrap_or_default();
+        self.arrangement = arrangement.clone();
+
         // Build the driver. Channels are tagged; the old control dropping
         // closes the old driver's inbox and it winds down on its own.
         let provider_entry = self.config.provider(&provider_id).cloned();
+        let solo_ctx = provider_entry.as_ref().and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
         let mut control = None;
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry) {
@@ -462,58 +505,137 @@ impl OpalineApp {
                     // The proxies hold Arcs to their connections, so the
                     // servers live exactly as long as the toolset does.
                     let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace_path);
-                    let (_mcp_conn, mcp_tools) = wiring
-                        .tokio
-                        .block_on(opaline_tools::mcp_client::spawn_all(mcp_specs));
-                    tools.extend(mcp_tools);
+                    let mcp_mount = if mcp_specs.is_empty() {
+                        None
+                    } else {
+                        Some(wiring.tokio.block_on(wiring.mcp_pool.mount(mcp_specs)))
+                    };
+                    if let Some(mount) = mcp_mount {
+                        tools.extend(mount.1.iter().cloned());
+                    }
+                    // Video-studio tools ride the editor's backend pool.
+                    // This is the crucial process discipline: agent edits
+                    // and GUI edits are two clients of ONE Concat process,
+                    // never two Concat processes fighting over one project
+                    // lock. The tools open lazily, so a chat-only session
+                    // does not pay backend startup until video is touched.
+                    let is_video_project = opaline_studio::project::StudioProject::open(std::path::Path::new(&workspace_path))
+                        .map(|p| p.manifest.kind == opaline_studio::project::ProjectKind::Video)
+                        .unwrap_or(false);
+                    if is_video_project {
+                        let bridge = crate::video_tools::VideoToolBridge::new(
+                            PathBuf::from(&workspace_path),
+                            &self.video_editor,
+                            wiring.wake.clone(),
+                        );
+                        tools.extend(crate::video_tools::video_tools(bridge));
+                    }
+                    // Game3d tools ride the same shared engine pool the GUI
+                    // editor uses — one Pulsar backend per workspace, agent
+                    // and surface are two clients of it, never two editors
+                    // fighting over one scene. The five-tool facade replaces
+                    // the 116-tool raw MCP mount the context discipline
+                    // forbids.
+                    let is_game3d_project = opaline_studio::project::StudioProject::open(std::path::Path::new(&workspace_path))
+                        .map(|p| p.manifest.kind == opaline_studio::project::ProjectKind::Game3d)
+                        .unwrap_or(false);
+                    if is_game3d_project {
+                        let bridge = crate::game3d_tools::GameToolBridge::new(
+                            PathBuf::from(&workspace_path),
+                            self.game3d.tx.clone(),
+                            wiring.wake.clone(),
+                        );
+                        tools.extend(crate::game3d_tools::game_tools(bridge));
+                    }
                     // Subagent wiring — same contract as the CLI: the
                     // child inherits the parent's tools minus task itself,
                     // the shared engine and handler (approval asks reach
                     // the user transparently), and the vault-armed prompt.
                     // Studio workspaces speak their studio first: the design
                     // charter and system, or the video timeline model.
-                    // The mentor — second brain of the session. When the
-                    // user configured one, the consult tool joins the
-                    // toolset and the prompt teaches when to use it; the
-                    // meter's error-streak nudge does the reminding.
-                    let mentor = opaline_core::mentor::build_mentor(&self.config.mentor, &self.config);
+                    // The consult-mentor is the SOLO arrangement's second
+                    // brain — in a mentor-arranged session the inverse
+                    // topology already IS the driver, and carrying both
+                    // would be two mentors, no hands.
+                    let mentor_arrangement = match &arrangement {
+                        opaline_core::orchestra::Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),
+                        _ => None,
+                    };
+                    let duo_arrangement = match &arrangement {
+                        opaline_core::orchestra::Arrangement::Duo { a, b } => Some((a.clone(), b.clone())),
+                        _ => None,
+                    };
+                    // The consult-mentor is the SOLO arrangement's second
+                    // brain — mentor sessions ARE the inverse topology and
+                    // duo sessions already carry two full brains.
+                    let mentor = if mentor_arrangement.is_none() && duo_arrangement.is_none() {
+                        opaline_core::mentor::build_mentor(&self.config.mentor, &self.config)
+                    } else {
+                        None
+                    };
                     if let Some(m) = &mentor {
                         prompt_extra.push_str(&opaline_core::mentor::mentor_prompt_section(&m.label));
                     }
                     let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
                         .map(|p| format!("{p}\n\n---\n\n"))
                         .unwrap_or_default();
-                    let full_prompt = format!("{studio}{}{}", system_prompt(self.mode), prompt_extra);
+                    let mut full_prompt = format!("{studio}{}{}", opaline_core::prompt::system_prompt(self.mode), prompt_extra);
                     if let Some(m) = mentor {
                         tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
                     }
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
-                    let child_tools = tools.clone();
-                    tools.push(Arc::new(opaline_core::SubagentTool::new(
-                        provider.clone(),
-                        child_tools,
-                        host.store.clone(),
-                        wiring.engine.clone(),
-                        handler_dyn.clone(),
-                        model.clone(),
-                        workspace_path.clone(),
-                        full_prompt.clone(),
-                        hooks.clone(),
-                    )));
-                    let runtime = Arc::new(
-                        AgentRuntime::new(
-                            provider,
-                            tools,
+                    let mut driver_provider = provider.clone();
+                    let mut driver_model = model.clone();
+                    let mut driver_ctx = solo_ctx;
+                    if duo_arrangement.is_some() {
+                        // Duo assembles per-side inside its own fork below —
+                        // neither the mentor's read-only shell nor the solo
+                        // subagent belongs in the shared base.
+                    } else if let Some((driver_ref, ward_ref)) = mentor_arrangement {
+                        // Mentor arrangement: the strong model drives with
+                        // read-only inspection + delegate, the ward executes
+                        // on its own provider. Same factory as the CLI —
+                        // one topology, two front-ends. Unresolvable refs
+                        // degrade the session to solo rather than bricking
+                        // it: a provider removed from config must not make
+                        // the session unopenable.
+                        let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e)))
+                            .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e))));
+                        if let Some(((mentor_p, mentor_entry), (ward_p, ward_entry))) = pair {
+                            let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
+                                &tools,
+                                ward_p,
+                                &ward_ref.model,
+                                &ward_ref.provider,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn.clone(),
+                                workspace_path.clone(),
+                                &full_prompt,
+                                hooks.clone(),
+                                window_bytes_for(ward_entry.context_window_bytes(), &ward_entry.base_url),
+                            );
+                            tools = mentor_tools;
+                            full_prompt = mentor_prompt;
+                            driver_provider = mentor_p;
+                            driver_model = driver_ref.model.clone();
+                            driver_ctx = window_bytes_for(mentor_entry.context_window_bytes(), &mentor_entry.base_url);
+                        }
+                    } else {
+                        let child_tools = tools.clone();
+                        tools.push(Arc::new(opaline_core::SubagentTool::new(
+                            provider.clone(),
+                            child_tools,
                             host.store.clone(),
                             wiring.engine.clone(),
-                            handler_dyn,
+                            handler_dyn.clone(),
                             model.clone(),
                             workspace_path.clone(),
-                        )
-                        .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
-                        .with_hooks(hooks),
-                    );
+                            full_prompt.clone(),
+                            hooks.clone(),
+                        ).with_context_window_opt(solo_ctx)));
+                    }
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(
                         wiring.tokio.handle(),
@@ -527,9 +649,79 @@ impl OpalineApp {
                     // full_prompt is already computed above — the subagent
                     // factory needed it before runtime construction.
                     let events_for_monitor = events_tx.clone();
-                    let (ctrl, driver_handle) = wiring
-                        .tokio
-                        .block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await });
+
+                    // The spawn fork: duo is two runtimes under one
+                    // orchestrator, everything else is the single driver.
+                    // Unresolvable duo refs fall THROUGH to the solo build —
+                    // a provider removed from config must never brick the
+                    // session, it degrades to the topology that works.
+                    let duo_build = duo_arrangement.and_then(|(a_ref, b_ref)| {
+                        let ea = self.config.provider(&a_ref.provider).cloned();
+                        let eb = self.config.provider(&b_ref.provider).cloned();
+                        let pa = ea.as_ref().and_then(|e| build_provider(e));
+                        let pb = eb.as_ref().and_then(|e| build_provider(e));
+                        let ctx_a = ea.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
+                        let ctx_b = eb.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
+                        pa.zip(pb).map(|pair| (a_ref, b_ref, pair, ctx_a, ctx_b))
+                    });
+                    let (ctrl, driver_handle) = if let Some((a_ref, b_ref, (provider_a, provider_b), ctx_a, ctx_b)) = duo_build {
+                        // Per-side assembly: the base toolset cloned for
+                        // each, plus propose_done — the consensus flare is
+                        // the only duo-specific instrument. Both runtimes
+                        // carry their author tag so the shared transcript
+                        // attributes honestly, and compaction is OFF: the
+                        // shared transcript is one truth, projection
+                        // truncation is the orchestrator's job.
+                        let duo_section_a = opaline_core::duo::duo_prompt_section(&a_ref.model, &b_ref.model);
+                        let duo_section_b = opaline_core::duo::duo_prompt_section(&b_ref.model, &a_ref.model);
+                        let prompt_a = format!("{full_prompt}{duo_section_a}");
+                        let prompt_b = format!("{full_prompt}{duo_section_b}");
+                        let mk_side = |provider: Arc<dyn opaline_providers::Provider>,
+                                       model: &str,
+                                       author: &'static str,
+                                       context_bytes: Option<usize>| {
+                            let mut side_tools = tools.clone();
+                            side_tools.push(Arc::new(opaline_core::duo::ProposeDoneTool));
+                            let runtime = AgentRuntime::new(
+                                provider,
+                                side_tools,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn.clone(),
+                                model,
+                                workspace_path.clone(),
+                            )
+                            .with_author(author)
+                            .with_auto_compact(false)
+                            .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
+                            .with_hooks(hooks.clone())
+                            .with_context_window_opt(context_bytes);
+                            opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
+                        };
+                        let side_a = mk_side(provider_a, &a_ref.model, "a", ctx_a);
+                        let side_b = mk_side(provider_b, &b_ref.model, "b", ctx_b);
+                        let max_moves = 60usize; // concurrent: both sides spend from one purse
+                        let orchestrator = opaline_core::duo::DuoOrchestrator::new(side_a, side_b, host.store.clone(), max_moves);
+                        let sess = session_for_driver.clone();
+                        let ev = events_tx.clone();
+                        wiring.tokio.block_on(async move { orchestrator.run(sess, prompt_a, prompt_b, ev) })
+                    } else {
+                        let runtime = Arc::new(
+                            AgentRuntime::new(
+                                driver_provider,
+                                tools,
+                                host.store.clone(),
+                                wiring.engine.clone(),
+                                handler_dyn,
+                                driver_model,
+                                workspace_path.clone(),
+                            )
+                            .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
+                            .with_hooks(hooks)
+                            .with_context_window_opt(driver_ctx),
+                        );
+                        wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })
+                    };
                     // The final safety net. Panics inside the driver are
                     // already caught at the turn boundary and the supervisor
                     // boundary, and both report through the events channel —
@@ -594,6 +786,30 @@ impl OpalineApp {
         self.switch_session(session);
     }
 
+    /// Arrangement change: written to the session row (the truth) and
+    /// the config (the default for future new sessions), then the driver
+    /// rebuilds — the topology is baked into the assembly, not per-call.
+    pub(crate) fn apply_arrangement(&mut self, arrangement: opaline_core::orchestra::Arrangement) {
+        if self.session_id.is_empty() || self.active_workspace.is_empty() {
+            return;
+        }
+        let ws_id = self.active_workspace.clone();
+        if let Some(host) = self.hosts.get(&ws_id) {
+            let sessions = SessionStore::new(host.store.clone());
+            let _ = sessions.update_arrangement(&self.session_id, &arrangement.to_column());
+        }
+        // The mode switcher's memory: solo clears the default (absence IS
+        // solo), anything else seeds the next new session.
+        self.config.arrangement = match &arrangement {
+            opaline_core::orchestra::Arrangement::Solo => None,
+            other => Some(other.clone()),
+        };
+        let _ = self.config.save();
+        self.arrangement = arrangement;
+        let session = self.session_id.clone();
+        self.switch_session(session);
+    }
+
     /// Effort change: the driver rebuilds because the wire parameter is
     /// baked into the runtime, not per-call.
     pub(crate) fn apply_effort(&mut self) {
@@ -611,13 +827,32 @@ impl OpalineApp {
         let ws_id = self.active_workspace.clone();
         let Some(host) = self.hosts.get(&ws_id) else { return };
         let sessions = SessionStore::new(host.store.clone());
-        let messages = sessions.load_messages(session_id).unwrap_or_default();
+        let messages = sessions.load_messages_authored(session_id).unwrap_or_default();
         if messages.is_empty() {
             self.items.push(DisplayItem::System { text: format!("сессия {session_id} — пусто, начните диалог") });
             return;
         }
-        for message in &messages {
-            append_historical(&mut self.items, message);
+        // Resolve the raw authorship cells into display labels HERE, at
+        // ingestion: "a"/"b" are chairs, the user reads model names. The
+        // arrangement in the session row is the mapping's source.
+        let arrangement = opaline_core::orchestra::Arrangement::from_column(
+            &sessions.arrangement_cell(session_id).ok().flatten().unwrap_or_default(),
+        );
+        let label_of = |author: &str| -> String {
+            match (&arrangement, author) {
+                (opaline_core::orchestra::Arrangement::Duo { a, .. }, "a") => a.model.clone(),
+                (opaline_core::orchestra::Arrangement::Duo { b, .. }, "b") => b.model.clone(),
+                _ => String::new(),
+            }
+        };
+        for (message, author) in &messages {
+            crate::transcript::append_historical_authored(&mut self.items, message, &label_of(author));
+        }
+        // Mentor-mode transcripts: pair every delegate row with its ward
+        // segment — the nested block is the only window into the hands.
+        let ward_messages = sessions.load_messages(&format!("{session_id}-ward")).unwrap_or_default();
+        if !ward_messages.is_empty() {
+            crate::transcript::stitch_delegations(&mut self.items, &ward_messages);
         }
         self.items.push(DisplayItem::System { text: "— история восстановлена из базы —".into() });
         // The task list is current state, not history — it re-reads from
@@ -699,7 +934,17 @@ impl OpalineApp {
             WorkspaceKind::Chat | WorkspaceKind::Local => {
                 let root = wiring.workspaces_root.clone();
                 let scratch = if kind == WorkspaceKind::Chat {
-                    let dir = root.join("chat").join(name.trim().replace(' ', "-"));
+                    // Same slug discipline as worktree paths (fleet
+                    // lifecycle): a name is path DATA, not a path — any
+                    // separator or dot in user input collapses to '-'
+                    // so `../../x` can never walk out of the chat root.
+                    let safe: String = name
+                        .trim()
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                        .collect();
+                    let safe = if safe.trim_matches('-').is_empty() { "chat".to_string() } else { safe };
+                    let dir = root.join("chat").join(safe);
                     let _ = std::fs::create_dir_all(&dir);
                     dir
                 } else {
@@ -1083,6 +1328,46 @@ impl OpalineApp {
     }
 }
 
+/// The driver-construction context window: explicit user configuration
+/// always wins; otherwise ask the server itself — llama.cpp-compatible
+/// servers publish their real slot context at GET /props, and compacting
+/// against the truth beats the 32k default guess that small local servers
+/// overflow straight through. Blocking and tiny by design: connection
+/// refusal is instant, the two-second budget only ever fires on a
+/// blackholed server, and session start already pays this cost class for
+/// the MCP mount. Any failure shape is simply None — the runtime default
+/// is the fallback, never the crash.
+fn window_bytes_for(configured: Option<usize>, base_url: &str) -> Option<usize> {
+    if configured.is_some() {
+        return configured;
+    }
+    let parsed = ureq::http::Uri::try_from(base_url).ok()?;
+    let host = parsed.host()?;
+    let origin = format!(
+        "{}://{}{}",
+        parsed.scheme_str().unwrap_or("http"),
+        host,
+        parsed.port_u16().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(2)))
+        .build()
+        .into();
+    let body: serde_json::Value = agent
+        .get(&format!("{origin}/props"))
+        .call()
+        .ok()?
+        .into_body()
+        .read_json()
+        .ok()?;
+    let n_ctx = body
+        .get("default_generation_settings")
+        .and_then(|d| d.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)?;
+    Some((n_ctx as usize) * 4)
+}
+
 pub(crate) fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
@@ -1101,9 +1386,14 @@ pub(crate) fn open_in_browser(url: &str) {
 /// Build the live provider for a config entry through the registry's wire
 /// names. Returns None when the entry lacks what its wire needs.
 pub(crate) fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
-    opaline_providers::registry::build(
+    let p = opaline_providers::registry::build(
         crate::settings::kind_wire_name(entry.kind),
         &entry.base_url,
         entry.api_key.as_deref(),
-    )
+    )?;
+    Some(if entry.text_tools {
+        opaline_providers::text_tools::TextToolsFallback::wrap(p)
+    } else {
+        p
+    })
 }
