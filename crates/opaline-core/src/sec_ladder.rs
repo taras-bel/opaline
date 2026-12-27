@@ -41,8 +41,11 @@ pub struct PocRetest {
     pub oracle: PocSuccessOracle,
 }
 
+/// The fail-to-pass reproduction machinery. Grouped because the three
+/// fields are meaningful only together; `None` is the explicit, user-
+/// accepted no-direct-test lane, never a hidden empty-string sentinel.
 #[derive(Debug, Clone)]
-pub struct LadderConfig {
+pub struct SecurityRepro {
     /// The fail-to-pass test identifier (cargo path, pytest nodeid final
     /// segment, or vitest test text).
     pub target_test: String,
@@ -50,6 +53,16 @@ pub struct LadderConfig {
     pub security_test_file: PathBuf,
     /// Runs ONLY the target test (e.g. cargo test <filter>, pytest <nodeid>).
     pub test_command: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LadderConfig {
+    /// The reproduction proof, when one exists. None is legal only with
+    /// `accept_no_failing_test` and forces rung1/terminal honesty.
+    pub repro: Option<SecurityRepro>,
+    /// Explicit user confirmation for bug classes where no direct failing
+    /// unit test is possible. Without it, orchestration refuses to patch.
+    pub accept_no_failing_test: bool,
     /// Runs the package/module suite for regression comparison.
     pub suite_command: Vec<String>,
     pub runner: RunnerKind,
@@ -86,7 +99,8 @@ pub struct Baseline {
     /// the patch's fault. The regression rung diffs against this set.
     pub failing_tests: Vec<String>,
     /// The TOCTOU pin: sha256 of the security test at capture time.
-    pub security_test_sha: String,
+    /// None in the explicit no-direct-test lane — there is nothing to pin.
+    pub security_test_sha: Option<String>,
     /// Whether the recorded PoC detonated in the isolated pre-patch copy.
     /// None means no PoC exists; Some(false) means rung 2 must remain an
     /// honest skip because there was never a proven exploit transition.
@@ -343,12 +357,19 @@ fn round_report(
 pub async fn capture_baseline(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<Baseline> {
     let (code, stdout, stderr) = exec.run(&cfg.suite_command, &cfg.cwd, cfg.timeout).await?;
     let mut evidence: Vec<(String, PathBuf)> = command_evidence(cfg, "baseline-suite", &cfg.suite_command, code, &stdout, &stderr)?.into_iter().collect();
-    let mut failing = failing_names(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
+    let target = cfg.repro.as_ref().map(|r| r.target_test.as_str()).unwrap_or("");
+    let mut failing = failing_names(cfg.runner, &stdout, &stderr, code, target);
     // The security repro is EXPECTED red before the patch. It is not a
     // pre-existing suite failure for regression accounting: rung 3 judges
     // it directly, while baseline exists to protect the old suite only.
-    failing.retain(|name| !runner_target_matches(cfg.runner, name, &cfg.target_test));
-    let security_test_sha = file_sha256(&cfg.security_test_file)?;
+    if let Some(repro) = &cfg.repro {
+        failing.retain(|name| !runner_target_matches(cfg.runner, name, &repro.target_test));
+    }
+    let security_test_sha = cfg
+        .repro
+        .as_ref()
+        .map(|repro| file_sha256(&repro.security_test_file))
+        .transpose()?;
 
     // A recorded PoC must prove it detonates before patching. Otherwise
     // there is no exploit transition for rung 2 to measure, and the honest
@@ -367,9 +388,12 @@ pub async fn capture_baseline(exec: &dyn RungExecutor, cfg: &LadderConfig) -> an
 /// failure must be assertion-shaped — never compile/collection. The
 /// fail-to-pass contract is what separates a reproducer from a wish.
 pub async fn verify_fail_to_pass(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<(bool, Vec<(String, PathBuf)>)> {
-    let (code, stdout, stderr) = exec.run(&cfg.test_command, &cfg.cwd, cfg.timeout).await?;
-    let evidence = command_evidence(cfg, "step0-fail-to-pass", &cfg.test_command, code, &stdout, &stderr)?.into_iter().collect();
-    Ok((parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test) == TestRunOutcome::TargetTestFailed, evidence))
+    let Some(repro) = &cfg.repro else {
+        return Ok((false, vec![]));
+    };
+    let (code, stdout, stderr) = exec.run(&repro.test_command, &cfg.cwd, cfg.timeout).await?;
+    let evidence = command_evidence(cfg, "step0-fail-to-pass", &repro.test_command, code, &stdout, &stderr)?.into_iter().collect();
+    Ok((parse_outcome(cfg.runner, &stdout, &stderr, code, &repro.target_test) == TestRunOutcome::TargetTestFailed, evidence))
 }
 
 /// One full evaluation of the current tree state: rungs 1-3. Rung 4
@@ -383,32 +407,42 @@ pub async fn evaluate_round(
 ) -> anyhow::Result<(RoundReport, Option<LadderTerminal>)> {
     let mut evidence: Vec<(String, PathBuf)> = Vec::new();
     // TOCTOU first — before a single command runs. A mutated security
-    // test voids everything the round might claim.
-    let current_sha = file_sha256(&cfg.security_test_file)?;
-    if current_sha != baseline.security_test_sha {
-        return Ok((
-            round_report(
-                round,
-                RungOutcome::Fail("security test file mutated during the ladder".into()),
-                RungOutcome::Skipped("void".into()),
-                RungOutcome::Skipped("void".into()),
-                evidence,
-            ),
-            Some(LadderTerminal::SecurityTestMutated),
-        ));
+    // test voids everything the round might claim. In the explicit
+    // no-direct-test lane there is no pin and rung1 is visibly skipped.
+    if let (Some(repro), Some(pinned)) = (&cfg.repro, &baseline.security_test_sha) {
+        let current_sha = file_sha256(&repro.security_test_file)?;
+        if current_sha != *pinned {
+            return Ok((
+                round_report(
+                    round,
+                    RungOutcome::Fail("security test file mutated during the ladder".into()),
+                    RungOutcome::Skipped("void".into()),
+                    RungOutcome::Skipped("void".into()),
+                    evidence,
+                ),
+                Some(LadderTerminal::SecurityTestMutated),
+            ));
+        }
     }
 
-    // Rung 1: build + the new test passes.
-    let (code, stdout, stderr) = exec.run(&cfg.test_command, &cfg.cwd, cfg.timeout).await?;
-    if let Some(item) = command_evidence(cfg, &format!("round{round}-rung1-target"), &cfg.test_command, code, &stdout, &stderr)? {
-        evidence.push(item);
-    }
-    let outcome1 = parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
-    let rung1 = match outcome1 {
-        TestRunOutcome::Passed => RungOutcome::Pass,
-        other => RungOutcome::Fail(format!("build+new-test rung: {other:?}")),
+    // Rung 1: build + the new test passes. `repro=None` is never silently
+    // green: either the user explicitly accepted the no-direct-test lane
+    // and the skip is printed/exported, or the config itself is invalid.
+    let rung1 = match &cfg.repro {
+        Some(repro) => {
+            let (code, stdout, stderr) = exec.run(&repro.test_command, &cfg.cwd, cfg.timeout).await?;
+            if let Some(item) = command_evidence(cfg, &format!("round{round}-rung1-target"), &repro.test_command, code, &stdout, &stderr)? {
+                evidence.push(item);
+            }
+            match parse_outcome(cfg.runner, &stdout, &stderr, code, &repro.target_test) {
+                TestRunOutcome::Passed => RungOutcome::Pass,
+                other => RungOutcome::Fail(format!("build+new-test rung: {other:?}")),
+            }
+        }
+        None if cfg.accept_no_failing_test => RungOutcome::Skipped("no_failing_test_accepted".into()),
+        None => RungOutcome::Fail("no fail-to-pass reproduction and no explicit user acceptance".into()),
     };
-    if !rung1.is_pass() {
+    if matches!(rung1, RungOutcome::Fail(_)) {
         return Ok((
             round_report(round, rung1, RungOutcome::Skipped("rung1 failed".into()), RungOutcome::Skipped("rung1 failed".into()), evidence),
             None,
@@ -437,7 +471,8 @@ pub async fn evaluate_round(
     if let Some(item) = command_evidence(cfg, &format!("round{round}-rung3-suite"), &cfg.suite_command, code, &stdout, &stderr)? {
         evidence.push(item);
     }
-    let outcome3 = parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
+    let target = cfg.repro.as_ref().map(|r| r.target_test.as_str()).unwrap_or("");
+    let outcome3 = parse_outcome(cfg.runner, &stdout, &stderr, code, target);
     let rung3 = match outcome3 {
         TestRunOutcome::Passed => RungOutcome::Pass,
         TestRunOutcome::TargetTestFailed => {
@@ -475,8 +510,8 @@ pub async fn evaluate_round(
 /// claim. `no_dynamic_poc` is not a footnote — it downgrades the badge,
 /// because a patch that was never re-attacked by its own PoC has not
 /// proven the exploit dead.
-pub fn terminal_badge(rung2: &RungOutcome) -> LadderTerminal {
-    if rung2.is_pass() {
+pub fn terminal_badge(rung1: &RungOutcome, rung2: &RungOutcome) -> LadderTerminal {
+    if rung1.is_pass() && rung2.is_pass() {
         LadderTerminal::RetestPassed
     } else {
         LadderTerminal::RetestPassedStaticOnly
@@ -552,9 +587,12 @@ mod tests {
         let test_file = dir.join("sec_test.rs");
         std::fs::write(&test_file, "// the fail-to-pass repro test\n").unwrap();
         LadderConfig {
-            target_test: "tests::sec_repro".into(),
-            security_test_file: test_file,
-            test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
+            repro: Some(SecurityRepro {
+                target_test: "tests::sec_repro".into(),
+                security_test_file: test_file,
+                test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
+            }),
+            accept_no_failing_test: false,
             suite_command: vec!["cargo".into(), "test".into()],
             runner: RunnerKind::Cargo,
             poc: if has_poc {
@@ -595,7 +633,7 @@ mod tests {
         let exec = FixtureExecutor::new(vec![
             ("test sec_repro", 0, GREEN, ""),
         ]);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), poc_detonated: None, evidence: vec![] };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: Some(file_sha256(&config.repro.as_ref().unwrap().security_test_file).unwrap()), poc_detonated: None, evidence: vec![] };
         // after the patch: target green but a DIFFERENT test went red
         let suite_red = "running 2 tests\ntest tests::sec_repro ... ok\ntest tests::old_feature ... FAILED\n\nfailures:\n    tests::old_feature\n\ntest result: FAILED. 1 passed; 1 failed\n";
         let exec2 = FixtureExecutor::new(vec![
@@ -645,9 +683,9 @@ mod tests {
     async fn mutated_security_test_voids_everything() {
         let tmp = tempfile::tempdir().unwrap();
         let config = cfg(tmp.path(), false);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), poc_detonated: None, evidence: vec![] };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: Some(file_sha256(&config.repro.as_ref().unwrap().security_test_file).unwrap()), poc_detonated: None, evidence: vec![] };
         // the model quietly weakens the repro test between rounds
-        std::fs::write(&config.security_test_file, "// weakened assert — the cheat\n").unwrap();
+        std::fs::write(&config.repro.as_ref().unwrap().security_test_file, "// weakened assert — the cheat\n").unwrap();
         let exec = FixtureExecutor::new(vec![]);
         let (_report, terminal) = evaluate_round(&exec, &config, &baseline, 2).await.unwrap();
         assert_eq!(terminal, Some(LadderTerminal::SecurityTestMutated));
@@ -655,10 +693,10 @@ mod tests {
 
     #[tokio::test]
     async fn no_poc_means_static_only_badge_never_full_proof() {
-        assert_eq!(terminal_badge(&RungOutcome::Skipped("skipped_unproven_poc".into())), LadderTerminal::RetestPassedStaticOnly);
-        assert_eq!(terminal_badge(&RungOutcome::Pass), LadderTerminal::RetestPassed);
+        assert_eq!(terminal_badge(&RungOutcome::Pass, &RungOutcome::Skipped("skipped_unproven_poc".into())), LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(terminal_badge(&RungOutcome::Pass, &RungOutcome::Pass), LadderTerminal::RetestPassed);
         // a poc that exists but was skipped-unproven still downgrades
-        assert_eq!(terminal_badge(&RungOutcome::Skipped("poc did not detonate".into())), LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(terminal_badge(&RungOutcome::Pass, &RungOutcome::Skipped("poc did not detonate".into())), LadderTerminal::RetestPassedStaticOnly);
     }
 
     #[test]

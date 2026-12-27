@@ -119,7 +119,8 @@ pub async fn drive_ladder(
     // is never touched for a finding the test cannot demonstrate.
     let (reproduces, step0_evidence) = crate::sec_ladder::verify_fail_to_pass(exec, cfg).await?;
     prelude_evidence.extend(step0_evidence);
-    if !reproduces {
+    let accepted_no_test_lane = cfg.repro.is_none() && cfg.accept_no_failing_test;
+    if !reproduces && !accepted_no_test_lane {
         return Ok(LadderReport {
             terminal: LadderTerminal::TestDoesNotReproduce,
             rounds: vec![],
@@ -150,7 +151,9 @@ pub async fn drive_ladder(
         // patch failure even if the unit oracle and old suite are green.
         // A skipped PoC remains acceptable but downgrades the terminal
         // badge to static-only at the end.
-        let rungs_green = report.rung1.is_pass()
+        let rung1_satisfied = report.rung1.is_pass()
+            || (accepted_no_test_lane && matches!(report.rung1, crate::sec_ladder::RungOutcome::Skipped(_)));
+        let rungs_green = rung1_satisfied
             && !matches!(report.rung2, crate::sec_ladder::RungOutcome::Fail(_))
             && report.rung3.is_pass();
         if !rungs_green {
@@ -208,7 +211,7 @@ pub async fn drive_ladder(
         } else {
             crate::sec_ladder::RungOutcome::Fail(rejection_reasons.join("; "))
         };
-        let badge = terminal_badge(&report.rung2);
+        let badge = terminal_badge(&report.rung1, &report.rung2);
         let rung4_pass = report.rung4.is_pass();
         rounds.push(report);
         if rung4_pass {
@@ -322,9 +325,12 @@ mod tests {
         std::fs::write(&test_file, "// repro\n").unwrap();
         PatchTask {
             cfg: LadderConfig {
-                target_test: "tests::sec_repro".into(),
-                security_test_file: test_file,
-                test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
+                repro: Some(crate::sec_ladder::SecurityRepro {
+                    target_test: "tests::sec_repro".into(),
+                    security_test_file: test_file,
+                    test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
+                }),
+                accept_no_failing_test: false,
                 suite_command: vec!["cargo".into(), "test".into()],
                 runner: RunnerKind::Cargo,
                 poc: if has_poc {
@@ -365,6 +371,38 @@ mod tests {
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly, "no poc — never the full badge");
         assert_eq!(report.rounds.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_no_failing_test_lane_is_explicit_and_static_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = task(tmp.path(), false);
+        t.cfg.repro = None;
+        t.cfg.accept_no_failing_test = true;
+        // No target lane exists at all: only the regression suite runs.
+        let exec = ScriptExec::new(vec![], vec![(0, GREEN_ONE)]);
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(writer.calls, 1, "the explicit user lane may patch; report={report:?}");
+        assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly, "no fail-to-pass proof can never wear the full badge");
+        assert!(matches!(report.rounds[0].rung1, crate::sec_ladder::RungOutcome::Skipped(_)), "{:?}", report.rounds[0].rung1);
+        assert!(format!("{:?}", report.rounds[0].rung1).contains("no_failing_test_accepted"));
+    }
+
+    #[tokio::test]
+    async fn accept_no_failing_test_does_not_rescue_a_broken_existing_oracle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = task(tmp.path(), false);
+        t.cfg.accept_no_failing_test = true;
+        // A repro exists but is GREEN on vulnerable code. That is not an
+        // impossible test class — it is a broken oracle, and patching remains refused.
+        let exec = ScriptExec::new(vec![(0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(report.terminal, LadderTerminal::TestDoesNotReproduce);
+        assert_eq!(writer.calls, 0);
     }
 
     #[tokio::test]

@@ -419,6 +419,9 @@ enum Commands {
         /// Exploit-success oracle: the PoC command exits zero.
         #[arg(long)]
         poc_success_exit_zero: bool,
+        /// Explicitly allow patching when a direct failing test is impossible for this bug class. Still best-effort authors one first; success is permanently marked no-failing-test/static-only.
+        #[arg(long)]
+        accept_no_failing_test: bool,
         /// Model id passed to the endpoint.
         #[arg(long, default_value = "qwen3")]
         model: String,
@@ -640,8 +643,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
-        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, model, base_url, kind, api_key } => {
-            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, &model, &base_url, &kind, api_key).await
+        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, model, base_url, kind, api_key } => {
+            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2927,7 +2930,11 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     std::fs::create_dir_all(&dir)?;
     let mut md = String::new();
     md.push_str(&format!("# sec-patch ladder report\n\nterminal: `{}`\n\n", outcome.report.terminal.as_str()));
-    md.push_str(&format!("reproduction test: `{}` (`{}`)\n\n", outcome.test_file_rel, outcome.test_name));
+    md.push_str(&format!(
+        "reproduction test: `{}` (`{}`)\n\n",
+        outcome.test_file_rel.as_deref().unwrap_or("<none — accepted no-failing-test lane>"),
+        outcome.test_name.as_deref().unwrap_or("<none>")
+    ));
     md.push_str("\n## baseline provenance\n\n");
     if outcome.repo_baseline.is_git {
         md.push_str(&format!("- git HEAD: `{}`\n", outcome.repo_baseline.head.as_deref().unwrap_or("<unknown>")));
@@ -2987,7 +2994,7 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
         .collect();
     let json = serde_json::json!({
         "terminal": outcome.report.terminal.as_str(),
-        "reproduction_test": {"file": outcome.test_file_rel, "name": outcome.test_name},
+        "reproduction_test": {"file": outcome.test_file_rel.as_deref(), "name": outcome.test_name.as_deref()},
         "repo_baseline": {
             "is_git": outcome.repo_baseline.is_git,
             "head": outcome.repo_baseline.head,
@@ -3062,6 +3069,7 @@ async fn sec_patch(
     poc_success_output_contains: Option<String>,
     poc_success_path_exists: Option<PathBuf>,
     poc_success_exit_zero: bool,
+    accept_no_failing_test: bool,
     model: &str,
     base_url: &str,
     kind: &str,
@@ -3229,6 +3237,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         line_effective,
         max_rounds,
         poc,
+        accept_no_failing_test,
         author_test,
         patch_round,
         reattack,
@@ -3283,7 +3292,11 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     if !outcome.report.preexisting_failures.is_empty() {
         println!("pre-existing failures (neither credit nor blame): {}", outcome.report.preexisting_failures.join(", "));
     }
-    println!("reproduction test: {} ({})", outcome.test_file_rel, outcome.test_name);
+    println!(
+        "reproduction test: {} ({})",
+        outcome.test_file_rel.as_deref().unwrap_or("<none — accepted no-failing-test lane>"),
+        outcome.test_name.as_deref().unwrap_or("<none>")
+    );
     if !outcome.variants.is_empty() {
         println!("\nvariant candidates — same construction elsewhere (NOT patched, triage them individually):");
         for v in &outcome.variants {

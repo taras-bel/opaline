@@ -5,7 +5,7 @@
 //! machine (SystemExecutor), never by the model, so no child can lie
 //! about a test result its own hands never ran.
 
-use crate::sec_ladder::{LadderConfig, PocRetest, RunnerKind, RungExecutor, SystemExecutor};
+use crate::sec_ladder::{LadderConfig, PocRetest, RunnerKind, RungExecutor, SecurityRepro, SystemExecutor};
 use crate::sec_patch::LadderTerminal;
 use crate::sec_patch_run::{drive_ladder, PatchTask, PatchWriter, ReAttacker};
 use std::path::Path;
@@ -221,6 +221,7 @@ pub async fn orchestrate_patch<A, AFut, P, PFut, R, RFut>(
     patched_line: u32,
     max_rounds: usize,
     poc: Option<PocRetest>,
+    accept_no_failing_test: bool,
     author_test: A,
     patch_round: P,
     reattack: R,
@@ -256,6 +257,7 @@ where
     let mut author_test = author_test;
     let mut feedback: Option<String> = None;
     let mut contracted: Option<(String, String, String)> = None;
+    let mut authored_candidates: Vec<std::path::PathBuf> = Vec::new();
     let mut test_file = workspace.join("__nonexistent__");
     for attempt in 1..=3u32 {
         let author_report = author_test(feedback.clone()).await?;
@@ -267,6 +269,7 @@ where
             eprintln!("[sec-patch] author attempt {attempt}: no contract lines in report");
             continue;
         };
+        authored_candidates.push(std::path::PathBuf::from(&test_file_rel));
         test_file = workspace.join(&test_file_rel);
         if !test_file.exists() {
             feedback = Some(format!(
@@ -288,9 +291,12 @@ where
                 // outcome verbatim and re-authors. Authoring is not evidence;
                 // iterating it costs tokens, never honesty.
                 let probe_cfg = crate::sec_ladder::LadderConfig {
-                    target_test: runnable.clone(),
-                    security_test_file: test_file.clone(),
-                    test_command: framework.test_command(&runnable),
+                    repro: Some(SecurityRepro {
+                        target_test: runnable.clone(),
+                        security_test_file: test_file.clone(),
+                        test_command: framework.test_command(&runnable),
+                    }),
+                    accept_no_failing_test: false,
                     suite_command: framework.suite_command(),
                     runner: framework.runner_kind(),
                     poc: None,
@@ -304,7 +310,7 @@ where
                 // different medicine in the feedback.
                 let outcome = {
                     let exec = crate::sec_ladder::SystemExecutor;
-                    match exec.run(&probe_cfg.test_command, &probe_cfg.cwd, probe_cfg.timeout).await {
+                    match exec.run(&probe_cfg.repro.as_ref().unwrap().test_command, &probe_cfg.cwd, probe_cfg.timeout).await {
                         Ok((code, stdout, stderr)) => Some(crate::sec_ladder::parse_outcome(framework.runner_kind(), &stdout, &stderr, code, &runnable)),
                         Err(_) => None,
                     }
@@ -337,14 +343,38 @@ where
             }
         }
     }
-    let Some((test_file_rel, resolved_name, runnable)) = contracted else {
-        anyhow::bail!("test-author never produced a valid reproduction contract in 3 attempts — refusing to patch without proof machinery");
+    let (repro, test_file_rel, test_name) = match contracted {
+        Some((test_file_rel, resolved_name, runnable)) => {
+            let repro = SecurityRepro {
+                target_test: runnable.clone(),
+                security_test_file: test_file,
+                test_command: framework.test_command(&runnable),
+            };
+            (Some(repro), Some(test_file_rel), Some(resolved_name))
+        }
+        None if accept_no_failing_test => {
+            // Broken authoring attempts are machine-generated artifacts,
+            // not patch content. Remove only files proven absent from the
+            // pre-authoring snapshot; anything the user already owned is
+            // untouchable even if the child violated the add-only contract.
+            for rel in &authored_candidates {
+                if snapshot.manifest.contains_key(rel) {
+                    continue;
+                }
+                let path = workspace.join(rel);
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            eprintln!("[sec-patch] WARNING: no valid fail-to-pass test after 3 attempts; continuing only because --accept-no-failing-test was explicit — rung1 will be marked skipped_no_failing_test_accepted and the result can never be full proof");
+            (None, None, None)
+        }
+        None => anyhow::bail!("test-author never produced a valid reproduction contract in 3 attempts — refusing to patch without proof machinery"),
     };
 
     let cfg = LadderConfig {
-        target_test: runnable.clone(),
-        security_test_file: test_file,
-        test_command: framework.test_command(&runnable),
+        repro,
+        accept_no_failing_test,
         suite_command: framework.suite_command(),
         runner: framework.runner_kind(),
         poc,
@@ -378,14 +408,15 @@ where
         vec![]
     };
 
-    Ok(PatchOutcome { report, variants, test_file_rel, test_name: resolved_name, repo_baseline })
+    Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline })
 }
 
 pub struct PatchOutcome {
     pub report: crate::sec_ladder::LadderReport,
     pub variants: Vec<crate::sec_variant::VariantHit>,
-    pub test_file_rel: String,
-    pub test_name: String,
+    /// None only in the explicit user-accepted no-direct-test lane.
+    pub test_file_rel: Option<String>,
+    pub test_name: Option<String>,
     pub repo_baseline: RepoBaseline,
 }
 
@@ -450,6 +481,7 @@ def test_b():
             10,
             3,
             None,
+            false,
             |_| async { Ok("TEST_FILE: nonexistent/test.rs\nTEST_NAME: x".to_string()) },
             |_, _| async { Ok(true) },
             |_, _| async { Ok(String::new()) },
