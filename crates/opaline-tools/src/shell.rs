@@ -254,7 +254,7 @@ where
 /// kern binary resolution, external-binary discipline: explicit env,
 /// PATH, then the documented install dir. No managed install — kern owns
 /// its distro and self-update; opaline drives whatever is there.
-fn resolve_kern() -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_kern() -> Option<std::path::PathBuf> {
     if let Ok(explicit) = std::env::var("OPALINE_KERN") {
         let p = std::path::PathBuf::from(explicit);
         if p.exists() {
@@ -282,7 +282,7 @@ fn resolve_kern() -> Option<std::path::PathBuf> {
 /// flipped that is `//?/C:/...` — which STARTS WITH `/` and would pass
 /// the posix passthrough straight into kern as garbage with a colon in
 /// the `-v` spec. Strip the prefix first, always.
-fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
+pub(crate) fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
     let clean = crate::framework::strip_verbatim(p);
     let s = clean.to_string_lossy().replace('\\', "/");
     let bytes = s.as_bytes();

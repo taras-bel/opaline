@@ -11,6 +11,7 @@ pub mod process_tree;
 pub mod sandbox_policy;
 pub mod nuclei_scan;
 pub mod scope_precheck;
+pub mod sec_scan;
 pub mod security_scope;
 
 pub mod browser;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 
 /// The default M1 toolset in registration order.
 pub fn default_tools() -> Vec<Arc<dyn Tool>> {
-    vec![
+    let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFile),
         Arc::new(fs::WriteFile),
         Arc::new(fs::EditFile),
@@ -53,5 +54,13 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(cqs::CodeImpact),
         Arc::new(ast_grep::AstSearch),
         Arc::new(ast_grep::AstReplace),
-    ]
+    ];
+    // security_scan is off by default in the strongest available sense:
+    // it enters the model's catalog only when the user has performed the
+    // explicit preload action. Nothing model-controlled can make it appear.
+    let mut tools = tools;
+    if sec_scan::scan_tool_available() {
+        tools.push(Arc::new(sec_scan::SecurityScan));
+    }
+    tools
 }

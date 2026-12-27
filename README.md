@@ -89,6 +89,34 @@ or `unrestricted` for users who explicitly accept open outbound network.
 Agent-selected custom sandbox images must already be cached locally: registry
 pulls are network egress too, so only the fixed default image may pull itself.
 
+**Authorized security testing.** Opaline supports defensive security work
+against infrastructure you own or have written consent for. The engagement
+boundary is user-owned in `~/.opaline/security-scope.json` — the model can
+name the scope id but can never widen the perimeter, and the file itself is
+write-protected from agent tools in every mode:
+
+```json
+{
+  "version": 1,
+  "scope_id": "my-lab",
+  "engagement_note": "authorized test of my own lab, ticket-123",
+  "expires_at_unix": 1735689600,
+  "targets": [{"host_or_cidr": "lab.example.com", "ports": [443]}],
+  "max_rate_per_sec": 10
+}
+```
+
+With a scope active, sandboxed shell egress is intersected with the
+engagement targets, commands directly addressed outside the scope are
+refused before launch, and optional nuclei scanning becomes available.
+nuclei is off by default: the `security_scan` tool only exists after you
+manually place a linux-amd64 nuclei binary at `~/.opaline/nuclei/nuclei` and
+templates at `~/.opaline/nuclei/templates/` (kern boxes are Linux even on
+Windows hosts). Scans always run inside kern with `-duc`/`-ni` mandatory —
+no update phone-home, no interactsh third-party callbacks — and template
+execution or cloud upload flags are structurally impossible in the mediated
+argv. Findings land as structured evidence in `.opaline/sec-scan/`.
+
 **Subagents, hooks, tasks.** Delegate subtasks behind a context firewall;
 automate on runtime events with blocking pre-tool hooks that explain
 themselves; the agent's working task list is externalized state you can see.
