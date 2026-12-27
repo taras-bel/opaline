@@ -9,6 +9,7 @@ pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
 pub mod sandbox_policy;
+pub mod security_scope;
 
 pub mod browser;
 pub mod container;

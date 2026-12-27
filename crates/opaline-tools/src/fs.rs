@@ -103,6 +103,52 @@ impl Tool for ReadFile {
     }
 }
 
+
+/// opaline's own policy files (`security-scope.json`, `config.json` in the
+/// user config dir) decide what the agent may do — the agent must never
+/// write them itself, in any permission mode (O3-14). This guard is the
+/// structural backstop for the workspace-equals-home edge case, where
+/// resolve_confined alone would happily write under `~/.opaline`. It is
+/// deliberately exact-match on the real paths rather than name-shaped, so
+/// project fixtures named `security-scope.json` inside a workspace keep
+/// working.
+fn is_user_policy_path(full: &std::path::Path) -> bool {
+    let scope_path = crate::security_scope::security_scope_path();
+    is_user_policy_path_under(full, &scope_path)
+}
+
+/// Pure core, split from the env-dependent wrapper so tests exercise the
+/// matching without mutating process-wide environment state.
+fn is_user_policy_path_under(full: &std::path::Path, scope_path: &std::path::Path) -> bool {
+    // Canonicalize so symlinked parents (macOS /var, linked homes) compare
+    // equal on both sides. The file itself may not exist yet — creating a
+    // scope where none existed is exactly the attack — so fall back to the
+    // canonical parent plus file name, and only then to the lexical path.
+    fn norm(p: &std::path::Path) -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
+            p.parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .and_then(|canonical_parent| p.file_name().map(|name| canonical_parent.join(name)))
+                .unwrap_or_else(|| p.to_path_buf())
+        });
+        resolved
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .to_lowercase()
+    }
+    let full_norm = norm(full);
+    if full_norm == norm(scope_path) {
+        return true;
+    }
+    if let Some(dir) = scope_path.parent() {
+        if full_norm == norm(&dir.join("config.json")) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct WriteFile;
 
 #[async_trait::async_trait]
@@ -150,6 +196,11 @@ impl Tool for WriteFile {
             Ok(p) => p,
             Err(e) => return Ok(error_output(format!("write denied: {e}"))),
         };
+        if is_user_policy_path(&full) {
+            return Ok(error_output(format!(
+                "write denied: '{path}' is opaline's own security policy — the scope and config files are edited by the human, never by the agent"
+            )));
+        }
         if let Some(parent) = full.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 return Ok(error_output(format!("cannot create directories for {}: {e}", full.display())));
@@ -226,6 +277,11 @@ impl Tool for EditFile {
             Ok(p) => p,
             Err(e) => return Ok(error_output(format!("write denied: {e}"))),
         };
+        if is_user_policy_path(&full) {
+            return Ok(error_output(format!(
+                "write denied: '{path}' is opaline's own security policy — the scope and config files are edited by the human, never by the agent"
+            )));
+        }
         let bytes = match tokio::fs::read(&full).await {
             Ok(b) => b,
             Err(e) => return Ok(error_output(format!("cannot read {}: {e}", full.display()))),
@@ -704,5 +760,22 @@ mod tests {
         let text = "\u{feff}fn main() {}\r\n";
         let m = find_normalized(text, "fn main() {}\n", Normalize::LineEndings);
         assert_eq!(m.len(), 1, "the BOM must not defeat the match");
+    }
+
+    #[test]
+    fn user_policy_path_matches_scope_and_config_but_not_fixtures() {
+        let scope = std::path::Path::new("/home/u/.opaline/security-scope.json");
+        assert!(is_user_policy_path_under(std::path::Path::new("/home/u/.opaline/security-scope.json"), scope));
+        assert!(is_user_policy_path_under(std::path::Path::new("/home/u/.opaline/config.json"), scope), "config.json carries the sandbox egress policy and keys — same protection");
+        // Windows verbatim and case variations must still match a
+        // Windows-shaped config location.
+        let win_scope = std::path::Path::new("C:/Users/u/.opaline/security-scope.json");
+        assert!(is_user_policy_path_under(std::path::Path::new("//?/C:/Users/u/.opaline/SECURITY-SCOPE.json"), win_scope));
+        assert!(is_user_policy_path_under(std::path::Path::new("C:/Users/u/.opaline/config.json"), win_scope));
+        // A project fixture with the same file name outside the real config
+        // location is legitimate workspace content, not a policy write.
+        assert!(!is_user_policy_path_under(std::path::Path::new("/proj/tests/fixtures/security-scope.json"), scope));
+        assert!(!is_user_policy_path_under(std::path::Path::new("/proj/config.json"), scope));
+        assert!(!is_user_policy_path_under(std::path::Path::new("/home/u/.opaline/sessions.db"), scope), "only the policy files are protected");
     }
 }
