@@ -198,7 +198,9 @@ impl PermissionEngine {
         // accidentally passes the command-only risk, the old read-only bypass
         // still cannot reopen.
         let sandbox_profile = if tool == "shell" && args.get("sandbox").and_then(serde_json::Value::as_bool) == Some(true) {
-            Some(opaline_tools::effective_shell_profile(args, sandbox_policy))
+            let mut profile = opaline_tools::effective_shell_profile(args, sandbox_policy);
+            opaline_tools::security_scope::apply_scope_input(&mut profile, args);
+            Some(profile)
         } else {
             None
         };
@@ -212,7 +214,7 @@ impl PermissionEngine {
         // write must not smuggle it past Auto/FullAuto silence.
         let sandbox_outside_policy = sandbox_profile
             .as_ref()
-            .is_some_and(|profile| !profile.outside_egress.is_empty());
+            .is_some_and(|profile| !profile.outside_egress.is_empty() || !profile.outside_scope.is_empty());
 
         // Deny rules always run first, in every mode, no exceptions.
         // Allow rules are a convenience layer over the interactive modes —
@@ -340,6 +342,18 @@ fn sandbox_note_for_profile(profile: &opaline_tools::ShellProfile) -> String {
         details.push_str(&format!(
             "; invalid USER allowlist entries ignored fail-closed: {}",
             profile.invalid_policy_egress.iter().map(|h| opaline_tools::sandbox_policy::display_safe(h)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if let Some(scope_id) = &profile.scope_id {
+        details.push_str(&format!(
+            "; security scope {} — egress intersected with engagement targets",
+            opaline_tools::sandbox_policy::display_safe(scope_id)
+        ));
+    }
+    if !profile.outside_scope.is_empty() {
+        details.push_str(&format!(
+            "; requested outside security scope: {} (blocked)",
+            profile.outside_scope.iter().map(|h| opaline_tools::sandbox_policy::display_safe(h)).collect::<Vec<_>>().join(", ")
         ));
     }
     if let Some(error) = &profile.argument_error {
@@ -585,6 +599,56 @@ mod tests {
         match engine.check_with_sandbox_policy("shell", &args, RiskClass::Write, &policy) {
             Verdict::Ask(text) => assert!(text.contains("outside the user allowlist"), "allow-rule bypass produced the wrong card: {text}"),
             other => panic!("an allow-rule must not hide out-of-policy egress intent: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn security_scope_narrows_the_card_and_out_of_scope_intent_is_surfaced() {
+        // The permission engine consumes the same scope binding as
+        // execution: an active scope appears in the card, and valid
+        // network intent beyond the engagement is never silently allowed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("security-scope.json"),
+            serde_json::json!({
+                "version": 1,
+                "scope_id": "lab-1",
+                "engagement_note": "test",
+                "expires_at_unix": 4_000_000_000u64,
+                "targets": [{"host_or_cidr": "lab.example.com", "ports": []}],
+                "max_rate_per_sec": 5
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let old = std::env::var("OPALINE_CONFIG_DIR").ok();
+        unsafe { std::env::set_var("OPALINE_CONFIG_DIR", dir.path()) };
+        let _restore = scopeguard(old);
+
+        let policy = opaline_tools::SandboxPolicy {
+            egress_policy: opaline_tools::SandboxEgressPolicy::Unrestricted,
+            egress_allow: vec![],
+        };
+        let args = json!({"command": "echo hi > out.txt", "sandbox": true, "scope_id": "lab-1", "egress": "lab.example.com,outsider.test"});
+        // Unrestricted user policy + scope: the card must name the
+        // engagement and the narrowed network, never open network.
+        let engine = PermissionEngine::new(PermissionMode::Ask);
+        match engine.check_with_sandbox_policy("shell", &args, RiskClass::Write, &policy) {
+            Verdict::Ask(text) => {
+                assert!(text.contains("security scope lab-1"), "card hides the engagement: {text}");
+                assert!(text.contains("network allowlist: lab.example.com"), "card hides the scope narrowing: {text}");
+            }
+            other => panic!("write in Ask mode must card: {other:?}"),
+        }
+    }
+
+    struct scopeguard(Option<String>);
+    impl Drop for scopeguard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("OPALINE_CONFIG_DIR", v) },
+                None => unsafe { std::env::remove_var("OPALINE_CONFIG_DIR") },
+            }
         }
     }
 

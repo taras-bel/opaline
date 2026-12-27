@@ -99,6 +99,14 @@ pub struct ShellProfile {
     /// rejected fail-closed (ignored, never widened into network access),
     /// but surfaced so a typo cannot silently change the user's policy.
     pub invalid_policy_egress: Vec<String>,
+    /// Active security-testing scope id (O3-14), present only when the
+    /// user's scope file validated and the egress decision was intersected
+    /// with the engagement targets.
+    pub scope_id: Option<String>,
+    /// Valid model-requested targets outside the active security scope.
+    /// Same surfacing class as outside_egress: blocked, but the intent is
+    /// shown to the human.
+    pub outside_scope: Vec<String>,
     pub argument_error: Option<String>,
 }
 
@@ -152,7 +160,7 @@ fn network_within(child: &IpNet, parent: &IpNet) -> bool {
     child == parent || parent.contains(child)
 }
 
-fn intersect_target(user: &EgressTarget, requested: &EgressTarget) -> Option<EgressTarget> {
+pub(crate) fn intersect_target(user: &EgressTarget, requested: &EgressTarget) -> Option<EgressTarget> {
     match (user, requested) {
         (EgressTarget::Any, other) | (other, EgressTarget::Any) => Some(other.clone()),
         (EgressTarget::Domain(user_domain), EgressTarget::Domain(requested_domain)) => {
@@ -333,6 +341,8 @@ pub fn effective_shell_profile(args: &Value, policy: &SandboxPolicy) -> ShellPro
         outside_egress,
         invalid_egress,
         invalid_policy_egress,
+        scope_id: None,
+        outside_scope: Vec::new(),
         argument_error: if argument_errors.is_empty() { None } else { Some(argument_errors.join("; ")) },
     }
 }

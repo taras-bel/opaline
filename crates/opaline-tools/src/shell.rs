@@ -71,7 +71,8 @@ impl Tool for Shell {
                     "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
                     "sandbox_workspace": {"type": "string", "enum": ["ro", "rw"], "description": "Sandbox only: workspace mount mode. Default ro for read-only commands, rw otherwise"},
                     "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Custom images must already be cached locally; the agent cannot trigger registry pulls because image references are a network egress channel. Use python:3-slim etc. only after the user has pulled it outside the agent"},
-                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound request, e.g. \"pypi.org,files.pythonhosted.org\". Effective egress is the intersection with the user's sandbox allowlist; omitting it does not grant unrestricted network"}
+                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound request, e.g. \"pypi.org,files.pythonhosted.org\". Effective egress is the intersection with the user's sandbox allowlist; omitting it does not grant unrestricted network"},
+                    "scope_id": {"type": "string", "description": "Sandbox only: id of the user's security-testing scope (~/.opaline/security-scope.json) for authorized active checks. Targets, ports and expiry come from the user's file, never from this call; the egress decision is intersected with the engagement targets. Requires sandbox=true — active checks never run on the host"}
                 },
                 "required": ["command"]
             }),
@@ -79,7 +80,9 @@ impl Tool for Shell {
     }
 
     fn risk(&self, args: &Value) -> RiskClass {
-        crate::sandbox_policy::effective_shell_profile(args, &crate::sandbox_policy::user_sandbox_policy()).risk
+        let mut profile = crate::sandbox_policy::effective_shell_profile(args, &crate::sandbox_policy::user_sandbox_policy());
+        crate::security_scope::apply_scope_input(&mut profile, args);
+        profile.risk
     }
 
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
@@ -98,7 +101,8 @@ impl Tool for Shell {
         // pure computation; a model-controlled combination like
         // `sandbox_workspace` on a host command is rejected here rather than
         // silently creating false isolation expectations.
-        let profile = crate::sandbox_policy::effective_shell_profile(&args, &crate::sandbox_policy::user_sandbox_policy());
+        let mut profile = crate::sandbox_policy::effective_shell_profile(&args, &crate::sandbox_policy::user_sandbox_policy());
+        crate::security_scope::apply_scope_input(&mut profile, &args);
         if let Some(error) = &profile.argument_error {
             return Ok(error_output(format!("invalid shell sandbox arguments: {error}")));
         }
