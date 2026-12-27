@@ -261,7 +261,7 @@ where
                 let outcome = {
                     let exec = crate::sec_ladder::SystemExecutor;
                     match exec.run(&probe_cfg.test_command, &probe_cfg.cwd, probe_cfg.timeout).await {
-                        Ok((code, stdout, stderr)) => Some(crate::sec_patch::parse_pytest_output(&stdout, &stderr, code, &runnable)),
+                        Ok((code, stdout, stderr)) => Some(crate::sec_ladder::parse_outcome(framework.runner_kind(), &stdout, &stderr, code, &runnable)),
                         Err(_) => None,
                     }
                 };

@@ -134,7 +134,7 @@ impl RungExecutor for SystemExecutor {
     }
 }
 
-fn parse_outcome(kind: RunnerKind, stdout: &str, stderr: &str, code: i32, target: &str) -> TestRunOutcome {
+pub(crate) fn parse_outcome(kind: RunnerKind, stdout: &str, stderr: &str, code: i32, target: &str) -> TestRunOutcome {
     match kind {
         RunnerKind::Cargo => parse_cargo_test_output(stdout, stderr, code, target),
         RunnerKind::Pytest => parse_pytest_output(stdout, stderr, code, target),
@@ -142,12 +142,37 @@ fn parse_outcome(kind: RunnerKind, stdout: &str, stderr: &str, code: i32, target
     }
 }
 
-fn failing_names(kind: RunnerKind, stdout: &str, stderr: &str, code: i32, target: &str) -> Vec<String> {
-    match parse_outcome(kind, stdout, stderr, code, target) {
-        TestRunOutcome::OtherTestsFailed(v) => v,
-        TestRunOutcome::TargetTestFailed => vec![target.to_string()],
-        _ => vec![],
+fn runner_target_matches(kind: RunnerKind, reported: &str, target: &str) -> bool {
+    match kind {
+        RunnerKind::Cargo => crate::sec_patch::test_name_matches(reported, target),
+        RunnerKind::Pytest => crate::sec_patch::pytest_nodeid_matches(reported, target),
+        RunnerKind::Vitest => crate::sec_patch::vitest_name_matches(reported, target),
     }
+}
+
+/// The whole red set in one runner invocation. This must NOT route
+/// through the target-oriented verdict: when the security test and an
+/// old test fail together, the verdict is TargetTestFailed and the old
+/// test would otherwise vanish from the baseline — exactly the false
+/// regression accounting the spec forbids.
+fn failing_names(kind: RunnerKind, stdout: &str, stderr: &str, _code: i32, target: &str) -> Vec<String> {
+    let mut names = match kind {
+        RunnerKind::Cargo => crate::sec_patch::extract_cargo_failures(stdout),
+        RunnerKind::Pytest => crate::sec_patch::extract_pytest_failures(stdout),
+        RunnerKind::Vitest => {
+            let combined = format!("{stdout}\n{stderr}");
+            crate::sec_patch::extract_vitest_failures(&combined)
+        }
+    };
+    // Some runner shapes do not list names in a parseable block. In that
+    // case the target-oriented parser still carries the one fact we can
+    // honestly know; anything beyond it would be invention.
+    if names.is_empty() && parse_outcome(kind, stdout, stderr, _code, target) == TestRunOutcome::TargetTestFailed {
+        names.push(target.to_string());
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Step -1: capture the baseline BEFORE anything is patched. The suite
@@ -155,7 +180,11 @@ fn failing_names(kind: RunnerKind, stdout: &str, stderr: &str, code: i32, target
 /// security test file is pinned by hash for TOCTOU.
 pub async fn capture_baseline(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<Baseline> {
     let (code, stdout, stderr) = exec.run(&cfg.suite_command, &cfg.cwd, cfg.timeout).await?;
-    let failing = failing_names(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
+    let mut failing = failing_names(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
+    // The security repro is EXPECTED red before the patch. It is not a
+    // pre-existing suite failure for regression accounting: rung 3 judges
+    // it directly, while baseline exists to protect the old suite only.
+    failing.retain(|name| !runner_target_matches(cfg.runner, name, &cfg.target_test));
     let security_test_sha = file_sha256(&cfg.security_test_file)?;
     Ok(Baseline { failing_tests: failing, security_test_sha })
 }
@@ -398,6 +427,21 @@ mod tests {
         let (_report, terminal) = evaluate_round(&exec, &config, &baseline, 1).await.unwrap();
         assert_eq!(terminal, None, "baseline-only failure must not regress the patch: {_report:?}");
         assert!(_report.rung3.is_pass());
+    }
+
+    #[tokio::test]
+    async fn baseline_keeps_old_failures_but_never_counts_the_security_repro_as_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = cfg(tmp.path(), false);
+        // Before the patch the security repro is red BY DESIGN, and an
+        // unrelated old test is red too. Both facts must survive — but in
+        // different buckets: old red belongs to baseline, repro red does not.
+        let suite_two_red = "running 3 tests\ntest tests::sec_repro ... FAILED\ntest tests::flaky_old ... FAILED\ntest tests::fine ... ok\n\nfailures:\n    tests::flaky_old\n    tests::sec_repro\n\ntest result: FAILED. 1 passed; 2 failed\n";
+        let exec = FixtureExecutor::new(vec![
+            ("cargo test", 101, suite_two_red, ""),
+        ]);
+        let baseline = capture_baseline(&exec, &config).await.unwrap();
+        assert_eq!(baseline.failing_tests, vec!["tests::flaky_old"], "the repro is not baseline noise; the old failure must not be lost behind it");
     }
 
     #[tokio::test]

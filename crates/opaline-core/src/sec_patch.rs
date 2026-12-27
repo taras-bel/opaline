@@ -87,7 +87,7 @@ pub fn parse_cargo_test_output(
 ///     tests::my_sec_test
 ///     tests::other
 /// ```
-fn extract_cargo_failures(stdout: &str) -> Vec<String> {
+pub(crate) fn extract_cargo_failures(stdout: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut in_block = false;
     for line in stdout.lines() {
@@ -127,7 +127,7 @@ fn extract_cargo_failures(stdout: &str) -> Vec<String> {
 /// matches when it equals the final path segment or the full name —
 /// never a bare substring, because `sec_test` must not match
 /// `sec_test_helpers`.
-fn test_name_matches(reported: &str, target: &str) -> bool {
+pub(crate) fn test_name_matches(reported: &str, target: &str) -> bool {
     if reported == target {
         return true;
     }
@@ -152,13 +152,7 @@ pub fn parse_pytest_output(
         return TestRunOutcome::Passed;
     }
     // The short summary lines: `FAILED test_file.py::test_name - reason`
-    let failed: Vec<String> = stdout
-        .lines()
-        .filter_map(|l| {
-            let t = l.trim();
-            t.strip_prefix("FAILED ").map(|rest| rest.split(" - ").next().unwrap_or(rest).trim().to_string())
-        })
-        .collect();
+    let failed = extract_pytest_failures(stdout);
     if failed.iter().any(|t| pytest_nodeid_matches(t, target_test)) {
         // Error-red is not reproduction: pytest reports a crashing test
         // as FAILED exactly like an assertion-red one, but only the
@@ -182,9 +176,26 @@ pub fn parse_pytest_output(
     TestRunOutcome::RunnerError(format!("pytest exited {exit_code} with unparseable failure output"))
 }
 
+/// Every pytest failure nodeid visible in the short summary. This is
+/// deliberately separate from the target-oriented verdict parser: the
+/// regression baseline needs the whole red set even when the security
+/// target itself is one of the red tests.
+pub(crate) fn extract_pytest_failures(stdout: &str) -> Vec<String> {
+    let mut failed: Vec<String> = stdout
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            t.strip_prefix("FAILED ").map(|rest| rest.split(" - ").next().unwrap_or(rest).trim().to_string())
+        })
+        .collect();
+    failed.sort();
+    failed.dedup();
+    failed
+}
+
 /// pytest node ids look like `tests/test_sec.py::TestCls::test_traversal`;
 /// a target filter matches the final segment after `::` or the whole id.
-fn pytest_nodeid_matches(reported: &str, target: &str) -> bool {
+pub(crate) fn pytest_nodeid_matches(reported: &str, target: &str) -> bool {
     if reported == target {
         return true;
     }
@@ -264,17 +275,7 @@ pub fn parse_vitest_output(
     // node test identity is file+name, and the filter usually names the
     // test text. Bare-substring is avoided for the same helper-collision
     // reason; segment-ish matching on word boundaries.
-    let failed_names: Vec<String> = combined
-        .lines()
-        .filter_map(|l| {
-            let t = l.trim();
-            if t.starts_with('×') || t.starts_with('✗') {
-                Some(t.trim_start_matches(['×', '✗']).trim().to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
+    let failed_names = extract_vitest_failures(&combined);
     if failed_names.iter().any(|n| vitest_name_matches(n, target_test)) {
         return TestRunOutcome::TargetTestFailed;
     }
@@ -286,7 +287,26 @@ pub fn parse_vitest_output(
     TestRunOutcome::RunnerError(format!("vitest exited {exit_code} without attributable failures"))
 }
 
-fn vitest_name_matches(reported: &str, target: &str) -> bool {
+/// Every failed vitest test name visible as a ×/✗ line. Kept separate
+/// from the verdict parser for the same whole-red-set baseline reason.
+pub(crate) fn extract_vitest_failures(combined_output: &str) -> Vec<String> {
+    let mut failed: Vec<String> = combined_output
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.starts_with('×') || t.starts_with('✗') {
+                Some(t.trim_start_matches(['×', '✗']).trim().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    failed.sort();
+    failed.dedup();
+    failed
+}
+
+pub(crate) fn vitest_name_matches(reported: &str, target: &str) -> bool {
     reported == target
         || reported.ends_with(target) && reported.len() > target.len()
             && !reported.chars().nth(reported.len() - target.len() - 1).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false)
