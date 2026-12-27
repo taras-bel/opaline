@@ -49,6 +49,22 @@ impl SecLedger {
         Ok(id)
     }
 
+    /// Reuse the ledger run for mechanical side discoveries in the same
+    /// workspace/scope/mode. Unlike a user-visible triage run, variant
+    /// discovery is not a new measurement campaign each time: recreating
+    /// the run would make UNIQUE(run,fingerprint) dedup structurally dead.
+    pub fn find_or_create_run(&self, workspace_hash: &str, scope_label: &str, threat_model_sha256: &str, mode: &str) -> anyhow::Result<String> {
+        let existing: Option<String> = self.store.lock().query_row(
+            "SELECT id FROM sec_runs WHERE workspace_hash = ?1 AND scope_label = ?2 AND mode = ?3 ORDER BY created_at DESC LIMIT 1",
+            rusqlite::params![workspace_hash, scope_label, mode],
+            |r| r.get(0),
+        ).ok();
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        self.create_run(workspace_hash, scope_label, threat_model_sha256, mode)
+    }
+
     /// Insert a finding or return the existing row's id for a repeat
     /// fingerprint — the unique index makes the ledger idempotent across
     /// interrupted reprocessing.
@@ -290,7 +306,11 @@ impl SecLedger {
         let conn = self.store.lock();
         let row = conn
             .query_row(
-                "SELECT id, phase_done FROM sec_runs WHERE workspace_hash = ?1 AND status = 'running' ORDER BY created_at DESC LIMIT 1",
+                // This API is the TRIAGE resume channel, not a generic
+                // sec_runs query. Mechanical side runs (variant discovery)
+                // share the schema for findings dedup but must never be
+                // mistaken for a resumable triage campaign.
+                "SELECT id, phase_done FROM sec_runs WHERE workspace_hash = ?1 AND status = 'running' AND scope_label = 'static-triage' ORDER BY created_at DESC LIMIT 1",
                 rusqlite::params![workspace_hash],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32)),
             )
@@ -355,6 +375,20 @@ mod ledger_tests {
         assert_eq!(votes.len(), 2, "the duplicate index never lands: {votes:?}");
         assert_eq!(votes[0].1, Verdict::Exploitable, "first write wins — resume never repays");
         assert_eq!(votes[1].1, Verdict::Uncertain);
+    }
+
+    #[test]
+    fn find_or_create_run_preserves_variant_dedup_across_patch_invocations() {
+        let l = ledger();
+        let first = l.find_or_create_run("ws-stable", "patch-variant-discovery", "", "patch-variants").unwrap();
+        let second = l.find_or_create_run("ws-stable", "patch-variant-discovery", "", "patch-variants").unwrap();
+        assert_eq!(first, second, "mechanical variant discovery must share one ledger scope or fingerprint dedup is dead");
+        let a = l.upsert_finding(&first, "variantfp", "sec-patch-variant", "src/copy.py", 9, "t", "{}").unwrap();
+        let b = l.upsert_finding(&second, "variantfp", "sec-patch-variant", "src/copy.py", 9, "t", "{}").unwrap();
+        assert_eq!(a, b);
+        // The variant pseudo-run is ledger storage, not a resumable triage
+        // campaign. Triage resume must look straight through it.
+        assert!(l.unfinished_run("ws-stable").unwrap().is_none());
     }
 
     #[test]

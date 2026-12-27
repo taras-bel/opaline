@@ -9,8 +9,9 @@ is original text carrying the source's license attribution as required.
 - Source: https://github.com/anthropics/defending-code-reference-harness
 - License: Apache License 2.0 — Copyright Anthropic PBC
 - Used in: `assets/skills/sec-threat-model/SKILL.md`,
-  `assets/skills/sec-triage/SKILL.md`, and the workflow design of the
-  security triage pipeline (`crates/opaline-core/src/sec_*.rs`).
+  `assets/skills/sec-triage/SKILL.md`, `assets/skills/sec-patch/SKILL.md`,
+  and the workflow design of the security triage/patching pipeline
+  (`crates/opaline-core/src/sec_*.rs`).
 - What was adapted: the adversarial-verifier workflow shape (independent
   verifiers that attempt to DISPROVE findings in fresh contexts,
   isolated from finder rationale), the threat-model bootstrap step

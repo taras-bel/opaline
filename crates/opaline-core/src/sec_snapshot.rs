@@ -30,6 +30,10 @@ pub struct SnapshotDiff {
     pub warnings: Vec<String>,
 }
 
+fn secret_material(path: &Path) -> bool {
+    opaline_tools::framework::is_secret_path(path)
+}
+
 pub(crate) fn excluded(rel: &Path) -> bool {
     const EXCLUDED: [&str; 8] = [
         ".git",
@@ -52,7 +56,11 @@ fn discover(workspace: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter_map(|path| {
             let rel = path.strip_prefix(workspace).ok()?.to_path_buf();
-            if excluded(&rel) {
+            // Secret material is never evidence and never a patch input.
+            // Omitting it from both manifests is safe because sec-patch
+            // children are separately forbidden to write secret paths; a
+            // hidden .env diff cannot be laundered through this omission.
+            if excluded(&rel) || secret_material(&path) {
                 None
             } else {
                 Some((path, rel))
@@ -199,6 +207,14 @@ pub fn copy_workspace_for_isolated_run(workspace: &Path, dest: &Path) -> anyhow:
     let mut total = 0u64;
     for path in opaline_tools::search::file_paths(workspace, MAX_FILES) {
         let Some(rel) = rel_of(workspace, &path) else { continue };
+        // Isolated copies are for reproducing the defect with synthetic
+        // canaries, not for cloning the developer's credentials. This skip
+        // is deliberate rather than a completeness warning: if the target
+        // honestly cannot run without real secrets, the PoC must fail
+        // honestly instead of evidence becoming a second secret store.
+        if secret_material(&path) {
+            continue;
+        }
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if len > MAX_FILE_BYTES {
             warnings.push(format!("{} skipped: {len} bytes exceeds isolated-copy file cap", rel.display()));
@@ -249,6 +265,28 @@ mod tests {
         assert!(diff.unified_diff.contains("tests/test_sec.py"), "untracked repro missing: {}", diff.unified_diff);
         assert!(!diff.unified_diff.contains("USER_DIRTY.txt"), "pre-existing dirty content misattributed: {}", diff.unified_diff);
         assert!(!diff.unified_diff.contains("evidence.log"), ".opaline machine evidence leaked into patch diff: {}", diff.unified_diff);
+    }
+
+    #[test]
+    fn secret_material_never_enters_snapshots_or_isolated_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".env"), "API_KEY=sk-live-secret\n").unwrap();
+        std::fs::write(root.join("id_rsa"), "private key\n").unwrap();
+        std::fs::write(root.join("src.py"), "print('ok')\n").unwrap();
+        let snap = capture_workspace_snapshot(root, &root.join(".opaline/snap")).unwrap();
+        assert!(!snap.manifest.contains_key(std::path::Path::new(".env")));
+        assert!(!snap.manifest.contains_key(std::path::Path::new("id_rsa")));
+        assert!(snap.manifest.contains_key(std::path::Path::new("src.py")));
+        assert!(!root.join(".opaline/snap/.env").exists());
+        assert!(!root.join(".opaline/snap/id_rsa").exists());
+
+        let dest = tmp.path().join("isolated");
+        let warnings = copy_workspace_for_isolated_run(root, &dest).unwrap();
+        assert!(warnings.is_empty(), "deliberate secret exclusion is not copy incompleteness: {warnings:?}");
+        assert!(!dest.join(".env").exists());
+        assert!(!dest.join("id_rsa").exists());
+        assert!(dest.join("src.py").exists());
     }
 
     #[test]

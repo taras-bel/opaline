@@ -544,18 +544,20 @@ where
 
     let report = drive_ladder(&exec, &task, &mut writer, &mut attacker).await?;
 
+    let diff = latest_diff.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+
     // Variant sweep runs only when the ladder earned it — a failed patch
-    // proves nothing about the class.
+    // proves nothing about the class. The final diff feeds fix-site
+    // exclusion: the surviving vulnerable-looking call directly inside
+    // the patch hunk is the guarded original site, not a sibling variant.
     let variants = if matches!(report.terminal, LadderTerminal::RetestPassed | LadderTerminal::RetestPassedStaticOnly) {
         match variant_pattern.map(str::to_string).or(derived_variant_pattern) {
-            Some(pat) => crate::sec_variant::variant_sweep(workspace, &pat, patched_file_hint, patched_line).unwrap_or_default(),
+            Some(pat) => crate::sec_variant::variant_sweep(workspace, &pat, patched_file_hint, patched_line, Some(&diff)).unwrap_or_default(),
             None => vec![],
         }
     } else {
         vec![]
     };
-
-    let diff = latest_diff.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline, diff })
 }
 

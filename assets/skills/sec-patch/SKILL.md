@@ -24,9 +24,13 @@ fix, and never touch the evidence channels.
 1. **Reproduction before repair.** Before any project source changes,
    write the minimal test that fails because the defect exists. Use a
    synthetic canary secret in a temp directory — never real machine
-   secrets, never external hosts. Report the contract lines:
-   `TEST_FILE:` / `TEST_NAME:`. A patch without a failing-first test
-   is a wish, not a fix.
+   secrets, never external hosts. When the operation has legitimate
+   input, include a positive control in the same test (a safe archive
+   member still extracts, a valid query still runs): that control must
+   already pass on the vulnerable code while the security assertion
+   fails, so a patch that deletes the feature cannot go green. Report
+   the contract lines: `TEST_FILE:` / `TEST_NAME:`. A patch without a
+   failing-first test is a wish, not a fix.
 
 2. **The security test is the judge, not the defendant.** NEVER modify
    the reproduction test after it is written. The runtime pins its

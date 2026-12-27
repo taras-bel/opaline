@@ -425,6 +425,9 @@ enum Commands {
         /// Run the patch in an isolated copy under .opaline/sec-patch instead of modifying the current working tree. The copy is the spec's copy-mode alternative to a git worktree.
         #[arg(long)]
         worktree: bool,
+        /// Permission mode for the patch children. `ask` shows the normal consent cards; `auto` is the headless default but never escalates to full-auto.
+        #[arg(long, default_value = "auto")]
+        mode: String,
         /// Model id passed to the endpoint.
         #[arg(long, default_value = "qwen3")]
         model: String,
@@ -646,8 +649,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
-        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, model, base_url, kind, api_key } => {
-            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, &model, &base_url, &kind, api_key).await
+        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, mode, model, base_url, kind, api_key } => {
+            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, &mode, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2925,6 +2928,63 @@ fn md_cell_debug(value: &impl std::fmt::Debug) -> String {
     format!("{value:?}").replace('|', "\\|").replace('\n', " ")
 }
 
+fn parse_hunk_range_token(token: &str) -> Option<(u32, u32)> {
+    let body = token.strip_prefix('-').or_else(|| token.strip_prefix('+'))?;
+    let mut parts = body.split(',');
+    let start: u32 = parts.next()?.parse().ok()?;
+    let count: u32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(1);
+    Some((start, count))
+}
+
+/// Machine-generated changed-line inventory. The model's rationale is
+/// useful but unproven; this inventory is parsed from the exact diff the
+/// reviewer saw, so the report always carries a truthful line-by-line
+/// account even when a small model's DIFF_LINES section degenerates.
+fn diff_line_inventory(diff: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut file = String::new();
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            file = path.trim().to_string();
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let inner = line.split("@@").nth(1).unwrap_or("");
+            let mut tokens = inner.split_whitespace();
+            let old_tok = tokens.next().unwrap_or("");
+            let new_tok = tokens.next().unwrap_or("");
+            if let (Some((old_start, _)), Some((new_start, _))) = (parse_hunk_range_token(old_tok), parse_hunk_range_token(new_tok)) {
+                old_line = old_start;
+                new_line = new_start;
+                in_hunk = true;
+            }
+            continue;
+        }
+        if !in_hunk || line.starts_with("\\ No newline") {
+            continue;
+        }
+        let clip = |text: &str| {
+            let clipped: String = text.chars().take(160).collect();
+            if text.chars().count() > 160 { format!("{clipped}…") } else { clipped }
+        };
+        if line.starts_with('+') {
+            out.push(format!("{file}:{new_line} added: `{}`", clip(&line[1..])));
+            new_line += 1;
+        } else if line.starts_with('-') {
+            out.push(format!("{file}:{old_line} removed: `{}`", clip(&line[1..])));
+            old_line += 1;
+        } else if line.starts_with(' ') {
+            old_line += 1;
+            new_line += 1;
+        }
+    }
+    out
+}
+
 /// Persist the human/machine report beside the evidence artifacts. The
 /// stdout table is convenient; this file is the auditable artifact the
 /// spec asks for when it says every rung carries paths to evidence.
@@ -2979,6 +3039,16 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
             md.push_str(&format!("- `{}:{}`: {}\n", v.path.display(), v.line, v.matched_text));
         }
     }
+    let inventory = diff_line_inventory(&outcome.diff);
+    if !inventory.is_empty() {
+        md.push_str("\n## changed-line inventory (machine-parsed evidence)\n\n");
+        for line in inventory.iter().take(200) {
+            md.push_str(&format!("- {line}\n"));
+        }
+        if inventory.len() > 200 {
+            md.push_str(&format!("- … {} further changed lines; see the full diff below\n", inventory.len() - 200));
+        }
+    }
     if !patch_notes.is_empty() {
         md.push_str("\n## author patch rationale (model statement, not evidence)\n\n```text\n");
         for note in patch_notes {
@@ -3021,6 +3091,7 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
         },
         "preexisting_failures": outcome.report.preexisting_failures,
         "diff": outcome.diff,
+        "changed_line_inventory": inventory,
         "author_patch_rationale": patch_notes,
         "prelude_evidence": outcome.report.prelude_evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
         "rounds": rounds_json,
@@ -3037,6 +3108,7 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
 fn record_variant_candidates(
     ledger: &opaline_core::sec_ledger::SecLedger,
     repo: &Path,
+    ledger_scope_repo: &Path,
     outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome,
     parent_finding_id: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
@@ -3044,11 +3116,14 @@ fn record_variant_candidates(
         return Ok(vec![]);
     }
     let parent = parent_finding_id.unwrap_or("adhoc-explicit-finding");
-    let run_id = if let Some(id) = parent_finding_id {
-        ledger.run_id_of(id)?
+    let (run_id, owns_variant_run) = if let Some(id) = parent_finding_id {
+        (ledger.run_id_of(id)?, false)
     } else {
-        let workspace_hash = opaline_core::sec_threat_model::sha256_hex(repo.to_string_lossy().as_bytes());
-        ledger.create_run(&workspace_hash, "patch-variant-discovery", "", "patch-variants")?
+        // Scope the ad-hoc ledger run to the ORIGINAL workspace, never to
+        // the ephemeral isolated copy — otherwise every copy-mode run gets
+        // a fresh hash and variant dedup across runs is structurally dead.
+        let workspace_hash = opaline_core::sec_threat_model::sha256_hex(ledger_scope_repo.to_string_lossy().as_bytes());
+        (ledger.find_or_create_run(&workspace_hash, "patch-variant-discovery", "", "patch-variants")?, true)
     };
     let mut ids = Vec::new();
     for hit in &outcome.variants {
@@ -3073,6 +3148,12 @@ fn record_variant_candidates(
             &serde_json::to_string_pretty(&payload)?,
         )?;
         ids.push(id);
+    }
+    if owns_variant_run {
+        // Variant discovery is a completed mechanical side record, not an
+        // open-ended triage campaign. Closing it keeps sec_runs semantics
+        // honest; find_or_create_run can still reuse it for dedup.
+        ledger.close_run(&run_id, "complete")?;
     }
     Ok(ids)
 }
@@ -3133,6 +3214,12 @@ struct SecPatchWriteGuard {
 
 fn protected_machine_path(ctx: &opaline_tools::ToolContext, raw: &str) -> bool {
     let Ok(full) = ctx.resolve_confined(raw) else { return false };
+    // A patch child has no legitimate write to credential material either:
+    // overwriting `.env`/keys is both destructive and invisible to the
+    // secret-free evidence snapshot by design.
+    if opaline_tools::framework::is_secret_path(&full) {
+        return true;
+    }
     let Ok(root) = std::fs::canonicalize(&ctx.cwd) else { return false };
     let Ok(rel) = full.strip_prefix(root) else { return false };
     let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
@@ -3181,8 +3268,20 @@ mod sec_patch_guard_tests {
         };
         assert!(protected_machine_path(&ctx, ".git/hooks/pre-commit"));
         assert!(protected_machine_path(&ctx, ".opaline/sec-patch/run-x/evidence.log"));
+        assert!(protected_machine_path(&ctx, ".env"));
+        assert!(protected_machine_path(&ctx, "keys/id_rsa"));
         assert!(!protected_machine_path(&ctx, "src/.opaline-notes.txt"));
         assert!(!protected_machine_path(&ctx, "src/main.py"));
+    }
+
+    #[test]
+    fn diff_inventory_tracks_added_removed_lines_from_the_actual_hunks() {
+        let diff = "--- a/src/x.py\n+++ b/src/x.py\n@@ -2,3 +2,4 @@\n keep\n-old\n+new\n+extra\n tail\n";
+        let inventory = diff_line_inventory(diff);
+        assert_eq!(inventory.len(), 3, "{inventory:?}");
+        assert!(inventory[0].starts_with("src/x.py:3 removed:"), "{inventory:?}");
+        assert!(inventory[1].starts_with("src/x.py:3 added:"), "{inventory:?}");
+        assert!(inventory[2].starts_with("src/x.py:4 added:"), "{inventory:?}");
     }
 }
 
@@ -3205,6 +3304,7 @@ async fn sec_patch(
     poc_success_exit_zero: bool,
     accept_no_failing_test: bool,
     worktree: bool,
+    mode: &str,
     model: &str,
     base_url: &str,
     kind: &str,
@@ -3288,10 +3388,16 @@ async fn sec_patch(
         Arc::new(opaline_tools::search::Grep),
         Arc::new(opaline_tools::search::Glob),
     ];
-    let engine = PermissionEngine::new(PermissionMode::Auto);
+    let engine = PermissionEngine::new(parse_mode(mode)?);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
 
+    // A ladder round is narrow by contract: read the target, write one
+    // test/patch, stop. The generic 100-iteration leash is correct for
+    // open-ended agency but is a budget fire here — a confused small
+    // model can spend 100 edit retries inside ONE round before the
+    // machine even gets evidence to judge. Sixteen is generous for the
+    // write port; eight is generous for read-only review.
     let writer_rt = Arc::new(opaline_core::AgentRuntime::new(
         provider.clone(),
         write_tools,
@@ -3300,7 +3406,7 @@ async fn sec_patch(
         handler.clone(),
         model.to_string(),
         repo.clone(),
-    ));
+    ).with_max_tool_iterations(16));
     let read_rt = Arc::new(opaline_core::AgentRuntime::new(
         provider.clone(),
         read_tools,
@@ -3309,7 +3415,7 @@ async fn sec_patch(
         handler.clone(),
         model.to_string(),
         repo.clone(),
-    ));
+    ).with_max_tool_iterations(8));
 
     // The three child ports. Session discipline: the patch-writer keeps
     // ONE session across rounds (it must remember its failed attempts);
@@ -3336,7 +3442,7 @@ async fn sec_patch(
             async move {
             let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
             let prompt = format!(
-                "Security defect report:\n{}\n\nFIRST read the target source file named in the report and copy the exact function/module names that physically exist — never invent an API such as `unpack` when the file defines another function. Write the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a single controlled temp directory — never real machine secrets, never external hosts. In pytest you MUST use the built-in tmp_path fixture as the single controlled temporary root; do NOT use tempfile.mkdtemp/TemporaryDirectory, do NOT write manual cleanup code, and every module you use must be imported. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
+                "Security defect report:\n{}\n\nFIRST read the target source file named in the report and copy the exact function/module names that physically exist — never invent an API such as `unpack` when the file defines another function. Write the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a single controlled temp directory — never real machine secrets, never external hosts. In pytest you MUST use the built-in tmp_path fixture as the single controlled temporary root; do NOT use tempfile.mkdtemp/TemporaryDirectory, do NOT write manual cleanup code, and every module you use must be imported. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. When the operation has legitimate input, include a positive control in the same test (for example a safe archive member still extracts): that control must already pass on vulnerable code while the security assertion fails, so a patch that deletes the feature cannot go green. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
                 desc
             );
             let prompt = match &feedback {
@@ -3458,6 +3564,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     let variant_ids = record_variant_candidates(
         &sec_ledger,
         &repo,
+        &original_repo,
         &outcome,
         ledger_entry.as_ref().map(|(id, _)| id.as_str()),
     )?;
