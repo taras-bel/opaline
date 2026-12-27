@@ -156,6 +156,10 @@ pub async fn drive_ladder(
         // Rungs 1-3 green — the right to rung 4 is earned. The re-attacker
         // sees the defect and the diff, nothing of the author's reasoning.
         let diff = (task.diff_capture)();
+        if let Some(dir) = &cfg.evidence_dir {
+            let path = crate::sec_ladder::write_text_evidence(dir, &format!("round{round}-diff"), &diff)?;
+            report.evidence.push((format!("round{round}-diff"), path));
+        }
         let raw_verdict = match reattacker.reattack(&diff, &task.finding_description).await {
             Ok(raw) => raw,
             Err(e) => format!("re-attack transport error: {e}"),

@@ -8,8 +8,7 @@
 use crate::sec_ladder::{LadderConfig, RunnerKind, RungExecutor, SystemExecutor};
 use crate::sec_patch::LadderTerminal;
 use crate::sec_patch_run::{drive_ladder, PatchTask, PatchWriter, ReAttacker};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::Duration;
 
 /// Framework detection by project markers — the spec's runner-choice
@@ -205,6 +204,17 @@ where
     let framework = Framework::detect(workspace)
         .ok_or_else(|| anyhow::anyhow!("no recognized test framework (Cargo.toml/pytest.ini/package.json) in {}", workspace.display()))?;
 
+    // The run artifact directory exists before the first child writes
+    // anything: the baseline snapshot must precede even the reproduction
+    // test, or the final diff cannot honestly include that test as added.
+    let evidence_run = format!(
+        "run-{}-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        std::process::id()
+    );
+    let evidence_dir = workspace.join(".opaline").join("sec-patch").join(evidence_run);
+    let snapshot = crate::sec_snapshot::capture_workspace_snapshot(workspace, &evidence_dir.join("baseline-files"))?;
+
     // Phase A — the reproduction contract: the child authors the minimal
     // failing test BEFORE any patching. Authoring is NOT an evidence
     // step (the ladder is) — retrying it with corrective feedback costs
@@ -298,11 +308,6 @@ where
         anyhow::bail!("test-author never produced a valid reproduction contract in 3 attempts — refusing to patch without proof machinery");
     };
 
-    let evidence_run = format!(
-        "run-{}-{}",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-        std::process::id()
-    );
     let cfg = LadderConfig {
         target_test: runnable.clone(),
         security_test_file: test_file,
@@ -313,14 +318,14 @@ where
         max_rounds,
         cwd: workspace.to_path_buf(),
         timeout: Duration::from_secs(600),
-        evidence_dir: Some(workspace.join(".opaline").join("sec-patch").join(evidence_run)),
+        evidence_dir: Some(evidence_dir),
     };
 
-    // The diff capture reads the workspace through the read-only git
-    // allowance — never a mutation. Non-git workspaces fall back to the
-    // honest empty diff with the re-attacker still seeing file contents.
-    let ws = workspace.to_path_buf();
-    let diff_capture = Box::new(move || capture_readonly_diff(&ws)) as Box<dyn Fn() -> String + Send>;
+    // The diff is computed against the pre-authoring snapshot, not against
+    // git HEAD: untracked repro tests are real diff entries, non-git
+    // workspaces work identically, and user-dirty content already present
+    // at baseline is never attributed to the patch.
+    let diff_capture = Box::new(move || snapshot.diff_since().unified_diff) as Box<dyn Fn() -> String + Send>;
 
     let task = PatchTask { cfg, finding_description: finding_description.to_string(), diff_capture };
     let exec = SystemExecutor;
