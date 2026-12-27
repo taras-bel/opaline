@@ -28,6 +28,12 @@ pub enum TestRunOutcome {
     /// The runner itself misbehaved (timeout, spawn failure, garbage
     /// output). Distinct from red tests: infrastructure is not evidence.
     RunnerError(String),
+    /// The target test IS red but through a non-assertion error — an
+    /// AttributeError in the oracle setup is a broken test, not a
+    /// reproduction. Carries the exception type for precise feedback.
+    /// Error-red can never prove a vulnerability: a crashing test is
+    /// red on patched AND unpatched code alike.
+    TargetTestErrorred(String),
 }
 
 /// Parse `cargo test` output. Real output shape facts this rides on:
@@ -154,6 +160,15 @@ pub fn parse_pytest_output(
         })
         .collect();
     if failed.iter().any(|t| pytest_nodeid_matches(t, target_test)) {
+        // Error-red is not reproduction: pytest reports a crashing test
+        // as FAILED exactly like an assertion-red one, but only the
+        // assertion shape can ever discriminate patched from unpatched.
+        // The traceback terminator lines read .
+        if let Some(err) = pytest_error_type(stdout, target_test) {
+            if err != "AssertionError" && err != "Failed" {
+                return TestRunOutcome::TargetTestErrorred(err);
+            }
+        }
         return TestRunOutcome::TargetTestFailed;
     }
     if !failed.is_empty() {
@@ -174,6 +189,53 @@ fn pytest_nodeid_matches(reported: &str, target: &str) -> bool {
         return true;
     }
     reported.rsplit("::").next() == Some(target)
+}
+
+/// The exception type that ended the target test's traceback, if
+/// visible. pytest terminates each failure block with .
+/// Scanning the whole output is safe here because the question is only
+/// asked when the target is already known red.
+fn pytest_error_type(stdout: &str, target_test: &str) -> Option<String> {
+    // The FAILURES section block for the target: header underline then
+    // traceback then the terminator. Approximation honest to the shapes
+    // pytest actually prints: find the LAST  line before
+    // the short summary, restricted to the window after the target's
+    // header when several tests fail.
+    let mut in_target = false;
+    let mut found: Option<String> = None;
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with("____") && t.contains(target_test) {
+            in_target = true;
+            continue;
+        }
+        if t.starts_with("____") && !t.contains(target_test) {
+            in_target = false;
+        }
+        if t.starts_with("=") && t.contains("short test summary") {
+            break;
+        }
+        if in_target || found.is_none() {
+            if let Some((head, err)) = t.rsplit_once(": ") {
+                let candidate = err.trim();
+                let is_error_type = !candidate.is_empty()
+                    && candidate.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                    && candidate.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                    && (candidate.ends_with("Error") || candidate.ends_with("Failed") || candidate.ends_with("Exception"));
+                // the terminator shape is `file.py:NN: ErrorType` —
+                // require a line-numbered path head to avoid prose
+                let numbered = head
+                    .rsplit(':')
+                    .next()
+                    .map(|n| !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or(false);
+                if is_error_type && numbered {
+                    found = Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Parse vitest/jest-shaped output (npm test). The honest shape facts:
@@ -388,6 +450,46 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'
     fn pytest_collection_error_is_never_a_reproduction() {
         let outcome = parse_pytest_output(PYTEST_COLLECTION_ERROR, "", 2, "test_traversal_repro");
         assert_eq!(outcome, TestRunOutcome::CompileOrCollectionError);
+    }
+
+    const PYTEST_ERROR_RED: &str = r"============================= test session starts =============================
+collected 1 item
+tests/test_unpack.py::test_traversal FAILED                             [100%]
+
+=================================== FAILURES ===================================
+__________________________ test_traversal __________________________
+    def test_traversal():
+        target_path = tmpdir.parent / name
+E       AttributeError: 'str' object has no attribute 'parent'
+tests/test_unpack.py:29: AttributeError
+=========================== short test summary info ============================
+FAILED tests/test_unpack.py::test_traversal - AttributeError: 'str' object has no attribute 'parent'
+============================== 1 failed in 0.09s ===============================
+";
+
+    const PYTEST_ASSERT_RED: &str = r"============================= test session starts =============================
+collected 1 item
+tests/test_unpack.py::test_traversal FAILED                             [100%]
+
+=================================== FAILURES ===================================
+__________________________ test_traversal __________________________
+    def test_traversal():
+>       assert not target_path.exists()
+E       AssertionError: assert not True
+tests/test_unpack.py:42: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_unpack.py::test_traversal - AssertionError
+============================== 1 failed in 0.09s ===============================
+";
+
+    #[test]
+    fn pytest_error_red_is_never_a_reproduction() {
+        // AttributeError-red: the broken oracle that burned three live rounds
+        let outcome = parse_pytest_output(PYTEST_ERROR_RED, "", 1, "test_traversal");
+        assert!(matches!(outcome, TestRunOutcome::TargetTestErrorred(ref e) if e == "AttributeError"), "{outcome:?}");
+        // Assertion-red: the genuine reproduction shape
+        let outcome = parse_pytest_output(PYTEST_ASSERT_RED, "", 1, "test_traversal");
+        assert_eq!(outcome, TestRunOutcome::TargetTestFailed, "{outcome:?}");
     }
 
     #[test]

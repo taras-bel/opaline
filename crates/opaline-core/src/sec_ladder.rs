@@ -223,6 +223,9 @@ pub async fn evaluate_round(
         TestRunOutcome::TargetTestFailed => {
             RungOutcome::Fail("security test red in the suite run though green alone".into())
         }
+        TestRunOutcome::TargetTestErrorred(err) => {
+            RungOutcome::Fail(format!("security test crashes with {err} — broken oracle, not evidence"))
+        }
         TestRunOutcome::OtherTestsFailed(names) => {
             let new_failures: Vec<String> =
                 names.iter().filter(|n| !baseline.failing_tests.contains(n)).cloned().collect();

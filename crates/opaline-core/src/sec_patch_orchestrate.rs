@@ -5,7 +5,7 @@
 //! machine (SystemExecutor), never by the model, so no child can lie
 //! about a test result its own hands never ran.
 
-use crate::sec_ladder::{LadderConfig, RunnerKind, SystemExecutor};
+use crate::sec_ladder::{LadderConfig, RunnerKind, RungExecutor, SystemExecutor};
 use crate::sec_patch::LadderTerminal;
 use crate::sec_patch_run::{drive_ladder, PatchTask, PatchWriter, ReAttacker};
 use std::path::{Path, PathBuf};
@@ -255,16 +255,36 @@ where
                     cwd: workspace.to_path_buf(),
                     timeout: std::time::Duration::from_secs(300),
                 };
-                let repro = crate::sec_ladder::verify_fail_to_pass(&crate::sec_ladder::SystemExecutor, &probe_cfg).await.unwrap_or(false);
-                if repro {
-                    contracted = Some((test_file_rel.clone(), resolved_name, runnable));
-                    break;
+                // Run the probe with the full outcome, not just the bool —
+                // error-red and green are different diseases needing
+                // different medicine in the feedback.
+                let outcome = {
+                    let exec = crate::sec_ladder::SystemExecutor;
+                    match exec.run(&probe_cfg.test_command, &probe_cfg.cwd, probe_cfg.timeout).await {
+                        Ok((code, stdout, stderr)) => Some(crate::sec_patch::parse_pytest_output(&stdout, &stderr, code, &runnable)),
+                        Err(_) => None,
+                    }
+                };
+                match outcome {
+                    Some(crate::sec_patch::TestRunOutcome::TargetTestFailed) => {
+                        contracted = Some((test_file_rel.clone(), resolved_name, runnable));
+                        break;
+                    }
+                    Some(crate::sec_patch::TestRunOutcome::TargetTestErrorred(err)) => {
+                        feedback = Some(format!(
+                            "Your test CRASHES with {err} before it can test anything — the bug is in the TEST CODE ITSELF, not the oracle logic. Common cause: tempfile.TemporaryDirectory() yields a plain str, not a Path — wrap it: Path(tmpdir).parent. Fix the test so it runs to completion and FAILS by assertion on the current vulnerable code."
+                        ));
+                        eprintln!("[sec-patch] author attempt {attempt}: test crashes with {err} — broken test code, retrying");
+                        continue;
+                    }
+                    _ => {
+                        feedback = Some(format!(
+                            "Your test {runnable} PASSED (or errored) on the current vulnerable code — it does not reproduce the defect. The oracle is wrong: check WHERE the escaped canary actually lands relative to the extraction destination — '../' escapes exactly ONE directory level per component, and the canary lands inside the temp tree you control, so assert against a path INSIDE your TemporaryDirectory tree, never its parent. Rewrite the test so it FAILS by assertion on the current code. Keep the same contract lines."
+                        ));
+                        eprintln!("[sec-patch] author attempt {attempt}: test green on vulnerable code — broken oracle, retrying");
+                        continue;
+                    }
                 }
-                feedback = Some(format!(
-                    "Your test {runnable} PASSED (or errored) on the current vulnerable code — it does not reproduce the defect. The oracle is wrong: check WHERE the escaped canary actually lands relative to the extraction destination ('../' escapes ONE directory level, not two). Rewrite the test so it FAILS on the current code — verify the geometry in your head before writing. Keep the same contract lines."
-                ));
-                eprintln!("[sec-patch] author attempt {attempt}: test green on vulnerable code — broken oracle, retrying");
-                continue;
             }
             Err(e) => {
                 feedback = Some(format!("Contract invalid: {e}. Write exactly one failing test and report its true name."));
