@@ -572,8 +572,10 @@ fn segment_is_stdin_interpreter(segment: &str) -> bool {
         return false;
     }
     // No arguments at all, or the lone "-" stdin marker: the program is
-    // whatever the pipe feeds — definitionally uninspectable.
-    argv.len() == 1 || (argv.len() == 2 && argv[1] == "-")
+    // whatever the pipe feeds — definitionally uninspectable. `-s` is the
+    // explicit stdin flag of the POSIX shell family: `curl x | bash -s` is
+    // the same composite as `curl x | bash` and must composite the same way.
+    argv.len() == 1 || (argv.len() == 2 && argv[1] == "-") || (argv.len() == 2 && argv[1] == "-s" && matches!(base.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"))
 }
 
 /// Extract live substitution payloads as command lines so their contents are
@@ -736,6 +738,11 @@ fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
         } else if in_double {
             match b {
                 b'"' => in_double = false,
+                // Backslash-newline inside double quotes is a line
+                // continuation in POSIX sh — the pair vanishes entirely.
+                b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => {
+                    i += 1;
+                }
                 b'\\' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'\\' | b'$' | b'`') => {
                     cur.push(bytes[i + 1] as char);
                     i += 1;
@@ -743,6 +750,18 @@ fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
                 _ => cur.push(b as char),
             }
         } else {
+            // Unquoted ${IFS} field-splits under the default IFS: the
+            // expansion is whitespace, so the word breaks there exactly as
+            // it would at a literal space. Quoted "${IFS}" does not split —
+            // the in_double branch above never reaches this check.
+            if b == b'$' && bytes[i..].starts_with(b"${IFS}") {
+                if cur_started || !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                    cur_started = false;
+                }
+                i += 6;
+                continue;
+            }
             match b {
                 b'\'' => {
                     in_single = true;
@@ -751,6 +770,11 @@ fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
                 b'"' => {
                     in_double = true;
                     cur_started = true;
+                }
+                // Backslash-newline is a line continuation: POSIX removes
+                // the pair before tokenization, so `r\<newline>m` is `rm`.
+                b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => {
+                    i += 1;
                 }
                 b'\\' if i + 1 < bytes.len() => {
                     cur.push(bytes[i + 1] as char);
