@@ -179,6 +179,37 @@ where
     }
 }
 
+/// Read-only repository baseline required by the spec. The hash-manifest
+/// snapshot is the non-git equivalent; these git facts make provenance
+/// explicit when a repository does exist.
+#[derive(Debug, Clone)]
+pub struct RepoBaseline {
+    pub is_git: bool,
+    pub head: Option<String>,
+    pub status_porcelain: String,
+    pub dirty_entries: Vec<String>,
+}
+
+fn git_read(workspace: &Path, args: &[&str]) -> Option<String> {
+    let mut argv: Vec<String> = vec!["git".into(), "-C".into(), workspace.display().to_string()];
+    argv.extend(args.iter().map(|s| s.to_string()));
+    if !crate::sec_ladder::git_invocation_allowed(&argv) {
+        return None;
+    }
+    let out = std::process::Command::new("git").args(&argv[1..]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn capture_repo_baseline(workspace: &Path) -> RepoBaseline {
+    let head = git_read(workspace, &["rev-parse", "HEAD"]);
+    let status = git_read(workspace, &["status", "--porcelain"]).unwrap_or_default();
+    let dirty_entries = status.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+    RepoBaseline { is_git: head.is_some(), head, status_porcelain: status, dirty_entries }
+}
+
 /// The full orchestrated run. `author_test` is the phase-A child call,
 /// `patch_round` the iterating writer, `reattack` the fresh reviewer —
 /// the CLI wires them to run_delegated; tests can script them.
@@ -203,6 +234,7 @@ where
 {
     let framework = Framework::detect(workspace)
         .ok_or_else(|| anyhow::anyhow!("no recognized test framework (Cargo.toml/pytest.ini/package.json) in {}", workspace.display()))?;
+    let repo_baseline = capture_repo_baseline(workspace);
 
     // The run artifact directory exists before the first child writes
     // anything: the baseline snapshot must precede even the reproduction
@@ -345,7 +377,7 @@ where
         vec![]
     };
 
-    Ok(PatchOutcome { report, variants, test_file_rel, test_name: resolved_name })
+    Ok(PatchOutcome { report, variants, test_file_rel, test_name: resolved_name, repo_baseline })
 }
 
 pub struct PatchOutcome {
@@ -353,23 +385,7 @@ pub struct PatchOutcome {
     pub variants: Vec<crate::sec_variant::VariantHit>,
     pub test_file_rel: String,
     pub test_name: String,
-}
-
-/// `git diff` through the read-only guard — the ONLY git invocation the
-/// orchestrator ever makes on the user's tree. Non-git or any failure
-/// yields the empty string and the re-attacker leans on file contents.
-fn capture_readonly_diff(workspace: &Path) -> String {
-    let argv: Vec<String> = vec!["git".into(), "-C".into(), workspace.display().to_string(), "diff".into(), "HEAD".into()];
-    if !crate::sec_ladder::git_invocation_allowed(&argv) {
-        return String::new();
-    }
-    std::process::Command::new("git")
-        .args(["-C", &workspace.display().to_string(), "diff", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    pub repo_baseline: RepoBaseline,
 }
 
 #[cfg(test)]

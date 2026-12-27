@@ -2913,6 +2913,22 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     let mut md = String::new();
     md.push_str(&format!("# sec-patch ladder report\n\nterminal: `{}`\n\n", outcome.report.terminal.as_str()));
     md.push_str(&format!("reproduction test: `{}` (`{}`)\n\n", outcome.test_file_rel, outcome.test_name));
+    md.push_str("\n## baseline provenance\n\n");
+    if outcome.repo_baseline.is_git {
+        md.push_str(&format!("- git HEAD: `{}`\n", outcome.repo_baseline.head.as_deref().unwrap_or("<unknown>")));
+    } else {
+        md.push_str("- git HEAD: none — hash-manifest snapshot is the baseline\n");
+    }
+    md.push_str(&format!("- dirty entries at baseline: {}\n", outcome.repo_baseline.dirty_entries.len()));
+    if !outcome.repo_baseline.dirty_entries.is_empty() {
+        md.push_str("\n```\n");
+        for entry in &outcome.repo_baseline.dirty_entries {
+            md.push_str(entry);
+            md.push('\n');
+        }
+        md.push_str("```\n");
+    }
+    md.push('\n');
     if !outcome.report.preexisting_failures.is_empty() {
         md.push_str(&format!("pre-existing failures (neither credit nor blame): {}\n\n", outcome.report.preexisting_failures.join(", ")));
     }
@@ -2957,6 +2973,11 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     let json = serde_json::json!({
         "terminal": outcome.report.terminal.as_str(),
         "reproduction_test": {"file": outcome.test_file_rel, "name": outcome.test_name},
+        "repo_baseline": {
+            "is_git": outcome.repo_baseline.is_git,
+            "head": outcome.repo_baseline.head,
+            "dirty_entries": outcome.repo_baseline.dirty_entries,
+        },
         "preexisting_failures": outcome.report.preexisting_failures,
         "prelude_evidence": outcome.report.prelude_evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
         "rounds": rounds_json,
@@ -3171,6 +3192,14 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     // The human-readable verdict: ladder table + honest terminal. The
     // diff is the user's to inspect and commit — never ours.
     println!("\n=== patch ladder result: {} ===", outcome.report.terminal.as_str());
+    if outcome.repo_baseline.is_git {
+        println!("baseline git HEAD: {}", outcome.repo_baseline.head.as_deref().unwrap_or("<unknown>"));
+    } else {
+        println!("baseline: non-git workspace — hash-manifest snapshot captured");
+    }
+    if !outcome.repo_baseline.dirty_entries.is_empty() {
+        println!("WARNING: {} pre-existing dirty entr{} at baseline — snapshot diff excludes unchanged user work, but review carefully", outcome.repo_baseline.dirty_entries.len(), if outcome.repo_baseline.dirty_entries.len() == 1 { "y" } else { "ies" });
+    }
     for round in &outcome.report.rounds {
         println!(
             "round {}: rung1 {:?} | rung2 {:?} | rung3 {:?} | rung4 {:?}",
