@@ -2647,6 +2647,28 @@ fn imported_read_tools() -> Vec<String> {
         .collect()
 }
 
+/// The two security skills ship inside the binary and seed into the
+/// project's skill directory — seed-if-absent ONLY. A user-edited skill
+/// is never overwritten silently, for the same reason THREAT_MODEL.md
+/// is never overwritten: silently replaced trust documents are how
+/// reviewed decisions become unreviewed ones.
+fn seed_security_skills(repo: &std::path::Path) {
+    const SKILLS: [(&str, &str); 2] = [
+        ("sec-threat-model", include_str!("../../../assets/skills/sec-threat-model/SKILL.md")),
+        ("sec-triage", include_str!("../../../assets/skills/sec-triage/SKILL.md")),
+    ];
+    for (slug, body) in SKILLS {
+        let dir = repo.join(".opaline").join("skills").join(slug);
+        let target = dir.join("SKILL.md");
+        if target.exists() {
+            continue;
+        }
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&target, body).is_ok() {
+            eprintln!("[sec-triage] seeded skill '{slug}' into .opaline/skills/ (yours to edit — never overwritten)");
+        }
+    }
+}
+
 /// Headless static security triage (O5-09). The CLI prints the cost
 /// bound BEFORE starting — candidates x votes verifier calls plus one
 /// questionnaire per confirmed finding — because inference is money and
@@ -2670,6 +2692,7 @@ async fn sec_triage(
     let repo = repo
         .canonicalize()
         .with_context(|| format!("repo {} does not exist", repo.display()))?;
+    seed_security_skills(&repo);
     let store = Store::open(&repo)?;
     let ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
 

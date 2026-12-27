@@ -244,4 +244,88 @@ mod tests {
         let votes = ledger.completed_votes(finding_id).unwrap();
         votes.len() == 3
     }
+
+    /// The spec's isolation test (3): a recording provider captures every
+    /// CompletionRequest the verifiers receive. The finder-side secret
+    /// token must appear NOWHERE in verifier messages, and the tool
+    /// schemas must structurally lack shell/write_file/browser_fetch —
+    /// even when the fanout is built with the production read-only set.
+    struct RecordingProvider {
+        requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl opaline_providers::Provider for RecordingProvider {
+        async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+            self.requests.lock().unwrap().push(req);
+            Ok(Box::pin(futures::stream::iter(vec![
+                ProviderEvent::TextDelta("{\"verdict\": \"uncertain\"}".into()),
+                ProviderEvent::Done { stop_reason: "end_turn".into() },
+            ])))
+        }
+        fn name(&self) -> &str {
+            "recording"
+        }
+    }
+
+    #[tokio::test]
+    async fn verifier_context_is_structurally_isolated_from_the_finder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(tmp.path()).unwrap();
+        let provider = Arc::new(RecordingProvider { requests: Mutex::new(vec![]) });
+        // The production-shaped read-only toolset, not the empty extreme —
+        // the schemas themselves are under test here.
+        let read_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+            Arc::new(opaline_tools::fs::ReadFile),
+            Arc::new(opaline_tools::fs::ListDir),
+            Arc::new(opaline_tools::search::Grep),
+            Arc::new(opaline_tools::search::Glob),
+            Arc::new(opaline_tools::cqs::CodeSearch),
+        ];
+        let fanout = VerifierFanout::new(
+            provider.clone(),
+            read_tools,
+            store.clone(),
+            crate::PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll) as Arc<dyn PermissionHandler>,
+            "m".into(),
+            tmp.path().to_path_buf(),
+        );
+        let ledger = SecLedger::new(store);
+        let run = ledger.create_run("ws", "s", "sha", "static").unwrap();
+        let fid = ledger.upsert_finding(&run, "fp", "rule", "src/a.rs", 1, "title", "{}").unwrap();
+
+        // The prompt carries ONLY hypothesis + locator + excerpt — exactly
+        // what the spec allows. FINDER_SECRET_RATIONALE_TOKEN never enters
+        // the pipeline at all; the test asserts the negative space.
+        let prompt = crate::sec_verdict::build_verifier_prompt(
+            "hypothesis text", "src/a.rs", 1, "quoted code lines", None, None,
+        );
+        assert!(!prompt.contains("FINDER_SECRET_RATIONALE_TOKEN"));
+        fanout.tally_finding(&ledger, &fid, &prompt, 3).await.unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "three independent verifier votes");
+        let forbidden_tools = ["shell", "write_file", "edit_file", "browser_fetch", "browser_eval", "browser_screenshot"];
+        for req in requests.iter() {
+            let wire = format!("{:?}", req.messages);
+            assert!(
+                !wire.contains("FINDER_SECRET_RATIONALE_TOKEN"),
+                "finder rationale leaked into a verifier context"
+            );
+            let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+            for forbidden in forbidden_tools {
+                assert!(
+                    !tool_names.contains(&forbidden),
+                    "verifier schema carries {forbidden}: {tool_names:?}"
+                );
+            }
+            // the read-only set DOES arrive — without this positive
+            // control the forbidden-absence assertions above are vacuous
+            assert!(
+                tool_names.contains(&"read_file"),
+                "read tools must actually reach the verifier request, got {tool_names:?}"
+            );
+        }
+    }
 }
