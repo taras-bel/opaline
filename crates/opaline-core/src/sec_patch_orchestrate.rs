@@ -8,7 +8,7 @@
 use crate::sec_ladder::{LadderConfig, PocRetest, RunnerKind, RungExecutor, SecurityRepro, SystemExecutor};
 use crate::sec_patch::LadderTerminal;
 use crate::sec_patch_run::{drive_ladder, PatchTask, PatchWriter, ReAttacker};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Framework detection by project markers — the spec's runner-choice
@@ -125,6 +125,64 @@ fn safe_contract_relative_path(raw: &str) -> Result<std::path::PathBuf, String> 
         return Err(format!("TEST_FILE must be a confined relative path inside the workspace, got {raw:?}"));
     }
     Ok(std::path::PathBuf::from(raw))
+}
+
+fn same_project_path(a: &Path, b: &Path) -> bool {
+    a.display().to_string().replace('\\', "/") == b.display().to_string().replace('\\', "/")
+}
+
+fn looks_like_test_file(rel: &Path, framework: Framework) -> bool {
+    let normalized = rel.display().to_string().replace('\\', "/").to_ascii_lowercase();
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match framework {
+        Framework::Pytest => normalized.starts_with("tests/") && name.starts_with("test_") && name.ends_with(".py"),
+        Framework::Cargo => normalized.starts_with("tests/") && name.ends_with(".rs"),
+        Framework::Vitest => name.contains(".test.") || name.contains(".spec.") || normalized.starts_with("tests/") || normalized.starts_with("__tests__/"),
+    }
+}
+
+/// Remove superseded test files the author itself created. A first
+/// broken oracle must not ride into the final diff beside the second,
+/// valid reproduction — and an unreported no-contract file must not
+/// strand the run in an ordering violation the child cannot repair (it
+/// has no delete tool). Only files proven absent in the pre-authoring
+/// manifest are removable; user-owned pre-existing files are untouchable.
+fn cleanup_stale_authoring_candidates(
+    workspace: &Path,
+    snapshot: &crate::sec_snapshot::WorkspaceSnapshot,
+    candidates: &[PathBuf],
+    keep: &Path,
+    framework: Framework,
+) {
+    let mut stale: Vec<(PathBuf, bool)> = candidates.iter().map(|p| (p.clone(), true)).collect();
+    for changed in snapshot.diff_since().changed_files {
+        if looks_like_test_file(&changed, framework) && !stale.iter().any(|(p, _)| same_project_path(p, &changed)) {
+            stale.push((changed, false));
+        }
+    }
+    for (rel, explicit_candidate) in stale {
+        let machine_authored_test = explicit_candidate || looks_like_test_file(&rel, framework);
+        if same_project_path(&rel, keep) || snapshot.manifest.contains_key(&rel) || !machine_authored_test {
+            continue;
+        }
+        let path = workspace.join(&rel);
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Files the authoring phase changed beyond its one reproduction test.
+/// The baseline snapshot predates the child, so this is mechanical order
+/// enforcement rather than trust in the instruction "do not modify
+/// source yet". Any hit voids the authoring attempt before the probe.
+pub fn authoring_changes_outside(snapshot: &crate::sec_snapshot::WorkspaceSnapshot, test_file_rel: &Path) -> Vec<PathBuf> {
+    snapshot
+        .diff_since()
+        .changed_files
+        .into_iter()
+        .filter(|changed| !same_project_path(changed, test_file_rel))
+        .collect()
 }
 
 /// Ground truth over reports: the test names physically present in the
@@ -365,10 +423,24 @@ where
     for attempt in 1..=3u32 {
         let author_report = author_test(feedback.clone()).await?;
         let Some((test_file_rel, test_name)) = parse_test_contract(&author_report) else {
-            feedback = Some(
+            let changed = snapshot.diff_since().changed_files;
+            let test_like = changed.iter().filter(|p| looks_like_test_file(p, framework)).collect::<Vec<_>>();
+            let non_test = changed.iter().filter(|p| !looks_like_test_file(p, framework)).map(|p| p.display().to_string()).collect::<Vec<_>>();
+            feedback = Some(if !non_test.is_empty() {
+                format!(
+                    "Ordering violation: before proving a reproduction you modified non-test files: {}. Restore them byte-for-byte. You also omitted the required contract lines. The reproduction phase may add exactly one test file and nothing else.",
+                    non_test.join(", ")
+                )
+            } else if test_like.len() == 1 {
+                format!(
+                    "Your report contained no TEST_FILE/TEST_NAME contract lines, although you appear to have written {}. If that is the reproduction file, verify/fix it and end with exactly:\nTEST_FILE: {}\nTEST_NAME: <exact test function name copied character-for-character from the file>",
+                    test_like[0].display(),
+                    test_like[0].display()
+                )
+            } else {
                 "Your report contained no TEST_FILE/TEST_NAME contract lines. You MUST actually write the file using the write_file tool and end with exactly:\nTEST_FILE: <relative path>\nTEST_NAME: <exact test function name copied character-for-character from the file>"
-                    .to_string(),
-            );
+                    .to_string()
+            });
             eprintln!("[sec-patch] author attempt {attempt}: no contract lines in report");
             continue;
         };
@@ -392,6 +464,16 @@ where
             continue;
         }
         let contents = std::fs::read_to_string(&test_file)?;
+        cleanup_stale_authoring_candidates(workspace, &snapshot, &authored_candidates, &safe_test_rel, framework);
+        let outside_authoring = authoring_changes_outside(&snapshot, &safe_test_rel);
+        if !outside_authoring.is_empty() {
+            let names = outside_authoring.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+            feedback = Some(format!(
+                "Ordering violation: before the reproduction was proven you modified files outside TEST_FILE: {names}. Restore those files byte-for-byte to their original content. The reproduction phase may add exactly one test file and nothing else."
+            ));
+            eprintln!("[sec-patch] author attempt {attempt}: source modified before reproduction proof — ordering rejected");
+            continue;
+        }
         if framework == Framework::Pytest {
             if let Some(hygiene) = pytest_repro_hygiene_error(&contents) {
                 feedback = Some(format!(
@@ -496,15 +578,7 @@ where
             // not patch content. Remove only files proven absent from the
             // pre-authoring snapshot; anything the user already owned is
             // untouchable even if the child violated the add-only contract.
-            for rel in &authored_candidates {
-                if snapshot.manifest.contains_key(rel) {
-                    continue;
-                }
-                let path = workspace.join(rel);
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
+            cleanup_stale_authoring_candidates(workspace, &snapshot, &authored_candidates, Path::new("__no_reproduction_test__"), framework);
             eprintln!("[sec-patch] WARNING: no valid fail-to-pass test after 3 attempts; continuing only because --accept-no-failing-test was explicit — rung1 will be marked skipped_no_failing_test_accepted and the result can never be full proof");
             (None, None, None)
         }
@@ -531,8 +605,9 @@ where
     // at baseline is never attributed to the patch.
     let latest_diff = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let latest_diff_writer = latest_diff.clone();
+    let snapshot_for_diff = snapshot.clone();
     let diff_capture = Box::new(move || {
-        let diff = snapshot.diff_since().unified_diff;
+        let diff = snapshot_for_diff.diff_since().unified_diff;
         *latest_diff_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = diff.clone();
         diff
     }) as Box<dyn Fn() -> String + Send>;
@@ -544,7 +619,13 @@ where
 
     let report = drive_ladder(&exec, &task, &mut writer, &mut attacker).await?;
 
-    let diff = latest_diff.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    // The final diff is owed on failure exactly as on success. Rung 4 is
+    // the only consumer that needed it mid-loop; a run exhausted at
+    // rung1/2/3 otherwise used to export an empty diff even though the
+    // writer's partial patch was physically present. Recompute from the
+    // pinned baseline after the drive instead of trusting capture timing.
+    let diff = snapshot.diff_since().unified_diff;
+    *latest_diff.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = diff.clone();
 
     // Variant sweep runs only when the ladder earned it — a failed patch
     // proves nothing about the class. The final diff feeds fix-site
@@ -558,12 +639,17 @@ where
     } else {
         vec![]
     };
-    Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline, diff })
+    Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline, diff, workspace_root: workspace.to_path_buf() })
 }
 
 pub struct PatchOutcome {
     pub report: crate::sec_ladder::LadderReport,
     pub variants: Vec<crate::sec_variant::VariantHit>,
+    /// Workspace the sweep physically scanned. In copy mode this is the
+    /// isolated copy; user-facing variant coordinates are made relative
+    /// to it so they name the original project's paths, not ephemeral
+    /// machine directories.
+    pub workspace_root: PathBuf,
     /// Final snapshot diff exactly as the independent reviewer saw it.
     pub diff: String,
     /// None only in the explicit user-accepted no-direct-test lane.
@@ -638,6 +724,48 @@ def test_b():
         assert_eq!(derived, regex::escape("target = os.path.join(dest, name)"));
         assert!(regex::Regex::new(&derived).unwrap().is_match("target = os.path.join(dest, name)"));
         assert!(derive_variant_pattern(tmp.path(), &snap, &tmp.path().join("src/unpack.py"), 0).is_none());
+    }
+
+    #[test]
+    fn authoring_boundary_sees_source_edits_but_allows_the_one_test_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("src.py"), "vulnerable\n").unwrap();
+        let snap = crate::sec_snapshot::capture_workspace_snapshot(tmp.path(), &tmp.path().join(".opaline/snap")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        std::fs::write(tmp.path().join("tests/test_sec.py"), "def test_sec():\n    assert False\n").unwrap();
+        assert!(authoring_changes_outside(&snap, Path::new("tests/test_sec.py")).is_empty());
+        std::fs::write(tmp.path().join("src.py"), "premature edit\n").unwrap();
+        let outside = authoring_changes_outside(&snap, Path::new("tests/test_sec.py"));
+        assert_eq!(outside, vec![PathBuf::from("src.py")], "premature source edit must be named exactly: {outside:?}");
+    }
+
+    #[test]
+    fn stale_authoring_candidates_are_removed_only_when_machine_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = crate::sec_snapshot::capture_workspace_snapshot(tmp.path(), &tmp.path().join(".opaline/snap")).unwrap();
+        std::fs::write(tmp.path().join("old_test.py"), "broken\n").unwrap();
+        std::fs::write(tmp.path().join("new_test.py"), "valid\n").unwrap();
+        cleanup_stale_authoring_candidates(tmp.path(), &snap, &[PathBuf::from("old_test.py"), PathBuf::from("new_test.py")], Path::new("new_test.py"), Framework::Pytest);
+        assert!(!tmp.path().join("old_test.py").exists(), "superseded machine-created test must not enter the final diff");
+        assert!(tmp.path().join("new_test.py").exists());
+
+        std::fs::write(tmp.path().join("user_test.py"), "user owned\n").unwrap();
+        let snap2 = crate::sec_snapshot::capture_workspace_snapshot(tmp.path(), &tmp.path().join(".opaline/snap2")).unwrap();
+        std::fs::write(tmp.path().join("user_test.py"), "overwritten\n").unwrap();
+        cleanup_stale_authoring_candidates(tmp.path(), &snap2, &[PathBuf::from("user_test.py")], Path::new("new_test.py"), Framework::Pytest);
+        assert!(tmp.path().join("user_test.py").exists(), "pre-existing user files are never cleanup targets");
+    }
+
+    #[test]
+    fn unreported_machine_created_test_orphans_are_cleanup_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = crate::sec_snapshot::capture_workspace_snapshot(tmp.path(), &tmp.path().join(".opaline/snap")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        std::fs::write(tmp.path().join("tests/test_orphan.py"), "broken unreported oracle\n").unwrap();
+        std::fs::write(tmp.path().join("tests/test_current.py"), "valid oracle\n").unwrap();
+        cleanup_stale_authoring_candidates(tmp.path(), &snap, &[], Path::new("tests/test_current.py"), Framework::Pytest);
+        assert!(!tmp.path().join("tests/test_orphan.py").exists(), "no-contract author artifacts must not poison later attempts or final diffs");
+        assert!(tmp.path().join("tests/test_current.py").exists());
     }
 
     #[test]

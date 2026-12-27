@@ -28,7 +28,14 @@ fix, and never touch the evidence channels.
    input, include a positive control in the same test (a safe archive
    member still extracts, a valid query still runs): that control must
    already pass on the vulnerable code while the security assertion
-   fails, so a patch that deletes the feature cannot go green. Report
+   fails, so a patch that deletes the feature cannot go green. For
+   filesystem traversal, use exact one-level geometry: extract into
+   `tmp_path / "destination"`, use one malicious `../canary` member,
+   and assert the canary's absence at `tmp_path / "canary"` — extra
+   `../` levels leave the controlled tree and make a green test a
+   broken oracle. Never pre-create the oracle file in setup: the
+   canary bytes belong inside the malicious input, so exploitation is
+   the sole possible cause of the oracle path appearing. Report
    the contract lines: `TEST_FILE:` / `TEST_NAME:`. A patch without a
    failing-first test is a wish, not a fix.
 
@@ -42,7 +49,11 @@ fix, and never touch the evidence channels.
    no reformatting unrelated lines. Every diff line must be defensible
    as part of the fix. Over-broad fixes that break legitimate consumers
    are caught at the regression rung — but the honest patch avoids
-   needing that catch.
+   needing that catch. If exact `edit_file` replacement fails once on a
+   small file, do not burn the round retrying it: rewrite the complete
+   corrected file with `write_file`, preserving every legitimate
+   behavior line (extraction/copying/query execution) verbatim unless
+   the security fix requires changing it.
 
 4. **The machine runs the tests.** You never execute the test suite
    yourself and you never see a green run because you said so. After

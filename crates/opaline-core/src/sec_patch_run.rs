@@ -92,21 +92,31 @@ pub fn diff_file_count(diff: &str) -> usize {
         return git_headers;
     }
     // Snapshot diffs are no-index style: they have only the unified
-    // `--- a/x` / `+++ b/x` pair. Count the pair, never a bare content
-    // line, or the >3-file simplification gate is silently dead exactly
-    // in the production representation.
+    // `--- a/x` / `+++ b/x` pair, with /dev/null on one side for real
+    // creations and removals. Count the pair, never a bare content line,
+    // or the >3-file simplification gate is silently dead exactly in the
+    // production representation.
     let lines: Vec<&str> = diff.lines().collect();
     lines
         .iter()
         .enumerate()
         .filter(|(i, line)| {
-            line.starts_with("--- a/")
-                && lines
-                    .get(i + 1)
-                    .map(|next| next.starts_with("+++ b/"))
-                    .unwrap_or(false)
+            let valid_old = line.starts_with("--- a/") || line.starts_with("--- /dev/null");
+            let valid_new = lines
+                .get(i + 1)
+                .map(|next| next.starts_with("+++ b/") || next.starts_with("+++ /dev/null"))
+                .unwrap_or(false);
+            valid_old && valid_new
         })
         .count()
+}
+
+fn evidence_tail(path: &std::path::Path, max_chars: usize) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else { return String::new() };
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(max_chars);
+    let tail: String = chars[start..].iter().collect();
+    crate::sec_redact::redact_secrets(&tail)
 }
 
 /// What the driver needs beyond the ladder config.
@@ -178,7 +188,22 @@ pub async fn drive_ladder(
             && !matches!(report.rung2, crate::sec_ladder::RungOutcome::Fail(_))
             && report.rung3.is_pass();
         if !rungs_green {
-            last_failure = Some(format!("{:?} {:?} {:?}", report.rung1, report.rung2, report.rung3));
+            let mut failure = format!("{:?} {:?} {:?}", report.rung1, report.rung2, report.rung3);
+            // A bare CompileOrCollectionError forces the small writer to
+            // guess which line it broke. The machine owns the redacted
+            // runner output already; return the actionable tail verbatim
+            // with the verdict. Evidence remains the full artifact — this
+            // is only the corrective excerpt.
+            for (label, path) in &report.evidence {
+                if !(label.contains("rung1") || label.contains("rung2") || label.contains("rung3")) {
+                    continue;
+                }
+                let tail = evidence_tail(path, 1400);
+                if !tail.trim().is_empty() {
+                    failure.push_str(&format!("\n--- {label} evidence tail ---\n{tail}"));
+                }
+            }
+            last_failure = Some(failure);
             rounds.push(report);
             continue;
         }
@@ -320,11 +345,13 @@ mod tests {
     struct ScriptedWriter {
         attempts: usize,
         pub calls: usize,
+        pub feedback: Option<String>,
     }
 
     #[async_trait::async_trait]
     impl PatchWriter for ScriptedWriter {
-        async fn write_patch(&mut self, _round: usize, _last: Option<&str>) -> anyhow::Result<bool> {
+        async fn write_patch(&mut self, _round: usize, last: Option<&str>) -> anyhow::Result<bool> {
+            self.feedback = last.map(str::to_string);
             self.calls += 1;
             Ok(self.calls <= self.attempts)
         }
@@ -387,7 +414,7 @@ mod tests {
         let t = task(tmp.path(), false);
         // baseline suite green; step0 target RED (proof); round1: target green, suite green
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly, "no poc — never the full badge");
@@ -419,7 +446,7 @@ mod tests {
         t.cfg.accept_no_failing_test = true;
         // No target lane exists at all: only the regression suite runs.
         let exec = ScriptExec::new(vec![], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(writer.calls, 1, "the explicit user lane may patch; report={report:?}");
@@ -436,7 +463,7 @@ mod tests {
         // A repro exists but is GREEN on vulnerable code. That is not an
         // impossible test class — it is a broken oracle, and patching remains refused.
         let exec = ScriptExec::new(vec![(0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::TestDoesNotReproduce);
@@ -449,7 +476,7 @@ mod tests {
         let t = task(tmp.path(), false);
         // step0 target GREEN — the test does not reproduce anything
         let exec = ScriptExec::new(vec![(0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::TestDoesNotReproduce);
@@ -457,11 +484,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failing_rung_feedback_includes_the_runner_evidence_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = task(tmp.path(), false);
+        t.cfg.evidence_dir = Some(tmp.path().join("evidence"));
+        let exec = ScriptExec::new(
+            vec![(101, RED_TARGET), (101, "SYNTAX-MARKER: the copy line is missing\nerror: expected an indented block")],
+            vec![(0, GREEN_ONE)],
+        );
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
+        let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(report.terminal, LadderTerminal::LadderExhausted, "{report:?}");
+        assert!(writer.calls >= 2, "the second writer call is the one carrying corrective feedback");
+        let feedback = writer.feedback.as_deref().unwrap_or("");
+        assert!(feedback.contains("SYNTAX-MARKER"), "writer feedback must carry the actionable runner tail, got: {feedback}");
+    }
+
+    #[tokio::test]
     async fn bypass_feedback_iterates_then_exhausts_honestly() {
         let tmp = tempfile::tempdir().unwrap();
         let t = task(tmp.path(), false);
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 99, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 99, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker {
             verdict_json: r#"{"patch_complete": false, "bypass_found": "double-slash in path still traverses"}"#.into(),
         };
@@ -498,7 +543,7 @@ mod tests {
         let secret = "sk-live-abc123def456ghi789";
         let green_with_secret = format!("{GREEN_ONE}\nleak in output: {secret}\n");
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, green_with_secret.as_str())]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly);
@@ -523,7 +568,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let t = task(tmp.path(), false);
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
-        let mut writer = ScriptedWriter { attempts: 99, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 99, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker {
             verdict_json: r#"{"patch_complete": true, "bypass_found": null, "over_broad_or_fragile": true, "minimal": false, "variant_locations": []}"#.into(),
         };
@@ -537,6 +582,7 @@ mod tests {
     fn diff_file_count_is_a_mechanical_overbreadth_signal() {
         assert_eq!(diff_file_count("diff --git a/a b/a\n+x\ndiff --git a/b b/b\n+y\n"), 2);
         assert_eq!(diff_file_count("--- a/x\n+++ b/x\n+x\n--- a/y\n+++ b/y\n+y\n"), 2, "production snapshot/no-index diffs count their file header pairs");
+        assert_eq!(diff_file_count("--- /dev/null\n+++ b/new\n+x\n--- a/old\n+++ /dev/null\n-x\n"), 2, "real creation/removal headers still count as files");
         assert_eq!(diff_file_count("--- a/x\nnot-a-header\n"), 0, "a bare unified-looking content line is not a file header");
     }
 
@@ -549,7 +595,7 @@ mod tests {
         // transition may earn the full badge.
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)])
             .with_poc(vec![(0, "exploit detonated"), (1, "blocked")]);
-        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::RetestPassed);
@@ -564,7 +610,7 @@ mod tests {
         // still alive. Green unit tests must not launder that fact into a pass.
         let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)])
             .with_poc(vec![(0, "exploit detonated")]);
-        let mut writer = ScriptedWriter { attempts: 99, calls: 0 };
+        let mut writer = ScriptedWriter { attempts: 99, calls: 0, feedback: None };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
         assert_eq!(report.terminal, LadderTerminal::LadderExhausted);

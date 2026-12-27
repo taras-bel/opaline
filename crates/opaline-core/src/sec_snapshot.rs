@@ -17,6 +17,7 @@ const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// A pre-patch file manifest plus copies of the file contents. The copies
 /// live inside the run evidence directory, so the diff remains auditable
 /// after the working tree changes again.
+#[derive(Clone)]
 pub struct WorkspaceSnapshot {
     pub root: PathBuf,
     pub snapshot_dir: PathBuf,
@@ -176,11 +177,16 @@ impl WorkspaceSnapshot {
                 None => String::new(),
             };
             let rel_display = rel.display().to_string().replace('\\', "/");
+            // Real unified-diff semantics: creations and deletions come
+            // from /dev/null. The report is meant to be reviewable AND
+            // applicable evidence, not a lookalike text dump.
+            let before_header = if before_sha.is_some() { format!("a/{rel_display}") } else { "/dev/null".to_string() };
+            let after_header = if after_sha.is_some() { format!("b/{rel_display}") } else { "/dev/null".to_string() };
             let diff = similar::TextDiff::from_lines(&before_text, &after_text);
             unified.push_str(
                 &diff
                     .unified_diff()
-                    .header(&format!("a/{rel_display}"), &format!("b/{rel_display}"))
+                    .header(&before_header, &after_header)
                     .to_string(),
             );
         }
@@ -263,6 +269,7 @@ mod tests {
         assert!(diff.unified_diff.contains("-    return insecure_join(x)"), "{}", diff.unified_diff);
         assert!(diff.unified_diff.contains("+    return safe_join(x)"), "{}", diff.unified_diff);
         assert!(diff.unified_diff.contains("tests/test_sec.py"), "untracked repro missing: {}", diff.unified_diff);
+        assert!(diff.unified_diff.contains("--- /dev/null\n+++ b/tests/test_sec.py"), "new repro must be an applicable creation diff: {}", diff.unified_diff);
         assert!(!diff.unified_diff.contains("USER_DIRTY.txt"), "pre-existing dirty content misattributed: {}", diff.unified_diff);
         assert!(!diff.unified_diff.contains("evidence.log"), ".opaline machine evidence leaked into patch diff: {}", diff.unified_diff);
     }
@@ -299,5 +306,6 @@ mod tests {
         let diff = snap.diff_since();
         assert!(diff.unified_diff.contains("old.txt"), "{}", diff.unified_diff);
         assert!(diff.unified_diff.contains("-gone"), "{}", diff.unified_diff);
+        assert!(diff.unified_diff.contains("+++ /dev/null"), "deletion must be an applicable removal diff: {}", diff.unified_diff);
     }
 }

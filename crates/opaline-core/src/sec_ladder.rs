@@ -120,6 +120,10 @@ pub struct RoundReport {
     pub rung4: RungOutcome,
     /// `(label, path)` pairs for every command/verdict artifact this round.
     pub evidence: Vec<(String, PathBuf)>,
+    /// Compact machine measurements for the ladder table — the raw logs
+    /// are evidence, but the table itself must show whether "pass" means
+    /// one target test, one exploit oracle, or a 37-test suite.
+    pub measurements: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -160,8 +164,29 @@ impl RungExecutor for SystemExecutor {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
+        // Ladder commands execute researcher/model-authored exploit and
+        // test code. They must not inherit the agent's credential-bearing
+        // environment even before a stronger OS sandbox exists.
+        let scrubbed = opaline_tools::child_env::apply_scrubbed_env(&mut cmd);
+        if !scrubbed.is_empty() {
+            eprintln!("[sec-patch] ladder child env scrubbed of credential material: {}", scrubbed.join(", "));
+        }
+        // JS test runners otherwise love watch/interactive modes. The
+        // ladder is a batch oracle, so vitest/jest-shaped invocations run
+        // with the conventional non-interactive CI switch in the env.
+        if argv.iter().any(|part| part.contains("vitest") || part.contains("jest")) {
+            cmd.env("CI", "1");
+        }
+        // Own process group on unix so timeout termination reaches the
+        // test runner's children, not merely the direct cargo/npm/python
+        // process. Windows uses taskkill /T plus the process kill-job.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd.spawn()?;
         let pid = child.id();
+        if let Some(pid) = pid {
+            opaline_tools::process_tree::assign_to_kill_job(pid);
+        }
         let wait = child.wait_with_output();
         match tokio::time::timeout(timeout, wait).await {
             Ok(Ok(output)) => Ok((
@@ -181,7 +206,13 @@ impl RungExecutor for SystemExecutor {
                     }
                     #[cfg(not(windows))]
                     {
-                        let _ = tokio::process::Command::new("kill").args(["-9", &pid.to_string()]).output().await;
+                        // Negative pid = the process group created at
+                        // spawn; `--` keeps the leading dash from becoming
+                        // another kill option.
+                        let _ = tokio::process::Command::new("kill")
+                            .args(["-TERM", "--", &format!("-{pid}")])
+                            .output()
+                            .await;
                     }
                 }
                 anyhow::bail!("command timed out after {}s", timeout.as_secs())
@@ -340,6 +371,7 @@ fn round_report(
     rung2: RungOutcome,
     rung3: RungOutcome,
     evidence: Vec<(String, PathBuf)>,
+    measurements: Vec<(String, String)>,
 ) -> RoundReport {
     RoundReport {
         round,
@@ -348,6 +380,7 @@ fn round_report(
         rung3,
         rung4: RungOutcome::Skipped("re-attack not reached".into()),
         evidence,
+        measurements,
     }
 }
 
@@ -396,6 +429,34 @@ pub async fn verify_fail_to_pass(exec: &dyn RungExecutor, cfg: &LadderConfig) ->
     Ok((parse_outcome(cfg.runner, &stdout, &stderr, code, &repro.target_test) == TestRunOutcome::TargetTestFailed, evidence))
 }
 
+/// Pull the runner's own numeric summary line instead of inventing
+/// counts. Different frameworks print different shapes; the table keeps
+/// the raw compact wording precisely so no false precision is added.
+fn numeric_runner_summary(kind: RunnerKind, stdout: &str, stderr: &str) -> String {
+    let lines = stdout.lines().chain(stderr.lines()).collect::<Vec<_>>();
+    match kind {
+        RunnerKind::Cargo => lines
+            .iter()
+            .rev()
+            .find(|l| l.trim_start().starts_with("test result:"))
+            .map(|l| l.trim().to_string()),
+        RunnerKind::Pytest => lines
+            .iter()
+            .rev()
+            .find(|l| {
+                let t = l.trim().trim_matches('=').trim();
+                (t.contains(" passed") || t.contains(" failed")) && t.contains(" in ")
+            })
+            .map(|l| l.trim().trim_matches('=').trim().to_string()),
+        RunnerKind::Vitest => lines
+            .iter()
+            .rev()
+            .find(|l| l.trim_start().starts_with("Tests") || l.trim_start().starts_with("Test Files"))
+            .map(|l| l.trim().to_string()),
+    }
+    .unwrap_or_else(|| "runner printed no parseable numeric summary".to_string())
+}
+
 /// One full evaluation of the current tree state: rungs 1-3. Rung 4
 /// (independent re-attack) is the delegated step — the scheduler reports
 /// here whether rungs 1-3 earned the right to attempt it.
@@ -406,6 +467,7 @@ pub async fn evaluate_round(
     round: usize,
 ) -> anyhow::Result<(RoundReport, Option<LadderTerminal>)> {
     let mut evidence: Vec<(String, PathBuf)> = Vec::new();
+    let mut measurements: Vec<(String, String)> = Vec::new();
     // TOCTOU first — before a single command runs. A mutated security
     // test voids everything the round might claim. In the explicit
     // no-direct-test lane there is no pin and rung1 is visibly skipped.
@@ -419,6 +481,7 @@ pub async fn evaluate_round(
                     RungOutcome::Skipped("void".into()),
                     RungOutcome::Skipped("void".into()),
                     evidence,
+                    measurements,
                 ),
                 Some(LadderTerminal::SecurityTestMutated),
             ));
@@ -434,6 +497,7 @@ pub async fn evaluate_round(
             if let Some(item) = command_evidence(cfg, &format!("round{round}-rung1-target"), &repro.test_command, code, &stdout, &stderr)? {
                 evidence.push(item);
             }
+            measurements.push(("rung1".into(), format!("1 target test; {}", numeric_runner_summary(cfg.runner, &stdout, &stderr))));
             match parse_outcome(cfg.runner, &stdout, &stderr, code, &repro.target_test) {
                 TestRunOutcome::Passed => RungOutcome::Pass,
                 other => RungOutcome::Fail(format!("build+new-test rung: {other:?}")),
@@ -444,7 +508,7 @@ pub async fn evaluate_round(
     };
     if matches!(rung1, RungOutcome::Fail(_)) {
         return Ok((
-            round_report(round, rung1, RungOutcome::Skipped("rung1 failed".into()), RungOutcome::Skipped("rung1 failed".into()), evidence),
+            round_report(round, rung1, RungOutcome::Skipped("rung1 failed".into()), RungOutcome::Skipped("rung1 failed".into()), evidence, measurements),
             None,
         ));
     }
@@ -457,6 +521,7 @@ pub async fn evaluate_round(
         (Some(_), Some(false) | None) => RungOutcome::Skipped("poc did not detonate before patch — no exploit transition to measure".into()),
         (Some(poc), Some(true)) => {
             let poc_run = run_poc_retest(exec, cfg, poc, &format!("round{round}-rung2-poc")).await?;
+            measurements.push(("rung2".into(), format!("1 exploit oracle; post-patch success={}", poc_run.exploit_success)));
             evidence.extend(poc_run.evidence);
             if poc_run.exploit_success {
                 RungOutcome::Fail(format!("PoC still reproduces after patch: {}", poc_run.detail))
@@ -471,6 +536,7 @@ pub async fn evaluate_round(
     if let Some(item) = command_evidence(cfg, &format!("round{round}-rung3-suite"), &cfg.suite_command, code, &stdout, &stderr)? {
         evidence.push(item);
     }
+    measurements.push(("rung3".into(), format!("suite; {}", numeric_runner_summary(cfg.runner, &stdout, &stderr))));
     let target = cfg.repro.as_ref().map(|r| r.target_test.as_str()).unwrap_or("");
     let outcome3 = parse_outcome(cfg.runner, &stdout, &stderr, code, target);
     let rung3 = match outcome3 {
@@ -494,6 +560,7 @@ pub async fn evaluate_round(
                         rung2,
                         RungOutcome::Fail(format!("regression outside baseline: {}", new_failures.join(", "))),
                         evidence,
+                        measurements,
                     ),
                     Some(LadderTerminal::RegressionFailed),
                 ));
@@ -503,7 +570,7 @@ pub async fn evaluate_round(
         TestRunOutcome::RunnerError(e) => RungOutcome::Fail(format!("suite runner error: {e}")),
     };
 
-    Ok((round_report(round, rung1, rung2, rung3, evidence), None))
+    Ok((round_report(round, rung1, rung2, rung3, evidence, measurements), None))
 }
 
 /// The terminal badge arithmetic: what the completed ladder may honestly

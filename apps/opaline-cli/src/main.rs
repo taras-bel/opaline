@@ -422,7 +422,7 @@ enum Commands {
         /// Explicitly allow patching when a direct failing test is impossible for this bug class. Still best-effort authors one first; success is permanently marked no-failing-test/static-only.
         #[arg(long)]
         accept_no_failing_test: bool,
-        /// Run the patch in an isolated copy under .opaline/sec-patch instead of modifying the current working tree. The copy is the spec's copy-mode alternative to a git worktree.
+        /// Run the patch in an isolated copy under .opaline/sec-patch instead of modifying the current working tree. Dirty trees use this automatically; the copy is the spec's copy-mode alternative to a git worktree.
         #[arg(long)]
         worktree: bool,
         /// Permission mode for the patch children. `ask` shows the normal consent cards; `auto` is the headless default but never escalates to full-auto.
@@ -2928,6 +2928,14 @@ fn md_cell_debug(value: &impl std::fmt::Debug) -> String {
     format!("{value:?}").replace('|', "\\|").replace('\n', " ")
 }
 
+fn md_cell_rung(value: &impl std::fmt::Debug, round: &opaline_core::sec_ladder::RoundReport, key: &str) -> String {
+    let base = md_cell_debug(value);
+    match round.measurements.iter().find(|(label, _)| label == key) {
+        Some((_, measurement)) => format!("{base}<br><small>{}</small>", measurement.replace('|', "\\|").replace('\n', " ")),
+        None => base,
+    }
+}
+
 fn parse_hunk_range_token(token: &str) -> Option<(u32, u32)> {
     let body = token.strip_prefix('-').or_else(|| token.strip_prefix('+'))?;
     let mut parts = body.split(',');
@@ -2947,6 +2955,10 @@ fn diff_line_inventory(diff: &str) -> Vec<String> {
     let mut new_line = 0u32;
     let mut in_hunk = false;
     for line in diff.lines() {
+        if line.starts_with("--- ") {
+            in_hunk = false;
+            continue;
+        }
         if let Some(path) = line.strip_prefix("+++ b/") {
             file = path.trim().to_string();
             in_hunk = false;
@@ -2988,11 +3000,16 @@ fn diff_line_inventory(diff: &str) -> Vec<String> {
 /// Persist the human/machine report beside the evidence artifacts. The
 /// stdout table is convenient; this file is the auditable artifact the
 /// spec asks for when it says every rung carries paths to evidence.
-fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome, patch_notes: &[String]) -> anyhow::Result<Option<PathBuf>> {
+fn variant_project_path<'a>(outcome: &'a opaline_core::sec_patch_orchestrate::PatchOutcome, hit: &'a opaline_core::sec_variant::VariantHit) -> &'a Path {
+    hit.path.strip_prefix(&outcome.workspace_root).unwrap_or(&hit.path)
+}
+
+fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome, patch_notes: &[String], security_history: &str) -> anyhow::Result<Option<PathBuf>> {
     let Some(dir) = outcome.report.evidence_dir.clone() else { return Ok(None) };
     std::fs::create_dir_all(&dir)?;
     let mut md = String::new();
     md.push_str(&format!("# sec-patch ladder report\n\nterminal: `{}`\n\n", outcome.report.terminal.as_str()));
+    md.push_str("execution isolation: PoC retests run in secret-free isolated copies; child environments are credential-scrubbed and process-tree timeouts apply. Patch/test commands run in the selected patch workspace. Network egress is NOT sandboxed in this lane yet — that boundary remains O3-15/O3-16.\n\n");
     md.push_str(&format!(
         "reproduction test: `{}` (`{}`)\n\n",
         outcome.test_file_rel.as_deref().unwrap_or("<none — accepted no-failing-test lane>"),
@@ -3014,6 +3031,12 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
         md.push_str("```\n");
     }
     md.push('\n');
+    md.push_str("## security-themed history (read-only provenance, not re-attack input)\n\n```text\n");
+    md.push_str(security_history);
+    if !security_history.ends_with('\n') {
+        md.push('\n');
+    }
+    md.push_str("```\n");
     if !outcome.report.preexisting_failures.is_empty() {
         md.push_str(&format!("pre-existing failures (neither credit nor blame): {}\n\n", outcome.report.preexisting_failures.join(", ")));
     }
@@ -3023,9 +3046,9 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
         md.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
             round.round,
-            md_cell_debug(&round.rung1),
-            md_cell_debug(&round.rung2),
-            md_cell_debug(&round.rung3),
+            md_cell_rung(&round.rung1, round, "rung1"),
+            md_cell_rung(&round.rung2, round, "rung2"),
+            md_cell_rung(&round.rung3, round, "rung3"),
             md_cell_debug(&round.rung4)
         ));
     }
@@ -3036,7 +3059,7 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     if !outcome.variants.is_empty() {
         md.push_str("\n## variant candidates (reported, not patched)\n\n");
         for v in &outcome.variants {
-            md.push_str(&format!("- `{}:{}`: {}\n", v.path.display(), v.line, v.matched_text));
+            md.push_str(&format!("- `{}:{}`: {}\n", variant_project_path(outcome, v).display(), v.line, v.matched_text));
         }
     }
     let inventory = diff_line_inventory(&outcome.diff);
@@ -3079,10 +3102,18 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
             "rung3": format!("{:?}", r.rung3),
             "rung4": format!("{:?}", r.rung4),
             "evidence": r.evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
+            "measurements": r.measurements.iter().map(|(label, measurement)| serde_json::json!({"label": label, "measurement": measurement})).collect::<Vec<_>>(),
         }))
         .collect();
     let json = serde_json::json!({
         "terminal": outcome.report.terminal.as_str(),
+        "execution_isolation": {
+            "poc_copy_secret_free": true,
+            "scrubbed_child_env": true,
+            "process_tree_timeout": true,
+            "network_egress_sandboxed": false,
+            "network_boundary": "O3-15/O3-16",
+        },
         "reproduction_test": {"file": outcome.test_file_rel.as_deref(), "name": outcome.test_name.as_deref()},
         "repo_baseline": {
             "is_git": outcome.repo_baseline.is_git,
@@ -3090,12 +3121,13 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
             "dirty_entries": outcome.repo_baseline.dirty_entries,
         },
         "preexisting_failures": outcome.report.preexisting_failures,
+        "security_history": security_history,
         "diff": outcome.diff,
         "changed_line_inventory": inventory,
         "author_patch_rationale": patch_notes,
         "prelude_evidence": outcome.report.prelude_evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
         "rounds": rounds_json,
-        "variants": outcome.variants.iter().map(|v| serde_json::json!({"path": v.path.display().to_string(), "line": v.line, "matched_text": v.matched_text})).collect::<Vec<_>>(),
+        "variants": outcome.variants.iter().map(|v| serde_json::json!({"path": variant_project_path(outcome, v).display().to_string(), "line": v.line, "matched_text": v.matched_text})).collect::<Vec<_>>(),
     });
     std::fs::write(dir.join("patch_report.json"), serde_json::to_string_pretty(&json)?)?;
     Ok(Some(md_path))
@@ -3222,8 +3254,39 @@ fn protected_machine_path(ctx: &opaline_tools::ToolContext, raw: &str) -> bool {
     }
     let Ok(root) = std::fs::canonicalize(&ctx.cwd) else { return false };
     let Ok(rel) = full.strip_prefix(root) else { return false };
-    let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
-    matches!(first.as_deref(), Some(".git") | Some(".opaline"))
+    machine_relative_path(rel)
+}
+
+fn machine_relative_path(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(),
+            ".git" | ".opaline"
+        )
+    })
+}
+
+/// Sec-patch children have a narrower read contract than ordinary coding
+/// agents: they inspect THIS project's source, not machine evidence, git
+/// metadata, credential material, or arbitrary host paths. This is what
+/// makes the re-attacker's fresh context structural rather than a polite
+/// prompt instruction.
+fn sec_patch_read_allowed(ctx: &opaline_tools::ToolContext, raw: &str) -> bool {
+    let Ok(full) = ctx.resolve_confined(raw) else { return false };
+    if opaline_tools::framework::is_secret_path(&full) {
+        return false;
+    }
+    let Ok(root) = std::fs::canonicalize(&ctx.cwd) else { return false };
+    let Ok(rel) = full.strip_prefix(root) else { return false };
+    !machine_relative_path(rel)
+}
+
+fn sec_patch_project_file_allowed(root: &Path, path: &Path) -> bool {
+    if opaline_tools::framework::is_secret_path(path) {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else { return false };
+    !machine_relative_path(rel)
 }
 
 #[async_trait::async_trait]
@@ -3252,6 +3315,182 @@ impl opaline_tools::Tool for SecPatchWriteGuard {
     }
 }
 
+struct SecPatchReadGuard {
+    inner: Arc<dyn opaline_tools::Tool>,
+}
+
+#[async_trait::async_trait]
+impl opaline_tools::Tool for SecPatchReadGuard {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn spec(&self) -> opaline_providers::ToolSpec {
+        self.inner.spec()
+    }
+
+    fn risk(&self, args: &serde_json::Value) -> opaline_tools::RiskClass {
+        self.inner.risk(args)
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &mut opaline_tools::ToolContext) -> anyhow::Result<opaline_tools::ToolOutput> {
+        let path = args.get("path").and_then(serde_json::Value::as_str).unwrap_or(".");
+        if !sec_patch_read_allowed(ctx, path) {
+            return Ok(opaline_tools::error_output(format!(
+                "read denied: '{path}' is outside the project source contract — sec-patch children may not inspect .git/.opaline machine state, secrets, or arbitrary host paths"
+            )));
+        }
+        self.inner.execute(args, ctx).await
+    }
+}
+
+/// Recursive grep cannot be guarded by checking only its root argument:
+/// `grep pattern .` would otherwise walk .opaline evidence and secret
+/// files before the output cap ever ran. This sec-patch variant applies
+/// the project-source boundary to every file during the walk itself.
+struct SecPatchGrep;
+
+#[async_trait::async_trait]
+impl opaline_tools::Tool for SecPatchGrep {
+    fn name(&self) -> &'static str {
+        "grep"
+    }
+
+    fn spec(&self) -> opaline_providers::ToolSpec {
+        opaline_tools::Tool::spec(&opaline_tools::search::Grep)
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &mut opaline_tools::ToolContext) -> anyhow::Result<opaline_tools::ToolOutput> {
+        let Some(pattern) = args.get("pattern").and_then(serde_json::Value::as_str) else {
+            return Ok(opaline_tools::error_output("missing required argument: pattern"));
+        };
+        let path = args.get("path").and_then(serde_json::Value::as_str).unwrap_or(".");
+        if !sec_patch_read_allowed(ctx, path) {
+            return Ok(opaline_tools::error_output(format!(
+                "grep denied: '{path}' is outside the project source contract"
+            )));
+        }
+        let max_results = args.get("max_results").and_then(serde_json::Value::as_u64).unwrap_or(100).min(500) as usize;
+        let regex = match regex::Regex::new(pattern) {
+            Ok(r) => r,
+            Err(e) => return Ok(opaline_tools::error_output(format!("invalid regex: {e}"))),
+        };
+        let glob_filter = args.get("glob").and_then(serde_json::Value::as_str).map(str::to_string);
+        let glob_matcher = glob_filter.as_deref().and_then(|g| globset::Glob::new(g).ok().map(|x| x.compile_matcher()));
+        let root = match ctx.resolve_confined(path) {
+            Ok(p) => p,
+            Err(e) => return Ok(opaline_tools::error_output(format!("grep denied: {e}"))),
+        };
+        let root_clone = root.clone();
+        let root_for_strip = root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut matches: Vec<String> = Vec::new();
+            let walker = ignore::WalkBuilder::new(&root_clone).hidden(false).build();
+            for entry in walker.flatten() {
+                if matches.len() >= max_results {
+                    break;
+                }
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if !sec_patch_project_file_allowed(&root_clone, entry.path()) {
+                    continue;
+                }
+                if let Some(matcher) = &glob_matcher {
+                    let name = entry.file_name().to_string_lossy();
+                    if !matcher.is_match(name.as_ref()) {
+                        continue;
+                    }
+                }
+                let Ok(content) = std::fs::read_to_string(entry.path()) else { continue };
+                for (line_no, line) in content.lines().enumerate() {
+                    if regex.is_match(line) {
+                        let display = entry.path().strip_prefix(&root_for_strip).unwrap_or(entry.path());
+                        matches.push(format!("{}:{}:{}", display.display(), line_no + 1, line));
+                        if matches.len() >= max_results {
+                            break;
+                        }
+                    }
+                }
+            }
+            matches
+        })
+        .await?;
+        let body = if result.is_empty() {
+            format!("no matches for pattern in {}", root.display())
+        } else {
+            format!("{} match(es)\n{}", result.len(), result.join("\n"))
+        };
+        Ok(opaline_tools::framework::cap_output(body, opaline_tools::framework::SEARCH_CAP, &format!("grep:{pattern}"), ctx, false))
+    }
+}
+
+/// Glob reveals only names, but even names of evidence files tell the
+/// reviewer where the author's trail lives. Same walk-level boundary as
+/// grep; project source names pass, machine state names do not.
+struct SecPatchGlob;
+
+#[async_trait::async_trait]
+impl opaline_tools::Tool for SecPatchGlob {
+    fn name(&self) -> &'static str {
+        "glob"
+    }
+
+    fn spec(&self) -> opaline_providers::ToolSpec {
+        opaline_tools::Tool::spec(&opaline_tools::search::Glob)
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &mut opaline_tools::ToolContext) -> anyhow::Result<opaline_tools::ToolOutput> {
+        let Some(pattern) = args.get("pattern").and_then(serde_json::Value::as_str) else {
+            return Ok(opaline_tools::error_output("missing required argument: pattern"));
+        };
+        let path = args.get("path").and_then(serde_json::Value::as_str).unwrap_or(".");
+        if !sec_patch_read_allowed(ctx, path) {
+            return Ok(opaline_tools::error_output(format!(
+                "glob denied: '{path}' is outside the project source contract"
+            )));
+        }
+        let max_results = args.get("max_results").and_then(serde_json::Value::as_u64).unwrap_or(200).min(500) as usize;
+        let glob = match globset::GlobBuilder::new(pattern).literal_separator(false).build() {
+            Ok(g) => g.compile_matcher(),
+            Err(e) => return Ok(opaline_tools::error_output(format!("invalid glob: {e}"))),
+        };
+        let root = match ctx.resolve_confined(path) {
+            Ok(p) => p,
+            Err(e) => return Ok(opaline_tools::error_output(format!("glob denied: {e}"))),
+        };
+        let root_clone = root.clone();
+        let root_for_strip = root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut hits = Vec::new();
+            for entry in ignore::WalkBuilder::new(&root_clone).hidden(false).build().flatten() {
+                if hits.len() >= max_results {
+                    break;
+                }
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                if !sec_patch_project_file_allowed(&root_clone, entry.path()) {
+                    continue;
+                }
+                let rel = entry.path().strip_prefix(&root_for_strip).unwrap_or(entry.path());
+                if glob.is_match(rel) {
+                    hits.push(rel.display().to_string());
+                }
+            }
+            hits.sort();
+            hits
+        })
+        .await?;
+        let body = if result.is_empty() {
+            format!("no files match '{pattern}' under {}", root.display())
+        } else {
+            format!("{} file(s)\n{}", result.len(), result.join("\n"))
+        };
+        Ok(opaline_tools::framework::cap_output(body, opaline_tools::framework::SEARCH_CAP, &format!("glob:{pattern}"), ctx, false))
+    }
+}
+
 #[cfg(test)]
 mod sec_patch_guard_tests {
     use super::*;
@@ -3267,11 +3506,20 @@ mod sec_patch_guard_tests {
             evidence: opaline_storage::EvidenceStore::new(store),
         };
         assert!(protected_machine_path(&ctx, ".git/hooks/pre-commit"));
+        assert!(protected_machine_path(&ctx, "vendor/submodule/.git/config"));
         assert!(protected_machine_path(&ctx, ".opaline/sec-patch/run-x/evidence.log"));
+        assert!(protected_machine_path(&ctx, "src/.opaline/evidence.log"));
         assert!(protected_machine_path(&ctx, ".env"));
         assert!(protected_machine_path(&ctx, "keys/id_rsa"));
         assert!(!protected_machine_path(&ctx, "src/.opaline-notes.txt"));
         assert!(!protected_machine_path(&ctx, "src/main.py"));
+    }
+
+    #[test]
+    fn dirty_trees_default_to_isolated_copy() {
+        assert!(sec_patch_should_use_isolated_copy(true, 0));
+        assert!(sec_patch_should_use_isolated_copy(false, 1));
+        assert!(!sec_patch_should_use_isolated_copy(false, 0));
     }
 
     #[test]
@@ -3283,12 +3531,70 @@ mod sec_patch_guard_tests {
         assert!(inventory[1].starts_with("src/x.py:3 added:"), "{inventory:?}");
         assert!(inventory[2].starts_with("src/x.py:4 added:"), "{inventory:?}");
     }
+
+    #[test]
+    fn diff_inventory_does_not_count_the_next_file_header_as_a_removed_line() {
+        let diff = "--- a/src/x.py\n+++ b/src/x.py\n@@ -1,1 +1,1 @@\n-old\n+new\n--- /dev/null\n+++ b/tests/sec.py\n@@ -0,0 +1,1 @@\n+assert True\n";
+        let inventory = diff_line_inventory(diff);
+        assert_eq!(inventory.len(), 3, "{inventory:?}");
+        assert!(
+            inventory.iter().all(|line| !line.contains("tests/sec.py`") && !line.contains("removed: `--")),
+            "header leaked into inventory: {inventory:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sec_patch_recursive_search_never_reveals_machine_state_or_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".opaline/sec-patch/run-x")).unwrap();
+        std::fs::write(tmp.path().join("src/main.py"), "needle in project\n").unwrap();
+        std::fs::write(tmp.path().join(".opaline/sec-patch/run-x/author.log"), "needle in author evidence\n").unwrap();
+        std::fs::write(tmp.path().join(".env"), "needle=secret\n").unwrap();
+        let store = opaline_storage::Store::open_memory().unwrap();
+        let mut ctx = opaline_tools::ToolContext {
+            cwd: tmp.path().to_path_buf(),
+            session_id: "guard-test".into(),
+            turn_seq: 0,
+            evidence: opaline_storage::EvidenceStore::new(store),
+        };
+        let grep = opaline_tools::Tool::execute(
+            &SecPatchGrep,
+            serde_json::json!({"pattern": "needle", "path": ".", "max_results": 20}),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        let grep_normalized = grep.content.replace('\\', "/");
+        assert!(grep_normalized.contains("src/main.py"), "project hit missing: {}", grep.content);
+        assert!(!grep.content.contains("author evidence"), "machine evidence leaked through recursive grep: {}", grep.content);
+        assert!(!grep.content.contains("needle=secret"), "secret material leaked through recursive grep: {}", grep.content);
+
+        let glob = opaline_tools::Tool::execute(&SecPatchGlob, serde_json::json!({"pattern": "**/*", "path": ".", "max_results": 50}), &mut ctx).await.unwrap();
+        let glob_normalized = glob.content.replace('\\', "/");
+        assert!(glob_normalized.contains("src/main.py"), "project file missing from glob: {}", glob.content);
+        assert!(!glob.content.contains("author.log"), "machine evidence name leaked through glob: {}", glob.content);
+        assert!(!glob.content.contains(".env"), "secret filename leaked through glob: {}", glob.content);
+
+        let read = opaline_tools::Tool::execute(
+            &SecPatchReadGuard { inner: Arc::new(opaline_tools::fs::ReadFile) },
+            serde_json::json!({"path": ".opaline/sec-patch/run-x/author.log"}),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+        assert!(read.is_error, "direct machine-state read must be denied: {}", read.content);
+    }
 }
 
 /// The sec-patch orchestrator (O5-10). The children EDIT files; the
 /// machine runs the tests. Nothing ever commits — the final diff and
 /// the ladder table are presented to the human, ownership stays human.
 #[allow(clippy::too_many_arguments)]
+fn sec_patch_should_use_isolated_copy(explicit_worktree: bool, dirty_entries: usize) -> bool {
+    explicit_worktree || dirty_entries > 0
+}
+
 async fn sec_patch(
     finding_desc: Option<String>,
     finding_id: Option<String>,
@@ -3312,14 +3618,15 @@ async fn sec_patch(
 ) -> anyhow::Result<()> {
     let original_repo = repo.canonicalize()?;
     let original_baseline = opaline_core::sec_patch_orchestrate::capture_repo_baseline(&original_repo);
+    let use_isolated_copy = sec_patch_should_use_isolated_copy(worktree, original_baseline.dirty_entries.len());
     if !worktree && !original_baseline.dirty_entries.is_empty() {
         eprintln!(
-            "[sec-patch] WARNING: {} pre-existing dirty entr{} in the working tree. The snapshot will not appropriate unchanged user work, but --worktree is the cleaner default for a dirty tree.",
+            "[sec-patch] {} pre-existing dirty entr{} in the working tree — using an isolated copy by default so the patch never mixes into user work.",
             original_baseline.dirty_entries.len(),
             if original_baseline.dirty_entries.len() == 1 { "y" } else { "ies" }
         );
     }
-    let repo = if worktree {
+    let repo = if use_isolated_copy {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let isolated = original_repo
             .join(".opaline")
@@ -3335,7 +3642,7 @@ async fn sec_patch(
         original_repo.clone()
     };
     let poc = parse_poc_retest(poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero)?;
-    if worktree {
+    if use_isolated_copy {
         // In copy mode the original tree is not even skill-seeded: the
         // only original-side mutations are the explicit ledger/database
         // records. Project files stay byte-for-byte untouched.
@@ -3375,18 +3682,18 @@ async fn sec_patch(
     // permission cards — NO shell. The machine runs the tests; the model
     // never touches the evidence channel it is being judged by.
     let write_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
-        Arc::new(opaline_tools::fs::ReadFile),
+        Arc::new(SecPatchReadGuard { inner: Arc::new(opaline_tools::fs::ReadFile) }),
         Arc::new(SecPatchWriteGuard { inner: Arc::new(opaline_tools::fs::EditFile) }),
         Arc::new(SecPatchWriteGuard { inner: Arc::new(opaline_tools::fs::WriteFile) }),
-        Arc::new(opaline_tools::fs::ListDir),
-        Arc::new(opaline_tools::search::Grep),
-        Arc::new(opaline_tools::search::Glob),
+        Arc::new(SecPatchReadGuard { inner: Arc::new(opaline_tools::fs::ListDir) }),
+        Arc::new(SecPatchGrep),
+        Arc::new(SecPatchGlob),
     ];
     let read_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
-        Arc::new(opaline_tools::fs::ReadFile),
-        Arc::new(opaline_tools::fs::ListDir),
-        Arc::new(opaline_tools::search::Grep),
-        Arc::new(opaline_tools::search::Glob),
+        Arc::new(SecPatchReadGuard { inner: Arc::new(opaline_tools::fs::ReadFile) }),
+        Arc::new(SecPatchReadGuard { inner: Arc::new(opaline_tools::fs::ListDir) }),
+        Arc::new(SecPatchGrep),
+        Arc::new(SecPatchGlob),
     ];
     let engine = PermissionEngine::new(parse_mode(mode)?);
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
@@ -3442,7 +3749,7 @@ async fn sec_patch(
             async move {
             let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
             let prompt = format!(
-                "Security defect report:\n{}\n\nFIRST read the target source file named in the report and copy the exact function/module names that physically exist — never invent an API such as `unpack` when the file defines another function. Write the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a single controlled temp directory — never real machine secrets, never external hosts. In pytest you MUST use the built-in tmp_path fixture as the single controlled temporary root; do NOT use tempfile.mkdtemp/TemporaryDirectory, do NOT write manual cleanup code, and every module you use must be imported. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. When the operation has legitimate input, include a positive control in the same test (for example a safe archive member still extracts): that control must already pass on vulnerable code while the security assertion fails, so a patch that deletes the feature cannot go green. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
+                "Security defect report:\n{}\n\nFIRST read the target source file named in the report and copy the exact function/module names that physically exist — never invent an API such as `unpack` when the file defines another function. Write the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a single controlled temp directory — never real machine secrets, never external hosts. In pytest you MUST use the built-in tmp_path fixture as the single controlled temporary root; do NOT use tempfile.mkdtemp/TemporaryDirectory, do NOT write manual cleanup code, and every module you use must be imported. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. For filesystem path traversal use this exact one-level geometry unless the defect dictates otherwise: create `dest = tmp_path / \"destination\"` and extract there; make the malicious member exactly `../canary_secret.txt`; the escaped oracle is exactly `tmp_path / \"canary_secret.txt\"`. NEVER create/write that oracle file in test setup: the canary bytes may exist only inside the malicious archive/input, so the exploit is the sole possible cause of the oracle path appearing. Do not use `../../` or deeper chains: extraction starts in `destination`, so one `../` lands in `tmp_path`; extra levels leave the controlled tree and make the oracle false. When the operation has legitimate input, include a positive control in the same test (for example a safe archive member still extracts): that control must already pass on vulnerable code while the security assertion fails, so a patch that deletes the feature cannot go green. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
                 desc
             );
             let prompt = match &feedback {
@@ -3471,7 +3778,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
             let patch_notes = patch_notes.clone();
             let writer_session = writer_session.clone();
             async move {
-                let system = "You write minimal root-cause security patches. No refactoring, no drive-by cleanups, no reformatting unrelated lines — every diff line must be defensible. NEVER modify the security test file: it is the judge, not the defendant.";
+                let system = "You write minimal root-cause security patches. No refactoring, no drive-by cleanups, no reformatting unrelated lines — every diff line must be defensible. NEVER modify the security test file: it is the judge, not the defendant. If exact edit_file replacement fails once on a small file, STOP retrying edit_file and rewrite the complete corrected file with write_file, preserving every legitimate behavior line (for extraction/copying/query execution) verbatim unless the security fix requires changing it.";
                 let feedback = match &last_failure {
                     Some(f) => format!("\n\nYour previous attempt FAILED validation with this evidence:\n{}\nFix the ROOT cause this time — do not weaken assertions, do not special-case the test input.", f),
                     None => String::new(),
@@ -3494,18 +3801,24 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     // provenance or the class-level variant hint.
     let security_history = opaline_core::sec_patch_orchestrate::git_security_history(&original_repo).unwrap_or_else(|| "<no security-themed history or not a git repository>".to_string());
     let reattack = {
+        let review_root = repo.clone();
+        let review_file = file_owned.clone();
         move |diff: String, desc: String| {
             let rt = read_rt.clone();
-            let security_history = security_history.clone();
+            let review_root = review_root.clone();
+            let review_file = review_file.clone();
             async move {
                 // Fresh session id per invocation — the reviewer never
                 // accumulates the author's framing across rounds.
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                 let session = format!("sec-patch-reattack-{}-{}-{}", now.as_millis(), now.subsec_nanos(), std::process::id());
-                let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect and the diff. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks, symlinked directories, case-insensitive filesystem collisions, and canonicalization differences.";
+                let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect, the diff, and the code. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks, symlinked directories, case-insensitive filesystem collisions, and canonicalization differences.";
+                let patched_source = std::fs::read_to_string(review_root.join(&review_file))
+                    .map(|text| text.chars().take(24_000).collect::<String>())
+                    .unwrap_or_else(|e| format!("<unable to read patched source before review: {e}>"));
                 let prompt = format!(
-                    "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nRead the patched code in the workspace and attack it. Also inspect sibling constructions of the same bug class in the module. Read-only security-themed history context (a hint, not evidence):\n{}\n\nAnswer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
-                    desc, diff, security_history
+                    "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nCurrent patched contents of the central file `{}` (read-only evidence, exactly as the machine sees it):\n```text\n{}\n```\n\nAttack this code. You may use read_file/grep to inspect sibling constructions of the same bug class in the module, but the central patched file is already above — a verdict that ignores it is invalid.\n\nAnswer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
+                    desc, diff, review_file, patched_source
                 );
                 let (report, _) = rt.run_delegated(&session, system, &prompt).await?;
                 Ok(report)
@@ -3585,6 +3898,9 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
             "round {}: rung1 {:?} | rung2 {:?} | rung3 {:?} | rung4 {:?}",
             round.round, round.rung1, round.rung2, round.rung3, round.rung4
         );
+        for (label, measurement) in &round.measurements {
+            println!("  measurement {label}: {measurement}");
+        }
         for (label, path) in &round.evidence {
             println!("  evidence {label}: {}", path.display());
         }
@@ -3593,7 +3909,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         println!("prelude evidence {label}: {}", path.display());
     }
     let patch_notes_snapshot = patch_notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-    if let Some(report_path) = export_sec_patch_report(&outcome, &patch_notes_snapshot)? {
+    if let Some(report_path) = export_sec_patch_report(&outcome, &patch_notes_snapshot, &security_history)? {
         println!("report export: {}", report_path.display());
     }
     if !outcome.report.preexisting_failures.is_empty() {
@@ -3608,10 +3924,10 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         println!("\nvariant candidates — same construction elsewhere (NOT patched, triage them individually):");
         for (i, v) in outcome.variants.iter().enumerate() {
             let ledger_id = variant_ids.get(i).map(String::as_str).unwrap_or("<unrecorded>");
-            println!("  {}:{}: {} [ledger candidate {ledger_id}]", v.path.display(), v.line, v.matched_text);
+            println!("  {}:{}: {} [ledger candidate {ledger_id}]", variant_project_path(&outcome, v).display(), v.line, v.matched_text);
         }
     }
-    if worktree {
+    if use_isolated_copy {
         println!("\nThe diff is in the isolated copy {}, uncommitted; your original project files were not modified (the ledger database records the outcome, as intended). Review it line by line, then apply or discard it — ownership of the fix is yours.", repo.display());
     } else {
         println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
