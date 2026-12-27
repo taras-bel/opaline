@@ -68,3 +68,21 @@ fix, and never touch the evidence channels.
 
 Rounds are mechanically capped. Exhaustion is an honest stop with full
 evidence, not a failure to hide.
+
+## Variants: close the class, not one call-site
+
+After the mechanical pattern sweep runs, treat every reported
+`path:line` as a hypothesis for separate triage — NEVER edit variants
+inside this patch task. One global diff hiding five unverified edits is
+worse than one honest minimal diff.
+
+When inspecting the patched module, look for sibling constructions of
+the same class (the same SQL builder, archive extraction path, path
+normalization helper, deserialization boundary). In a git repository the
+runtime may also use one read-only history query such as
+`git log --oneline --grep=fix --grep=cve --grep=security` as context for
+where this class hurt before. History is a hint, not evidence; only
+code in front of you can justify a variant candidate.
+
+Report variants precisely. Do not patch them. Each variant needs its
+own reproduction test and its own ladder run.

@@ -223,6 +223,26 @@ pub fn capture_repo_baseline(workspace: &Path) -> RepoBaseline {
     RepoBaseline { is_git: head.is_some(), head, status_porcelain: status, dirty_entries }
 }
 
+/// One read-only history hint for class-level variant review. This is
+/// context, not evidence: a prior fix/CVE commit tells the reviewer where
+/// this bug class hurt before, while the mechanical sweep remains the
+/// source of concrete candidate locations.
+pub fn git_security_history(workspace: &Path) -> Option<String> {
+    git_read(
+        workspace,
+        &[
+            "log",
+            "--oneline",
+            "--max-count=20",
+            "--regexp-ignore-case",
+            "--grep=fix",
+            "--grep=cve",
+            "--grep=security",
+        ],
+    )
+    .filter(|s| !s.is_empty())
+}
+
 /// The full orchestrated run. `author_test` is the phase-A child call,
 /// `patch_round` the iterating writer, `reattack` the fresh reviewer —
 /// the CLI wires them to run_delegated; tests can script them.
@@ -418,7 +438,13 @@ where
     // git HEAD: untracked repro tests are real diff entries, non-git
     // workspaces work identically, and user-dirty content already present
     // at baseline is never attributed to the patch.
-    let diff_capture = Box::new(move || snapshot.diff_since().unified_diff) as Box<dyn Fn() -> String + Send>;
+    let latest_diff = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let latest_diff_writer = latest_diff.clone();
+    let diff_capture = Box::new(move || {
+        let diff = snapshot.diff_since().unified_diff;
+        *latest_diff_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = diff.clone();
+        diff
+    }) as Box<dyn Fn() -> String + Send>;
 
     let task = PatchTask { cfg, finding_description: finding_description.to_string(), diff_capture };
     let exec = SystemExecutor;
@@ -438,12 +464,15 @@ where
         vec![]
     };
 
-    Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline })
+    let diff = latest_diff.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    Ok(PatchOutcome { report, variants, test_file_rel, test_name, repo_baseline, diff })
 }
 
 pub struct PatchOutcome {
     pub report: crate::sec_ladder::LadderReport,
     pub variants: Vec<crate::sec_variant::VariantHit>,
+    /// Final snapshot diff exactly as the independent reviewer saw it.
+    pub diff: String,
     /// None only in the explicit user-accepted no-direct-test lane.
     pub test_file_rel: Option<String>,
     pub test_name: Option<String>,

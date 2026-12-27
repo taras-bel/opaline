@@ -422,6 +422,9 @@ enum Commands {
         /// Explicitly allow patching when a direct failing test is impossible for this bug class. Still best-effort authors one first; success is permanently marked no-failing-test/static-only.
         #[arg(long)]
         accept_no_failing_test: bool,
+        /// Run the patch in an isolated copy under .opaline/sec-patch instead of modifying the current working tree. The copy is the spec's copy-mode alternative to a git worktree.
+        #[arg(long)]
+        worktree: bool,
         /// Model id passed to the endpoint.
         #[arg(long, default_value = "qwen3")]
         model: String,
@@ -643,8 +646,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
-        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, model, base_url, kind, api_key } => {
-            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, &model, &base_url, &kind, api_key).await
+        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, model, base_url, kind, api_key } => {
+            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, accept_no_failing_test, worktree, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2925,7 +2928,7 @@ fn md_cell_debug(value: &impl std::fmt::Debug) -> String {
 /// Persist the human/machine report beside the evidence artifacts. The
 /// stdout table is convenient; this file is the auditable artifact the
 /// spec asks for when it says every rung carries paths to evidence.
-fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome) -> anyhow::Result<Option<PathBuf>> {
+fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome, patch_notes: &[String]) -> anyhow::Result<Option<PathBuf>> {
     let Some(dir) = outcome.report.evidence_dir.clone() else { return Ok(None) };
     std::fs::create_dir_all(&dir)?;
     let mut md = String::new();
@@ -2976,6 +2979,18 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
             md.push_str(&format!("- `{}:{}`: {}\n", v.path.display(), v.line, v.matched_text));
         }
     }
+    if !patch_notes.is_empty() {
+        md.push_str("\n## author patch rationale (model statement, not evidence)\n\n");
+        for note in patch_notes {
+            md.push_str(&format!("- {}\n", note.replace('\n', " ")));
+        }
+    }
+    md.push_str("\n## final patch diff\n\n```diff\n");
+    md.push_str(&outcome.diff);
+    if !outcome.diff.ends_with('\n') {
+        md.push('\n');
+    }
+    md.push_str("```\n");
     let md_path = dir.join("PATCH_REPORT.md");
     std::fs::write(&md_path, md)?;
 
@@ -3001,6 +3016,8 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
             "dirty_entries": outcome.repo_baseline.dirty_entries,
         },
         "preexisting_failures": outcome.report.preexisting_failures,
+        "diff": outcome.diff,
+        "author_patch_rationale": patch_notes,
         "prelude_evidence": outcome.report.prelude_evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
         "rounds": rounds_json,
         "variants": outcome.variants.iter().map(|v| serde_json::json!({"path": v.path.display().to_string(), "line": v.line, "matched_text": v.matched_text})).collect::<Vec<_>>(),
@@ -3117,15 +3134,40 @@ async fn sec_patch(
     poc_success_path_exists: Option<PathBuf>,
     poc_success_exit_zero: bool,
     accept_no_failing_test: bool,
+    worktree: bool,
     model: &str,
     base_url: &str,
     kind: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
-    let repo = repo.canonicalize()?;
+    let original_repo = repo.canonicalize()?;
+    let original_baseline = opaline_core::sec_patch_orchestrate::capture_repo_baseline(&original_repo);
+    if !worktree && !original_baseline.dirty_entries.is_empty() {
+        eprintln!(
+            "[sec-patch] WARNING: {} pre-existing dirty entr{} in the working tree. The snapshot will not appropriate unchanged user work, but --worktree is the cleaner default for a dirty tree.",
+            original_baseline.dirty_entries.len(),
+            if original_baseline.dirty_entries.len() == 1 { "y" } else { "ies" }
+        );
+    }
+    let repo = if worktree {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let isolated = original_repo
+            .join(".opaline")
+            .join("sec-patch")
+            .join(format!("worktree-{stamp}-{}", std::process::id()));
+        let warnings = opaline_core::sec_snapshot::copy_workspace_for_isolated_run(&original_repo, &isolated)?;
+        if !warnings.is_empty() {
+            anyhow::bail!("isolated work copy is incomplete — refusing to patch a partial workspace: {}", warnings.join("; "));
+        }
+        eprintln!("[sec-patch] isolated copy mode: original tree stays untouched; patch workspace is {}", isolated.display());
+        isolated
+    } else {
+        original_repo.clone()
+    };
     let poc = parse_poc_retest(poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero)?;
+    seed_security_skills(&original_repo);
     seed_security_skills(&repo);
-    let store = opaline_storage::Store::open(&repo)?;
+    let store = opaline_storage::Store::open(&original_repo)?;
     let sec_ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
 
     // Resolve the two legal input shapes before any inference: either an
@@ -3223,13 +3265,16 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         }
     };
 
+    let patch_notes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let patch_round = {
         let desc = desc_owned.clone();
         let file = file_owned.clone();
+        let patch_notes = patch_notes.clone();
         move |round: usize, last_failure: Option<String>| {
             let desc = desc.clone();
             let file = file.clone();
             let rt = writer_rt.clone();
+            let patch_notes = patch_notes.clone();
             async move {
                 let system = "You write minimal root-cause security patches. No refactoring, no drive-by cleanups, no reformatting unrelated lines — every diff line must be defensible. NEVER modify the security test file: it is the judge, not the defendant.";
                 let feedback = match &last_failure {
@@ -3240,7 +3285,8 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
                     "Round {}. Security defect:\n{}\n\nThe reproduction test now exists and fails. Write the minimal root-cause patch — the defect centers on `{}` but fix the root, not the example. Do not touch the security test file.{}\n\nWhen finished, end with a one-line summary of the root cause you fixed.",
                     round, desc, file, feedback
                 );
-                let (_report, _) = rt.run_delegated("sec-patch-writer", system, &prompt).await?;
+                let (report, _) = rt.run_delegated("sec-patch-writer", system, &prompt).await?;
+                patch_notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!("round {round}: {report}"));
                 // The child finishing means it believes the patch is written —
                 // belief is not evidence; the ladder now measures the tree.
                 Ok(true)
@@ -3248,18 +3294,20 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         }
     };
 
+    let security_history = opaline_core::sec_patch_orchestrate::git_security_history(&repo).unwrap_or_else(|| "<no security-themed history or not a git repository>".to_string());
     let reattack = {
         move |diff: String, desc: String| {
             let rt = read_rt.clone();
+            let security_history = security_history.clone();
             async move {
                 // Fresh session id per invocation — the reviewer never
                 // accumulates the author's framing across rounds.
                 let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
                 let session = format!("sec-patch-reattack-{nanos}");
-                let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect and the diff. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks.";
+                let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect and the diff. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks, symlinked directories, case-insensitive filesystem collisions, and canonicalization differences.";
                 let prompt = format!(
-                    "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nRead the patched code in the workspace and attack it. Answer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
-                    desc, diff
+                    "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nRead the patched code in the workspace and attack it. Also inspect sibling constructions of the same bug class in the module. Read-only security-themed history context (a hint, not evidence):\n{}\n\nAnswer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
+                    desc, diff, security_history
                 );
                 let (report, _) = rt.run_delegated(&session, system, &prompt).await?;
                 Ok(report)
@@ -3344,7 +3392,8 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     for (label, path) in &outcome.report.prelude_evidence {
         println!("prelude evidence {label}: {}", path.display());
     }
-    if let Some(report_path) = export_sec_patch_report(&outcome)? {
+    let patch_notes_snapshot = patch_notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    if let Some(report_path) = export_sec_patch_report(&outcome, &patch_notes_snapshot)? {
         println!("report export: {}", report_path.display());
     }
     if !outcome.report.preexisting_failures.is_empty() {
@@ -3362,7 +3411,11 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
             println!("  {}:{}: {} [ledger candidate {ledger_id}]", v.path.display(), v.line, v.matched_text);
         }
     }
-    println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
+    if worktree {
+        println!("\nThe diff is in the isolated copy {}, uncommitted; your original working tree was not modified. Review it line by line, then apply or discard it — ownership of the fix is yours.", repo.display());
+    } else {
+        println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
+    }
     Ok(())
 }
 

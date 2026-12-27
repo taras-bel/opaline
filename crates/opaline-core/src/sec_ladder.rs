@@ -706,6 +706,7 @@ mod tests {
         assert!(git_invocation_allowed(&v(&["git", "-C", "/repo", "diff", "HEAD"])));
         assert!(git_invocation_allowed(&v(&["git", "rev-parse", "HEAD"])));
         assert!(git_invocation_allowed(&v(&["git", "log", "--oneline"])));
+        assert!(git_invocation_allowed(&v(&["git", "-C", "/repo", "log", "--oneline", "--max-count=20", "--regexp-ignore-case", "--grep=fix", "--grep=cve", "--grep=security"])));
         assert!(!git_invocation_allowed(&v(&["git", "commit", "-m", "x"])));
         assert!(!git_invocation_allowed(&v(&["git", "checkout", "--", "."])));
         assert!(!git_invocation_allowed(&v(&["git", "-C", "/repo", "reset", "--hard"])));
