@@ -377,6 +377,40 @@ enum Commands {
         #[arg(long, env = "OPALINE_API_KEY")]
         api_key: Option<String>,
     },
+    /// Security patch ladder: fail-to-pass proof, minimal fix, 4-rung
+    /// validation, independent re-attack — never auto-commits (O5-10).
+    SecPatch {
+        /// What the defect is — the description the re-attacker sees.
+        #[arg(long)]
+        finding_desc: String,
+        /// The file the patch is expected to center on (variant exclusion).
+        #[arg(long)]
+        file: String,
+        /// The line of the original defect.
+        #[arg(long, default_value = "1")]
+        line: u32,
+        /// Regex of the vulnerable construction for the variant sweep.
+        #[arg(long)]
+        variant_pattern: Option<String>,
+        /// Workspace root.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Max full patch cycles before the honest exhausted stop.
+        #[arg(long, default_value = "3")]
+        max_rounds: usize,
+        /// Model id passed to the endpoint.
+        #[arg(long, default_value = "qwen3")]
+        model: String,
+        /// OpenAI-compatible base URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        /// Provider wire kind.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
+        /// API key (or OPALINE_API_KEY env).
+        #[arg(long, env = "OPALINE_API_KEY")]
+        api_key: Option<String>,
+    },
     /// MCP server over stdio — exposes the fleet read surface to external
     /// agents (the supervisor pattern, §2.9).
     Mcp,
@@ -584,6 +618,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
+        }
+        Commands::SecPatch { finding_desc, file, line, variant_pattern, repo, max_rounds, model, base_url, kind, api_key } => {
+            sec_patch(&finding_desc, &file, line, variant_pattern.as_deref(), &repo, max_rounds, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2653,9 +2690,10 @@ fn imported_read_tools() -> Vec<String> {
 /// is never overwritten: silently replaced trust documents are how
 /// reviewed decisions become unreviewed ones.
 fn seed_security_skills(repo: &std::path::Path) {
-    const SKILLS: [(&str, &str); 2] = [
+    const SKILLS: [(&str, &str); 3] = [
         ("sec-threat-model", include_str!("../../../assets/skills/sec-threat-model/SKILL.md")),
         ("sec-triage", include_str!("../../../assets/skills/sec-triage/SKILL.md")),
+        ("sec-patch", include_str!("../../../assets/skills/sec-patch/SKILL.md")),
     ];
     for (slug, body) in SKILLS {
         let dir = repo.join(".opaline").join("skills").join(slug);
@@ -2853,6 +2891,168 @@ fn subagents_import(
     if imported > 0 {
         println!("imported instruction text is MIT-licensed attribution matter — see the header comments in each generated file");
     }
+    Ok(())
+}
+
+/// The sec-patch orchestrator (O5-10). The children EDIT files; the
+/// machine runs the tests. Nothing ever commits — the final diff and
+/// the ladder table are presented to the human, ownership stays human.
+#[allow(clippy::too_many_arguments)]
+async fn sec_patch(
+    finding_desc: &str,
+    file: &str,
+    line: u32,
+    variant_pattern: Option<&str>,
+    repo: &PathBuf,
+    max_rounds: usize,
+    model: &str,
+    base_url: &str,
+    kind: &str,
+    api_key: Option<String>,
+) -> anyhow::Result<()> {
+    let repo = repo.canonicalize()?;
+    seed_security_skills(&repo);
+    let store = opaline_storage::Store::open(&repo.join(".opaline").join("opaline.db"))?;
+
+    // The write-set for the patch children: normal tools, normal
+    // permission cards — NO shell. The machine runs the tests; the model
+    // never touches the evidence channel it is being judged by.
+    let write_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+        Arc::new(opaline_tools::fs::ReadFile),
+        Arc::new(opaline_tools::fs::EditFile),
+        Arc::new(opaline_tools::fs::WriteFile),
+        Arc::new(opaline_tools::fs::ListDir),
+        Arc::new(opaline_tools::search::Grep),
+        Arc::new(opaline_tools::search::Glob),
+    ];
+    let read_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
+        Arc::new(opaline_tools::fs::ReadFile),
+        Arc::new(opaline_tools::fs::ListDir),
+        Arc::new(opaline_tools::search::Grep),
+        Arc::new(opaline_tools::search::Glob),
+    ];
+    let engine = PermissionEngine::new(PermissionMode::Auto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
+    let provider: Arc<dyn opaline_providers::Provider> = cli_provider(kind, base_url, api_key)?;
+
+    let writer_rt = Arc::new(opaline_core::AgentRuntime::new(
+        provider.clone(),
+        write_tools,
+        store.clone(),
+        engine.clone(),
+        handler.clone(),
+        model.to_string(),
+        repo.clone(),
+    ));
+    let read_rt = Arc::new(opaline_core::AgentRuntime::new(
+        provider.clone(),
+        read_tools,
+        store.clone(),
+        engine.clone(),
+        handler.clone(),
+        model.to_string(),
+        repo.clone(),
+    ));
+
+    // The three child ports. Session discipline: the patch-writer keeps
+    // ONE session across rounds (it must remember its failed attempts);
+    // the re-attacker is always a fresh context — it never sees the
+    // author's reasoning, only the defect and the diff.
+    let desc_owned = finding_desc.to_string();
+    let file_owned = file.to_string();
+
+    let author_rt = writer_rt.clone();
+    let author_test = {
+        let desc = desc_owned.clone();
+        move || async move {
+            let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
+            let prompt = format!(
+                "Security defect report:\n{}\n\nWrite the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a temp directory — never real machine secrets, never external hosts. The test must FAIL on the current code because the defect exists (fail-to-pass). Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
+                desc
+            );
+            let (report, _) = author_rt.run_delegated("sec-patch-author", system, &prompt).await?;
+            Ok(report)
+        }
+    };
+
+    let patch_round = {
+        let desc = desc_owned.clone();
+        let file = file_owned.clone();
+        move |round: usize, last_failure: Option<String>| {
+            let desc = desc.clone();
+            let file = file.clone();
+            let rt = writer_rt.clone();
+            async move {
+                let system = "You write minimal root-cause security patches. No refactoring, no drive-by cleanups, no reformatting unrelated lines — every diff line must be defensible. NEVER modify the security test file: it is the judge, not the defendant.";
+                let feedback = match &last_failure {
+                    Some(f) => format!("\n\nYour previous attempt FAILED validation with this evidence:\n{}\nFix the ROOT cause this time — do not weaken assertions, do not special-case the test input.", f),
+                    None => String::new(),
+                };
+                let prompt = format!(
+                    "Round {}. Security defect:\n{}\n\nThe reproduction test now exists and fails. Write the minimal root-cause patch — the defect centers on `{}` but fix the root, not the example. Do not touch the security test file.{}\n\nWhen finished, end with a one-line summary of the root cause you fixed.",
+                    round, desc, file, feedback
+                );
+                let (_report, _) = rt.run_delegated("sec-patch-writer", system, &prompt).await?;
+                // The child finishing means it believes the patch is written —
+                // belief is not evidence; the ladder now measures the tree.
+                Ok(true)
+            }
+        }
+    };
+
+    let reattack = {
+        move |diff: String, desc: String| {
+            let rt = read_rt.clone();
+            async move {
+                // Fresh session id per invocation — the reviewer never
+                // accumulates the author's framing across rounds.
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+                let session = format!("sec-patch-reattack-{nanos}");
+                let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect and the diff. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks.";
+                let prompt = format!(
+                    "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nRead the patched code in the workspace and attack it. Answer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
+                    desc, diff
+                );
+                let (report, _) = rt.run_delegated(&session, system, &prompt).await?;
+                Ok(report)
+            }
+        }
+    };
+
+    eprintln!("[sec-patch] orchestrating: framework detection, then the fail-to-pass contract — at most {} patch cycles", max_rounds);
+    let outcome = opaline_core::sec_patch_orchestrate::orchestrate_patch(
+        &repo,
+        finding_desc,
+        variant_pattern,
+        &repo.join(file),
+        line,
+        max_rounds,
+        author_test,
+        patch_round,
+        reattack,
+    )
+    .await?;
+
+    // The human-readable verdict: ladder table + honest terminal. The
+    // diff is the user's to inspect and commit — never ours.
+    println!("\n=== patch ladder result: {} ===", outcome.report.terminal.as_str());
+    for round in &outcome.report.rounds {
+        println!(
+            "round {}: rung1 {:?} | rung2 {:?} | rung3 {:?}",
+            round.round, round.rung1, round.rung2, round.rung3
+        );
+    }
+    if !outcome.report.preexisting_failures.is_empty() {
+        println!("pre-existing failures (neither credit nor blame): {}", outcome.report.preexisting_failures.join(", "));
+    }
+    println!("reproduction test: {} ({})", outcome.test_file_rel, outcome.test_name);
+    if !outcome.variants.is_empty() {
+        println!("\nvariant candidates — same construction elsewhere (NOT patched, triage them individually):");
+        for v in &outcome.variants {
+            println!("  {}:{}: {}", v.path.display(), v.line, v.matched_text);
+        }
+    }
+    println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
     Ok(())
 }
 
