@@ -301,3 +301,48 @@ async fn egress_user_policy_intersection_is_enforced() {
         out.content
     );
 }
+
+#[tokio::test]
+async fn unknown_backend_is_an_honest_error_and_never_executes() {
+    let _env_guard = env_lock();
+    let env = EnvRestore::capture(&["OPALINE_SANDBOX_BACKEND"]);
+    env.set("OPALINE_SANDBOX_BACKEND", "bogus-backend");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    let out = Shell::default()
+        .execute(
+            serde_json::json!({"command": "echo pwned > executed.txt", "sandbox": true}),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "an unknown backend must fail closed, got: {}", out.content);
+    assert!(out.content.contains("bogus-backend"), "the error names the invalid value: {}", out.content);
+    assert!(
+        !tmp.path().join("executed.txt").exists(),
+        "the command must never execute when the backend choice is invalid —          anything else is the silent host fallback the spec forbids"
+    );
+}
+
+#[tokio::test]
+async fn native_backend_on_windows_is_an_error_not_a_substitution() {
+    let _env_guard = env_lock();
+    if !cfg!(windows) {
+        eprintln!("OPALINE-SKIP: the native-on-windows mismatch only exists on windows");
+        return;
+    }
+    let env = EnvRestore::capture(&["OPALINE_SANDBOX_BACKEND"]);
+    env.set("OPALINE_SANDBOX_BACKEND", "native");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    let out = Shell::default()
+        .execute(
+            serde_json::json!({"command": "echo pwned > executed.txt", "sandbox": true}),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "native on windows must refuse, got: {}", out.content);
+    assert!(out.content.contains("no meaning"), "the error explains why: {}", out.content);
+    assert!(!tmp.path().join("executed.txt").exists(), "nothing may execute on a refused backend");
+}

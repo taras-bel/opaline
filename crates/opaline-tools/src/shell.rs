@@ -363,6 +363,39 @@ fn sandbox_command(
     if let Some(error) = &profile.argument_error {
         return Err(format!("invalid shell sandbox arguments: {error}"));
     }
+    // O3-15: backend selection is the user's configuration intersected with
+    // the platform — never a silent fallback. An invalid or impossible
+    // choice is an error here; a missing backend is an error inside each
+    // constructor. Nothing ever degrades to host execution.
+    let policy = crate::sandbox_policy::user_sandbox_policy();
+    let backend = crate::native_sandbox::select_backend(
+        policy.sandbox_backend.as_deref().unwrap_or("auto"),
+        std::env::consts::OS,
+    )?;
+    if backend != crate::native_sandbox::SandboxBackend::Kern
+        && args.get("sandbox_image").and_then(Value::as_str).is_some()
+    {
+        return Err("sandbox_image is a kern-container concept and means nothing to the native backend — \
+             silently ignoring it would create false isolation expectations"
+            .into());
+    }
+    match backend {
+        crate::native_sandbox::SandboxBackend::Kern => kern_command(command, args, ctx, profile),
+        crate::native_sandbox::SandboxBackend::Seatbelt => {
+            crate::native_sandbox::seatbelt_command(command, &ctx.cwd, profile)
+        }
+        crate::native_sandbox::SandboxBackend::Bubblewrap => {
+            crate::native_sandbox::bwrap_command(command, &ctx.cwd, profile)
+        }
+    }
+}
+
+fn kern_command(
+    command: &str,
+    args: &Value,
+    ctx: &ToolContext,
+    profile: &crate::sandbox_policy::ShellProfile,
+) -> Result<tokio::process::Command, String> {
     let Some(kern) = resolve_kern() else {
         return Err("sandbox requested but kern is not installed — install from https://getkern.dev \
              (irm https://getkern.dev/install.ps1 | iex) or set OPALINE_KERN"
@@ -1414,6 +1447,7 @@ mod tests {
             &crate::sandbox_policy::SandboxPolicy {
                 egress_policy: mode,
                 egress_allow: allow.iter().map(|s| s.to_string()).collect(),
+                sandbox_backend: None,
             },
         )
     }

@@ -36,6 +36,13 @@ pub struct SandboxPolicy {
     pub egress_policy: SandboxEgressPolicy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_allow: Vec<String>,
+    /// O3-15: which sandbox backend runs sandboxed commands —
+    /// "auto" (Windows → kern, macOS → sandbox-exec, Linux → bubblewrap),
+    /// "kern" or "native". Absent means auto. Validated at selection time,
+    /// never here — a typo must fail closed at the execution boundary with
+    /// a useful message, not silently disappear into a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
 }
 
 impl Default for SandboxPolicy {
@@ -43,6 +50,7 @@ impl Default for SandboxPolicy {
         SandboxPolicy {
             egress_policy: SandboxEgressPolicy::DenyByDefault,
             egress_allow: Vec::new(),
+            sandbox_backend: None,
         }
     }
 }
@@ -395,6 +403,10 @@ pub fn user_sandbox_policy() -> SandboxPolicy {
         .and_then(|sandbox| serde_json::from_value::<SandboxPolicy>(sandbox).ok())
         .unwrap_or_default();
 
+    if let Ok(backend) = std::env::var("OPALINE_SANDBOX_BACKEND") {
+        policy.sandbox_backend = Some(backend);
+    }
+
     if let Ok(mode) = std::env::var("OPALINE_SANDBOX_EGRESS_POLICY") {
         policy.egress_policy = match mode.as_str() {
             "deny-by-default" => SandboxEgressPolicy::DenyByDefault,
@@ -421,6 +433,7 @@ mod tests {
         SandboxPolicy {
             egress_policy: mode,
             egress_allow: allow.iter().map(|s| s.to_string()).collect(),
+            sandbox_backend: None,
         }
     }
 

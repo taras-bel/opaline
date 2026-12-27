@@ -540,6 +540,7 @@ mod tests {
         let policy = opaline_tools::SandboxPolicy {
             egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
             egress_allow: vec!["pypi.org".into()],
+            sandbox_backend: None,
         };
         let args = json!({"command": "cat README.md", "sandbox": true, "egress": "pypi.org,evil.com"});
         let profile = opaline_tools::effective_shell_profile(&args, &policy);
@@ -572,6 +573,7 @@ mod tests {
         let policy = opaline_tools::SandboxPolicy {
             egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
             egress_allow: vec!["pypi.org".into()],
+            sandbox_backend: None,
         };
         let args = json!({"command": "echo hi > out.txt", "sandbox": true, "egress": "evil.com"});
         let profile = opaline_tools::effective_shell_profile(&args, &policy);
@@ -628,6 +630,7 @@ mod tests {
         let policy = opaline_tools::SandboxPolicy {
             egress_policy: opaline_tools::SandboxEgressPolicy::Unrestricted,
             egress_allow: vec![],
+            sandbox_backend: None,
         };
         let args = json!({"command": "echo hi > out.txt", "sandbox": true, "scope_id": "lab-1", "egress": "lab.example.com,outsider.test"});
         // Unrestricted user policy + scope: the card must name the
@@ -680,6 +683,7 @@ mod tests {
         let policy = opaline_tools::SandboxPolicy {
             egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
             egress_allow: vec!["pypi.org".into()],
+            sandbox_backend: None,
         };
         let args = json!({"command": "cat README.md", "sandbox": true, "egress": "pypi.org,evil.com,-flag"});
         let profile = opaline_tools::effective_shell_profile(&args, &policy);
@@ -705,6 +709,7 @@ mod tests {
         let policy = opaline_tools::SandboxPolicy {
             egress_policy: opaline_tools::SandboxEgressPolicy::UserAllowlist,
             egress_allow: vec!["pypi.org".into(), "-typo".into()],
+            sandbox_backend: None,
         };
         let args = json!({"command": "cat README.md", "sandbox": true});
         let note = sandbox_note_for_shell(&args, &policy);
