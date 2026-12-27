@@ -2980,10 +2980,14 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
         }
     }
     if !patch_notes.is_empty() {
-        md.push_str("\n## author patch rationale (model statement, not evidence)\n\n");
+        md.push_str("\n## author patch rationale (model statement, not evidence)\n\n```text\n");
         for note in patch_notes {
-            md.push_str(&format!("- {}\n", note.replace('\n', " ")));
+            md.push_str(note);
+            if !note.ends_with('\n') {
+                md.push('\n');
+            }
         }
+        md.push_str("```\n");
     }
     md.push_str("\n## final patch diff\n\n```diff\n");
     md.push_str(&outcome.diff);
@@ -3116,6 +3120,72 @@ fn parse_poc_retest(
     Ok(Some(opaline_core::sec_ladder::PocRetest { command: argv, oracle }))
 }
 
+/// Write-tool guard specific to sec-patch children. They have no shell;
+/// write_file/edit_file are their only mutation channels, so this is the
+/// precise place to make the evidence channel untouchable. `.git` and
+/// `.opaline` are never legitimate patch content: the former is hidden
+/// execution machinery, the latter holds the ledger, transcripts, and the
+/// very artifacts the ladder is judged by. Reads remain open; writes stop
+/// here even in Auto mode.
+struct SecPatchWriteGuard {
+    inner: Arc<dyn opaline_tools::Tool>,
+}
+
+fn protected_machine_path(ctx: &opaline_tools::ToolContext, raw: &str) -> bool {
+    let Ok(full) = ctx.resolve_confined(raw) else { return false };
+    let Ok(root) = std::fs::canonicalize(&ctx.cwd) else { return false };
+    let Ok(rel) = full.strip_prefix(root) else { return false };
+    let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+    matches!(first.as_deref(), Some(".git") | Some(".opaline"))
+}
+
+#[async_trait::async_trait]
+impl opaline_tools::Tool for SecPatchWriteGuard {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn spec(&self) -> opaline_providers::ToolSpec {
+        self.inner.spec()
+    }
+
+    fn risk(&self, args: &serde_json::Value) -> opaline_tools::RiskClass {
+        self.inner.risk(args)
+    }
+
+    async fn execute(&self, args: serde_json::Value, ctx: &mut opaline_tools::ToolContext) -> anyhow::Result<opaline_tools::ToolOutput> {
+        if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
+            if protected_machine_path(ctx, path) {
+                return Ok(opaline_tools::error_output(format!(
+                    "write denied: '{path}' is inside .git/.opaline machine state — sec-patch children may edit project files, never the evidence channel or repository metadata"
+                )));
+            }
+        }
+        self.inner.execute(args, ctx).await
+    }
+}
+
+#[cfg(test)]
+mod sec_patch_guard_tests {
+    use super::*;
+
+    #[test]
+    fn sec_patch_machine_paths_are_exactly_the_machine_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open_memory().unwrap();
+        let ctx = opaline_tools::ToolContext {
+            cwd: tmp.path().to_path_buf(),
+            session_id: "guard-test".into(),
+            turn_seq: 0,
+            evidence: opaline_storage::EvidenceStore::new(store),
+        };
+        assert!(protected_machine_path(&ctx, ".git/hooks/pre-commit"));
+        assert!(protected_machine_path(&ctx, ".opaline/sec-patch/run-x/evidence.log"));
+        assert!(!protected_machine_path(&ctx, "src/.opaline-notes.txt"));
+        assert!(!protected_machine_path(&ctx, "src/main.py"));
+    }
+}
+
 /// The sec-patch orchestrator (O5-10). The children EDIT files; the
 /// machine runs the tests. Nothing ever commits — the final diff and
 /// the ladder table are presented to the human, ownership stays human.
@@ -3165,8 +3235,14 @@ async fn sec_patch(
         original_repo.clone()
     };
     let poc = parse_poc_retest(poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero)?;
-    seed_security_skills(&original_repo);
-    seed_security_skills(&repo);
+    if worktree {
+        // In copy mode the original tree is not even skill-seeded: the
+        // only original-side mutations are the explicit ledger/database
+        // records. Project files stay byte-for-byte untouched.
+        seed_security_skills(&repo);
+    } else {
+        seed_security_skills(&original_repo);
+    }
     let store = opaline_storage::Store::open(&original_repo)?;
     let sec_ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
 
@@ -3200,8 +3276,8 @@ async fn sec_patch(
     // never touches the evidence channel it is being judged by.
     let write_tools: Vec<Arc<dyn opaline_tools::Tool>> = vec![
         Arc::new(opaline_tools::fs::ReadFile),
-        Arc::new(opaline_tools::fs::EditFile),
-        Arc::new(opaline_tools::fs::WriteFile),
+        Arc::new(SecPatchWriteGuard { inner: Arc::new(opaline_tools::fs::EditFile) }),
+        Arc::new(SecPatchWriteGuard { inner: Arc::new(opaline_tools::fs::WriteFile) }),
         Arc::new(opaline_tools::fs::ListDir),
         Arc::new(opaline_tools::search::Grep),
         Arc::new(opaline_tools::search::Glob),
@@ -3238,14 +3314,25 @@ async fn sec_patch(
     // The three child ports. Session discipline: the patch-writer keeps
     // ONE session across rounds (it must remember its failed attempts);
     // the re-attacker is always a fresh context — it never sees the
-    // author's reasoning, only the defect and the diff.
+    // author's reasoning, only the defect and the diff. Both long-lived
+    // child sessions are namespaced by this invocation: resumable memory
+    // inside one ladder run is deliberate, contamination across two
+    // independent sec-patch runs is not.
+    let run_token = format!(
+        "{}-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        std::process::id()
+    );
 
     let author_rt = writer_rt.clone();
+    let author_session = format!("sec-patch-author-{run_token}");
     let author_test = {
         let desc = desc_owned.clone();
+        let author_session = author_session.clone();
         move |feedback: Option<String>| {
             let author_rt = author_rt.clone();
             let desc = desc.clone();
+            let author_session = author_session.clone();
             async move {
             let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
             let prompt = format!(
@@ -3259,7 +3346,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
 {}", prompt, f),
                 None => prompt,
             };
-            let (report, _) = author_rt.run_delegated("sec-patch-author", system, &prompt).await?;
+            let (report, _) = author_rt.run_delegated(&author_session, system, &prompt).await?;
             Ok(report)
             }
         }
@@ -3270,11 +3357,13 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         let desc = desc_owned.clone();
         let file = file_owned.clone();
         let patch_notes = patch_notes.clone();
+        let writer_session = format!("sec-patch-writer-{run_token}");
         move |round: usize, last_failure: Option<String>| {
             let desc = desc.clone();
             let file = file.clone();
             let rt = writer_rt.clone();
             let patch_notes = patch_notes.clone();
+            let writer_session = writer_session.clone();
             async move {
                 let system = "You write minimal root-cause security patches. No refactoring, no drive-by cleanups, no reformatting unrelated lines — every diff line must be defensible. NEVER modify the security test file: it is the judge, not the defendant.";
                 let feedback = match &last_failure {
@@ -3282,10 +3371,10 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
                     None => String::new(),
                 };
                 let prompt = format!(
-                    "Round {}. Security defect:\n{}\n\nThe reproduction test now exists and fails. Write the minimal root-cause patch — the defect centers on `{}` but fix the root, not the example. Do not touch the security test file.{}\n\nWhen finished, end with a one-line summary of the root cause you fixed.",
+                    "Round {}. Security defect:\n{}\n\nThe reproduction test now exists and fails. Write the minimal root-cause patch — the defect centers on `{}` but fix the root, not the example. Do not touch the security test file.{}\n\nWhen finished, end with a compact rationale in exactly this shape:\nROOT_CAUSE: <one line>\nDIFF_LINES:\n- <path>:<approximate line> <+|->: <why this changed line is necessary>\nKeep DIFF_LINES to the meaningful changed lines; do not invent changes you did not make.",
                     round, desc, file, feedback
                 );
-                let (report, _) = rt.run_delegated("sec-patch-writer", system, &prompt).await?;
+                let (report, _) = rt.run_delegated(&writer_session, system, &prompt).await?;
                 patch_notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!("round {round}: {report}"));
                 // The child finishing means it believes the patch is written —
                 // belief is not evidence; the ladder now measures the tree.
@@ -3294,7 +3383,10 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         }
     };
 
-    let security_history = opaline_core::sec_patch_orchestrate::git_security_history(&repo).unwrap_or_else(|| "<no security-themed history or not a git repository>".to_string());
+    // History belongs to the original repository even when execution is
+    // isolated in a .git-less copy — copying source must not amputate
+    // provenance or the class-level variant hint.
+    let security_history = opaline_core::sec_patch_orchestrate::git_security_history(&original_repo).unwrap_or_else(|| "<no security-themed history or not a git repository>".to_string());
     let reattack = {
         move |diff: String, desc: String| {
             let rt = read_rt.clone();
@@ -3302,8 +3394,8 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
             async move {
                 // Fresh session id per invocation — the reviewer never
                 // accumulates the author's framing across rounds.
-                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-                let session = format!("sec-patch-reattack-{nanos}");
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let session = format!("sec-patch-reattack-{}-{}-{}", now.as_millis(), now.subsec_nanos(), std::process::id());
                 let system = "You are an independent security reviewer attacking a proposed patch. You never saw the author's reasoning — judge only the defect and the diff. Be adversarial: try to bypass the fix with alternate encodings, boundary values, wrapper forms, negative numbers, path tricks, symlinked directories, case-insensitive filesystem collisions, and canonicalization differences.";
                 let prompt = format!(
                     "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nRead the patched code in the workspace and attack it. Also inspect sibling constructions of the same bug class in the module. Read-only security-themed history context (a hint, not evidence):\n{}\n\nAnswer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
@@ -3333,6 +3425,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         max_rounds,
         poc,
         accept_no_failing_test,
+        Some(original_baseline.clone()),
         author_test,
         patch_round,
         reattack,
@@ -3412,7 +3505,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         }
     }
     if worktree {
-        println!("\nThe diff is in the isolated copy {}, uncommitted; your original working tree was not modified. Review it line by line, then apply or discard it — ownership of the fix is yours.", repo.display());
+        println!("\nThe diff is in the isolated copy {}, uncommitted; your original project files were not modified (the ledger database records the outcome, as intended). Review it line by line, then apply or discard it — ownership of the fix is yours.", repo.display());
     } else {
         println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
     }

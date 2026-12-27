@@ -65,7 +65,9 @@ pub fn parse_reattack_verdict(raw: &str) -> ReattackVerdict {
         .get("bypass_found")
         .and_then(|x| if x.is_null() { None } else { x.as_str().map(|s| s.to_string()) });
     let over_broad_or_fragile = v.get("over_broad_or_fragile").and_then(|x| x.as_bool()).unwrap_or(false);
-    let minimal = v.get("minimal").and_then(|x| x.as_bool()).unwrap_or(true);
+    // A missing minimal verdict is not minimal: omission cannot be
+    // allowed to inherit the benefit of the doubt in a proof artifact.
+    let minimal = v.get("minimal").and_then(|x| x.as_bool()).unwrap_or(false);
     let variant_locations = v
         .get("variant_locations")
         .and_then(|x| x.as_array())
@@ -85,7 +87,26 @@ pub trait ReAttacker: Send {
 /// uses `>3 files` as a mechanical over-breadth signal; semantic line
 /// ownership still belongs to the independent reviewer.
 pub fn diff_file_count(diff: &str) -> usize {
-    diff.lines().filter(|l| l.starts_with("diff --git ")).count()
+    let git_headers = diff.lines().filter(|l| l.starts_with("diff --git ")).count();
+    if git_headers > 0 {
+        return git_headers;
+    }
+    // Snapshot diffs are no-index style: they have only the unified
+    // `--- a/x` / `+++ b/x` pair. Count the pair, never a bare content
+    // line, or the >3-file simplification gate is silently dead exactly
+    // in the production representation.
+    let lines: Vec<&str> = diff.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(i, line)| {
+            line.starts_with("--- a/")
+                && lines
+                    .get(i + 1)
+                    .map(|next| next.starts_with("+++ b/"))
+                    .unwrap_or(false)
+        })
+        .count()
 }
 
 /// What the driver needs beyond the ladder config.
@@ -463,6 +484,9 @@ mod tests {
         assert_eq!(v2.bypass_found.as_deref(), Some("//etc/passwd"));
         // missing patch_complete defaults FALSE, never true
         assert!(!parse_reattack_verdict(r#"{"minimal": true}"#).patch_complete);
+        // missing minimal is not a free pass either — omissions in a
+        // proof artifact inherit no benefit of the doubt.
+        assert!(!parse_reattack_verdict(r#"{"patch_complete": true}"#).minimal);
     }
 
     #[tokio::test]
@@ -512,7 +536,8 @@ mod tests {
     #[test]
     fn diff_file_count_is_a_mechanical_overbreadth_signal() {
         assert_eq!(diff_file_count("diff --git a/a b/a\n+x\ndiff --git a/b b/b\n+y\n"), 2);
-        assert_eq!(diff_file_count("--- a/x\n+++ b/x\n+x\n"), 0, "no-index diffs are not counted as multi-file git diffs");
+        assert_eq!(diff_file_count("--- a/x\n+++ b/x\n+x\n--- a/y\n+++ b/y\n+y\n"), 2, "production snapshot/no-index diffs count their file header pairs");
+        assert_eq!(diff_file_count("--- a/x\nnot-a-header\n"), 0, "a bare unified-looking content line is not a file header");
     }
 
     #[tokio::test]

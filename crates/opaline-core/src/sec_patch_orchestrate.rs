@@ -101,6 +101,32 @@ pub fn parse_test_contract(report: &str) -> Option<(String, String)> {
     }
 }
 
+/// A contract-reported path is untrusted input. It must name a file
+/// inside the workspace: no absolute paths, drive prefixes, rooted paths,
+/// or parent traversal. This is separate from the child's write-tool
+/// confinement — the orchestrator itself reads and, in the explicit
+/// no-test cleanup lane, may delete machine-created candidates.
+fn safe_contract_relative_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("empty TEST_FILE path".to_string());
+    }
+    // Validate lexically across BOTH slash styles. std::path semantics are
+    // platform-dependent, while the contract is not: "C:/x" must be unsafe
+    // in Linux CI exactly as it is on the Windows host, and "..\\x" must
+    // be unsafe on Unix exactly as it is on Windows.
+    let bytes = raw.as_bytes();
+    let windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    let rooted = raw.starts_with('/') || raw.starts_with('\\') || windows_drive;
+    let traverses = raw.split(['/', '\\']).any(|part| part == "..");
+    if rooted || traverses {
+        return Err(format!("TEST_FILE must be a confined relative path inside the workspace, got {raw:?}"));
+    }
+    Ok(std::path::PathBuf::from(raw))
+}
+
 /// Ground truth over reports: the test names physically present in the
 /// file the author wrote, per framework convention. The machine reads
 /// the file — it never trusts the child's word for what exists.
@@ -298,6 +324,7 @@ pub async fn orchestrate_patch<A, AFut, P, PFut, R, RFut>(
     max_rounds: usize,
     poc: Option<PocRetest>,
     accept_no_failing_test: bool,
+    repo_baseline_override: Option<RepoBaseline>,
     author_test: A,
     patch_round: P,
     reattack: R,
@@ -312,7 +339,7 @@ where
 {
     let framework = Framework::detect(workspace)
         .ok_or_else(|| anyhow::anyhow!("no recognized test framework (Cargo.toml/pytest.ini/package.json) in {}", workspace.display()))?;
-    let repo_baseline = capture_repo_baseline(workspace);
+    let repo_baseline = repo_baseline_override.unwrap_or_else(|| capture_repo_baseline(workspace));
 
     // The run artifact directory exists before the first child writes
     // anything: the baseline snapshot must precede even the reproduction
@@ -345,8 +372,18 @@ where
             eprintln!("[sec-patch] author attempt {attempt}: no contract lines in report");
             continue;
         };
-        authored_candidates.push(std::path::PathBuf::from(&test_file_rel));
-        test_file = workspace.join(&test_file_rel);
+        let safe_test_rel = match safe_contract_relative_path(&test_file_rel) {
+            Ok(path) => path,
+            Err(err) => {
+                feedback = Some(format!(
+                    "Your TEST_FILE report is unsafe: {err}. Report a relative path confined inside the workspace and actually create the test there."
+                ));
+                eprintln!("[sec-patch] author attempt {attempt}: unsafe TEST_FILE path rejected");
+                continue;
+            }
+        };
+        authored_candidates.push(safe_test_rel.clone());
+        test_file = workspace.join(&safe_test_rel);
         if !test_file.exists() {
             feedback = Some(format!(
                 "You reported TEST_FILE {test_file_rel} but that file does not exist — you never wrote it. Actually create it with the write_file tool this time, then report the contract."
@@ -546,6 +583,14 @@ mod tests {
     }
 
     #[test]
+    fn contract_paths_are_confined_to_workspace_relative_paths() {
+        assert!(super::safe_contract_relative_path("tests/security/test_x.py").is_ok());
+        assert!(super::safe_contract_relative_path("../outside.py").is_err());
+        assert!(super::safe_contract_relative_path("/tmp/outside.py").is_err());
+        assert!(super::safe_contract_relative_path("C:/Windows/evil.py").is_err());
+    }
+
+    #[test]
     fn contract_parser_requires_both_coordinates() {
         assert_eq!(
             parse_test_contract("done\nTEST_FILE: tests/sec_test.rs\nTEST_NAME: tests::sec_repro\n"),
@@ -617,6 +662,7 @@ def test_b():
             3,
             None,
             false,
+            None,
             |_| async { Ok("TEST_FILE: nonexistent/test.rs\nTEST_NAME: x".to_string()) },
             |_, _| async { Ok(true) },
             |_, _| async { Ok(String::new()) },
