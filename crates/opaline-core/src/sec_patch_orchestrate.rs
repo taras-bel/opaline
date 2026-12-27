@@ -89,6 +89,63 @@ pub fn parse_test_contract(report: &str) -> Option<(String, String)> {
     }
 }
 
+/// Ground truth over reports: the test names physically present in the
+/// file the author wrote, per framework convention. The machine reads
+/// the file — it never trusts the child's word for what exists.
+pub fn extract_test_names(file_contents: &str, framework: Framework) -> Vec<String> {
+    match framework {
+        Framework::Pytest => {
+            let re = regex::Regex::new(r"(?m)^def (test_\w+)").unwrap();
+            re.captures_iter(file_contents).map(|c| c[1].to_string()).collect()
+        }
+        Framework::Cargo => {
+            let re = regex::Regex::new(r"(?m)^\s*(?:pub\s+)?fn (\w+)").unwrap();
+            re.captures_iter(file_contents).map(|c| c[1].to_string()).collect()
+        }
+        Framework::Vitest => {
+            let re = regex::Regex::new(r#"(?:test|it)\(\s*["']([^"']+)"#).unwrap();
+            re.captures_iter(file_contents).map(|c| c[1].to_string()).collect()
+        }
+    }
+}
+
+/// Resolve the reproductions real identity: the reported name wins when
+/// it exists in the file; exactly-one-test files are unambiguous even
+/// when the report was sloppy (the file is ground truth, not the report);
+/// anything else is an honest refusal. Returns (display_name, runnable_target).
+pub fn resolve_test_identity(
+    reported_file: &str,
+    reported_name: &str,
+    file_contents: &str,
+    framework: Framework,
+) -> Result<(String, String), String> {
+    let real_names = extract_test_names(file_contents, framework);
+    if real_names.iter().any(|n| n.as_str() == reported_name || reported_name.ends_with(n.as_str())) {
+        let matched = real_names.iter().find(|n| n.as_str() == reported_name || reported_name.ends_with(n.as_str())).unwrap().clone();
+        return Ok((matched.clone(), runnable_target(reported_file, &matched, framework)));
+    }
+    if real_names.len() == 1 {
+        // One test in the file: the child wrote exactly what it was told
+        // to write and merely misreported the name. The file — not the
+        // report — is what the machine runs.
+        let only = real_names[0].clone();
+        return Ok((only.clone(), runnable_target(reported_file, &only, framework)));
+    }
+    Err(format!(
+        "reported TEST_NAME '{reported_name}' not found in {reported_file}; file contains: {}",
+        if real_names.is_empty() { "no tests at all".to_string() } else { real_names.join(", ") }
+    ))
+}
+
+/// The framework-correct invocation target: pytest needs file::name
+/// nodeids, cargo a substring filter, vitest the test text.
+fn runnable_target(file: &str, name: &str, framework: Framework) -> String {
+    match framework {
+        Framework::Pytest => format!("{}::{}", file.replace('\\', "/"), name),
+        _ => name.to_string(),
+    }
+}
+
 /// The patch-writer port over a delegated child. One session across all
 /// rounds — the child remembers its own failed attempts, which is exactly
 /// what iteration needs. The failure feedback goes in verbatim.
@@ -138,7 +195,7 @@ pub async fn orchestrate_patch<A, AFut, P, PFut, R, RFut>(
     reattack: R,
 ) -> anyhow::Result<PatchOutcome>
 where
-    A: FnOnce() -> AFut + Send,
+    A: FnMut(Option<String>) -> AFut + Send,
     AFut: std::future::Future<Output = anyhow::Result<String>> + Send,
     P: FnMut(usize, Option<String>) -> PFut + Send,
     PFut: std::future::Future<Output = anyhow::Result<bool>> + Send,
@@ -149,23 +206,81 @@ where
         .ok_or_else(|| anyhow::anyhow!("no recognized test framework (Cargo.toml/pytest.ini/package.json) in {}", workspace.display()))?;
 
     // Phase A — the reproduction contract: the child authors the minimal
-    // failing test BEFORE any patching, and reports its coordinates.
-    let author_report = author_test().await?;
-    let (test_file_rel, test_name) = parse_test_contract(&author_report).ok_or_else(|| {
-        anyhow::anyhow!(
-            "test-author child did not report TEST_FILE/TEST_NAME — refusing to patch without a reproduction contract. Last report:\n{}",
-            &author_report.chars().take(600).collect::<String>()
-        )
-    })?;
-    let test_file = workspace.join(&test_file_rel);
-    if !test_file.exists() {
-        anyhow::bail!("test-author reported TEST_FILE {test_file_rel} but the file does not exist — hallucinated contract");
+    // failing test BEFORE any patching. Authoring is NOT an evidence
+    // step (the ladder is) — retrying it with corrective feedback costs
+    // tokens, never honesty. Up to 3 attempts; every failure mode feeds
+    // back verbatim so the child can correct what it actually did wrong.
+    let mut author_test = author_test;
+    let mut feedback: Option<String> = None;
+    let mut contracted: Option<(String, String, String)> = None;
+    let mut test_file = workspace.join("__nonexistent__");
+    for attempt in 1..=3u32 {
+        let author_report = author_test(feedback.clone()).await?;
+        let Some((test_file_rel, test_name)) = parse_test_contract(&author_report) else {
+            feedback = Some(
+                "Your report contained no TEST_FILE/TEST_NAME contract lines. You MUST actually write the file using the write_file tool and end with exactly:\nTEST_FILE: <relative path>\nTEST_NAME: <exact test function name copied character-for-character from the file>"
+                    .to_string(),
+            );
+            eprintln!("[sec-patch] author attempt {attempt}: no contract lines in report");
+            continue;
+        };
+        test_file = workspace.join(&test_file_rel);
+        if !test_file.exists() {
+            feedback = Some(format!(
+                "You reported TEST_FILE {test_file_rel} but that file does not exist — you never wrote it. Actually create it with the write_file tool this time, then report the contract."
+            ));
+            eprintln!("[sec-patch] author attempt {attempt}: reported file missing on disk");
+            continue;
+        }
+        let contents = std::fs::read_to_string(&test_file)?;
+        match resolve_test_identity(&test_file_rel, &test_name, &contents, framework) {
+            Ok((resolved_name, runnable)) => {
+                if resolved_name != test_name {
+                    eprintln!("[sec-patch] contract note: reported '{test_name}' — file ground truth '{resolved_name}', running the file");
+                }
+                // The reproduction proof is part of AUTHORING, verified by
+                // the machine before the ladder ever starts: the test must
+                // be assertion-red on the current, unpatched code. A green
+                // repro is a broken oracle — the child gets the mechanical
+                // outcome verbatim and re-authors. Authoring is not evidence;
+                // iterating it costs tokens, never honesty.
+                let probe_cfg = crate::sec_ladder::LadderConfig {
+                    target_test: runnable.clone(),
+                    security_test_file: test_file.clone(),
+                    test_command: framework.test_command(&runnable),
+                    suite_command: framework.suite_command(),
+                    runner: framework.runner_kind(),
+                    has_poc: false,
+                    max_rounds: 1,
+                    cwd: workspace.to_path_buf(),
+                    timeout: std::time::Duration::from_secs(300),
+                };
+                let repro = crate::sec_ladder::verify_fail_to_pass(&crate::sec_ladder::SystemExecutor, &probe_cfg).await.unwrap_or(false);
+                if repro {
+                    contracted = Some((test_file_rel.clone(), resolved_name, runnable));
+                    break;
+                }
+                feedback = Some(format!(
+                    "Your test {runnable} PASSED (or errored) on the current vulnerable code — it does not reproduce the defect. The oracle is wrong: check WHERE the escaped canary actually lands relative to the extraction destination ('../' escapes ONE directory level, not two). Rewrite the test so it FAILS on the current code — verify the geometry in your head before writing. Keep the same contract lines."
+                ));
+                eprintln!("[sec-patch] author attempt {attempt}: test green on vulnerable code — broken oracle, retrying");
+                continue;
+            }
+            Err(e) => {
+                feedback = Some(format!("Contract invalid: {e}. Write exactly one failing test and report its true name."));
+                eprintln!("[sec-patch] author attempt {attempt}: {e}");
+                continue;
+            }
+        }
     }
+    let Some((test_file_rel, resolved_name, runnable)) = contracted else {
+        anyhow::bail!("test-author never produced a valid reproduction contract in 3 attempts — refusing to patch without proof machinery");
+    };
 
     let cfg = LadderConfig {
-        target_test: test_name.clone(),
+        target_test: runnable.clone(),
         security_test_file: test_file,
-        test_command: framework.test_command(&test_name),
+        test_command: framework.test_command(&runnable),
         suite_command: framework.suite_command(),
         runner: framework.runner_kind(),
         has_poc: false, // dynamic PoC oracle wiring is a follow-up slice; honesty defaults low
@@ -198,7 +313,7 @@ where
         vec![]
     };
 
-    Ok(PatchOutcome { report, variants, test_file_rel, test_name })
+    Ok(PatchOutcome { report, variants, test_file_rel, test_name: resolved_name })
 }
 
 pub struct PatchOutcome {
@@ -247,6 +362,32 @@ mod tests {
         assert_eq!(parse_test_contract("I wrote the test you wanted"), None, "prose is not a contract");
     }
 
+    #[test]
+    fn ground_truth_resolution_reads_the_file_not_the_report() {
+        let body = "import os
+
+def test_path_traversal_in_extract_archive():
+    assert False
+";
+        // exact report resolves to the pytest nodeid
+        let (name, runnable) = resolve_test_identity("tests/test_unpack.py", "test_path_traversal_in_extract_archive", body, Framework::Pytest).unwrap();
+        assert_eq!(name, "test_path_traversal_in_extract_archive");
+        assert_eq!(runnable, "tests/test_unpack.py::test_path_traversal_in_extract_archive");
+        // sloppy report but exactly one test in the file — file is ground truth
+        let (name2, _) = resolve_test_identity("tests/test_unpack.py", "test_path_traversal_in_extract_archive_fails_if_vuln_exists", body, Framework::Pytest).unwrap();
+        assert_eq!(name2, "test_path_traversal_in_extract_archive");
+        // sloppy report with MULTIPLE tests — ambiguous, honest refusal
+        let multi = "def test_a():
+    pass
+def test_b():
+    pass
+";
+        assert!(resolve_test_identity("tests/x.py", "test_nonexistent", multi, Framework::Pytest).is_err());
+        // windows backslashes normalize in the nodeid
+        let (_, r3) = resolve_test_identity("tests\test_unpack.py", "test_path_traversal_in_extract_archive", body, Framework::Pytest).unwrap();
+        assert!(!r3.contains(92u8 as char), "{r3}");
+    }
+
     #[tokio::test]
     async fn hallucinated_contract_is_refused_before_any_patching() {
         let tmp = tempfile::tempdir().unwrap();
@@ -259,12 +400,13 @@ mod tests {
             Path::new("src/unpack.rs"),
             10,
             3,
-            || async { Ok("TEST_FILE: nonexistent/test.rs\nTEST_NAME: x".to_string()) },
+            |_| async { Ok("TEST_FILE: nonexistent/test.rs\nTEST_NAME: x".to_string()) },
             |_, _| async { Ok(true) },
             |_, _| async { Ok(String::new()) },
         )
         .await;
         assert!(result.is_err());
-        assert!(format!("{:?}", result.err()).contains("hallucinated contract"));
+        let dbg = format!("{:?}", result.err());
+        assert!(dbg.contains("never produced a valid reproduction contract"), "{dbg}");
     }
 }

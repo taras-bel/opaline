@@ -2964,14 +2964,25 @@ async fn sec_patch(
     let author_rt = writer_rt.clone();
     let author_test = {
         let desc = desc_owned.clone();
-        move || async move {
+        move |feedback: Option<String>| {
+            let author_rt = author_rt.clone();
+            let desc = desc.clone();
+            async move {
             let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
             let prompt = format!(
                 "Security defect report:\n{}\n\nWrite the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a temp directory — never real machine secrets, never external hosts. The test must FAIL on the current code because the defect exists (fail-to-pass). Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
                 desc
             );
+            let prompt = match &feedback {
+                Some(f) => format!("{}
+
+CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exactly thus:
+{}", prompt, f),
+                None => prompt,
+            };
             let (report, _) = author_rt.run_delegated("sec-patch-author", system, &prompt).await?;
             Ok(report)
+            }
         }
     };
 
