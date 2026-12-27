@@ -2651,7 +2651,7 @@ fn subagents_import(
                         continue;
                     }
                     std::fs::write(&target, &outcome.toml_text)?;
-                    println!("OK   {label} -> {} ({} tools)", target.display(), outcome.toml_text.len());
+                    println!("OK   {label} -> {} ({} bytes)", target.display(), outcome.toml_text.len());
                     for w in &outcome.warnings {
                         println!("     warning: {w}");
                     }

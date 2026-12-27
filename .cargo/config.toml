@@ -1,0 +1,8 @@
+# Windows main-thread stack: the CLI's clap derive graph is wide enough
+# that debug frames alone overflow the linker-default 1 MiB main stack —
+# `opaline --help` itself crashed with a bare "thread 'main' has overflowed
+# its stack" before printing anything. 16 MiB matches what spawned threads
+# already get and is the standard fix; scoped to the MSVC target so the
+# unix linkers never see a flag they do not speak.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-args=/STACK:16777216"]
