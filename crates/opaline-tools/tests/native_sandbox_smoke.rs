@@ -229,3 +229,62 @@ async fn secret_roots_are_not_readable_inside() {
         out.content
     );
 }
+
+/// O3-16 spec socket test, live: a masked credential inside the sandbox
+/// is the sentinel and NOTHING else — a child process dumping its whole
+/// environment must not contain the real secret value anywhere. This is
+/// the test that separates physical absence from policy promises.
+#[tokio::test]
+async fn masked_child_env_contains_sentinel_never_the_real_secret() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if !backend_available() {
+        return;
+    }
+    let _env = force_native();
+    let keys = EnvRestore::capture(&[
+        "OPALINE_CONFIG_DIR",
+        "OPALINE_SMOKE_CRED",
+        "OPALINE_SANDBOX_EGRESS_POLICY",
+        "OPALINE_SANDBOX_EGRESS_ALLOW",
+    ]);
+    let config_tmp = tempfile::tempdir().unwrap();
+    // The credential grant: mask mode, one inject host. The egress
+    // allowlist must be non-empty for a substitution path to exist at
+    // all — masking otherwise degrades to absent by design.
+    std::fs::write(
+        config_tmp.path().join("config.json"),
+        r#"{
+  "sandbox": { "egress_policy": "user-allowlist", "egress_allow": ["api.example.com"] },
+  "security": {
+    "credentials": {
+      "OPALINE_SMOKE_CRED": { "mode": "mask", "inject_hosts": ["api.example.com"] }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    keys.set("OPALINE_CONFIG_DIR", config_tmp.path().to_str().unwrap());
+    keys.set("OPALINE_SMOKE_CRED", "sk-test-REAL-987654321");
+    keys.set("OPALINE_SANDBOX_EGRESS_POLICY", "user-allowlist");
+    keys.set("OPALINE_SANDBOX_EGRESS_ALLOW", "api.example.com");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    let out = Shell::default()
+        .execute(serde_json::json!({"command": "env", "sandbox": true}), &mut ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error, "env dump errored: {}", out.content);
+    assert!(
+        !out.content.contains("sk-test-REAL-987654321"),
+        "the real secret is physically absent from the sandboxed process env: {}",
+        out.content
+    );
+    // Positive control: the masked variable IS present, as a sentinel —
+    // proving the masking path ran rather than the credential simply
+    // being scrubbed away like everything else.
+    assert!(
+        out.content.contains("OPALINE_SMOKE_CRED=opaline_fake_"),
+        "the sentinel stands in for the real value: {}",
+        out.content
+    );
+}

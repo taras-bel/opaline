@@ -11,6 +11,7 @@ pub mod process_tree;
 pub mod sandbox_policy;
 pub mod egress_proxy;
 pub mod native_sandbox;
+pub mod sentinel;
 pub mod nuclei_scan;
 pub mod scope_precheck;
 pub mod sec_scan;

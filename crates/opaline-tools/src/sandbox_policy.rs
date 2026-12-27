@@ -369,7 +369,7 @@ pub fn display_safe(raw: &str) -> String {
         .collect()
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     #[cfg(windows)]
     {
         std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))

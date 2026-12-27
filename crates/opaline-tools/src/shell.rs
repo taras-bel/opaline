@@ -111,8 +111,31 @@ impl Tool for Shell {
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
         // badly that agents burn tool calls fighting it (observed live on
         // Kimi). Probe once per process; fall back to cmd without it.
+        // O3-16 masking plan, computed once per execution. Substitution
+        // is possible only on the native backend with a proxy-bearing
+        // egress posture: kern containers terminate egress inside kern's
+        // own proxy (no substitution surface), offline has nothing to
+        // substitute toward, and unrestricted egress rides no proxy at
+        // all. Every other posture degrades masked credentials to absent
+        // with a diagnostic — a useless sentinel is never shipped.
+        let substitution_possible = profile.sandbox
+            && matches!(
+                crate::native_sandbox::select_backend(
+                    crate::sandbox_policy::user_sandbox_policy().sandbox_backend.as_deref().unwrap_or("auto"),
+                    std::env::consts::OS,
+                ),
+                Ok(crate::native_sandbox::SandboxBackend::Seatbelt | crate::native_sandbox::SandboxBackend::Bubblewrap)
+            )
+            && matches!(
+                &profile.effective_egress,
+                crate::sandbox_policy::EgressDecision::AllowList(entries) if !entries.is_empty()
+            );
+        let masking = crate::sentinel::plan_masking(substitution_possible);
+        for diagnostic in &masking.diagnostics {
+            eprintln!("[shell] {diagnostic}");
+        }
         let (mut child, proxy_task) = if profile.sandbox {
-            match sandbox_command(command, &args, ctx, &profile).await {
+            match sandbox_command(command, &args, ctx, &profile, &masking.registry).await {
                 Ok(pair) => pair,
                 Err(msg) => return Ok(error_output(msg)),
             }
@@ -130,6 +153,16 @@ impl Tool for Shell {
         let scrubbed = crate::child_env::apply_scrubbed_env(&mut child);
         if !scrubbed.is_empty() {
             eprintln!("[shell] child env scrubbed of credential material: {}", scrubbed.join(", "));
+        }
+        // Masked and explicitly-allowed credentials re-enter AFTER the
+        // scrub: the scrub owns the default-deny posture, these two
+        // channels own the documented exceptions. The child only ever
+        // sees the sentinel — the real value exists nowhere in its env.
+        for (name, value) in &masking.masked_env {
+            child.env(name, value);
+        }
+        for (name, value) in &masking.allow_env {
+            child.env(name, value);
         }
         child
             .current_dir(&ctx.cwd)
@@ -465,6 +498,7 @@ fn proxy_entries_with_ports(
 /// the moment the child is reaped.
 async fn native_network_and_proxy(
     profile: &crate::sandbox_policy::ShellProfile,
+    registry: &crate::sentinel::SentinelRegistry,
 ) -> Result<(crate::native_sandbox::NativeNetwork, Option<tokio::task::JoinHandle<()>>), String> {
     use crate::native_sandbox::NativeNetwork;
     use crate::sandbox_policy::EgressDecision;
@@ -482,8 +516,24 @@ async fn native_network_and_proxy(
                 );
             }
             let proxy_entries = proxy_entries_with_ports(&targets, profile);
+            // O3-16: live credentials ride with the proxy config. The
+            // real secret exists in two zeroized allocations for the
+            // duration of the execution — the registry's and this
+            // Arc's — never on disk, never in a log.
+            let credentials = registry
+                .entries()
+                .iter()
+                .filter(|e| !e.inject_hosts.is_empty())
+                .map(|e| crate::egress_proxy::ProxyCredential {
+                    label: e.label.clone(),
+                    sentinel: e.sentinel.clone(),
+                    real: zeroize::Zeroizing::new(e.real_secret.as_str().to_string()),
+                    inject_hosts: e.inject_hosts.clone(),
+                })
+                .collect();
             let config = std::sync::Arc::new(crate::egress_proxy::ProxyConfig {
                 entries: proxy_entries,
+                credentials,
                 log: None,
             });
             let (listener, port) = crate::egress_proxy::bind()
@@ -500,6 +550,7 @@ async fn sandbox_command(
     args: &Value,
     ctx: &ToolContext,
     profile: &crate::sandbox_policy::ShellProfile,
+    registry: &crate::sentinel::SentinelRegistry,
 ) -> Result<(tokio::process::Command, Option<tokio::task::JoinHandle<()>>), String> {
     if let Some(error) = &profile.argument_error {
         return Err(format!("invalid shell sandbox arguments: {error}"));
@@ -525,7 +576,7 @@ async fn sandbox_command(
             kern_command(command, args, ctx, profile).map(|cmd| (cmd, None))
         }
         crate::native_sandbox::SandboxBackend::Seatbelt => {
-            let (network, proxy) = native_network_and_proxy(profile).await?;
+            let (network, proxy) = native_network_and_proxy(profile, registry).await?;
             match crate::native_sandbox::seatbelt_command(command, &ctx.cwd, profile, network) {
                 Ok(cmd) => Ok((cmd, proxy)),
                 Err(e) => {
@@ -539,7 +590,7 @@ async fn sandbox_command(
             }
         }
         crate::native_sandbox::SandboxBackend::Bubblewrap => {
-            let (network, proxy) = native_network_and_proxy(profile).await?;
+            let (network, proxy) = native_network_and_proxy(profile, registry).await?;
             match crate::native_sandbox::bwrap_command(command, &ctx.cwd, profile, network) {
                 Ok(cmd) => Ok((cmd, proxy)),
                 Err(e) => {
@@ -1689,19 +1740,19 @@ mod tests {
             p
         }
 
-        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::DenyAll)).await.unwrap();
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::DenyAll), &crate::sentinel::SentinelRegistry::new()).await.unwrap();
         assert_eq!(net, NativeNetwork::Offline);
         assert!(proxy.is_none(), "deny-all needs no proxy");
 
-        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(Vec::new()))).await.unwrap();
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(Vec::new())), &crate::sentinel::SentinelRegistry::new()).await.unwrap();
         assert_eq!(net, NativeNetwork::Offline, "an empty intersection IS deny-all");
         assert!(proxy.is_none());
 
-        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::Unrestricted)).await.unwrap();
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::Unrestricted), &crate::sentinel::SentinelRegistry::new()).await.unwrap();
         assert_eq!(net, NativeNetwork::Unrestricted);
         assert!(proxy.is_none(), "unrestricted enforcement is vacuous by user choice");
 
-        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(vec!["pypi.org".into()])))
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(vec!["pypi.org".into()])), &crate::sentinel::SentinelRegistry::new())
             .await
             .unwrap();
         let NativeNetwork::LoopbackProxy(port) = net else {

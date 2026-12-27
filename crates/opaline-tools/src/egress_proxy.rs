@@ -61,10 +61,26 @@ pub struct ProxyEntry {
     pub ports: Vec<u16>,
 }
 
+/// A live credential the proxy substitutes for. Constructed from the
+/// per-execution SentinelRegistry and shared by Arc — cloning is
+/// deliberately impossible outside the Arc so the real secret exists in
+/// exactly one allocation, zeroized when the registry drops.
+pub struct ProxyCredential {
+    pub label: String,
+    pub sentinel: String,
+    pub real: zeroize::Zeroizing<String>,
+    /// Normalized hosts this credential may be substituted toward.
+    pub inject_hosts: Vec<String>,
+}
+
 pub struct ProxyConfig {
     /// Effective egress entries — host matching plus the ports each
     /// target actually grants.
     pub entries: Vec<ProxyEntry>,
+    /// Credentials active for this execution. Empty in the common case —
+    /// and when empty the proxy keeps its plain streaming relay shape
+    /// with zero buffering cost.
+    pub credentials: Vec<ProxyCredential>,
     /// Optional structured log sink for tests and evidence.
     pub log: Option<tokio::sync::mpsc::UnboundedSender<ProxyLog>>,
 }
@@ -219,6 +235,88 @@ pub fn resolution_verdict(ips: &[IpAddr], entries: &[ProxyEntry], port: u16) -> 
         }
     }
     Verdict::Allow
+}
+
+// ---------- credential substitution ----------
+
+/// Body size ceiling for substitution. Scanning requires the whole
+/// body in memory; beyond the ceiling substitution is impossible and
+/// the spec's answer is refusal, never forward-and-hope.
+pub const SUBSTITUTION_BODY_CAP: usize = 1024 * 1024;
+
+pub enum SubstScan {
+    /// Nothing found, nothing substituted.
+    Clean,
+    /// Substitutions performed — the bytes differ from the input.
+    Substituted(Vec<u8>),
+    /// A sentinel appeared where it must never go: wrong destination.
+    /// Carries the label only — never the sentinel, never the secret.
+    WrongDestination(String),
+}
+
+/// Scan-and-substitute plaintext bytes for one connection's host. The
+/// wrong-destination rule fires on detection alone: the sentinel has no
+/// legitimate reason to exist anywhere outside its own inject hosts.
+/// Byte-level replacement: sentinel and secret are opaque byte strings
+/// here. No UTF-8 assumption anywhere — lossy decoding would corrupt
+/// binary bodies even when the substitution itself is legitimate.
+fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut pos = 0;
+    while pos + needle.len() <= haystack.len() {
+        if haystack[pos..pos + needle.len()] == *needle {
+            out.extend_from_slice(replacement);
+            pos += needle.len();
+        } else {
+            out.push(haystack[pos]);
+            pos += 1;
+        }
+    }
+    out.extend_from_slice(&haystack[pos.min(haystack.len())..]);
+    out
+}
+
+fn scan_plaintext(buf: &[u8], host: &str, creds: &[ProxyCredential]) -> SubstScan {
+    let mut work: Option<Vec<u8>> = None;
+    for cred in creds {
+        let sentinel = cred.sentinel.as_bytes();
+        let current: &[u8] = work.as_deref().unwrap_or(buf);
+        if !current.windows(sentinel.len()).any(|w| w == sentinel) {
+            continue;
+        }
+        if !cred.inject_hosts.iter().any(|h| h == host) {
+            return SubstScan::WrongDestination(cred.label.clone());
+        }
+        work = Some(replace_all(current, sentinel, cred.real.as_bytes()));
+    }
+    match work {
+        Some(bytes) => SubstScan::Substituted(bytes),
+        None => SubstScan::Clean,
+    }
+}
+
+/// Rewrite Content-Length in an otherwise finished head. Substitution of
+/// short secrets changes body length; the padding trick covers long ones.
+/// The head is small and already parsed — correctness over cleverness.
+fn rewrite_content_length(head: &[u8], new_len: usize) -> Vec<u8> {
+    // Splice, never rejoin: splitting and rejoining heads corrupts their
+    // exact byte shape. Find the header line case-insensitively and
+    // replace just the digit span.
+    let lower: Vec<u8> = head.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let needle = b"content-length:";
+    let Some(pos) = lower.windows(needle.len()).position(|w| w == needle) else {
+        return head.to_vec();
+    };
+    let val_start = pos + needle.len();
+    let mut digits_end = val_start;
+    while digits_end < head.len() && head[digits_end] != b'\r' {
+        digits_end += 1;
+    }
+    let mut out = Vec::with_capacity(head.len());
+    out.extend_from_slice(&head[..val_start]);
+    out.extend_from_slice(format!(" {new_len}").as_bytes());
+    out.extend_from_slice(&head[digits_end..]);
+    out
 }
 
 // ---------- network plumbing ----------
@@ -446,23 +544,144 @@ async fn forward_plain_http(
         Ok(ip) => ip,
         Err(verdict) => return forbidden(&mut stream, &config, &host, port, verdict).await,
     };
-    let mut upstream = match tokio::net::TcpStream::connect((ip, port)).await {
-        Ok(u) => u,
-        Err(_) => {
-            emit(&config, &host, port, Verdict::DenyBadTarget);
-            return stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+    if config.credentials.is_empty() {
+        let mut upstream = match tokio::net::TcpStream::connect((ip, port)).await {
+            Ok(u) => u,
+            Err(_) => {
+                emit(&config, &host, port, Verdict::DenyBadTarget);
+                return stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        };
+        emit(&config, &host, port, Verdict::Allow);
+        // The head is forwarded byte-identically except proxy-control
+        // lines are meaningless end-to-end. Zero credential registrations
+        // means zero buffering cost — the streaming relay shape.
+        upstream.write_all(&strip_proxy_headers(&head)).await?;
+        if !remainder.is_empty() {
+            upstream.write_all(&remainder).await?;
+        }
+        return relay(stream, upstream).await;
+    }
+    // The substitution path decides EVERYTHING before the upstream
+    // connection exists: a wrong-destination refusal must mean the
+    // receiver never sees even a TCP handshake — a completed connect
+    // already leaks presence, timing and the fact a credential-bearing
+    // client is live. Decision first, connect second.
+    match prepare_substitution(&mut stream, &config, head, remainder, &host).await {
+        SubstDecision::Refuse(response) => stream.write_all(&response).await,
+        SubstDecision::Forward { head, body } => {
+            let mut upstream = match tokio::net::TcpStream::connect((ip, port)).await {
+                Ok(u) => u,
+                Err(_) => {
+                    emit(&config, &host, port, Verdict::DenyBadTarget);
+                    return stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                }
+            };
+            emit(&config, &host, port, Verdict::Allow);
+            upstream.write_all(&head).await?;
+            if !body.is_empty() {
+                upstream.write_all(&body).await?;
+            }
+            relay(stream, upstream).await
+        }
+    }
+}
+
+/// The outcome of the pre-connect substitution decision.
+enum SubstDecision {
+    /// A complete refusal response to write back — upstream untouched.
+    Refuse(Vec<u8>),
+    /// The request may proceed: rewritten head plus the body bytes to
+    /// forward (empty for bodyless requests).
+    Forward { head: Vec<u8>, body: Vec<u8> },
+}
+
+/// Scan and decide before any upstream byte exists: plaintext head
+/// parts always; the body buffered and scanned when its framing allows,
+/// refused when substitution would be impossible. v1 boundary, stated
+/// honestly: only the first request on a connection is substitution-
+/// processed — the post-forward relay is raw, which can degrade
+/// substitution fidelity for pipelined requests but can never leak the
+/// real secret (it is not in the sandbox to begin with), and wrong-
+/// destination beyond the first request is impossible because the
+/// upstream host is fixed at connect time.
+async fn prepare_substitution(
+    stream: &mut tokio::net::TcpStream,
+    config: &ProxyConfig,
+    head: Vec<u8>,
+    remainder: Vec<u8>,
+    host: &str,
+) -> SubstDecision {
+    use tokio::io::AsyncReadExt;
+    const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const UNSUPPORTED: &[u8] = b"HTTP/1.1 422 credential substitution unsupported for body encoding/size\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    // 1) Head scan: request-target (query lives there) and headers.
+    let stripped = strip_proxy_headers(&head);
+    let head = match scan_plaintext(&stripped, host, &config.credentials) {
+        SubstScan::Clean => stripped,
+        SubstScan::Substituted(bytes) => bytes,
+        SubstScan::WrongDestination(label) => {
+            emit_wrong_destination(config, &label);
+            return SubstDecision::Refuse(FORBIDDEN.to_vec());
         }
     };
-    emit(&config, &host, port, Verdict::Allow);
-    // The head is forwarded byte-identically except proxy-control lines
-    // are meaningless end-to-end. Body bytes beyond the head cannot
-    // exist here — read_head stops at the header terminator, and any
-    // pipelined remainder rides the relay below.
-    upstream.write_all(&strip_proxy_headers(&head)).await?;
-    if !remainder.is_empty() {
-        upstream.write_all(&remainder).await?;
+    // 2) Body framing decision.
+    let head_text = String::from_utf8_lossy(&head);
+    let content_length = head_text
+        .split("\r\n")
+        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse::<usize>().ok()))
+        .flatten();
+    let has_encoding = head_text
+        .split("\r\n")
+        .any(|l| l.to_ascii_lowercase().starts_with("content-encoding:"));
+    if has_encoding {
+        // A compressed body cannot be scanned — neither for substitution
+        // nor to rule out sentinel presence. Fail closed, per spec.
+        return SubstDecision::Refuse(UNSUPPORTED.to_vec());
     }
-    relay(stream, upstream).await
+    match content_length {
+        None => {
+            // No declared body: forward the scanned head and whatever
+            // pipelined bytes already arrived. Chunked framing honestly
+            // out of substitution scope in v1 — documented above.
+            SubstDecision::Forward { head, body: remainder }
+        }
+        Some(len) if len > SUBSTITUTION_BODY_CAP => SubstDecision::Refuse(UNSUPPORTED.to_vec()),
+        Some(len) => {
+            let mut body = remainder;
+            while body.len() < len {
+                let mut chunk = [0u8; 8192];
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let body = match scan_plaintext(&body, host, &config.credentials) {
+                SubstScan::Clean => body,
+                SubstScan::Substituted(bytes) => bytes,
+                SubstScan::WrongDestination(label) => {
+                    emit_wrong_destination(config, &label);
+                    return SubstDecision::Refuse(FORBIDDEN.to_vec());
+                }
+            };
+            let head = rewrite_content_length(&head, body.len());
+            SubstDecision::Forward { head, body }
+        }
+    }
+}
+
+/// The audit event for a wrong-destination sentinel. Label only — the
+/// sentinel itself is the attacker's string and the real secret never
+/// exists in any log path.
+fn emit_wrong_destination(config: &ProxyConfig, label: &str) {
+    eprintln!("[egress-proxy] credential_sentinel_wrong_destination label={label}");
+    if let Some(tx) = &config.log {
+        let _ = tx.send(ProxyLog {
+            host: format!("credential:{label}"),
+            port: 0,
+            verdict: "credential-sentinel-wrong-destination",
+        });
+    }
 }
 
 /// The CONNECT path after the 200: bytes the client already sent past
