@@ -230,13 +230,16 @@ impl Tool for SubagentTool {
             }
             requested = Some(names);
         }
+        let parent_names: Vec<String> = self.tools.iter().map(|t| t.name().to_string()).collect();
+        let child_names = crate::agent_profiles::intersect_tool_names(
+            &parent_names,
+            ceiling.as_deref(),
+            requested.as_deref(),
+        );
         let child_tools: Vec<Arc<dyn Tool>> = self
             .tools
             .iter()
-            .filter(|t| {
-                ceiling.as_ref().map_or(true, |c| c.iter().any(|n| n == t.name()))
-                    && requested.as_ref().map_or(true, |r| r.iter().any(|n| n == t.name()))
-            })
+            .filter(|t| child_names.iter().any(|n| n == t.name()))
             .cloned()
             .collect();
         if child_tools.is_empty() && (ceiling.is_some() || requested.is_some()) {

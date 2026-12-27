@@ -523,3 +523,79 @@ Design APIs as long-lived contracts.
         assert!(loaded.instructions.contains("not system directives"), "the demotion frame survives the round trip");
     }
 }
+
+/// The structural narrowing, extracted pure for the property test:
+/// parent's tool names filtered down through the optional profile
+/// ceiling and the optional per-call request. Order follows the parent's
+/// registration — the child sees a consistent toolset shape.
+pub fn intersect_tool_names(
+    parent: &[String],
+    ceiling: Option<&[String]>,
+    requested: Option<&[String]>,
+) -> Vec<String> {
+    parent
+        .iter()
+        .filter(|name| {
+            ceiling.map_or(true, |c| c.iter().any(|n| n == *name))
+                && requested.map_or(true, |r| r.iter().any(|n| n == *name))
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod intersection_property_tests {
+    use super::*;
+
+    /// Deterministic LCG — no proptest dependency, same sequence every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    /// The monotonicity contract over hundreds of random subset triples:
+    /// effective ⊆ parent ALWAYS, effective ⊆ ceiling when a ceiling
+    /// exists, effective ⊆ requested when a request exists. Intersection
+    /// can only ever restrict — widening is the security bug this guards.
+    #[test]
+    fn intersection_is_monotone_on_random_subsets() {
+        let universe: Vec<String> = (0..20).map(|i| format!("tool_{i}")).collect();
+        let mut rng = Lcg(0x853c49e6748fea9b);
+        for case in 0..500 {
+            let pick = |rng: &mut Lcg, force_some: bool| -> Vec<String> {
+                let mut out: Vec<String> = universe
+                    .iter()
+                    .filter(|_| rng.next() % 2 == 0)
+                    .cloned()
+                    .collect();
+                if force_some && out.is_empty() {
+                    out.push(universe[(rng.next() % 20) as usize].clone());
+                }
+                out
+            };
+            let parent = pick(&mut rng, true);
+            let ceiling = if rng.next() % 2 == 0 { Some(pick(&mut rng, false)) } else { None };
+            let requested = if rng.next() % 2 == 0 { Some(pick(&mut rng, false)) } else { None };
+
+            let effective = intersect_tool_names(&parent, ceiling.as_deref(), requested.as_deref());
+            for name in &effective {
+                assert!(parent.contains(name), "case {case}: {name} escaped the parent bound — WIDENING");
+                if let Some(c) = &ceiling {
+                    assert!(c.contains(name), "case {case}: {name} escaped the profile ceiling");
+                }
+                if let Some(r) = &requested {
+                    assert!(r.contains(name), "case {case}: {name} escaped the request bound");
+                }
+            }
+            // No duplicates either — a doubled tool schema confuses wire
+            // validators downstream.
+            let mut sorted = effective.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), effective.len(), "case {case}: duplicates in the child toolset");
+        }
+    }
+}
