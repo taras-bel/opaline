@@ -37,6 +37,17 @@ pub struct OpalineConfig {
     /// already created keep whatever their own row carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement: Option<crate::orchestra::Arrangement>,
+    /// User-controlled sandbox network policy (O3-13). The model can ask
+    /// for egress, but this object decides what any sandboxed shell may
+    /// actually reach. Absent or malformed means the fail-closed default:
+    /// a typo in a hand-edited security section must never widen network
+    /// access, and it must not make every provider in the file disappear.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_sandbox_policy",
+        skip_serializing_if = "opaline_tools::SandboxPolicy::is_default"
+    )]
+    pub sandbox: opaline_tools::SandboxPolicy,
     /// Where this config persists. Remembered at load, overridable in
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
@@ -45,7 +56,7 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, sandbox: opaline_tools::SandboxPolicy::default(), config_path: None }
     }
 }
 
@@ -68,6 +79,16 @@ pub enum MentorSelection {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+}
+
+fn deserialize_sandbox_policy<'de, D>(deserializer: D) -> Result<opaline_tools::SandboxPolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|raw| serde_json::from_value::<opaline_tools::SandboxPolicy>(raw).ok())
+        .unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +256,15 @@ impl OpalineConfig {
 
     pub fn load_from(path: &PathBuf) -> Self {
         let bak = path.with_extension("json.bak");
+        // A malformed security subsection is a policy error, not whole-file
+        // corruption: preserve the rest of the config, warn loudly, and run
+        // the sandbox fail-closed. Serde cannot carry that warning out of
+        // field deserialization, so load inspects the raw JSON once first.
+        let sandbox_section_invalid = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|root| root.get("sandbox").cloned())
+            .is_some_and(|raw| serde_json::from_value::<opaline_tools::SandboxPolicy>(raw).is_err());
         // Recovery ladder, best to worst (O3-10): the live config; then the
         // last-known-good backup every save maintains; only then defaults.
         // A corrupt original is always preserved as .corrupt for hand
@@ -300,6 +330,12 @@ impl OpalineConfig {
                 // Legacy plaintext — migrates at the next save.
                 provider.key_source = Some(KeySource::Plaintext);
             }
+        }
+        if sandbox_section_invalid {
+            eprintln!(
+                "opaline: sandbox policy in {} is invalid — using fail-closed deny-by-default; fix or remove the \"sandbox\" section",
+                path.display()
+            );
         }
         config.config_path = Some(path.clone());
         config
@@ -655,6 +691,57 @@ mod tests {
         let text = serde_json::to_string(&selection).unwrap();
         let loaded: MentorSelection = serde_json::from_str(&text).unwrap();
         assert_eq!(loaded, selection);
+    }
+
+    #[test]
+    fn sandbox_policy_absent_means_fail_closed_default_and_is_not_noisily_reserialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"providers":[]}"#).unwrap();
+        let loaded = OpalineConfig::load_from(&path);
+        assert_eq!(loaded.sandbox, opaline_tools::SandboxPolicy::default());
+        assert_eq!(loaded.sandbox.egress_policy, opaline_tools::SandboxEgressPolicy::DenyByDefault);
+
+        loaded.save_to(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("sandbox").is_none(), "a default policy must not mutate every user's config on save: {saved}");
+    }
+
+    #[test]
+    fn sandbox_policy_roundtrips_through_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"sandbox":{"egress_policy":"user-allowlist","egress_allow":["pypi.org","10.1.2.0/24"]}}"#,
+        )
+        .unwrap();
+        let loaded = OpalineConfig::load_from(&path);
+        assert_eq!(loaded.sandbox.egress_policy, opaline_tools::SandboxEgressPolicy::UserAllowlist);
+        assert_eq!(loaded.sandbox.egress_allow, vec!["pypi.org".to_string(), "10.1.2.0/24".to_string()]);
+
+        loaded.save_to(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["sandbox"]["egress_policy"], serde_json::json!("user-allowlist"));
+        assert_eq!(saved["sandbox"]["egress_allow"], serde_json::json!(["pypi.org", "10.1.2.0/24"]));
+    }
+
+    #[test]
+    fn malformed_sandbox_policy_fails_closed_without_erasing_the_rest_of_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "providers":[{"id":"kimi","kind":"open-ai-compatible","base_url":"https://example.test/v1"}],
+                "sandbox":{"egress_policy":"definitely-not-a-policy","egress_allow":"pypi.org"}
+            }"#,
+        )
+        .unwrap();
+        let loaded = OpalineConfig::load_from(&path);
+        assert_eq!(loaded.providers.len(), 1, "a sandbox typo must not make providers disappear");
+        assert_eq!(loaded.providers[0].id, "kimi");
+        assert_eq!(loaded.sandbox, opaline_tools::SandboxPolicy::default(), "malformed policy must fail closed");
     }
 }
 

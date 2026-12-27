@@ -30,6 +30,7 @@ pub enum SandboxEgressPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxPolicy {
     #[serde(default)]
     pub egress_policy: SandboxEgressPolicy,
@@ -94,6 +95,10 @@ pub struct ShellProfile {
     pub outside_egress: Vec<String>,
     /// Malformed/argument-injection-shaped entries. They never reach argv.
     pub invalid_egress: Vec<String>,
+    /// Malformed entries in the USER's configured allowlist. They are
+    /// rejected fail-closed (ignored, never widened into network access),
+    /// but surfaced so a typo cannot silently change the user's policy.
+    pub invalid_policy_egress: Vec<String>,
     pub argument_error: Option<String>,
 }
 
@@ -193,19 +198,21 @@ fn parse_target_list(raw: &str) -> (Vec<EgressTarget>, Vec<String>) {
     (valid, invalid)
 }
 
-fn parse_policy_targets(policy: &SandboxPolicy) -> Vec<EgressTarget> {
+fn parse_policy_targets(policy: &SandboxPolicy) -> (Vec<EgressTarget>, Vec<String>) {
     let mut out = Vec::new();
+    let mut invalid = Vec::new();
     for raw in &policy.egress_allow {
         // Config entries may be one item per array element or a convenience
         // comma-list inside one element. Both normalize to the same targets.
-        let (valid, _) = parse_target_list(raw);
+        let (valid, bad) = parse_target_list(raw);
         for target in valid {
             if !out.iter().any(|existing: &EgressTarget| existing.render() == target.render()) {
                 out.push(target);
             }
         }
+        invalid.extend(bad);
     }
-    out
+    (out, invalid)
 }
 
 fn render_targets(targets: &[EgressTarget]) -> Vec<String> {
@@ -273,7 +280,7 @@ pub fn effective_shell_profile(args: &Value, policy: &SandboxPolicy) -> ShellPro
     } else {
         None
     };
-    let user_targets = parse_policy_targets(policy);
+    let (user_targets, invalid_policy_egress) = parse_policy_targets(policy);
 
     let mut outside_egress = Vec::new();
     let effective_egress = if !sandbox {
@@ -325,6 +332,7 @@ pub fn effective_shell_profile(args: &Value, policy: &SandboxPolicy) -> ShellPro
         risk,
         outside_egress,
         invalid_egress,
+        invalid_policy_egress,
         argument_error: if argument_errors.is_empty() { None } else { Some(argument_errors.join("; ")) },
     }
 }
@@ -480,5 +488,16 @@ mod tests {
         assert_eq!(effective_shell_profile(&args, &policy(SandboxEgressPolicy::DenyByDefault, &["pypi.org"])).effective_egress, EgressDecision::DenyAll);
         assert_eq!(effective_shell_profile(&args, &policy(SandboxEgressPolicy::UserAllowlist, &["pypi.org"])).effective_egress, EgressDecision::AllowList(vec!["pypi.org".into()]));
         assert_eq!(effective_shell_profile(&args, &policy(SandboxEgressPolicy::Unrestricted, &[])).effective_egress, EgressDecision::Unrestricted);
+    }
+
+    #[test]
+    fn malformed_user_allowlist_entries_are_rejected_fail_closed_but_visible() {
+        let args = serde_json::json!({"command": "cat README.md", "sandbox": true});
+        let profile = effective_shell_profile(
+            &args,
+            &policy(SandboxEgressPolicy::UserAllowlist, &["pypi.org", "-bad", "evil\nhost"]),
+        );
+        assert_eq!(profile.effective_egress, EgressDecision::AllowList(vec!["pypi.org".into()]));
+        assert_eq!(profile.invalid_policy_egress, vec!["-bad".to_string(), "evil\\u{a}host".to_string()]);
     }
 }

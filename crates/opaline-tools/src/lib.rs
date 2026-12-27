@@ -10,12 +10,6 @@ pub mod child_env;
 pub mod process_tree;
 pub mod sandbox_policy;
 
-/// The sandbox workspace-mount decision, exported for the permission
-/// layer's honesty note (which workspace mode the sandboxed command
-/// would run under). The shell module's own name is the truth; this
-/// alias exists at the crate root because permission.rs is a consumer,
-/// not a tools-internal peer.
-pub use shell::workspace_mount_ro as shell_workspace_mount_ro_public;
 pub mod browser;
 pub mod container;
 pub mod cqs;

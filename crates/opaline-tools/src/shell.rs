@@ -59,8 +59,9 @@ impl Tool for Shell {
                  still reach workspace files, and commands on the Windows HOST are not isolated \
                  at all. Use the sandbox for untrusted or portable payloads \
                  (scripts you wrote, downloaded code), the host for the machine's own builds. \
-                 egress restricts outbound network to a comma-separated domain allowlist when \
-                 sandboxed."
+                 egress requests outbound network when sandboxed, but the effective network is \
+                 governed by the user's sandbox policy: omitted egress is denied by default, and \
+                 requested hosts outside the user allowlist are blocked rather than silently allowed."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -69,8 +70,8 @@ impl Tool for Shell {
                     "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000},
                     "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
                     "sandbox_workspace": {"type": "string", "enum": ["ro", "rw"], "description": "Sandbox only: workspace mount mode. Default ro for read-only commands, rw otherwise"},
-                    "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Use python:3-slim etc. when the payload needs a runtime"},
-                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound allowlist, e.g. \"pypi.org,files.pythonhosted.org\". Omit for unrestricted"}
+                    "sandbox_image": {"type": "string", "description": "Sandbox image (default alpine). Custom images must already be cached locally; the agent cannot trigger registry pulls because image references are a network egress channel. Use python:3-slim etc. only after the user has pulled it outside the agent"},
+                    "egress": {"type": "string", "description": "Sandbox only: comma-separated outbound request, e.g. \"pypi.org,files.pythonhosted.org\". Effective egress is the intersection with the user's sandbox allowlist; omitting it does not grant unrestricted network"}
                 },
                 "required": ["command"]
             }),
@@ -78,10 +79,7 @@ impl Tool for Shell {
     }
 
     fn risk(&self, args: &Value) -> RiskClass {
-        args.get("command")
-            .and_then(Value::as_str)
-            .map(classify_command)
-            .unwrap_or(RiskClass::Write)
+        crate::sandbox_policy::effective_shell_profile(args, &crate::sandbox_policy::user_sandbox_policy()).risk
     }
 
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
@@ -95,13 +93,22 @@ impl Tool for Shell {
             .unwrap_or(self.default_timeout)
             .min(MAX_SHELL_TIMEOUT);
 
+        // The profile is computed once for this execution and passed into
+        // argv construction. `risk()` and the permission card use the same
+        // pure computation; a model-controlled combination like
+        // `sandbox_workspace` on a host command is rejected here rather than
+        // silently creating false isolation expectations.
+        let profile = crate::sandbox_policy::effective_shell_profile(&args, &crate::sandbox_policy::user_sandbox_policy());
+        if let Some(error) = &profile.argument_error {
+            return Ok(error_output(format!("invalid shell sandbox arguments: {error}")));
+        }
+
         // Shell selection: POSIX sh everywhere it exists — including Windows
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
         // badly that agents burn tool calls fighting it (observed live on
         // Kimi). Probe once per process; fall back to cmd without it.
-        let sandbox = args.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
-        let mut child = if sandbox {
-            match sandbox_command(command, &args, ctx) {
+        let mut child = if profile.sandbox {
+            match sandbox_command(command, &args, ctx, &profile) {
                 Ok(cmd) => cmd,
                 Err(msg) => return Ok(error_output(msg)),
             }
@@ -285,28 +292,73 @@ fn host_path_to_wsl(p: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Build kern argv from the already-computed profile. This helper is pure
+/// except for the generated box name inputs, which makes the security-critical
+/// shape testable without spawning a sandbox: workspace mode, network mode,
+/// and every egress entry have already been decided by `effective_shell_profile`.
+fn kern_argv(
+    name: &str,
+    image: &str,
+    mount: &str,
+    command: &str,
+    profile: &crate::sandbox_policy::ShellProfile,
+) -> Vec<String> {
+    let mut argv = vec![
+        "box".to_string(),
+        name.to_string(),
+        "--image".to_string(),
+        image.to_string(),
+        // Image pulls happen outside the box's filtering proxy. A custom
+        // image reference is therefore a model-controlled network egress
+        // channel (a fake registry/repository can beacon or carry encoded
+        // data), so custom images run only when the user has already cached
+        // them. The fixed default remains convenient: pulling exactly
+        // `alpine`/`alpine:latest` discloses no model-chosen payload.
+        "--pull".to_string(),
+        if matches!(image, "alpine" | "alpine:latest") { "missing".to_string() } else { "never".to_string() },
+        "-v".to_string(),
+        mount.to_string(),
+        "-w".to_string(),
+        "/ws".to_string(),
+    ];
+    match &profile.effective_egress {
+        crate::sandbox_policy::EgressDecision::DenyAll => {
+            argv.push("--net".to_string());
+            argv.push("none".to_string());
+        }
+        crate::sandbox_policy::EgressDecision::AllowList(hosts) => {
+            if hosts.is_empty() {
+                argv.push("--net".to_string());
+                argv.push("none".to_string());
+            } else {
+                argv.push("--egress-allow".to_string());
+                argv.push(hosts.join(","));
+            }
+        }
+        crate::sandbox_policy::EgressDecision::Unrestricted | crate::sandbox_policy::EgressDecision::NotApplicable => {}
+    }
+    argv.push("--".to_string());
+    argv.push("sh".to_string());
+    argv.push("-c".to_string());
+    argv.push(command.to_string());
+    argv
+}
+
 /// Build the sandboxed execution: the host command never runs — kern.exe
 /// is the process we spawn, and it carries the command as a single
 /// `sh -c` argv entry inside the box. No shell parsing anywhere in the
 /// chain we control. The box is ephemeral by kern's own default (`kern
 /// box` keeps nothing), so there is no cleanup debt regardless of how
 /// the run ends.
-/// Pure mount-mode decision, separated for testing: the classifier picks
-/// read-only mounts for read-only commands, explicit override wins, and
-/// anything unrecognized keeps RW — the fail direction never WIDENS access.
-pub fn workspace_mount_ro(command: &str, mode_arg: Option<&str>) -> bool {
-    match mode_arg {
-        Some("ro") => true,
-        Some("rw") => false,
-        _ => classify_command(command) == RiskClass::Read,
-    }
-}
-
 fn sandbox_command(
     command: &str,
     args: &Value,
     ctx: &ToolContext,
+    profile: &crate::sandbox_policy::ShellProfile,
 ) -> Result<tokio::process::Command, String> {
+    if let Some(error) = &profile.argument_error {
+        return Err(format!("invalid shell sandbox arguments: {error}"));
+    }
     let Some(kern) = resolve_kern() else {
         return Err("sandbox requested but kern is not installed — install from https://getkern.dev \
              (irm https://getkern.dev/install.ps1 | iex) or set OPALINE_KERN"
@@ -324,38 +376,8 @@ fn sandbox_command(
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let name = format!("opaline-sb-{}-{nanos}", std::process::id());
-
-    // Workspace mount mode. Read-classified commands get the workspace
-    // READ-ONLY (`:ro` in kern's volume syntax) — inside the box they can
-    // see everything and change nothing, which is the whole reason to
-    // sandbox a read. Anything else mounts RW, because a sandboxed write
-    // that cannot reach the workspace is theatre. The classifier is
-    // fail-closed toward HIGHER risk, so a misparse never widens access —
-    // it only ever keeps RW where RO would have done. `sandbox_workspace`
-    // overrides explicitly for the cases the classifier cannot know.
-    let ws_ro = workspace_mount_ro(command, args.get("sandbox_workspace").and_then(Value::as_str));
-    let mount = if ws_ro { format!("{ws}:/ws:ro") } else { format!("{ws}:/ws") };
-
-    let mut argv = vec![
-        "box".to_string(),
-        name,
-        "--image".to_string(),
-        image.to_string(),
-        "-v".to_string(),
-        mount,
-        "-w".to_string(),
-        "/ws".to_string(),
-    ];
-    if let Some(egress) = args.get("egress").and_then(Value::as_str) {
-        if !egress.trim().is_empty() {
-            argv.push("--egress-allow".to_string());
-            argv.push(egress.to_string());
-        }
-    }
-    argv.push("--".to_string());
-    argv.push("sh".to_string());
-    argv.push("-c".to_string());
-    argv.push(command.to_string());
+    let mount = if profile.mount_ro { format!("{ws}:/ws:ro") } else { format!("{ws}:/ws") };
+    let argv = kern_argv(&name, image, &mount, command, profile);
 
     let mut cmd = tokio::process::Command::new(kern);
     cmd.args(&argv);
@@ -903,7 +925,7 @@ fn classify_segment_depth(segment: &str, depth: u8) -> RiskClass {
     }
     let base = prog_base(&argv[0]);
     let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
-    let prog_class = classify_program(&base, &args, argv, depth);
+    let prog_class = classify_program(&base, &args, depth);
     if prog_class > class {
         class = prog_class;
     }
@@ -919,7 +941,7 @@ fn classify_segment_depth(segment: &str, depth: u8) -> RiskClass {
     class
 }
 
-fn classify_program(base: &str, args: &[&str], argv: &[String], depth: u8) -> RiskClass {
+fn classify_program(base: &str, args: &[&str], depth: u8) -> RiskClass {
     match base {
         "mkfs" | "dd" | "format" | "diskpart" | "fdisk" | "shred" | "format-volume" | "clear-disk" => {
             return RiskClass::Destructive
@@ -1103,7 +1125,7 @@ fn classify_program(base: &str, args: &[&str], argv: &[String], depth: u8) -> Ri
                         .collect();
                     if let Some((prog, prest)) = payload.split_first() {
                         let pbase = prog_base(prog);
-                        let pclass = classify_program(&pbase, prest, &[], depth + 1);
+                        let pclass = classify_program(&pbase, prest, depth + 1);
                         // Multiplication is the qualifier the single command
                         // lacks: the payload runs once per MATCHED FILE, so
                         // `find . -exec rm {}` deletes an entire wildcard
@@ -1358,24 +1380,94 @@ mod tests {
         assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
     }
 
+    fn profile_for(args: Value, mode: crate::sandbox_policy::SandboxEgressPolicy, allow: &[&str]) -> crate::sandbox_policy::ShellProfile {
+        crate::sandbox_policy::effective_shell_profile(
+            &args,
+            &crate::sandbox_policy::SandboxPolicy {
+                egress_policy: mode,
+                egress_allow: allow.iter().map(|s| s.to_string()).collect(),
+            },
+        )
+    }
 
     #[test]
-    fn workspace_mount_mode_follows_classification_and_override() {
-        // reads mount read-only — the sandbox actually isolates
-        assert!(workspace_mount_ro("cat src/main.rs", None));
-        assert!(workspace_mount_ro("ls -la", None));
-        assert!(workspace_mount_ro("git status", None));
-        // writes mount read-write — a sandboxed write that cannot reach
-        // the workspace is theatre
-        assert!(!workspace_mount_ro("cargo build", None));
-        assert!(!workspace_mount_ro("echo hi > out.txt", None));
-        assert!(!workspace_mount_ro("rm -rf /", None));
-        // explicit override beats the classifier both ways
-        assert!(workspace_mount_ro("cargo build", Some("ro")));
-        assert!(!workspace_mount_ro("cat x", Some("rw")));
-        // unrecognized override values fall through to the classifier —
-        // never an escalation vector
-        assert!(workspace_mount_ro("cat x", Some("garbage")));
+    fn kern_argv_denies_network_by_default_and_mounts_reads_ro() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &["pypi.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(argv.windows(2).any(|w| w[0] == "--net" && w[1] == "none"), "deny-all must be explicit kern argv: {argv:?}");
+        assert!(!argv.iter().any(|arg| arg == "--egress-allow"), "omitted model egress cannot become an allowlist: {argv:?}");
+        assert!(argv.iter().any(|arg| arg == "/mnt/d/ws:/ws:ro"), "read mount lost :ro: {argv:?}");
+    }
+
+    #[test]
+    fn kern_argv_user_allowlist_is_the_default_only_in_user_allowlist_mode() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::UserAllowlist,
+            &["pypi.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        let pos = argv.iter().position(|arg| arg == "--egress-allow").expect("user allowlist missing");
+        assert_eq!(argv[pos + 1], "pypi.org");
+        assert!(!argv.windows(2).any(|w| w[0] == "--net" && w[1] == "none"), "user allowlist must not collapse into deny-all: {argv:?}");
+    }
+
+    #[test]
+    fn kern_argv_never_pulls_a_model_chosen_custom_image() {
+        let profile = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        let custom = kern_argv("box-name", "evil.example/repository:encoded-payload", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(custom.windows(2).any(|w| w[0] == "--pull" && w[1] == "never"), "custom image must not trigger registry egress: {custom:?}");
+        let default = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        assert!(default.windows(2).any(|w| w[0] == "--pull" && w[1] == "missing"), "fixed default image lost its pull convenience: {default:?}");
+    }
+
+    #[test]
+    fn kern_argv_rw_mount_only_when_profile_says_so() {
+        let rw = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true, "sandbox_workspace": "rw"}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        assert_eq!(rw.risk, RiskClass::Write);
+        let rw_argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws", "cat README.md", &rw);
+        assert!(rw_argv.iter().any(|arg| arg == "/mnt/d/ws:/ws"), "approved rw mount missing: {rw_argv:?}");
+        assert!(!rw_argv.iter().any(|arg| arg == "/mnt/d/ws:/ws:ro"), "rw mount wrongly narrowed after approval: {rw_argv:?}");
+
+        let ro = profile_for(
+            serde_json::json!({"command": "cat README.md", "sandbox": true}),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        assert_eq!(ro.risk, RiskClass::Read);
+        assert!(ro.mount_ro);
+    }
+
+    #[test]
+    fn kern_argv_never_contains_raw_model_egress_or_flag_like_entries() {
+        let profile = profile_for(
+            serde_json::json!({
+                "command": "cat README.md",
+                "sandbox": true,
+                "egress": "pypi.org, evil.com, pypi.org.evil.tld, -flag"
+            }),
+            crate::sandbox_policy::SandboxEgressPolicy::DenyByDefault,
+            &["pypi.org", "files.pythonhosted.org"],
+        );
+        let argv = kern_argv("box-name", "alpine", "/mnt/d/ws:/ws:ro", "cat README.md", &profile);
+        let egress_pos = argv.iter().position(|arg| arg == "--egress-allow").expect("approved intersection missing");
+        assert_eq!(argv[egress_pos + 1], "pypi.org");
+        for forbidden in ["evil.com", "pypi.org.evil.tld", "-flag"] {
+            assert!(!argv.iter().any(|arg| arg == forbidden), "raw model egress reached kern argv: {argv:?}");
+        }
+        assert_eq!(profile.risk, RiskClass::Write, "outside/invalid egress request must raise the permission class");
     }
 
 }

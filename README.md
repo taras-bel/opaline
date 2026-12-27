@@ -71,7 +71,23 @@ without file:line evidence die in validation, not in the report.
 
 **Sandboxed execution.** The shell tool can run commands inside kern, a
 minimal WSL2 isolation layer with an egress allowlist enforced through a
-filtering proxy — the agent works, the network perimeter holds.
+filtering proxy — the agent works, the network perimeter holds. Sandbox
+network policy is user-owned in `~/.opaline/config.json`; the model can only
+narrow it, never widen it:
+
+```json
+{
+  "sandbox": {
+    "egress_policy": "user-allowlist",
+    "egress_allow": ["pypi.org", "files.pythonhosted.org"]
+  }
+}
+```
+
+`egress_policy` is `deny-by-default` (the safe default), `user-allowlist`,
+or `unrestricted` for users who explicitly accept open outbound network.
+Agent-selected custom sandbox images must already be cached locally: registry
+pulls are network egress too, so only the fixed default image may pull itself.
 
 **Subagents, hooks, tasks.** Delegate subtasks behind a context firewall;
 automate on runtime events with blocking pre-tool hooks that explain
