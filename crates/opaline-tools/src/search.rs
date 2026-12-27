@@ -6,6 +6,34 @@ use ignore::WalkBuilder;
 use opaline_providers::ToolSpec;
 use serde_json::{json, Value};
 
+
+/// Library-level content search — the mechanical pass other subsystems
+/// (variant search O5-10) ride on. Same walker semantics as the Grep
+/// tool: gitignore-aware, binary files skipped by utf8 failure. Returns
+/// (path, 1-based line, content) tuples capped at the given cap — deterministic
+/// order is NOT promised across filesystems, callers sort if they care.
+pub fn grep_paths(root: &std::path::Path, regex: &regex::Regex, cap: usize) -> Vec<(std::path::PathBuf, usize, String)> {
+    let mut matches: Vec<(std::path::PathBuf, usize, String)> = Vec::new();
+    let walker = WalkBuilder::new(root).hidden(false).build();
+    'outer: for entry in walker.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for (line_no, line) in content.lines().enumerate() {
+            if regex.is_match(line) {
+                matches.push((entry.path().to_path_buf(), line_no + 1, line.to_string()));
+                if matches.len() >= cap {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    matches
+}
+
 pub struct Grep;
 
 #[async_trait::async_trait]

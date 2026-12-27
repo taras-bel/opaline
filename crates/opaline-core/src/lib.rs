@@ -41,3 +41,5 @@ pub mod sec_run;
 pub mod sec_redact;
 pub mod sec_patch;
 pub mod sec_ladder;
+pub mod sec_variant;
+pub mod sec_patch_run;
