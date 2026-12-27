@@ -58,9 +58,15 @@ struct RunningProxy {
 }
 
 async fn start_proxy(target_entries: &[&str], allowed_ports: Vec<u16>) -> RunningProxy {
-    let targets = target_entries.iter().map(|e| parse_egress_target(e).unwrap()).collect();
+    let entries = target_entries
+        .iter()
+        .map(|e| opaline_tools::egress_proxy::ProxyEntry {
+            target: parse_egress_target(e).unwrap(),
+            ports: allowed_ports.clone(),
+        })
+        .collect();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let config = Arc::new(ProxyConfig { targets, allowed_ports, log: Some(tx) });
+    let config = Arc::new(ProxyConfig { entries, log: Some(tx) });
     let (listener, port) = egress_proxy::bind().await.unwrap();
     tokio::spawn(egress_proxy::serve(listener, config));
     RunningProxy { port, logs: rx }

@@ -49,16 +49,29 @@ impl Verdict {
     }
 }
 
+/// One allowlist entry with its port surface. Ports are per-entry because
+/// the O3-14 security scope grants them per target: an engagement against
+/// `lab.example.com:8080` must not silently become `lab.example.com:any`
+/// at the enforcement layer. The web defaults 80/443 are what a plain
+/// user-allowlist entry resolves to — the same surface kern's own
+/// filtering proxy enforces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEntry {
+    pub target: EgressTarget,
+    pub ports: Vec<u16>,
+}
+
 pub struct ProxyConfig {
-    /// Effective egress targets — the same normalized entries the O3-13
-    /// profile computed (already lowercase, trailing dots stripped).
-    pub targets: Vec<EgressTarget>,
-    /// Ports the proxy will connect to. Defaults to 80/443 — the only
-    /// ports the kern-mediated web path ever needed.
-    pub allowed_ports: Vec<u16>,
+    /// Effective egress entries — host matching plus the ports each
+    /// target actually grants.
+    pub entries: Vec<ProxyEntry>,
     /// Optional structured log sink for tests and evidence.
     pub log: Option<tokio::sync::mpsc::UnboundedSender<ProxyLog>>,
 }
+
+/// The port surface a plain allowlist entry carries: HTTP(S) only, the
+/// same enforcement kern's filtering proxy documents.
+pub const DEFAULT_PROXY_PORTS: [u16; 2] = [80, 443];
 
 /// Normalize a host name for matching: lowercase, trailing dot stripped,
 /// IDNA rendered to punycode ASCII. IP literals pass through normalized
@@ -149,28 +162,45 @@ pub fn target_matches(host: &str, targets: &[EgressTarget]) -> bool {
     false
 }
 
-/// Is this IP inside a Network target the user explicitly wrote? This is
-/// the ONLY exemption from the forbidden-ip guard — and deliberately not
-/// extended to `Any`: a wildcard is not an informed choice about private
-/// address space, it is an absence of one.
-fn explicitly_allowlisted(ip: &IpAddr, targets: &[EgressTarget]) -> bool {
-    targets.iter().any(|t| matches!(t, EgressTarget::Network(net) if net.contains(ip)))
+/// Host-only match against one target — extracted so port logic never
+/// entangles itself into the suffix rules.
+fn host_matches_target(host: &str, target: &EgressTarget) -> bool {
+    match target {
+        EgressTarget::Any => true,
+        EgressTarget::Domain(d) => {
+            host == d
+                || (host.len() > d.len() + 1
+                    && host.ends_with(d.as_str())
+                    && host.as_bytes()[host.len() - d.len() - 1] == b'.')
+        }
+        EgressTarget::Network(net) => host.parse::<IpAddr>().map(|ip| net.contains(&ip)).unwrap_or(false),
+    }
+}
+
+/// Is this IP covered by a Network entry that ALSO grants the port? The
+/// explicit-listing exemption is meaningless without the port — an
+/// allowlisted loopback on :8080 is not consent to loopback on :22.
+fn explicitly_allowlisted(ip: &IpAddr, port: u16, entries: &[ProxyEntry]) -> bool {
+    entries.iter().any(|e| {
+        e.ports.contains(&port) && matches!(&e.target, EgressTarget::Network(net) if net.contains(ip))
+    })
 }
 
 /// The pure decision for one connection. `host` must already be
 /// normalized. Resolution results are passed in explicitly so the pure
 /// core never touches the network — the network layer resolves and then
 /// re-checks through this same function shape.
-pub fn verdict_precheck(host: &str, port: u16, targets: &[EgressTarget], allowed_ports: &[u16]) -> Verdict {
-    if !allowed_ports.contains(&port) {
-        return Verdict::DenyPort;
-    }
-    if !target_matches(host, targets) {
+pub fn verdict_precheck(host: &str, port: u16, entries: &[ProxyEntry]) -> Verdict {
+    let matched: Vec<&ProxyEntry> = entries.iter().filter(|e| host_matches_target(host, &e.target)).collect();
+    if matched.is_empty() {
         return Verdict::DenyNotAllowlisted;
+    }
+    if !matched.iter().any(|e| e.ports.contains(&port)) {
+        return Verdict::DenyPort;
     }
     // Literal-IP targets skip DNS entirely: the guard applies here.
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if forbidden_ip(&ip) && !explicitly_allowlisted(&ip, targets) {
+        if forbidden_ip(&ip) && !explicitly_allowlisted(&ip, port, entries) {
             return Verdict::DenyForbiddenIp;
         }
     }
@@ -179,12 +209,12 @@ pub fn verdict_precheck(host: &str, port: u16, targets: &[EgressTarget], allowed
 
 /// Every resolved IP must pass the guard — checking only the one we
 /// happen to dial first would let a rebinder order the answers.
-pub fn resolution_verdict(ips: &[IpAddr], targets: &[EgressTarget]) -> Verdict {
+pub fn resolution_verdict(ips: &[IpAddr], entries: &[ProxyEntry], port: u16) -> Verdict {
     if ips.is_empty() {
         return Verdict::DenyBadTarget;
     }
     for ip in ips {
-        if forbidden_ip(ip) && !explicitly_allowlisted(ip, targets) {
+        if forbidden_ip(ip) && !explicitly_allowlisted(ip, port, entries) {
             return Verdict::DenyForbiddenIp;
         }
     }
@@ -357,7 +387,7 @@ async fn resolve_checked(host: &str, port: u16, config: &ProxyConfig) -> Result<
         Ok(iter) => iter.map(|a| a.ip()).collect::<Vec<_>>(),
         Err(_) => return Err(Verdict::DenyBadTarget),
     };
-    match resolution_verdict(&resolved, &config.targets) {
+    match resolution_verdict(&resolved, &config.entries, port) {
         Verdict::Allow => Ok(resolved[0]),
         other => Err(other),
     }
@@ -375,7 +405,7 @@ async fn handle_connect(
         Ok(h) => h,
         Err(_) => return forbidden(&mut stream, &config, &raw_host, port, Verdict::DenyBadTarget).await,
     };
-    let precheck = verdict_precheck(&host, port, &config.targets, &config.allowed_ports);
+    let precheck = verdict_precheck(&host, port, &config.entries);
     if precheck != Verdict::Allow {
         return forbidden(&mut stream, &config, &host, port, precheck).await;
     }
@@ -408,7 +438,7 @@ async fn forward_plain_http(
         Ok(h) => h,
         Err(_) => return forbidden(&mut stream, &config, &raw_host, port, Verdict::DenyBadTarget).await,
     };
-    let precheck = verdict_precheck(&host, port, &config.targets, &config.allowed_ports);
+    let precheck = verdict_precheck(&host, port, &config.entries);
     if precheck != Verdict::Allow {
         return forbidden(&mut stream, &config, &host, port, precheck).await;
     }
@@ -483,6 +513,13 @@ mod tests {
         entries.iter().map(|e| parse_egress_target(e).unwrap()).collect()
     }
 
+    fn proxy_entries(entries: &[&str]) -> Vec<ProxyEntry> {
+        targets(entries)
+            .into_iter()
+            .map(|target| ProxyEntry { target, ports: DEFAULT_PROXY_PORTS.to_vec() })
+            .collect()
+    }
+
     #[test]
     fn normalize_lowercases_strips_dot_and_renders_idna() {
         assert_eq!(normalize_host("PyPI.ORG.").unwrap(), "pypi.org");
@@ -532,32 +569,51 @@ mod tests {
     }
 
     #[test]
-    fn precheck_enforces_ports_before_anything() {
-        let t = targets(&["pypi.org"]);
-        assert_eq!(verdict_precheck("pypi.org", 443, &t, &[80, 443]), Verdict::Allow);
-        assert_eq!(verdict_precheck("pypi.org", 22, &t, &[80, 443]), Verdict::DenyPort, "ssh is not web egress");
-        assert_eq!(verdict_precheck("evil.com", 443, &t, &[80, 443]), Verdict::DenyNotAllowlisted);
+    fn precheck_enforces_per_entry_ports() {
+        let t = proxy_entries(&["pypi.org"]);
+        assert_eq!(verdict_precheck("pypi.org", 443, &t), Verdict::Allow);
+        assert_eq!(verdict_precheck("pypi.org", 22, &t), Verdict::DenyPort, "ssh is not web egress");
+        assert_eq!(verdict_precheck("evil.com", 443, &t), Verdict::DenyNotAllowlisted);
+    }
+
+    #[test]
+    fn per_entry_ports_are_the_target_not_a_global_list() {
+        // The scope shape: one target grants 8080, another only the web
+        // defaults. The port verdict must follow the entry the host
+        // actually matched — a global port list would leak one target's
+        // grant onto every other target.
+        let entries = vec![
+            ProxyEntry { target: parse_egress_target("lab.example.com").unwrap(), ports: vec![8080] },
+            ProxyEntry { target: parse_egress_target("pypi.org").unwrap(), ports: DEFAULT_PROXY_PORTS.to_vec() },
+        ];
+        assert_eq!(verdict_precheck("lab.example.com", 8080, &entries), Verdict::Allow);
+        assert_eq!(verdict_precheck("lab.example.com", 443, &entries), Verdict::DenyPort, "the engagement granted 8080, not the web");
+        assert_eq!(verdict_precheck("pypi.org", 8080, &entries), Verdict::DenyPort, "and the web target gains no 8080 in return");
+        assert_eq!(verdict_precheck("pypi.org", 443, &entries), Verdict::Allow);
     }
 
     #[test]
     fn forbidden_ip_guard_applies_to_literals_and_resolution() {
         // A wildcard allowlist does NOT exempt private space — that is
         // the entire rebinding point.
-        let any = targets(&["*"]);
-        assert_eq!(verdict_precheck("169.254.169.254", 80, &any, &[80]), Verdict::DenyForbiddenIp);
-        assert_eq!(verdict_precheck("127.0.0.1", 80, &any, &[80]), Verdict::DenyForbiddenIp);
+        let any = proxy_entries(&["*"]);
+        assert_eq!(verdict_precheck("169.254.169.254", 80, &any), Verdict::DenyForbiddenIp);
+        assert_eq!(verdict_precheck("127.0.0.1", 80, &any), Verdict::DenyForbiddenIp);
         // But an explicitly allowlisted IP literal is the user's informed
         // choice about the exact bytes.
-        let explicit = targets(&["127.0.0.1"]);
-        assert_eq!(verdict_precheck("127.0.0.1", 8080, &explicit, &[8080]), Verdict::Allow);
+        let explicit = proxy_entries(&["127.0.0.1"]);
+        assert_eq!(verdict_precheck("127.0.0.1", 80, &explicit), Verdict::Allow);
+        // Port discipline applies to the exemption too: an allowlisted
+        // loopback on the web ports is not consent to loopback on ssh.
+        assert_eq!(verdict_precheck("127.0.0.1", 22, &explicit), Verdict::DenyPort);
         // Resolution results: every IP must pass, and only explicit
         // Network entries exempt.
         assert_eq!(
-            resolution_verdict(&["8.8.8.8".parse().unwrap(), "127.0.0.1".parse().unwrap()], &any),
+            resolution_verdict(&["8.8.8.8".parse().unwrap(), "127.0.0.1".parse().unwrap()], &any, 80),
             Verdict::DenyForbiddenIp,
             "one bad answer in the list is enough — order must not matter"
         );
-        let net = targets(&["10.0.0.0/8"]);
-        assert_eq!(resolution_verdict(&["10.1.2.3".parse().unwrap()], &net), Verdict::Allow);
+        let net = proxy_entries(&["10.0.0.0/8"]);
+        assert_eq!(resolution_verdict(&["10.1.2.3".parse().unwrap()], &net, 443), Verdict::Allow);
     }
 }

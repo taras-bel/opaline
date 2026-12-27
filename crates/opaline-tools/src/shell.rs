@@ -372,6 +372,92 @@ impl Drop for ProxyAbort {
     }
 }
 
+/// Is the effective egress entry fully inside this scope target? The
+/// port grant travels with containment: only a scope target that covers
+/// the entry can lend it ports. Domain containment follows the same
+/// exact-or-subdomain rule as matching; network containment is
+/// longer-or-equal prefix plus a contained base address — the standard
+/// subnet test, no approximation.
+fn entry_within_scope(entry: &crate::sandbox_policy::EgressTarget, scope: &crate::sandbox_policy::EgressTarget) -> bool {
+    use crate::sandbox_policy::EgressTarget;
+    match (entry, scope) {
+        (EgressTarget::Domain(d), EgressTarget::Domain(s)) => {
+            d == s || (d.len() > s.len() + 1 && d.ends_with(s.as_str()) && d.as_bytes()[d.len() - s.len() - 1] == b'.')
+        }
+        (EgressTarget::Network(n), EgressTarget::Network(s)) => {
+            n.prefix_len() >= s.prefix_len() && s.contains(&n.network())
+        }
+        (EgressTarget::Any, EgressTarget::Any) => true,
+        _ => false,
+    }
+}
+
+/// Resolve the port surface each effective egress entry carries into the
+/// proxy. Without a scope every entry gets the web defaults — the same
+/// surface kern's filtering proxy enforces. With a scope the ports come
+/// from the scope targets containing the entry, unioned, with a scope
+/// target's empty port list meaning the web defaults (the restrictive
+/// O3-14 reading). An entry no scope target contains gets NOTHING —
+/// fail-closed, because its port grant is genuinely unknown.
+fn proxy_entries_with_ports(
+    targets: &[crate::sandbox_policy::EgressTarget],
+    profile: &crate::sandbox_policy::ShellProfile,
+) -> Vec<crate::egress_proxy::ProxyEntry> {
+    use crate::egress_proxy::{ProxyEntry, DEFAULT_PROXY_PORTS};
+    // Three states, not two: no scope at all (web defaults), an active
+    // scope (its port grants), and a scope id whose file no longer loads
+    // — expired, deleted, corrupted mid-engagement. The third must fail
+    // CLOSED: the entries were intersected into existence by that scope,
+    // and defaulting them open because the file went away inverts the
+    // failure direction a security boundary may never have.
+    enum ScopePorts {
+        NoScope,
+        Active(crate::security_scope::ActiveScope),
+        Unloadable,
+    }
+    let scope = match profile.scope_id.as_deref() {
+        None => ScopePorts::NoScope,
+        Some(id) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match crate::security_scope::load_active_scope(id, now) {
+                crate::security_scope::ScopeLoad::Active(scope) => ScopePorts::Active(scope),
+                _ => ScopePorts::Unloadable,
+            }
+        }
+    };
+    targets
+        .iter()
+        .map(|target| {
+            let ports = match &scope {
+                ScopePorts::NoScope => DEFAULT_PROXY_PORTS.to_vec(),
+                ScopePorts::Unloadable => Vec::new(),
+                ScopePorts::Active(scope) => {
+                    let mut union: Vec<u16> = Vec::new();
+                    for (scope_target, scope_ports) in &scope.targets {
+                        if entry_within_scope(target, scope_target) {
+                            let granted = if scope_ports.is_empty() {
+                                DEFAULT_PROXY_PORTS.to_vec()
+                            } else {
+                                scope_ports.clone()
+                            };
+                            for port in granted {
+                                if !union.contains(&port) {
+                                    union.push(port);
+                                }
+                            }
+                        }
+                    }
+                    union
+                }
+            };
+            ProxyEntry { target: target.clone(), ports }
+        })
+        .collect()
+}
+
 /// Compute the native network posture, spawning the per-command egress
 /// proxy when the posture needs one. The proxy is configured from THIS
 /// command's effective egress — per-command narrowing is the whole point
@@ -395,12 +481,9 @@ async fn native_network_and_proxy(
                         .map_err(|e| format!("effective egress entry {entry:?} failed to reparse — refusing closed: {e}"))?,
                 );
             }
-            // v1 port surface: the web defaults the kern-mediated path
-            // already converged on. Scope port plumbing into this decision
-            // is an O3-14/O3-15 integration follow-up.
+            let proxy_entries = proxy_entries_with_ports(&targets, profile);
             let config = std::sync::Arc::new(crate::egress_proxy::ProxyConfig {
-                targets,
-                allowed_ports: vec![80, 443],
+                entries: proxy_entries,
                 log: None,
             });
             let (listener, port) = crate::egress_proxy::bind()
@@ -1519,6 +1602,76 @@ mod tests {
         assert_eq!(classify_command("remove-item -recurse -force x"), RiskClass::Destructive);
         assert_eq!(classify_command("ri -Recurse -Force x"), RiskClass::Destructive);
         assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
+    }
+
+    #[test]
+    fn entry_within_scope_uses_exact_containment_rules() {
+        use crate::sandbox_policy::parse_egress_target;
+        let scope_net = parse_egress_target("10.0.0.0/8").unwrap();
+        let inside = parse_egress_target("10.1.0.0/16").unwrap();
+        let outside = parse_egress_target("10.0.0.0/7").unwrap();
+        let sibling = parse_egress_target("11.0.0.0/8").unwrap();
+        assert!(entry_within_scope(&inside, &scope_net), "longer prefix with contained base is inside");
+        assert!(!entry_within_scope(&outside, &scope_net), "shorter prefix reaches beyond the scope");
+        assert!(!entry_within_scope(&sibling, &scope_net));
+        let scope_dom = parse_egress_target("lab.example.com").unwrap();
+        let sub = parse_egress_target("app.lab.example.com").unwrap();
+        let evil = parse_egress_target("evillab.example.com").unwrap();
+        assert!(entry_within_scope(&scope_dom, &scope_dom));
+        assert!(entry_within_scope(&sub, &scope_dom));
+        assert!(!entry_within_scope(&evil, &scope_dom), "suffix without the dot boundary is not containment");
+        assert!(!entry_within_scope(&inside, &scope_dom), "kinds never cross-contain");
+    }
+
+    #[test]
+    fn proxy_entries_inherit_scope_ports_and_fail_closed_on_uncovered() {
+        use crate::sandbox_policy::{parse_egress_target, SandboxEgressPolicy};
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let config_tmp = tempfile::tempdir().unwrap();
+        let old = std::env::var("OPALINE_CONFIG_DIR").ok();
+        unsafe { std::env::set_var("OPALINE_CONFIG_DIR", config_tmp.path()) };
+        let scope = serde_json::json!({
+            "version": 1,
+            "scope_id": "eng1",
+            "engagement_note": "port plumbing test fixture",
+            "expires_at_unix": 4_000_000_000u64,
+            "targets": [
+                {"host_or_cidr": "lab.example.com", "ports": [8080]},
+                {"host_or_cidr": "10.0.0.0/24", "ports": []}
+            ],
+            "max_rate_per_sec": 10
+        });
+        std::fs::write(config_tmp.path().join("security-scope.json"), scope.to_string()).unwrap();
+
+        let mut profile = profile_for(
+            serde_json::json!({"command": "x", "sandbox": true}),
+            SandboxEgressPolicy::DenyByDefault,
+            &[],
+        );
+        profile.scope_id = Some("eng1".into());
+
+        let lab = parse_egress_target("lab.example.com").unwrap();
+        let entries = proxy_entries_with_ports(&[lab], &profile);
+        assert_eq!(entries[0].ports, vec![8080], "the engagement port grant reaches the proxy verbatim");
+
+        let net = parse_egress_target("10.0.0.0/24").unwrap();
+        let entries = proxy_entries_with_ports(&[net], &profile);
+        assert_eq!(entries[0].ports, vec![80, 443], "empty scope ports mean the web defaults");
+
+        let stranger = parse_egress_target("pypi.org").unwrap();
+        let entries = proxy_entries_with_ports(&[stranger], &profile);
+        assert!(entries[0].ports.is_empty(), "uncovered entries are denied-by-empty, not defaulted open");
+
+        profile.scope_id = None;
+        let any = parse_egress_target("pypi.org").unwrap();
+        let entries = proxy_entries_with_ports(&[any], &profile);
+        assert_eq!(entries[0].ports, vec![80, 443], "no scope means the kern-consistent web defaults");
+
+        match old {
+            Some(v) => unsafe { std::env::set_var("OPALINE_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("OPALINE_CONFIG_DIR") },
+        }
     }
 
     #[tokio::test]
