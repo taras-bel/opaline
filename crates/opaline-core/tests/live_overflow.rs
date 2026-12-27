@@ -33,19 +33,20 @@ async fn overflow_compaction_retry_chain_on_real_inference() {
     let sessions = opaline_core::SessionStore::new(store.clone());
     sessions.create_session("overflow-live", "w", "m", "full-auto").unwrap();
 
-    // The window under test is configured DOWN to 8192 tokens on DMR
-    // (docker model configure --context-size) — overflowing a 128k window
-    // would burn tens of minutes of prompt processing for the same
-    // evidence. Seed ~800 tokens across each of twelve messages: ~10k
-    // tokens total — over the window with the system prompt — while the
-    // compacted tail (4-5 messages, ~4k tokens) fits comfortably, so the
-    // retried request can genuinely succeed. Repetitive text tokenizes at
-    // a measured 3 chars/token on this model.
+    // The window under test is configured DOWN to 2048 tokens on DMR
+    // (docker model configure --context-size + unload first — configure
+    // only applies to newly-loaded instances). The window is deliberately
+    // tiny because preprocessing cost scales with the retried request's
+    // size, and on a GPU-contended machine a 4k-token retry costs minutes:
+    // same honest overflow chain, a fraction of the wall-clock. Seed ~200
+    // tokens across each of twelve messages: ~2.4k tokens total — over
+    // the window with the system prompt — while the compacted tail
+    // (a few small messages) fits comfortably.
     // The compressible payload must be TOOL RESULTS: compaction tombstones
     // them into evidence, while user text is deliberately never compressed
     // (it is the human's word). A realistic tool-heavy session it is —
     // twelve read rounds, each ~800 tokens of result payload.
-    let chunk = "abcdefgh ".repeat(266); // ~2.4KB ≈ 800 tokens per result
+    let chunk = "abcdefgh ".repeat(67); // ~600 chars ≈ 200 tokens per result at the measured 3 chars/token
     sessions.append_message("overflow-live", 1, &Message::user("survey the twelve data files")).unwrap();
     for i in 0..12 {
         let call = Message {
@@ -144,11 +145,11 @@ async fn giant_tail_result_is_elided_on_real_inference() {
     let sessions = opaline_core::SessionStore::new(store.clone());
     sessions.create_session("elide-live", "w", "m", "full-auto").unwrap();
 
-    // One giant fresh result: ~30k chars ≈ 10k tokens at the measured
-    // 3 chars/token — over the 8192 window BY ITSELF, sitting in the
+    // One giant fresh result: ~7.2k chars ≈ 2.4k tokens at the measured
+    // 3 chars/token — over the 2048 window BY ITSELF, sitting in the
     // newest-tail region compaction deliberately protects. If elision
     // does not fire, no retreat round can ever fit this transcript.
-    let giant = "abcdefgh ".repeat(3400); // ~30.6k chars
+    let giant = "abcdefgh ".repeat(800); // ~7.2k chars
     sessions.append_message("elide-live", 1, &Message::user("read the big log")).unwrap();
     sessions
         .append_message(

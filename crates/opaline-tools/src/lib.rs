@@ -5,6 +5,7 @@
 //! closes the output-cap loop. Tools never decide permissions themselves —
 //! they report a `RiskClass` and the runtime's permission engine adjudicates.
 
+pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
 
@@ -51,5 +52,7 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(cqs::CodeSearch),
         Arc::new(cqs::CodeGather),
         Arc::new(cqs::CodeImpact),
+        Arc::new(ast_grep::AstSearch),
+        Arc::new(ast_grep::AstReplace),
     ]
 }

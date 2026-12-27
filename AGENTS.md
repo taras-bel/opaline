@@ -27,6 +27,12 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **kern is the sandboxed-execution layer** (v0.63.7, `%LOCALAPPDATA%\kern\kern.exe`, own minimal WSL2 distro — independent of Docker Desktop entirely). The `shell` tool's `sandbox=true` runs commands in an ephemeral kern box with the workspace bind-mounted at /ws. Measured: warm box roundtrip ~130ms including the wsl.exe crossing; 9P bridge cost negligible at agent workloads — but host toolchain builds (cargo/npm) belong on the host regardless: inside the box is Linux sh, NOT Windows. The egress allowlist is real enforcement through kern's filtering proxy (verified live: allowlisted host passes, others refused). WSL path conversion: `D:\x` → `/mnt/d/x`; MSYS path mangling in git-bash eats `/mnt/...` unless MSYS_NO_PATHCONV=1.
 - Moonshot/Kimi notes: international endpoint is `https://api.moonshot.ai/v1` (the .cn endpoint rejects international keys). kimi-k3 does clean tool calling with reasoning split into reasoning tokens; prompt caching is automatic and reported in `prompt_tokens_details`.
 
+### DMR operational facts (2026-12-28)
+
+- **`docker model configure --context-size` applies only to NEWLY-LOADED instances** — a model already running keeps its old window, and `docker model ls` shows no hint either way. The reliable sequence: `docker model unload <model>` THEN configure THEN probe. A silent rc=0 means nothing by itself.
+- **Token density is pattern-dependent, not size-dependent**: 30000 chars of single-char repetition is ~3.7k tokens on gemma4, while `"abcdefgh "` repetition is ~3 chars/token. Overflow seeds must be verified by `usage.prompt_tokens` probe, never by byte-count estimates.
+- The llama.cpp overflow rejection is exact and machine-usable: `request (N tokens) exceeds the available context size (M tokens)` — the O2/O4 detector matches it verbatim.
+
 ## GUI state-machine lessons
 
 - **An unanswered permission card must never die on navigation** — `pending_permission = None` on a switch path used to drop the request into the void while the driver blocked on it forever. `repark_unanswered()` runs first in switch_workspace/switch_session; the FIFO drains on ANSWER (`answer_pending_permission`), not only on navigation. Regression lock: `ui_tests::unanswered_permission_survives_navigation_and_drains_on_answer`.
