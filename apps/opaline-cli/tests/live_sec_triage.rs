@@ -119,7 +119,7 @@ fn live_triage_smoke_on_real_inference() {
     // post-mortem access, and the path prints into the test log.
     let preserved = dir.path().to_path_buf();
     eprintln!("[live-triage] fixture preserved at {}", preserved.display());
-    let out_dir = dir.path().join("out");
+    let out_dir = preserved.join("out");
 
     let bin = env!("CARGO_BIN_EXE_opaline");
     let started = std::time::Instant::now();
@@ -128,7 +128,7 @@ fn live_triage_smoke_on_real_inference() {
             "sec-triage",
             "findings.json",
             "--repo",
-            dir.path().to_str().unwrap(),
+            preserved.to_str().unwrap(),
             "--votes",
             "1",
             "--out",
@@ -138,7 +138,7 @@ fn live_triage_smoke_on_real_inference() {
             "--model",
             "docker.io/ai/gemma4:latest",
         ])
-        .current_dir(dir.path())
+        .current_dir(&preserved)
         .output()
         .expect("the CLI binary must spawn");
     let elapsed = started.elapsed();
@@ -175,7 +175,7 @@ fn live_triage_smoke_on_real_inference() {
     // ledger — verdict, parse_error flag, and the first bytes of the raw
     // reply. This is what separates "the model disproved it" from "the
     // answer never parseable" — two different failures with different fixes.
-    let db_path = dir.path().join(".opaline").join("opaline.db");
+    let db_path = preserved.join(".opaline").join("opaline.db");
     if let Ok(conn) = rusqlite::Connection::open(&db_path) {
         let mut stmt = conn.prepare(
             "SELECT f.path, v.verdict, v.parse_error, substr(v.raw_json, 1, 220) FROM sec_votes v JOIN sec_findings f ON f.id = v.finding_id ORDER BY f.path"
@@ -193,6 +193,9 @@ fn live_triage_smoke_on_real_inference() {
     );
     // The spec's hard gate: zero misses of the reference defects.
     assert_eq!(real_missed, 0, "reference defect missed — the pipeline walked past a real bug");
+    // actually preserve the fixture — a printed path to a deleted
+    // directory is the same lie as a green skip
+    std::mem::forget(dir);
 }
 
 fn row_outcome(report_json: &str, file_stem: &str) -> String {
