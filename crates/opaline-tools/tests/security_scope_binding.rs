@@ -97,6 +97,66 @@ async fn scope_id_on_host_execution_is_rejected() {
 }
 
 #[tokio::test]
+async fn direct_out_of_scope_addressing_is_refused_before_launch() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let config_tmp = tempfile::tempdir().unwrap();
+    write_scope(config_tmp.path(), serde_json::json!([{"host_or_cidr": "neverssl.com", "ports": []}]));
+    let env = EnvRestore::capture(&["OPALINE_CONFIG_DIR"]);
+    env.set("OPALINE_CONFIG_DIR", &config_tmp.path().to_string_lossy());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    // No kern needed: the refusal happens before any launch decision, so
+    // even a command that never runs proves the boundary exists. The marker
+    // write inside the chained command must not happen either.
+    let out = Shell::default()
+        .execute(
+            serde_json::json!({
+                "command": "curl http://detectportal.firefox.com/ ; echo ran > precheck-ran.txt",
+                "sandbox": true,
+                "scope_id": "lab-1"
+            }),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "out-of-scope direct addressing must refuse: {}", out.content);
+    assert!(
+        out.content.contains("outside security scope"),
+        "the refusal must name the engagement boundary: {}",
+        out.content
+    );
+    assert!(!tmp.path().join("precheck-ran.txt").exists(), "the command ran despite the pre-check refusal");
+
+    // An inet_aton-encoded form of an out-of-scope address is the same
+    // target — the pre-check sees through the encoding. 10.9.9.9 is not
+    // in the engagement.
+    let out = Shell::default()
+        .execute(
+            serde_json::json!({"command": "nc 167774473 80", "sandbox": true, "scope_id": "lab-1"}),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "encoded out-of-scope target escaped: {}", out.content);
+
+    // Positive control: a command with no network addressing at all is not
+    // pre-check noise — it fails only because this machine may lack kern,
+    // never because of the scope.
+    let out = Shell::default()
+        .execute(serde_json::json!({"command": "echo plain > plain.txt", "sandbox": true, "scope_id": "lab-1"}), &mut ctx)
+        .await
+        .unwrap();
+    if out.is_error {
+        assert!(
+            !out.content.contains("outside security scope"),
+            "an addressless command was refused by the pre-check: {}",
+            out.content
+        );
+    }
+}
+
+#[tokio::test]
 async fn live_scope_intersection_is_enforced_by_kern() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let kern_ok = std::process::Command::new("kern")
@@ -130,11 +190,24 @@ async fn live_scope_intersection_is_enforced_by_kern() {
     env.set("OPALINE_CONFIG_DIR", &config_tmp.path().to_string_lossy());
 
     let tmp = tempfile::tempdir().unwrap();
+    // The out-of-scope probe host is hidden inside a workspace file and
+    // reaches the command only through substitution. That is deliberate:
+    // it exercises the spec's documented blind spot (the static pre-check
+    // cannot see computed addresses) so the REAL boundary — kern's proxy —
+    // is what this test measures. A pre-check-visible out-of-scope host is
+    // covered by the offline refusal test above.
+    std::fs::write(tmp.path().join("probe-in.txt"), "http://neverssl.com").unwrap();
+    std::fs::write(tmp.path().join("probe-out.txt"), "http://detectportal.firefox.com").unwrap();
     let mut ctx = ctx(&tmp);
+    // BOTH probes ride the same substitution mechanism: the in-scope probe
+    // succeeding proves substitution and networking work inside the box,
+    // which attributes the out-of-scope failure to the proxy and nothing
+    // else. Neither host is named in the command — the pre-check is blind
+    // to them by design, so only the real boundary is measured here.
     let out = Shell::default()
         .execute(
             serde_json::json!({
-                "command": "wget -q -T 10 -O /dev/null http://neverssl.com && echo scoped-ok || echo scoped-FAIL; wget -q -T 10 -O /dev/null http://detectportal.firefox.com && echo outside-LEAKED || echo outside-blocked",
+                "command": "wget -q -T 10 -O /dev/null \"$(cat /ws/probe-in.txt)\" && echo subst-scoped-ok || echo subst-scoped-FAIL; wget -q -T 10 -O /dev/null \"$(cat /ws/probe-out.txt)\" && echo outside-LEAKED || echo outside-blocked",
                 "sandbox": true,
                 "scope_id": "lab-1",
                 "timeout_ms": 60000
@@ -144,8 +217,8 @@ async fn live_scope_intersection_is_enforced_by_kern() {
         .await
         .unwrap();
     assert!(
-        out.content.contains("scoped-ok"),
-        "the scoped host must be reachable through the engagement: {}",
+        out.content.contains("subst-scoped-ok"),
+        "the scoped host must be reachable through the substitution probe — without it the negative half proves nothing: {}",
         out.content
     );
     assert!(

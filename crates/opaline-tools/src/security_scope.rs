@@ -219,7 +219,21 @@ pub fn apply_scope_input(profile: &mut crate::sandbox_policy::ShellProfile, args
         .map(|d| d.as_secs())
         .unwrap_or(0);
     match load_active_scope(scope_id, now) {
-        ScopeLoad::Active(scope) => apply_active_scope(profile, &scope),
+        ScopeLoad::Active(scope) => {
+            apply_active_scope(profile, &scope);
+            // The static pre-check rides the same refusal channel as
+            // malformed arguments: a command directly addressed outside
+            // the engagement dies before launch in every automation mode.
+            // kern's proxy remains the real boundary — this is the early,
+            // readable refusal the spec asks for.
+            let command = args.get("command").and_then(serde_json::Value::as_str).unwrap_or("");
+            if let crate::scope_precheck::PreCheck::Violation(reason) = crate::scope_precheck::scope_static_precheck(command, &scope) {
+                profile.argument_error = Some(match profile.argument_error.take() {
+                    Some(existing) => format!("{existing}; {reason}"),
+                    None => reason,
+                });
+            }
+        }
         ScopeLoad::Unavailable(reason) => {
             profile.argument_error = Some(match profile.argument_error.take() {
                 Some(existing) => format!("{existing}; security scope unavailable: {reason}"),
