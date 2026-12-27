@@ -111,14 +111,18 @@ impl Tool for Shell {
         // machines with git-bash, where `cmd /c` mangles embedded quotes so
         // badly that agents burn tool calls fighting it (observed live on
         // Kimi). Probe once per process; fall back to cmd without it.
-        let mut child = if profile.sandbox {
-            match sandbox_command(command, &args, ctx, &profile) {
-                Ok(cmd) => cmd,
+        let (mut child, proxy_task) = if profile.sandbox {
+            match sandbox_command(command, &args, ctx, &profile).await {
+                Ok(pair) => pair,
                 Err(msg) => return Ok(error_output(msg)),
             }
         } else {
-            shell_command(command)
+            (shell_command(command), None)
         };
+        // Bound for the rest of the function: the proxy lives exactly as
+        // long as the child it serves, on every exit path including
+        // spawn failure and timeout.
+        let _proxy_guard = ProxyAbort(proxy_task);
         // O3-16: scrub credential-shaped variables BEFORE anything else —
         // the command being approved is `npm test`, not the exfiltration,
         // and a child printing `env` must find nothing worth stealing.
@@ -354,12 +358,66 @@ fn kern_argv(
 /// chain we control. The box is ephemeral by kern's own default (`kern
 /// box` keeps nothing), so there is no cleanup debt regardless of how
 /// the run ends.
-fn sandbox_command(
+/// Abort-on-drop owner for the per-command egress proxy. JoinHandle::drop
+/// DETACHES rather than cancels, so every early-return path between
+/// construction and child reaping would leak a listening proxy bearing
+/// this command's policy. The guard makes cleanup structural.
+struct ProxyAbort(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for ProxyAbort {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Compute the native network posture, spawning the per-command egress
+/// proxy when the posture needs one. The proxy is configured from THIS
+/// command's effective egress — per-command narrowing is the whole point
+/// — and the returned task handle belongs to the caller, which aborts it
+/// the moment the child is reaped.
+async fn native_network_and_proxy(
+    profile: &crate::sandbox_policy::ShellProfile,
+) -> Result<(crate::native_sandbox::NativeNetwork, Option<tokio::task::JoinHandle<()>>), String> {
+    use crate::native_sandbox::NativeNetwork;
+    use crate::sandbox_policy::EgressDecision;
+    match &profile.effective_egress {
+        EgressDecision::NotApplicable => Err("native sandbox on a non-sandboxed profile is a wiring bug".into()),
+        EgressDecision::DenyAll => Ok((NativeNetwork::Offline, None)),
+        EgressDecision::Unrestricted => Ok((NativeNetwork::Unrestricted, None)),
+        EgressDecision::AllowList(entries) if entries.is_empty() => Ok((NativeNetwork::Offline, None)),
+        EgressDecision::AllowList(entries) => {
+            let mut targets = Vec::with_capacity(entries.len());
+            for entry in entries {
+                targets.push(
+                    crate::sandbox_policy::parse_egress_target(entry)
+                        .map_err(|e| format!("effective egress entry {entry:?} failed to reparse — refusing closed: {e}"))?,
+                );
+            }
+            // v1 port surface: the web defaults the kern-mediated path
+            // already converged on. Scope port plumbing into this decision
+            // is an O3-14/O3-15 integration follow-up.
+            let config = std::sync::Arc::new(crate::egress_proxy::ProxyConfig {
+                targets,
+                allowed_ports: vec![80, 443],
+                log: None,
+            });
+            let (listener, port) = crate::egress_proxy::bind()
+                .await
+                .map_err(|e| format!("cannot bind the loopback egress proxy: {e}"))?;
+            let task = tokio::spawn(crate::egress_proxy::serve(listener, config));
+            Ok((NativeNetwork::LoopbackProxy(port), Some(task)))
+        }
+    }
+}
+
+async fn sandbox_command(
     command: &str,
     args: &Value,
     ctx: &ToolContext,
     profile: &crate::sandbox_policy::ShellProfile,
-) -> Result<tokio::process::Command, String> {
+) -> Result<(tokio::process::Command, Option<tokio::task::JoinHandle<()>>), String> {
     if let Some(error) = &profile.argument_error {
         return Err(format!("invalid shell sandbox arguments: {error}"));
     }
@@ -380,12 +438,34 @@ fn sandbox_command(
             .into());
     }
     match backend {
-        crate::native_sandbox::SandboxBackend::Kern => kern_command(command, args, ctx, profile),
+        crate::native_sandbox::SandboxBackend::Kern => {
+            kern_command(command, args, ctx, profile).map(|cmd| (cmd, None))
+        }
         crate::native_sandbox::SandboxBackend::Seatbelt => {
-            crate::native_sandbox::seatbelt_command(command, &ctx.cwd, profile)
+            let (network, proxy) = native_network_and_proxy(profile).await?;
+            match crate::native_sandbox::seatbelt_command(command, &ctx.cwd, profile, network) {
+                Ok(cmd) => Ok((cmd, proxy)),
+                Err(e) => {
+                    // A constructor refusal after the proxy is up must not
+                    // leak the listener — same discipline as ProxyAbort.
+                    if let Some(task) = proxy {
+                        task.abort();
+                    }
+                    Err(e)
+                }
+            }
         }
         crate::native_sandbox::SandboxBackend::Bubblewrap => {
-            crate::native_sandbox::bwrap_command(command, &ctx.cwd, profile)
+            let (network, proxy) = native_network_and_proxy(profile).await?;
+            match crate::native_sandbox::bwrap_command(command, &ctx.cwd, profile, network) {
+                Ok(cmd) => Ok((cmd, proxy)),
+                Err(e) => {
+                    if let Some(task) = proxy {
+                        task.abort();
+                    }
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -1439,6 +1519,48 @@ mod tests {
         assert_eq!(classify_command("remove-item -recurse -force x"), RiskClass::Destructive);
         assert_eq!(classify_command("ri -Recurse -Force x"), RiskClass::Destructive);
         assert_eq!(classify_command("Remove-Item temp.txt"), RiskClass::Write);
+    }
+
+    #[tokio::test]
+    async fn native_network_mapping_matches_the_egress_decision() {
+        use crate::native_sandbox::NativeNetwork;
+        use crate::sandbox_policy::{EgressDecision, SandboxEgressPolicy};
+
+        fn with_egress(egress: EgressDecision) -> crate::sandbox_policy::ShellProfile {
+            let mut p = profile_for(
+                serde_json::json!({"command": "x", "sandbox": true}),
+                SandboxEgressPolicy::DenyByDefault,
+                &[],
+            );
+            p.effective_egress = egress;
+            p
+        }
+
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::DenyAll)).await.unwrap();
+        assert_eq!(net, NativeNetwork::Offline);
+        assert!(proxy.is_none(), "deny-all needs no proxy");
+
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(Vec::new()))).await.unwrap();
+        assert_eq!(net, NativeNetwork::Offline, "an empty intersection IS deny-all");
+        assert!(proxy.is_none());
+
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::Unrestricted)).await.unwrap();
+        assert_eq!(net, NativeNetwork::Unrestricted);
+        assert!(proxy.is_none(), "unrestricted enforcement is vacuous by user choice");
+
+        let (net, proxy) = native_network_and_proxy(&with_egress(EgressDecision::AllowList(vec!["pypi.org".into()])))
+            .await
+            .unwrap();
+        let NativeNetwork::LoopbackProxy(port) = net else {
+            panic!("a filtered allowlist must yield the proxy posture, got {net:?}");
+        };
+        assert!(proxy.is_some(), "the posture must come with the actual running proxy");
+        // The port is not just a number — a listener is really there.
+        let probe = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        assert!(probe.is_ok(), "the loopback proxy must be accepting on its port: {probe:?}");
+        if let Some(task) = proxy {
+            task.abort(); // detach-on-drop would leak the listener into the rest of the test process
+        }
     }
 
     fn profile_for(args: Value, mode: crate::sandbox_policy::SandboxEgressPolicy, allow: &[&str]) -> crate::sandbox_policy::ShellProfile {

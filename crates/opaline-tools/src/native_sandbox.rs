@@ -96,26 +96,6 @@ pub enum NativeNetwork {
     Unrestricted,
 }
 
-/// Map the O3-13 egress decision onto the native network posture. The
-/// filtered-online middle ground is honest about its missing piece: the
-/// loopback egress proxy is the next O3-15 slice, and until it exists a
-/// non-empty allowlist is an error, never a silent downgrade to either
-/// fully-open or silently-offline networking.
-pub fn network_mode_for(profile: &ShellProfile) -> Result<NativeNetwork, String> {
-    use crate::sandbox_policy::EgressDecision;
-    match &profile.effective_egress {
-        EgressDecision::NotApplicable => Err("native sandbox on a non-sandboxed profile is a wiring bug".into()),
-        EgressDecision::DenyAll => Ok(NativeNetwork::Offline),
-        EgressDecision::Unrestricted => Ok(NativeNetwork::Unrestricted),
-        EgressDecision::AllowList(list) if list.is_empty() => Ok(NativeNetwork::Offline),
-        EgressDecision::AllowList(_) => Err(
-            "native sandbox filtered online egress is not available yet — the O3-15 loopback egress proxy \
-             is a separate slice. Use sandbox_backend \"kern\" or a deny-by-default/unrestricted egress policy"
-                .into(),
-        ),
-    }
-}
-
 /// Inputs the SBPL profile needs beyond the ShellProfile: concrete host
 /// paths, already canonicalized to posix form. Keeping them explicit
 /// rather than read from the environment is what makes the generator pure.
@@ -379,17 +359,21 @@ fn bwrap_probe() -> bool {
 /// Build the seatbelt-wrapped command for macOS. Errors are fail-closed:
 /// a missing binary, an unrenderable path or a network posture v1 cannot
 /// enforce all refuse the execution rather than degrade it.
+/// `network` is decided by the caller: only the caller can know whether
+/// a loopback proxy is actually running on the port the posture names.
+/// Letting the constructor compute the posture internally was exactly
+/// the lie the spec forbids — an env proxy without the proxy.
 pub fn seatbelt_command(
     command: &str,
     workspace: &std::path::Path,
     profile: &ShellProfile,
+    network: NativeNetwork,
 ) -> Result<tokio::process::Command, String> {
     if !std::path::Path::new("/usr/bin/sandbox-exec").exists() {
         return Err("sandbox requested but /usr/bin/sandbox-exec is missing — it is a macOS built-in, \
              so this system cannot run the native seatbelt backend"
             .into());
     }
-    let network = network_mode_for(profile)?;
     let scratch = sandbox_scratch()?;
     let tmp = scratch.join("tmp");
     let paths = SeatbeltPaths {
@@ -413,6 +397,7 @@ pub fn bwrap_command(
     command: &str,
     workspace: &std::path::Path,
     profile: &ShellProfile,
+    network: NativeNetwork,
 ) -> Result<tokio::process::Command, String> {
     use std::sync::OnceLock;
     static VIABLE: OnceLock<bool> = OnceLock::new();
@@ -422,7 +407,6 @@ pub fn bwrap_command(
              or use sandbox_backend \"kern\""
             .into());
     }
-    let network = network_mode_for(profile)?;
     let scratch = sandbox_scratch()?;
     let paths = BwrapPaths {
         workspace: posix(&canonical(workspace))?,
@@ -657,42 +641,10 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "sh" || a == "-c"), "no shell layer in the sandbox invocation");
     }
 
-    // ---------- egress posture mapping ----------
-
-    fn profile_with_egress(egress: crate::sandbox_policy::EgressDecision) -> ShellProfile {
-        let mut p = profile(false);
-        p.effective_egress = egress;
-        p
-    }
-
     #[test]
-    fn allowlist_egress_is_an_honest_error_until_the_proxy_exists() {
-        use crate::sandbox_policy::EgressDecision;
-        let err = network_mode_for(&profile_with_egress(EgressDecision::AllowList(vec!["pypi.org".into()]))).unwrap_err();
-        assert!(err.contains("loopback egress proxy"), "the error names the missing slice: {err}");
-        assert!(err.contains("kern"), "and points at the working alternative: {err}");
-    }
-
-    #[test]
-    fn deny_all_and_empty_allowlist_map_to_offline() {
-        use crate::sandbox_policy::EgressDecision;
-        assert_eq!(network_mode_for(&profile_with_egress(EgressDecision::DenyAll)).unwrap(), NativeNetwork::Offline);
-        assert_eq!(
-            network_mode_for(&profile_with_egress(EgressDecision::AllowList(Vec::new()))).unwrap(),
-            NativeNetwork::Offline,
-            "an intersection that came out empty IS a deny-all semantically"
-        );
-    }
-
-    #[test]
-    fn unrestricted_egress_maps_to_unrestricted_network() {
-        use crate::sandbox_policy::EgressDecision;
-        assert_eq!(
-            network_mode_for(&profile_with_egress(EgressDecision::Unrestricted)).unwrap(),
-            NativeNetwork::Unrestricted
-        );
-        // And the shape is honest in both renderers: no proxy env vars are
-        // fabricated for a mode that does not use a proxy.
+    fn unrestricted_renders_honestly_in_both_backends() {
+        // No proxy env vars are fabricated for a mode that uses no proxy,
+        // and seatbelt never opens inbound even when egress is unrestricted.
         let argv = render_bwrap_argv(&profile(false), &bwrap_paths(NativeNetwork::Unrestricted));
         assert!(!argv.join(" ").contains("PROXY"), "unrestricted must not render proxy env: {argv:?}");
         assert!(argv.iter().any(|a| a == "--share-net"));

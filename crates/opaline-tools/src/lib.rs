@@ -9,6 +9,7 @@ pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
 pub mod sandbox_policy;
+pub mod egress_proxy;
 pub mod native_sandbox;
 pub mod nuclei_scan;
 pub mod scope_precheck;
