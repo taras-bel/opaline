@@ -34,3 +34,5 @@ pub use subagent::{SubagentTool, TASK_TOOL_NAME};
 pub use mentor::{detect_cli_mentors, detect_cli_mentors_in, mentor_prompt_section, model_injection, CliMentor, ConsultMentorTool, Mentor, MentorBackend, ModelMech, CONSULT_TOOL_NAME};
 pub mod sec_triage;
 pub mod sec_ledger;
+pub mod sec_verdict;
+pub mod sec_pipeline;
