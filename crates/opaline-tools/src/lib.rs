@@ -8,6 +8,7 @@
 pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
+pub mod sandbox_policy;
 
 /// The sandbox workspace-mount decision, exported for the permission
 /// layer's honesty note (which workspace mode the sandboxed command
@@ -29,6 +30,7 @@ pub mod search;
 pub mod shell;
 
 pub use framework::{cap_output, error_output, render, RiskClass, Tool, ToolContext, ToolOutput};
+pub use sandbox_policy::{effective_shell_profile, user_sandbox_policy, EgressDecision, SandboxEgressPolicy, SandboxPolicy, ShellProfile};
 pub use shell::classify_command;
 
 use std::sync::Arc;

@@ -4198,6 +4198,7 @@ dependencies = [
  "futures",
  "globset",
  "ignore",
+ "ipnet",
  "opaline-providers",
  "opaline-skills",
  "opaline-storage",

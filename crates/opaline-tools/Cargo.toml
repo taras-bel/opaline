@@ -23,6 +23,7 @@ reqwest.workspace = true
 futures.workspace = true
 globset = "0.4"
 base64 = "0.23.1"
+ipnet = "2.12.3"
 
 [dev-dependencies]
 tempfile = "3"
