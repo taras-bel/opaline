@@ -170,6 +170,7 @@ fn surface_fixture(
         contractor: false,
         provider_preset,
         models: models.iter().map(|m| (*m).to_string()).collect(),
+        auth: opaline_core::subscriptions::AuthStatus::Unknown,
     }
 }
 

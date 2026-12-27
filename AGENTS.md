@@ -6,6 +6,11 @@ Guidance for agents working in this repository. Project definition and the full 
 
 Opaline — a native Rust/cpui agentic development application. The workspace holds the agent runtime crates plus the GUI. `opencode-upstream/` is a read-only reference checkout (excluded from the workspace); `research/` holds study clones of other projects — never modify them, never copy their code (licenses: ELv2/GPL/Apache — ideas only).
 
+## CI-discipline hard-won lessons
+
+- **`cargo test -p <crate>` never compiles sibling crates** — a struct field added in opaline-core broke desktop test fixtures invisibly for five pushes; CI caught it red while every local run was green. Before pushing: `cargo check --workspace --tests` (cheap) even when only one crate looks touched. The O4-05 auth-field incident cost five red CI runs.
+- Snapshot diffs after a deliberate render change: inspect `.new.png` vs reference visually, confirm the diff IS the feature (auth badges, additive-accounting cost), then copy over. Cost numbers legitimately changed when usage accounting went additive — more input tokens counted honestly means higher reported cost.
+
 ## Verification rules (non-negotiable)
 
 - **Verification honesty, precisely**: unit tests pin pure logic and wire shapes (classifiers, serializers, journal math, codec framing) — scripted in-process providers and socket-level fixtures are legitimate there, because the edge under test is OUR half of a spec-defined wire. Product behavior and provider caprices are verified against real inference and real tool execution — a scripted provider cannot reproduce Kimi's streaming usage ordering or Windsurf's trailer semantics. **A skipped live test is never verification**: live scenarios print an `OPALINE-SKIP` marker when their key/tool is missing, CI summarizes what went unverified, and `OPALINE_LIVE_STRICT=1` converts a missing live environment into a panic. A fast green run with skips is a compile check, not a verification.
