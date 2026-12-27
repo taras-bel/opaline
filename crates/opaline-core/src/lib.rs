@@ -39,3 +39,5 @@ pub mod sec_pipeline;
 pub mod sec_threat_model;
 pub mod sec_run;
 pub mod sec_redact;
+pub mod sec_patch;
+pub mod sec_ladder;
