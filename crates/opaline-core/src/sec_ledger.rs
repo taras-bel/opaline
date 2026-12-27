@@ -108,6 +108,17 @@ impl SecLedger {
         Ok(row)
     }
 
+    /// Owning triage run for one finding. Variant discovery uses this so
+    /// class-copies enter the same ledger scope as their parent instead
+    /// of becoming orphaned rows in an unrelated patch run.
+    pub fn run_id_of(&self, finding_id: &str) -> anyhow::Result<String> {
+        Ok(self.store.lock().query_row(
+            "SELECT run_id FROM sec_findings WHERE id = ?1",
+            rusqlite::params![finding_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn status_of(&self, finding_id: &str) -> anyhow::Result<FindingStatus> {
         let s: String = self.store.lock().query_row(
             "SELECT status FROM sec_findings WHERE id = ?1",
@@ -329,6 +340,7 @@ mod ledger_tests {
         l.transition(&f2, FindingStatus::RetestPassedStaticOnly).unwrap();
         assert_eq!(l.status_of(&f2).unwrap(), FindingStatus::RetestPassedStaticOnly);
         assert_eq!(l.get_finding(&f2).unwrap().path, "src/b.rs");
+        assert_eq!(l.run_id_of(&f2).unwrap(), run, "variant candidates inherit the parent's triage scope");
     }
 
     #[test]

@@ -66,6 +66,19 @@ impl Framework {
     }
 }
 
+/// A compact redacted tail for corrective authoring feedback. The point
+/// is not evidence storage (the ladder owns that); it is to tell the
+/// author which concrete import/syntax/runner mistake the machine saw,
+/// instead of making it guess from a lossy one-word classification.
+fn output_tail(stdout: &str, stderr: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(stdout.lines().rev().take(18).collect::<Vec<_>>().into_iter().rev().map(|l| format!("stdout| {l}")));
+    lines.extend(stderr.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().map(|l| format!("stderr| {l}")));
+    let joined = lines.join("\n");
+    let truncated: String = joined.chars().take(2400).collect();
+    crate::sec_redact::redact_secrets(&truncated)
+}
+
 /// Parse the test-author child's contract lines. The child reports where
 /// it put the reproduction — machine-parseable, never implied:
 ///   TEST_FILE: relative/path/test_x.rs
@@ -308,28 +321,45 @@ where
                 // Run the probe with the full outcome, not just the bool —
                 // error-red and green are different diseases needing
                 // different medicine in the feedback.
-                let outcome = {
+                let probe = {
                     let exec = crate::sec_ladder::SystemExecutor;
                     match exec.run(&probe_cfg.repro.as_ref().unwrap().test_command, &probe_cfg.cwd, probe_cfg.timeout).await {
-                        Ok((code, stdout, stderr)) => Some(crate::sec_ladder::parse_outcome(framework.runner_kind(), &stdout, &stderr, code, &runnable)),
+                        Ok((code, stdout, stderr)) => Some((crate::sec_ladder::parse_outcome(framework.runner_kind(), &stdout, &stderr, code, &runnable), stdout, stderr)),
                         Err(_) => None,
                     }
                 };
-                match outcome {
-                    Some(crate::sec_patch::TestRunOutcome::TargetTestFailed) => {
+                match probe {
+                    Some((crate::sec_patch::TestRunOutcome::TargetTestFailed, _, _)) => {
                         contracted = Some((test_file_rel.clone(), resolved_name, runnable));
                         break;
                     }
-                    Some(crate::sec_patch::TestRunOutcome::TargetTestErrorred(err)) => {
+                    Some((crate::sec_patch::TestRunOutcome::TargetTestErrorred(err), stdout, stderr)) => {
                         feedback = Some(format!(
-                            "Your test CRASHES with {err} before it can test anything — the bug is in the TEST CODE ITSELF, not the oracle logic. Common cause: tempfile.TemporaryDirectory() yields a plain str, not a Path — wrap it: Path(tmpdir).parent. Fix the test so it runs to completion and FAILS by assertion on the current vulnerable code."
+                            "Your test CRASHES with {err} before it can test anything — the bug is in the TEST CODE ITSELF, not the oracle logic. Common cause: tempfile.TemporaryDirectory() yields a plain str, not a Path — wrap it: Path(tmpdir).parent. Runner output tail:\n{}\nFix the test so it runs to completion and FAILS by assertion on the current vulnerable code.",
+                            output_tail(&stdout, &stderr)
                         ));
                         eprintln!("[sec-patch] author attempt {attempt}: test crashes with {err} — broken test code, retrying");
                         continue;
                     }
+                    Some((crate::sec_patch::TestRunOutcome::CompileOrCollectionError, stdout, stderr)) => {
+                        feedback = Some(format!(
+                            "Your test does not even collect/compile, so it proves nothing. This is broken TEST CODE — read the target source file, copy the exact function/module names that actually exist, and fix the import or syntax. Runner output tail:\n{}",
+                            output_tail(&stdout, &stderr)
+                        ));
+                        eprintln!("[sec-patch] author attempt {attempt}: collection/compile error — broken test code, retrying");
+                        continue;
+                    }
+                    Some((crate::sec_patch::TestRunOutcome::RunnerError(err), stdout, stderr)) => {
+                        feedback = Some(format!(
+                            "The test runner itself failed before producing evidence: {err}. Fix the test or invocation shape; do not treat this as reproduction. Runner output tail:\n{}",
+                            output_tail(&stdout, &stderr)
+                        ));
+                        eprintln!("[sec-patch] author attempt {attempt}: runner error — no evidence, retrying");
+                        continue;
+                    }
                     _ => {
                         feedback = Some(format!(
-                            "Your test {runnable} PASSED (or errored) on the current vulnerable code — it does not reproduce the defect. The oracle is wrong: check WHERE the escaped canary actually lands relative to the extraction destination — '../' escapes exactly ONE directory level per component, and the canary lands inside the temp tree you control, so assert against a path INSIDE your TemporaryDirectory tree, never its parent. Rewrite the test so it FAILS by assertion on the current code. Keep the same contract lines."
+                            "Your test {runnable} PASSED on the current vulnerable code — it does not reproduce the defect. The oracle is wrong: check WHERE the escaped canary actually lands relative to the extraction destination — '../' escapes exactly ONE directory level per component, and the canary lands inside the temp tree you control, so assert against a path INSIDE your TemporaryDirectory tree, never its parent. Rewrite the test so it FAILS by assertion on the current code. Keep the same contract lines."
                         ));
                         eprintln!("[sec-patch] author attempt {attempt}: test green on vulnerable code — broken oracle, retrying");
                         continue;

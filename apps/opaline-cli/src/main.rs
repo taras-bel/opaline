@@ -13,7 +13,7 @@ mod fleet_cli;
 mod mcp;
 mod serve;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -3009,6 +3009,53 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     Ok(Some(md_path))
 }
 
+/// Insert mechanical variant hits into the O5-09 hypothesis ledger as
+/// CANDIDATES. They are never patched in this task's scope; the parent
+/// finding id (or an explicit-adhoc marker) is part of both payload and
+/// fingerprint so later triage can dedupe and batch them.
+fn record_variant_candidates(
+    ledger: &opaline_core::sec_ledger::SecLedger,
+    repo: &Path,
+    outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome,
+    parent_finding_id: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    if outcome.variants.is_empty() {
+        return Ok(vec![]);
+    }
+    let parent = parent_finding_id.unwrap_or("adhoc-explicit-finding");
+    let run_id = if let Some(id) = parent_finding_id {
+        ledger.run_id_of(id)?
+    } else {
+        let workspace_hash = opaline_core::sec_threat_model::sha256_hex(repo.to_string_lossy().as_bytes());
+        ledger.create_run(&workspace_hash, "patch-variant-discovery", "", "patch-variants")?
+    };
+    let mut ids = Vec::new();
+    for hit in &outcome.variants {
+        let rel = hit.path.strip_prefix(repo).unwrap_or(&hit.path).to_path_buf();
+        let fingerprint = opaline_core::sec_variant::variant_fingerprint(parent, &rel, hit.line);
+        let title = format!("variant candidate: `{}` at {}:{}", hit.matched_text, rel.display(), hit.line);
+        let payload = serde_json::json!({
+            "origin": opaline_core::sec_variant::variant_origin(parent),
+            "parent_finding_id": parent_finding_id,
+            "matched_text": hit.matched_text,
+            "path": rel.display().to_string(),
+            "line": hit.line,
+            "patch_terminal": outcome.report.terminal.as_str(),
+        });
+        let id = ledger.upsert_finding(
+            &run_id,
+            &fingerprint,
+            "sec-patch-variant",
+            &rel.display().to_string(),
+            hit.line,
+            &title,
+            &serde_json::to_string_pretty(&payload)?,
+        )?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 fn parse_poc_retest(
     poc_command: Option<String>,
     poc_command_json: Option<String>,
@@ -3160,7 +3207,7 @@ async fn sec_patch(
             async move {
             let system = "You write minimal security reproduction tests. No commentary beyond the contract.";
             let prompt = format!(
-                "Security defect report:\n{}\n\nWrite the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a temp directory — never real machine secrets, never external hosts. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
+                "Security defect report:\n{}\n\nFIRST read the target source file named in the report and copy the exact function/module names that physically exist — never invent an API such as `unpack` when the file defines another function. Write the MINIMAL test reproducing exactly this defect, in this project's existing test framework. Use a synthetic canary secret inside a temp directory — never real machine secrets, never external hosts. The assertion must express the SAFE postcondition (for example: the canary does NOT exist outside the allowed destination). Therefore the test FAILS on the current vulnerable code because the unsafe effect happens, and PASSES after a correct patch because that effect is absent. NEVER write the inverted oracle that asserts exploitation succeeded — such a test can never pass after the fix. Do not modify any project source file — only ADD the one test file. When done, report exactly these two lines and nothing else:\nTEST_FILE: <relative path from workspace root>\nTEST_NAME: <the exact test identifier — cargo full path / pytest node final segment / vitest test text>",
                 desc
             );
             let prompt = match &feedback {
@@ -3263,6 +3310,17 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         println!("ledger finding {id}: {}", final_status.as_str());
     }
 
+    // Mechanical variant hits are hypotheses, not patches: they enter
+    // the O5-09 ledger as candidates for independent triage. Recording
+    // failure is loud — silently dropping a known class-copy would make
+    // the sweep decorative rather than evidentiary.
+    let variant_ids = record_variant_candidates(
+        &sec_ledger,
+        &repo,
+        &outcome,
+        ledger_entry.as_ref().map(|(id, _)| id.as_str()),
+    )?;
+
     // The human-readable verdict: ladder table + honest terminal. The
     // diff is the user's to inspect and commit — never ours.
     println!("\n=== patch ladder result: {} ===", outcome.report.terminal.as_str());
@@ -3299,8 +3357,9 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     );
     if !outcome.variants.is_empty() {
         println!("\nvariant candidates — same construction elsewhere (NOT patched, triage them individually):");
-        for v in &outcome.variants {
-            println!("  {}:{}: {}", v.path.display(), v.line, v.matched_text);
+        for (i, v) in outcome.variants.iter().enumerate() {
+            let ledger_id = variant_ids.get(i).map(String::as_str).unwrap_or("<unrecorded>");
+            println!("  {}:{}: {} [ledger candidate {ledger_id}]", v.path.display(), v.line, v.matched_text);
         }
     }
     println!("\nThe diff is in your working tree, uncommitted. Review it line by line — ownership of the fix is yours.");
