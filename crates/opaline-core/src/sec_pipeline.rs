@@ -13,7 +13,6 @@ use crate::{AgentRuntime, PermissionHandler};
 use opaline_providers::Provider;
 use opaline_storage::Store;
 use opaline_tools::Tool;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The fan-out driver. Constructed once per triage run; cheap to clone
@@ -137,6 +136,7 @@ impl VerifierFanout {
 mod tests {
     use super::*;
     use opaline_providers::{CompletionRequest, EventStream, ProviderEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     /// Scripted verifier provider: vote index n answers per the script,

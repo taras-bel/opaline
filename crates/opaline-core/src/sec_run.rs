@@ -177,8 +177,15 @@ async fn complete_text(provider: &Arc<dyn Provider>, model: &str, prompt: &str) 
     let mut stream = provider.stream_completion(req).await?;
     let mut text = String::new();
     while let Some(ev) = stream.next().await {
-        if let opaline_providers::ProviderEvent::TextDelta(delta) = ev {
-            text.push_str(&delta);
+        match ev {
+            opaline_providers::ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+            // Done is the termination signal — NOT the stream's end. SSE
+            // connections stay open for reuse after [DONE], so a loop that
+            // waits for None hangs forever on a finished completion. The
+            // runtime drive loop has always broken on Done; this collector
+            // must too.
+            opaline_providers::ProviderEvent::Done { .. } => break,
+            _ => {}
         }
     }
     Ok(text)

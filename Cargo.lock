@@ -3982,6 +3982,7 @@ dependencies = [
  "opaline-tools",
  "opaline-vault",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
