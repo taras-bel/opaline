@@ -36,6 +36,14 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev \
             libdbus-1-dev
+      # bubblewrap is the O3-15 native Linux sandbox backend: the smoke
+      # tests in crates/opaline-tools/tests/native_sandbox_smoke.rs verify
+      # real kernel enforcement here, and without the package they degrade
+      # to a permanent OPALINE-SKIP — a verification hole masquerading as
+      # green. Ubuntu enables unprivileged user namespaces by default.
+      - name: Linux bubblewrap (native sandbox backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y bubblewrap
       # cargo build compiles bins/libs only — a broken TEST literal (the
       # classic missing-field struct literal after a config evolution) sails
       # through it and fails CI minutes later, or worse, sails through a
