@@ -32,3 +32,5 @@ pub use review::{compute_diff, dedup, parse_findings, passes_evidence_gate, run_
 pub use delegate::{DelegateTool, DELEGATE_TOOL_NAME};
 pub use subagent::{SubagentTool, TASK_TOOL_NAME};
 pub use mentor::{detect_cli_mentors, detect_cli_mentors_in, mentor_prompt_section, model_injection, CliMentor, ConsultMentorTool, Mentor, MentorBackend, ModelMech, CONSULT_TOOL_NAME};
+pub mod sec_triage;
+pub mod sec_ledger;

@@ -156,6 +156,52 @@ const MIGRATIONS: &[&str] = &[
         evicted_at INTEGER NOT NULL
     );
     "#,
+    // vN — security triage ledger (O5-09): runs, findings, per-vote rows.
+    // payload_json is redacted upstream before insert — secrets never
+    // reach these columns. votes carry the individual (finding, index)
+    // key so an interrupted tally never repays completed votes.
+    r#"
+    CREATE TABLE sec_runs (
+        id TEXT PRIMARY KEY,
+        workspace_hash TEXT NOT NULL,
+        scope_label TEXT NOT NULL DEFAULT '',
+        threat_model_sha256 TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'static',
+        phase_done INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE sec_findings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES sec_runs(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL,
+        rule_id TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL,
+        line INTEGER NOT NULL DEFAULT 0,
+        redacted_title TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'candidate',
+        severity_inputs_json TEXT,
+        severity_final TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_sec_findings_run ON sec_findings(run_id, status);
+    CREATE UNIQUE INDEX idx_sec_findings_fp ON sec_findings(run_id, fingerprint);
+
+    CREATE TABLE sec_votes (
+        finding_id TEXT NOT NULL REFERENCES sec_findings(id) ON DELETE CASCADE,
+        vote_index INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        threat_model_conflict INTEGER NOT NULL DEFAULT 0,
+        raw_json TEXT NOT NULL DEFAULT '',
+        parse_error INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        UNIQUE(finding_id, vote_index)
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
