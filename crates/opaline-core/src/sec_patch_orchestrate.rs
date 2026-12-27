@@ -121,6 +121,22 @@ pub fn extract_test_names(file_contents: &str, framework: Framework) -> Vec<Stri
     }
 }
 
+/// Pytest reproductions must use pytest's unique `tmp_path` root. The
+/// live ladder failure mode this prevents is subtle and expensive: a
+/// fixed canary immediately outside `tempfile.mkdtemp()` lands in the
+/// SHARED system temp parent, survives the failing run, and every later
+/// run fails on a stale artifact regardless of whether the patch works.
+/// That is not evidence — it is test-authored environmental contamination.
+fn pytest_repro_hygiene_error(contents: &str) -> Option<&'static str> {
+    if !contents.contains("tmp_path") {
+        return Some("pytest reproduction must use the built-in tmp_path fixture as its single controlled temporary root");
+    }
+    if contents.contains("tempfile.mkdtemp") || contents.contains("TemporaryDirectory") {
+        return Some("do not use tempfile.mkdtemp/TemporaryDirectory in the reproduction; create every experiment inside tmp_path so pytest gives each run a unique clean tree");
+    }
+    None
+}
+
 /// Resolve the reproductions real identity: the reported name wins when
 /// it exists in the file; exactly-one-test files are unambiguous even
 /// when the report was sloppy (the file is ground truth, not the report);
@@ -190,6 +206,33 @@ where
     async fn reattack(&mut self, diff: &str, finding_description: &str) -> anyhow::Result<String> {
         (self.run_once)(diff.to_string(), finding_description.to_string()).await
     }
+}
+
+/// Derive the cheap pattern-level variant template from the PRE-PATCH
+/// snapshot line when the caller did not provide a richer normalized
+/// pattern. The exact vulnerable operation is literalized, never treated
+/// as regex syntax — a user override remains the way to express a broader
+/// class pattern deliberately.
+fn derive_variant_pattern(
+    workspace: &Path,
+    snapshot: &crate::sec_snapshot::WorkspaceSnapshot,
+    patched_file: &Path,
+    patched_line: u32,
+) -> Option<String> {
+    if patched_line == 0 {
+        return None;
+    }
+    let rel = if patched_file.is_absolute() {
+        patched_file.strip_prefix(workspace).ok()?.to_path_buf()
+    } else {
+        patched_file.to_path_buf()
+    };
+    let before = std::fs::read_to_string(snapshot.snapshot_dir.join(rel)).ok()?;
+    let line = before.lines().nth((patched_line - 1) as usize)?.trim();
+    if line.len() < 6 {
+        return None;
+    }
+    Some(regex::escape(line))
 }
 
 /// Read-only repository baseline required by the spec. The hash-manifest
@@ -312,6 +355,15 @@ where
             continue;
         }
         let contents = std::fs::read_to_string(&test_file)?;
+        if framework == Framework::Pytest {
+            if let Some(hygiene) = pytest_repro_hygiene_error(&contents) {
+                feedback = Some(format!(
+                    "Reproduction hygiene violation: {hygiene}. A stale canary in the shared system temp directory is environmental contamination, not a measurable exploit transition. Rewrite the test accordingly and keep the contract lines."
+                ));
+                eprintln!("[sec-patch] author attempt {attempt}: {hygiene}");
+                continue;
+            }
+        }
         match resolve_test_identity(&test_file_rel, &test_name, &contents, framework) {
             Ok((resolved_name, runnable)) => {
                 if resolved_name != test_name {
@@ -434,6 +486,8 @@ where
         evidence_dir: Some(evidence_dir),
     };
 
+    let derived_variant_pattern = derive_variant_pattern(workspace, &snapshot, patched_file_hint, patched_line);
+
     // The diff is computed against the pre-authoring snapshot, not against
     // git HEAD: untracked repro tests are real diff entries, non-git
     // workspaces work identically, and user-dirty content already present
@@ -456,8 +510,8 @@ where
     // Variant sweep runs only when the ladder earned it — a failed patch
     // proves nothing about the class.
     let variants = if matches!(report.terminal, LadderTerminal::RetestPassed | LadderTerminal::RetestPassedStaticOnly) {
-        match variant_pattern {
-            Some(pat) => crate::sec_variant::variant_sweep(workspace, pat, patched_file_hint, patched_line).unwrap_or_default(),
+        match variant_pattern.map(str::to_string).or(derived_variant_pattern) {
+            Some(pat) => crate::sec_variant::variant_sweep(workspace, &pat, patched_file_hint, patched_line).unwrap_or_default(),
             None => vec![],
         }
     } else {
@@ -525,6 +579,28 @@ def test_b():
         // windows backslashes normalize in the nodeid
         let (_, r3) = resolve_test_identity("tests\test_unpack.py", "test_path_traversal_in_extract_archive", body, Framework::Pytest).unwrap();
         assert!(!r3.contains(92u8 as char), "{r3}");
+    }
+
+    #[test]
+    fn variant_pattern_derives_from_the_prepatch_snapshot_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/unpack.py"), "import os\n\n        target = os.path.join(dest, name)\n").unwrap();
+        let snap = crate::sec_snapshot::capture_workspace_snapshot(tmp.path(), &tmp.path().join(".opaline/test-snap")).unwrap();
+        let derived = derive_variant_pattern(tmp.path(), &snap, &tmp.path().join("src/unpack.py"), 3).unwrap();
+        assert_eq!(derived, regex::escape("target = os.path.join(dest, name)"));
+        assert!(regex::Regex::new(&derived).unwrap().is_match("target = os.path.join(dest, name)"));
+        assert!(derive_variant_pattern(tmp.path(), &snap, &tmp.path().join("src/unpack.py"), 0).is_none());
+    }
+
+    #[test]
+    fn pytest_hygiene_rejects_shared_temp_parent_canaries() {
+        let dirty = "import tempfile\n\ndef test_x():\n    root = tempfile.mkdtemp()\n    assert root\n";
+        assert!(pytest_repro_hygiene_error(dirty).is_some());
+        let shared_temp_even_with_tmp_path = "def test_x(tmp_path):\n    root = tempfile.mkdtemp()\n    assert root\n";
+        assert!(pytest_repro_hygiene_error(shared_temp_even_with_tmp_path).unwrap().contains("tempfile"));
+        let clean = "def test_x(tmp_path):\n    root = tmp_path / 'case'\n    assert root\n";
+        assert_eq!(pytest_repro_hygiene_error(clean), None);
     }
 
     #[tokio::test]

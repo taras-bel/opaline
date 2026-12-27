@@ -373,6 +373,23 @@ mod tests {
         assert_eq!(report.rounds.len(), 1);
     }
 
+    #[test]
+    fn sec_patch_write_tools_never_bypass_readonly_permissions() {
+        // The ladder deliberately uses the ordinary write_file/edit_file
+        // tools rather than a private patch channel. Therefore the ordinary
+        // permission engine is the security boundary: in ReadOnly the patch
+        // write is denied before the tool ever executes.
+        let engine = crate::permission::PermissionEngine::new(crate::permission::PermissionMode::ReadOnly);
+        assert!(matches!(
+            engine.check("write_file", &serde_json::json!({"path": "src/vuln.py", "content": "patch"}), opaline_tools::RiskClass::Write),
+            crate::permission::Verdict::Deny(_)
+        ));
+        assert!(matches!(
+            engine.check("read_file", &serde_json::json!({"path": "src/vuln.py"}), opaline_tools::RiskClass::Read),
+            crate::permission::Verdict::Allow
+        ));
+    }
+
     #[tokio::test]
     async fn accepted_no_failing_test_lane_is_explicit_and_static_only() {
         let tmp = tempfile::tempdir().unwrap();
