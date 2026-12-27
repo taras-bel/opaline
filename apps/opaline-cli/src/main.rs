@@ -3006,7 +3006,7 @@ async fn sec_patch(
 ) -> anyhow::Result<()> {
     let repo = repo.canonicalize()?;
     seed_security_skills(&repo);
-    let store = opaline_storage::Store::open(&repo.join(".opaline").join("opaline.db"))?;
+    let store = opaline_storage::Store::open(&repo)?;
     let sec_ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
 
     // Resolve the two legal input shapes before any inference: either an
