@@ -1198,10 +1198,14 @@ impl OpalineApp {
                     }
                 }
             }
-            // TensorHive picks the first free port in 8489..=8509 when its
-            // GUI spawns the engine (mobile/src-tauri/src/engine.rs), so one
-            // fixed URL cannot find it. Dead loopback ports refuse instantly;
-            // the short timeout guards a port that accepts but never answers.
+            // Onyxine (formerly TensorHive) picks the first free port in
+            // 8489..=8509 when its GUI spawns the engine, so one fixed URL
+            // cannot find it. Dead loopback ports refuse instantly; the
+            // short timeout guards a port that accepts but never answers.
+            // Existing user configs keyed on the legacy "tensorhive" id are
+            // NOT broken by this rename: a configured provider carries its
+            // own base_url, the id is only a label — the scan merely offers
+            // the canonical name to new configurations.
             for port in 8489u16..=8509 {
                 let base_url = format!("http://127.0.0.1:{port}/v1");
                 let probe = opaline_providers::registry::fetch_models(&base_url, None);
@@ -1210,8 +1214,8 @@ impl OpalineApp {
                 {
                     if !models.is_empty() {
                         found.push(settings::LocalCandidate {
-                            id: "tensorhive".into(),
-                            title: "TensorHive".into(),
+                            id: "onyxine".into(),
+                            title: "Onyxine".into(),
                             base_url,
                             models,
                         });
@@ -1235,7 +1239,7 @@ impl OpalineApp {
 /// disk-streaming engines (Colibri) and Kolibri setups usually serve.
 /// llama.cpp carries both of its own defaults: 9931 since v0.7.0 — what
 /// the Microsoft Store "llama.cpp Server" build and any fresh download
-/// serve — and 8080 for older builds still in the wild. TensorHive is
+/// serve — and 8080 for older builds still in the wild. Onyxine is
 /// scanned separately over its dynamic range (8489..=8509).
 pub(crate) const LOCAL_CANDIDATES: [(&str, &str, &str); 12] = [
     ("dmr", "Docker Model Runner", "http://127.0.0.1:12434/engines/v1"),

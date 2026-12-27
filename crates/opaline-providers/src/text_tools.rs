@@ -1,6 +1,6 @@
 //! Text-mode tool fallback for OpenAI-compatible servers that silently drop
 //! the structured `tools` field — local inference engines without native
-//! function-calling (tensorhive, older llama-server, exotic quant harnesses).
+//! function-calling (onyxine, older llama-server, exotic quant harnesses).
 //!
 //! The adapter is a pure wire transformation, opt-in per provider entry:
 //!
@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn antml_invoke_block_parses() {
         // the shape muse-glimmer actually emits when schemas are injected —
-        // measured live against the tensorhive server, do not "simplify" away
+        // measured live against the onyxine server, do not "simplify" away
         let emits = scan_all(&[
             r#"I'll list the files.
 

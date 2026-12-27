@@ -101,7 +101,7 @@ pub struct ProviderEntry {
     pub enabled: bool,
     /// Text-mode tool fallback for servers that silently drop the structured
     /// tools field (local engines without native function-calling, e.g.
-    /// tensorhive today): schemas inject into the system prompt and
+    /// onyxine today): schemas inject into the system prompt and
     /// function markup is parsed out of completion content into structured
     /// calls. Off by default — real OpenAI-compatible clouds must not pay
     /// the double-signaling cost.

@@ -1,6 +1,6 @@
 //! The mentor — a second brain in the same session.
 //!
-//! The shape of the idea: the executor is a small local model (tensorhive,
+//! The shape of the idea: the executor is a small local model (onyxine,
 //! llama.cpp — free, fast, weak). Left alone it loses the thread of hard
 //! tasks; a big model left alone spends premium tokens on grunt work it
 //! never needed to read. The hybrid: the executor drives tools and owns

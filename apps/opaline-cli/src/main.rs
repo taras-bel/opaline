@@ -74,7 +74,7 @@ enum Commands {
         #[arg(long)]
         duo_b: Option<String>,
         /// Text-mode tool fallback for servers that drop the structured
-        /// tools field (tensorhive and friends): schemas inject into the
+        /// tools field (onyxine and friends): schemas inject into the
         /// system prompt, function markup parses out of content.
         #[arg(long)]
         text_tools: bool,
@@ -158,13 +158,14 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Install or upgrade tensorhive (the user's own GGUF inference
-    /// engine) from its GitHub releases into the managed bin dir —
-    /// opaline's local-inference backend, same external-binary
-    /// discipline as the browser. tensorhive is pre-release software:
-    /// while no release is published the command says so honestly
+    /// Install or upgrade onyxine (the user's own GGUF inference
+    /// engine, formerly tensorhive) from its GitHub releases into the
+    /// managed bin dir — opaline's local-inference backend, same
+    /// external-binary discipline as the browser. onyxine is pre-release
+    /// software: while no release is published the command says so honestly
     /// instead of pretending.
-    TensorhiveInstall {
+    #[command(name = "onyxine-install", alias = "tensorhive-install")]
+    OnyxineInstall {
         /// Pin a release tag instead of latest, e.g. "v0.1.0".
         #[arg(long)]
         tag: Option<String>,
@@ -321,6 +322,23 @@ enum Commands {
     /// the provider-preset next step where a harness implies a
     /// subscription — zcode means a z.ai GLM plan behind it.
     Subscriptions,
+    /// Import external Codex-format subagent TOMLs into `.opaline/agents`
+    /// with the safety mapping: read-only by default, workspace-write only
+    /// behind the explicit flag, model pinning advisory-only.
+    SubagentsImport {
+        /// Directory of Codex .toml files (walked recursively).
+        dir: PathBuf,
+        /// Output directory for converted profiles.
+        #[arg(long, default_value = ".opaline/agents")]
+        out: PathBuf,
+        /// Overwrite existing profiles with colliding slugs.
+        #[arg(long)]
+        overwrite: bool,
+        /// Grant imported workspace-write roles write_file/edit_file/shell.
+        /// Without it they degrade to read-only with a loud warning.
+        #[arg(long)]
+        allow_workspace_write_import: bool,
+    },
     /// MCP server over stdio — exposes the fleet read surface to external
     /// agents (the supervisor pattern, §2.9).
     Mcp,
@@ -481,7 +499,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::CqsInstall { tag } => cqs_install(tag).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
-        Commands::TensorhiveInstall { tag } => tensorhive_install(tag).await,
+        Commands::OnyxineInstall { tag } => onyxine_install(tag).await,
         Commands::GameToolsInstall { pulsar_from } => game_tools_install(pulsar_from).await,
         Commands::GameDoctor => { game_doctor(); Ok(()) }
         Commands::VorkInstall { tag } => vork_install(tag).await,
@@ -523,6 +541,9 @@ async fn main() -> anyhow::Result<()> {
         },
         // Blocking by nature — stdin IS the transport; the async runtime
         // yields nothing here and the sync loop keeps framing simple.
+        Commands::SubagentsImport { dir, out, overwrite, allow_workspace_write_import } => {
+            subagents_import(&dir, &out, overwrite, allow_workspace_write_import)
+        }
         Commands::Mcp => mcp::serve_stdio(),
     }
 }
@@ -943,7 +964,7 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
 
     let staging = std::env::temp_dir().join(format!("opaline-obscura-install-{}", std::process::id()));
     std::fs::create_dir_all(&staging)?;
-    let archive = staging.join(wanted);
+    let archive = staging.join(&wanted);
     std::fs::write(&archive, &bytes)?;
 
     // bsdtar autodetects zip and tar.gz by content — one command shape
@@ -1079,66 +1100,90 @@ async fn cqs_install(tag: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Install or upgrade tensorhive from taras-bel/tensorhive releases.
+/// Install or upgrade onyxine from taras-bel/onyxine releases.
 /// CUDA is dlopen'd at runtime in that engine (libloading), so ONE
 /// binary per platform serves CPU-only and CUDA machines alike — no
 /// per-accelerator asset variants. The archive carries the engine and
 /// the GUI flat at its root; both land in the managed bin dir, and
 /// opaline's provider scan then finds the serving port on its own.
-async fn tensorhive_install(tag: Option<String>) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder().user_agent("opaline-tensorhive-install").build()?;
+async fn onyxine_install(tag: Option<String>) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder().user_agent("opaline-onyxine-install").build()?;
+    // T7-09 rebrand: the engine is now Onyxine, the GitHub repository is
+    // taras-bel/onyxine (the legacy taras-bel/tensorhive URL redirects, but
+    // redirects are a courtesy, not an API contract). During the transition
+    // window releases carry BOTH asset names — onyxine-* canonical plus
+    // byte-identical tensorhive-* aliases — so the canonical name is always
+    // tried first and the legacy alias is the fallback that keeps older
+    // releases installable.
     // releases/latest NEVER returns prereleases — it is a full-releases-only
-    // endpoint — and tensorhive publishes as prerelease by design. The list
+    // endpoint — and onyxine publishes as prerelease by design. The list
     // endpoint carries both kinds ordered newest-first; the newest non-draft
     // is the answer in both eras (prerelease-only today, full releases later).
     let release: serde_json::Value = match &tag {
         Some(t) => {
-            let api = format!("https://api.github.com/repos/taras-bel/tensorhive/releases/tags/{t}");
+            let api = format!("https://api.github.com/repos/taras-bel/onyxine/releases/tags/{t}");
             client.get(&api).send().await?.error_for_status()?.json().await?
         }
         None => {
             let list: serde_json::Value = client
-                .get("https://api.github.com/repos/taras-bel/tensorhive/releases?per_page=10")
+                .get("https://api.github.com/repos/taras-bel/onyxine/releases?per_page=10")
                 .send().await?.error_for_status()?.json().await?;
             list.as_array()
                 .and_then(|rs| rs.iter().find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false)))
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!(
-                    "no tensorhive release published yet — the engine is pre-release software. \
+                    "no onyxine release published yet — the engine is pre-release software. \
                      When a release lands it installs from here automatically; until then build \
-                     from source: https://github.com/taras-bel/tensorhive"
+                     from source: https://github.com/taras-bel/onyxine"
                 ))?
         }
     };
     let tag_name = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("unknown").to_string();
 
-    let wanted = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "tensorhive-x86_64-windows.zip"
+    // Canonical first, legacy alias as fallback: transition-era releases
+    // carry both, pre-rebrand releases carry only tensorhive-*, future
+    // releases will drop the alias. Matching either keeps every era
+    // installable with one code path.
+    let suffix = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-windows.zip"
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "tensorhive-x86_64-linux.tar.gz"
+        "x86_64-linux.tar.gz"
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "tensorhive-aarch64-macos.tar.gz"
+        "aarch64-macos.tar.gz"
     } else {
-        anyhow::bail!("no tensorhive asset mapping for this platform — install manually from the releases page");
+        anyhow::bail!("no onyxine asset mapping for this platform — install manually from the releases page");
     };
+    let candidates = [
+        format!("onyxine-{suffix}"),
+        format!("tensorhive-{suffix}"),
+    ];
 
-    let url = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|a| {
-                (a.get("name").and_then(|n| n.as_str()) == Some(wanted))
-                    .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(|s| s.to_string()))
-                    .flatten()
-            })
-        })
-        .ok_or_else(|| anyhow::anyhow!("release {tag_name} carries no {wanted} — the asset matrix may have changed"))?;
-    println!("[tensorhive-install] downloading {wanted} ({tag_name})");
+    let assets = release.get("assets").and_then(|a| a.as_array());
+    let mut url = None;
+    let mut wanted = candidates[0].clone();
+    'outer: for cand in &candidates {
+        if let Some(assets) = assets {
+            for a in assets {
+                if a.get("name").and_then(|n| n.as_str()) == Some(cand.as_str()) {
+                    url = a.get("browser_download_url").and_then(|u| u.as_str()).map(|s| s.to_string());
+                    wanted = cand.clone();
+                    if url.is_some() {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let url = url.ok_or_else(|| anyhow::anyhow!(
+        "release {tag_name} carries neither {} nor {} — the asset matrix may have changed",
+        candidates[0], candidates[1]
+    ))?;
+    println!("[onyxine-install] downloading {wanted} ({tag_name})");
     let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
 
-    let staging = std::env::temp_dir().join(format!("opaline-tensorhive-install-{}", std::process::id()));
+    let staging = std::env::temp_dir().join(format!("opaline-onyxine-install-{}", std::process::id()));
     std::fs::create_dir_all(&staging)?;
-    let archive = staging.join(wanted);
+    let archive = staging.join(&wanted);
     std::fs::write(&archive, &bytes)?;
 
     // bsdtar autodetects zip and tar.gz by content — same discipline as
@@ -1157,30 +1202,44 @@ async fn tensorhive_install(tag: Option<String>) -> anyhow::Result<()> {
     let mut placed = 0usize;
     for entry in walk_files(&staging)? {
         let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let wanted_file = name.starts_with("tensorhive") && name != wanted;
-        if !wanted_file {
+        // Transition-era archives carry onyxine-* binaries; legacy releases
+        // carry tensorhive-* ones — accept both prefixes so every era lands.
+        let is_payload = (name.starts_with("onyxine") || name.starts_with("tensorhive")) && name != wanted;
+        if !is_payload {
             continue;
         }
         if let Err(e) = std::fs::copy(&entry, bin_dir.join(&name)) {
-            eprintln!("[tensorhive-install] copy of {name} failed ({e}) — if tensorhive is running, kill it and re-run");
+            // The zombie trap is real here: a running engine holds its exe
+            // locked on Windows AND holds gigabytes of VRAM — and it may be
+            // running under EITHER name depending on when it was installed.
+            eprintln!("[onyxine-install] copy of {name} failed ({e}) — if onyxine or tensorhive is running, kill it and re-run");
         } else {
             placed += 1;
         }
     }
     let _ = std::fs::remove_dir_all(&staging);
 
-    let exe = bin_dir.join(if cfg!(windows) { "tensorhive.exe" } else { "tensorhive" });
-    if !exe.exists() {
-        anyhow::bail!("tensorhive binary missing after install — the archive layout may have changed in {tag_name}");
-    }
+    // Prefer the canonical binary, fall back to a legacy-era payload.
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["onyxine.exe", "tensorhive.exe"]
+    } else {
+        &["onyxine", "tensorhive"]
+    };
+    let exe = exe_names
+        .iter()
+        .map(|n| bin_dir.join(n))
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow::anyhow!(
+            "onyxine binary missing after install — the archive layout may have changed in {tag_name}"
+        ))?;
     // Proof, not hope: the installed binary must answer its version.
     match std::process::Command::new(&exe).arg("--version").output() {
         Ok(o) if o.status.success() => {
-            println!("[tensorhive-install] {placed} binaries into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
+            println!("[onyxine-install] {placed} binaries into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
         }
-        _ => println!("[tensorhive-install] {placed} binaries into {} — WARNING: --version probe failed", bin_dir.display()),
+        _ => println!("[onyxine-install] {placed} binaries into {} — WARNING: --version probe failed", bin_dir.display()),
     }
-    println!("next: tensorhive serve --model <gguf> — opaline's provider scan finds the port on its own");
+    println!("next: onyxine serve --model <gguf> — opaline's provider scan finds the port on its own");
     Ok(())
 }
 
@@ -2519,5 +2578,96 @@ async fn run_action(address: &str, action_str: &str, json: bool) -> anyhow::Resu
     // interactive permission prompts would defeat scripting. The blast
     // radius is one workspace directory, isolated by design.
     run_headless(address, &prompt, None, &PermissionMode::FullAuto, json).await
+}
+
+/// The read-only tool allowlist for imported roles, computed from the
+/// LIVE registry by the spec'd heuristic: tools whose empty-args risk is
+/// Read, minus the argument-dependent escalators (their empty-args risk
+/// understates what they become with the right args) and the runtime-only
+/// tools. Never a hand-written list — the registry is the truth and this
+/// drifts with it automatically.
+fn imported_read_tools() -> Vec<String> {
+    const EXCLUDED: &[&str] = &[
+        // argument-dependent escalation: empty-args risk says Read but the
+        // right args turn them write/destructive
+        "shell",
+        "container",
+        "ast_replace",
+        // runtime-wired, not really registry reads — the spec names them
+        "skill_use",
+        "task",
+        "memory_write",
+    ];
+    opaline_tools::default_tools()
+        .into_iter()
+        .filter(|t| t.risk(&serde_json::json!({})) == opaline_tools::RiskClass::Read)
+        .map(|t| t.name().to_string())
+        .filter(|n| !EXCLUDED.contains(&n.as_str()))
+        .collect()
+}
+
+fn subagents_import(
+    dir: &std::path::Path,
+    out: &std::path::Path,
+    overwrite: bool,
+    allow_workspace_write: bool,
+) -> anyhow::Result<()> {
+    if !dir.is_dir() {
+        anyhow::bail!("{} is not a directory", dir.display());
+    }
+    let read_tools = imported_read_tools();
+    println!("read-only toolset computed from the live registry: {}", read_tools.join(", "));
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let label = path.display().to_string();
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("FAIL {label}: unreadable: {e}");
+                    failed += 1;
+                    continue;
+                }
+            };
+            match opaline_core::agent_profiles::import_codex_profile(&text, &label, &read_tools, allow_workspace_write) {
+                Ok(outcome) => {
+                    std::fs::create_dir_all(out)?;
+                    let target = out.join(format!("{}.toml", outcome.slug));
+                    if target.exists() && !overwrite {
+                        eprintln!("SKIP {label}: slug '{}' already exists at {} — pass --overwrite to replace it deliberately", outcome.slug, target.display());
+                        skipped += 1;
+                        continue;
+                    }
+                    std::fs::write(&target, &outcome.toml_text)?;
+                    println!("OK   {label} -> {} ({} tools)", target.display(), outcome.toml_text.len());
+                    for w in &outcome.warnings {
+                        println!("     warning: {w}");
+                    }
+                    imported += 1;
+                }
+                Err(e) => {
+                    eprintln!("FAIL {label}: {e}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+    println!("done: {imported} imported, {skipped} skipped (collision), {failed} failed");
+    if imported > 0 {
+        println!("imported instruction text is MIT-licensed attribution matter — see the header comments in each generated file");
+    }
+    Ok(())
 }
 

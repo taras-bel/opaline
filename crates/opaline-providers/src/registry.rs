@@ -56,13 +56,17 @@ pub async fn fetch_models(base_url: &str, api_key: Option<&str>) -> anyhow::Resu
 /// of the known signatures appears, discovery can name the engine even
 /// when it runs on a nonstandard or shared port. Substring match on
 /// purpose: engines suffix their owners.
-const ENGINE_HINTS: [(&str, &str); 6] = [
+const ENGINE_HINTS: [(&str, &str); 8] = [
     ("ollama", "Ollama"),
     ("lmstudio", "LM Studio"),
     ("vllm", "vLLM"),
     ("sglang", "SGLang"),
     ("jan", "Jan"),
     ("koboldcpp", "KoboldCpp"),
+    // T7-09: both eras of the engine's self-identification — servers in the
+    // wild run either binary during the transition window.
+    ("onyxine", "Onyxine"),
+    ("tensorhive", "Onyxine"),
 ];
 
 /// Read the engine hint off a parsed /models body: the first model whose
@@ -70,6 +74,13 @@ const ENGINE_HINTS: [(&str, &str); 6] = [
 /// llama.cpp and friends don't announce themselves, and the port-guessed
 /// title stays in charge.
 pub fn engine_hint(body: &serde_json::Value) -> Option<&'static str> {
+    // T7-09: the canonical self-identification channel — the namespaced
+    // extension key the engine emits since the rebrand. `owned_by` cannot
+    // carry this meaning honestly (it names the model's owner, not the
+    // serving engine), so the vendor extension wins when present.
+    if body.get("x_onyxine").and_then(|x| x.get("engine")).and_then(|e| e.as_str()).is_some() {
+        return Some("Onyxine");
+    }
     for model in body.get("data")?.as_array()? {
         let owner = model.get("owned_by")?.as_str()?.to_lowercase();
         for (signature, title) in ENGINE_HINTS {
@@ -242,6 +253,24 @@ mod tests {
         let bare = serde_json::json!({"data": [{"id": "model"}]});
         assert_eq!(engine_hint(&bare), None);
         assert_eq!(engine_hint(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn engine_hint_prefers_vendor_extension_key() {
+        // T7-09: x_onyxine is the canonical channel — it must win even when
+        // owned_by says nothing, and must not confuse owner-strings.
+        let branded = serde_json::json!({
+            "data": [{"id": "qwen4-35b", "owned_by": "local"}],
+            "x_onyxine": {"engine": "onyxine", "version": "0.2.1"}
+        });
+        assert_eq!(engine_hint(&branded), Some("Onyxine"));
+
+        // Legacy builds emit no extension — owner-string fallback still
+        // covers the transition-era servers in the wild.
+        let legacy = serde_json::json!({
+            "data": [{"id": "qwen4-35b", "owned_by": "tensorhive"}]
+        });
+        assert_eq!(engine_hint(&legacy), Some("Onyxine"));
     }
 
     #[test]

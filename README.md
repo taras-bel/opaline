@@ -118,7 +118,7 @@ processes, never in the UI process.
 [latest release](https://github.com/taras-bel/opaline/releases) and run it.
 The CLI and desktop are embedded in the installer itself; the wizard places
 them with the studios content, writes shortcuts, extends the user PATH, and
-then downloads the managed tooling (obscura browser, ffmpeg, tensorhive)
+then downloads the managed tooling (obscura browser, ffmpeg, onyxine)
 through the freshly installed CLI — a clean machine ends up with the full
 battery in one pass. Headless mode for scripted setups:
 `opaline-setup --install-to <dir> [--no-shortcuts] [--no-path] [--tools]`.
@@ -137,7 +137,7 @@ behind it. `--no-tools` skips the downloads, `--tag vX` pins a release.
 ```powershell
 opaline browser-install      # the agent's web tools
 opaline ffmpeg-install       # video-studio render backend (windows)
-opaline tensorhive-install   # local inference engine
+opaline onyxine-install   # local inference engine
 ```
 
 ## Building
@@ -170,7 +170,7 @@ opaline reflect       # distill a finished session into the vault
 opaline promote       # promote a vault procedure into a project skill
 opaline serve         # fleet state as HTTP+JSON on loopback
 opaline mcp           # the fleet exposed to external agents over MCP stdio
-opaline browser-install / ffmpeg-install / tensorhive-install / editor-install  # managed tooling
+opaline browser-install / ffmpeg-install / onyxine-install / editor-install  # managed tooling
 opaline workspace / repo                                       # fleet management
 ```
 
