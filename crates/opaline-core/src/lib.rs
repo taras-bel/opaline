@@ -36,3 +36,4 @@ pub mod sec_triage;
 pub mod sec_ledger;
 pub mod sec_verdict;
 pub mod sec_pipeline;
+pub mod sec_threat_model;
