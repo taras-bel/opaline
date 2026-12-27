@@ -30,7 +30,7 @@ pub struct SnapshotDiff {
     pub warnings: Vec<String>,
 }
 
-fn excluded(rel: &Path) -> bool {
+pub(crate) fn excluded(rel: &Path) -> bool {
     const EXCLUDED: [&str; 8] = [
         ".git",
         ".opaline",
@@ -184,6 +184,40 @@ impl WorkspaceSnapshot {
         }
         SnapshotDiff { unified_diff: unified, changed_files, warnings }
     }
+}
+
+/// Copy the workspace into an isolated run directory for a dynamic PoC.
+/// `.opaline` is deliberately excluded: it is agent/evidence state, not
+/// project input, and excluding it also makes recursive-copy tricks
+/// impossible when the run directory itself lives under `.opaline`.
+/// Returns loud warnings for skipped oversized/unreadable files.
+pub fn copy_workspace_for_isolated_run(workspace: &Path, dest: &Path) -> anyhow::Result<Vec<String>> {
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+    std::fs::create_dir_all(dest)?;
+    let mut warnings = Vec::new();
+    let mut total = 0u64;
+    for path in opaline_tools::search::file_paths(workspace, MAX_FILES) {
+        let Some(rel) = rel_of(workspace, &path) else { continue };
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_FILE_BYTES {
+            warnings.push(format!("{} skipped: {len} bytes exceeds isolated-copy file cap", rel.display()));
+            continue;
+        }
+        if total + len > MAX_TOTAL_BYTES {
+            warnings.push(format!("{} skipped: isolated-copy total cap reached", rel.display()));
+            continue;
+        }
+        let target = dest.join(&rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::copy(&path, &target) {
+            Ok(_) => total += len,
+            Err(e) => warnings.push(format!("{} skipped: copy failed: {e}", rel.display())),
+        }
+    }
+    Ok(warnings)
 }
 
 #[cfg(test)]

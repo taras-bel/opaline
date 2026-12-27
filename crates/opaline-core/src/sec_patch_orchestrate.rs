@@ -5,7 +5,7 @@
 //! machine (SystemExecutor), never by the model, so no child can lie
 //! about a test result its own hands never ran.
 
-use crate::sec_ladder::{LadderConfig, RunnerKind, RungExecutor, SystemExecutor};
+use crate::sec_ladder::{LadderConfig, PocRetest, RunnerKind, RungExecutor, SystemExecutor};
 use crate::sec_patch::LadderTerminal;
 use crate::sec_patch_run::{drive_ladder, PatchTask, PatchWriter, ReAttacker};
 use std::path::Path;
@@ -220,6 +220,7 @@ pub async fn orchestrate_patch<A, AFut, P, PFut, R, RFut>(
     patched_file_hint: &Path,
     patched_line: u32,
     max_rounds: usize,
+    poc: Option<PocRetest>,
     author_test: A,
     patch_round: P,
     reattack: R,
@@ -292,7 +293,7 @@ where
                     test_command: framework.test_command(&runnable),
                     suite_command: framework.suite_command(),
                     runner: framework.runner_kind(),
-                    has_poc: false,
+                    poc: None,
                     max_rounds: 1,
                     cwd: workspace.to_path_buf(),
                     timeout: std::time::Duration::from_secs(300),
@@ -346,7 +347,7 @@ where
         test_command: framework.test_command(&runnable),
         suite_command: framework.suite_command(),
         runner: framework.runner_kind(),
-        has_poc: false, // dynamic PoC oracle wiring is a follow-up slice; honesty defaults low
+        poc,
         max_rounds,
         cwd: workspace.to_path_buf(),
         timeout: Duration::from_secs(600),
@@ -448,6 +449,7 @@ def test_b():
             Path::new("src/unpack.rs"),
             10,
             3,
+            None,
             |_| async { Ok("TEST_FILE: nonexistent/test.rs\nTEST_NAME: x".to_string()) },
             |_, _| async { Ok(true) },
             |_, _| async { Ok(String::new()) },

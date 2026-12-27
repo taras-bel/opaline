@@ -146,9 +146,15 @@ pub async fn drive_ladder(
             rounds.push(report);
             return Ok(LadderReport { terminal: term, rounds, preexisting_failures: baseline.failing_tests.clone(), prelude_evidence, evidence_dir: cfg.evidence_dir.clone() });
         }
-        let rungs_green = report.rung1.is_pass() && report.rung3.is_pass();
+        // Rung 2 is evidence when it runs: a still-detonating PoC is a
+        // patch failure even if the unit oracle and old suite are green.
+        // A skipped PoC remains acceptable but downgrades the terminal
+        // badge to static-only at the end.
+        let rungs_green = report.rung1.is_pass()
+            && !matches!(report.rung2, crate::sec_ladder::RungOutcome::Fail(_))
+            && report.rung3.is_pass();
         if !rungs_green {
-            last_failure = Some(format!("{:?} {:?}", report.rung1, report.rung3));
+            last_failure = Some(format!("{:?} {:?} {:?}", report.rung1, report.rung2, report.rung3));
             rounds.push(report);
             continue;
         }
@@ -202,12 +208,12 @@ pub async fn drive_ladder(
         } else {
             crate::sec_ladder::RungOutcome::Fail(rejection_reasons.join("; "))
         };
-        let poc_skipped = matches!(report.rung2, crate::sec_ladder::RungOutcome::Skipped(_));
+        let badge = terminal_badge(&report.rung2);
         let rung4_pass = report.rung4.is_pass();
         rounds.push(report);
         if rung4_pass {
             return Ok(LadderReport {
-                terminal: terminal_badge(cfg.has_poc, poc_skipped),
+                terminal: badge,
                 rounds,
                 preexisting_failures: baseline.failing_tests.clone(),
                 prelude_evidence,
@@ -237,11 +243,11 @@ mod tests {
 
     struct ScriptExec {
         /// scenarios keyed by invocation-count-independent matcher —
-        /// the test maps (command-contains, on-call-N) to outputs, where
-        /// N tracks PER PATTERN so the suite-vs-target discrimination
-        /// stays legible.
+        /// target/suite/PoC lanes stay distinct so an exit-zero oracle can
+        /// prove a real before/after transition rather than reuse suite bytes.
         target_outputs: Mutex<Vec<(i32, String)>>,
         suite_outputs: Mutex<Vec<(i32, String)>>,
+        poc_outputs: Mutex<Vec<(i32, String)>>,
     }
 
     impl ScriptExec {
@@ -249,7 +255,13 @@ mod tests {
             ScriptExec {
                 target_outputs: Mutex::new(target.into_iter().map(|(c, o)| (c, o.to_string())).collect()),
                 suite_outputs: Mutex::new(suite.into_iter().map(|(c, o)| (c, o.to_string())).collect()),
+                poc_outputs: Mutex::new(vec![]),
             }
+        }
+
+        fn with_poc(mut self, poc: Vec<(i32, &str)>) -> Self {
+            self.poc_outputs = Mutex::new(poc.into_iter().map(|(c, o)| (c, o.to_string())).collect());
+            self
         }
     }
 
@@ -269,6 +281,8 @@ mod tests {
             let joined = argv.join(" ");
             let (code, out) = if joined.contains("sec_repro") {
                 pop_front(&self.target_outputs)
+            } else if argv.first().map(|s| s.as_str()) == Some("poc") {
+                pop_front(&self.poc_outputs)
             } else {
                 pop_front(&self.suite_outputs)
             };
@@ -313,7 +327,14 @@ mod tests {
                 test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
                 suite_command: vec!["cargo".into(), "test".into()],
                 runner: RunnerKind::Cargo,
-                has_poc,
+                poc: if has_poc {
+                    Some(crate::sec_ladder::PocRetest {
+                        command: vec!["poc".into()],
+                        oracle: crate::sec_ladder::PocSuccessOracle::ExitZero,
+                    })
+                } else {
+                    None
+                },
                 max_rounds: 3,
                 cwd: dir.to_path_buf(),
                 timeout: Duration::from_secs(10),
@@ -440,16 +461,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_poc_path_earns_the_full_badge() {
+    async fn full_poc_transition_earns_the_full_badge() {
         let tmp = tempfile::tempdir().unwrap();
         let t = task(tmp.path(), true); // poc exists
-        let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
+        // Baseline PoC exits zero (exploit detonated); the same command in
+        // the patched isolated copy exits nonzero (oracle dead). Only that
+        // transition may earn the full badge.
+        let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)])
+            .with_poc(vec![(0, "exploit detonated"), (1, "blocked")]);
         let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
         let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
         let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
-        // poc exists but its oracle is not yet wired — rung2 skipped honestly,
-        // so even here the badge is static-only. The full badge waits for the
-        // oracle machinery; the test pins that honesty never inflates early.
-        assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(report.terminal, LadderTerminal::RetestPassed);
+        assert!(report.rounds[0].rung2.is_pass(), "{:?}", report.rounds[0].rung2);
+    }
+
+    #[tokio::test]
+    async fn still_detonating_poc_blocks_success_and_feeds_the_next_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = task(tmp.path(), true);
+        // Both baseline and post-patch executions exit zero: the exploit is
+        // still alive. Green unit tests must not launder that fact into a pass.
+        let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)])
+            .with_poc(vec![(0, "exploit detonated")]);
+        let mut writer = ScriptedWriter { attempts: 99, calls: 0 };
+        let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(report.terminal, LadderTerminal::LadderExhausted);
+        assert_eq!(writer.calls, 3);
+        assert!(report.rounds.iter().all(|r| format!("{:?}", r.rung2).contains("still reproduces")), "{:?}", report.rounds);
     }
 }

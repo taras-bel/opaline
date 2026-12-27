@@ -18,6 +18,29 @@ pub enum RunnerKind {
     Vitest,
 }
 
+/// What counts as the exploit succeeding when the recorded PoC is re-run.
+/// The oracle is deliberately inverted this way: rung 2 passes only when
+/// this success condition becomes FALSE after the patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PocSuccessOracle {
+    /// Exploit succeeded if stdout+stderr contains the marker.
+    OutputContains(String),
+    /// Exploit succeeded if this relative path exists inside the isolated
+    /// workspace copy after the command (canary/dump oracle).
+    PathExists(PathBuf),
+    /// Exploit succeeded if the command exits zero.
+    ExitZero,
+}
+
+#[derive(Debug, Clone)]
+pub struct PocRetest {
+    /// Exact argv — never a shell string. It runs in an isolated copy of
+    /// the workspace, first before patching (must detonate) and then in
+    /// each ladder round (must stop detonating).
+    pub command: Vec<String>,
+    pub oracle: PocSuccessOracle,
+}
+
 #[derive(Debug, Clone)]
 pub struct LadderConfig {
     /// The fail-to-pass test identifier (cargo path, pytest nodeid final
@@ -30,10 +53,10 @@ pub struct LadderConfig {
     /// Runs the package/module suite for regression comparison.
     pub suite_command: Vec<String>,
     pub runner: RunnerKind,
-    /// Whether a detonating PoC oracle exists for this finding. False
-    /// means rung 2 is honestly skipped and the terminal badge is
-    /// static-only — never silently full proof.
-    pub has_poc: bool,
+    /// The recorded PoC retest, if one exists. None means rung 2 is
+    /// honestly skipped and the terminal badge is static-only — never
+    /// silently full proof.
+    pub poc: Option<PocRetest>,
     /// Hard cap on full patch cycles — spec-fixed at 3.
     pub max_rounds: usize,
     pub cwd: PathBuf,
@@ -64,6 +87,10 @@ pub struct Baseline {
     pub failing_tests: Vec<String>,
     /// The TOCTOU pin: sha256 of the security test at capture time.
     pub security_test_sha: String,
+    /// Whether the recorded PoC detonated in the isolated pre-patch copy.
+    /// None means no PoC exists; Some(false) means rung 2 must remain an
+    /// honest skip because there was never a proven exploit transition.
+    pub poc_detonated: Option<bool>,
     /// Evidence for the baseline suite invocation itself.
     pub evidence: Vec<(String, PathBuf)>,
 }
@@ -221,6 +248,78 @@ fn command_evidence(
     Ok(Some((label.to_string(), path)))
 }
 
+pub struct PocRunReport {
+    pub exploit_success: bool,
+    pub detail: String,
+    pub evidence: Vec<(String, PathBuf)>,
+}
+
+fn oracle_path_valid(path: &Path) -> bool {
+    !path.is_absolute()
+        && path.components().all(|c| !matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+}
+
+/// Execute the recorded PoC in an isolated copy of the workspace. The
+/// copy is machine-created in the OS temp dir and removed after the run;
+/// evidence keeps the command output/oracle evaluation, not the mutable
+/// scratch tree. No shell is involved at any point.
+pub async fn run_poc_retest(
+    exec: &dyn RungExecutor,
+    cfg: &LadderConfig,
+    poc: &PocRetest,
+    label: &str,
+) -> anyhow::Result<PocRunReport> {
+    if poc.command.is_empty() {
+        anyhow::bail!("PoC command is empty");
+    }
+    if let PocSuccessOracle::PathExists(path) = &poc.oracle {
+        if !oracle_path_valid(path) {
+            anyhow::bail!("PoC path oracle must be a relative path inside the isolated workspace copy: {}", path.display());
+        }
+    }
+    let unique = format!(
+        "opaline-sec-poc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    );
+    let isolated = std::env::temp_dir().join(unique);
+    let result = async {
+        let copy_warnings = crate::sec_snapshot::copy_workspace_for_isolated_run(&cfg.cwd, &isolated)?;
+        let (code, stdout, stderr) = exec.run(&poc.command, &isolated, cfg.timeout).await?;
+        let mut evidence = Vec::new();
+        if let Some(item) = command_evidence(cfg, &format!("{label}-command"), &poc.command, code, &stdout, &stderr)? {
+            evidence.push(item);
+        }
+        let (exploit_success, oracle_detail) = match &poc.oracle {
+            PocSuccessOracle::OutputContains(marker) => {
+                let hit = stdout.contains(marker) || stderr.contains(marker);
+                (hit, format!("output-contains oracle marker {:?}: {}", marker, if hit { "present — exploit success" } else { "absent — exploit dead" }))
+            }
+            PocSuccessOracle::PathExists(rel) => {
+                let hit = isolated.join(rel).exists();
+                (hit, format!("path-exists oracle `{}`: {}", rel.display(), if hit { "present — exploit success" } else { "absent — exploit dead" }))
+            }
+            PocSuccessOracle::ExitZero => {
+                (code == 0, format!("exit-zero oracle: exit {code} — {}", if code == 0 { "exploit success" } else { "exploit dead" }))
+            }
+        };
+        let detail = if copy_warnings.is_empty() {
+            oracle_detail.clone()
+        } else {
+            format!("{oracle_detail}; isolated copy warnings: {}", copy_warnings.join("; "))
+        };
+        if let Some(dir) = &cfg.evidence_dir {
+            let body = format!("oracle detail: {detail}\nexploit_success: {exploit_success}\n");
+            let path = write_text_evidence(dir, &format!("{label}-oracle"), &body)?;
+            evidence.push((format!("{label}-oracle"), path));
+        }
+        Ok(PocRunReport { exploit_success, detail, evidence })
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&isolated);
+    result
+}
+
 fn round_report(
     round: usize,
     rung1: RungOutcome,
@@ -243,14 +342,25 @@ fn round_report(
 /// security test file is pinned by hash for TOCTOU.
 pub async fn capture_baseline(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<Baseline> {
     let (code, stdout, stderr) = exec.run(&cfg.suite_command, &cfg.cwd, cfg.timeout).await?;
-    let evidence = command_evidence(cfg, "baseline-suite", &cfg.suite_command, code, &stdout, &stderr)?.into_iter().collect();
+    let mut evidence: Vec<(String, PathBuf)> = command_evidence(cfg, "baseline-suite", &cfg.suite_command, code, &stdout, &stderr)?.into_iter().collect();
     let mut failing = failing_names(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
     // The security repro is EXPECTED red before the patch. It is not a
     // pre-existing suite failure for regression accounting: rung 3 judges
     // it directly, while baseline exists to protect the old suite only.
     failing.retain(|name| !runner_target_matches(cfg.runner, name, &cfg.target_test));
     let security_test_sha = file_sha256(&cfg.security_test_file)?;
-    Ok(Baseline { failing_tests: failing, security_test_sha, evidence })
+
+    // A recorded PoC must prove it detonates before patching. Otherwise
+    // there is no exploit transition for rung 2 to measure, and the honest
+    // result remains skipped_unproven_poc rather than a free pass.
+    let poc_detonated = if let Some(poc) = &cfg.poc {
+        let poc_run = run_poc_retest(exec, cfg, poc, "baseline-poc").await?;
+        evidence.extend(poc_run.evidence);
+        Some(poc_run.exploit_success)
+    } else {
+        None
+    };
+    Ok(Baseline { failing_tests: failing, security_test_sha, poc_detonated, evidence })
 }
 
 /// Step 0 proof: the security test MUST fail on unpatched code, and the
@@ -305,13 +415,21 @@ pub async fn evaluate_round(
         ));
     }
 
-    // Rung 2: PoC retest. No PoC ever existed → honest skip; the badge
-    // arithmetic happens at the terminal. A PoC that exists but has no
-    // wired oracle is NOT a pass — it is the other honest skip.
-    let rung2 = if cfg.has_poc {
-        RungOutcome::Skipped("poc_oracle_not_wired".into())
-    } else {
-        RungOutcome::Skipped("skipped_unproven_poc".into())
+    // Rung 2: PoC retest. The oracle must have detonated in baseline;
+    // then success means the SAME exploit-success condition no longer
+    // holds in a fresh isolated copy of the patched workspace.
+    let rung2 = match (&cfg.poc, baseline.poc_detonated) {
+        (None, _) => RungOutcome::Skipped("skipped_unproven_poc".into()),
+        (Some(_), Some(false) | None) => RungOutcome::Skipped("poc did not detonate before patch — no exploit transition to measure".into()),
+        (Some(poc), Some(true)) => {
+            let poc_run = run_poc_retest(exec, cfg, poc, &format!("round{round}-rung2-poc")).await?;
+            evidence.extend(poc_run.evidence);
+            if poc_run.exploit_success {
+                RungOutcome::Fail(format!("PoC still reproduces after patch: {}", poc_run.detail))
+            } else {
+                RungOutcome::Pass
+            }
+        }
     };
 
     // Rung 3: regression comparison against baseline.
@@ -357,8 +475,8 @@ pub async fn evaluate_round(
 /// claim. `no_dynamic_poc` is not a footnote — it downgrades the badge,
 /// because a patch that was never re-attacked by its own PoC has not
 /// proven the exploit dead.
-pub fn terminal_badge(has_poc: bool, rung2_skipped_unproven: bool) -> LadderTerminal {
-    if has_poc && !rung2_skipped_unproven {
+pub fn terminal_badge(rung2: &RungOutcome) -> LadderTerminal {
+    if rung2.is_pass() {
         LadderTerminal::RetestPassed
     } else {
         LadderTerminal::RetestPassedStaticOnly
@@ -439,7 +557,11 @@ mod tests {
             test_command: vec!["cargo".into(), "test".into(), "sec_repro".into()],
             suite_command: vec!["cargo".into(), "test".into()],
             runner: RunnerKind::Cargo,
-            has_poc,
+            poc: if has_poc {
+                Some(PocRetest { command: vec!["poc".into()], oracle: PocSuccessOracle::ExitZero })
+            } else {
+                None
+            },
             max_rounds: 3,
             cwd: dir.to_path_buf(),
             timeout: Duration::from_secs(30),
@@ -473,7 +595,7 @@ mod tests {
         let exec = FixtureExecutor::new(vec![
             ("test sec_repro", 0, GREEN, ""),
         ]);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), evidence: vec![] };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), poc_detonated: None, evidence: vec![] };
         // after the patch: target green but a DIFFERENT test went red
         let suite_red = "running 2 tests\ntest tests::sec_repro ... ok\ntest tests::old_feature ... FAILED\n\nfailures:\n    tests::old_feature\n\ntest result: FAILED. 1 passed; 1 failed\n";
         let exec2 = FixtureExecutor::new(vec![
@@ -523,7 +645,7 @@ mod tests {
     async fn mutated_security_test_voids_everything() {
         let tmp = tempfile::tempdir().unwrap();
         let config = cfg(tmp.path(), false);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), evidence: vec![] };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), poc_detonated: None, evidence: vec![] };
         // the model quietly weakens the repro test between rounds
         std::fs::write(&config.security_test_file, "// weakened assert — the cheat\n").unwrap();
         let exec = FixtureExecutor::new(vec![]);
@@ -533,10 +655,10 @@ mod tests {
 
     #[tokio::test]
     async fn no_poc_means_static_only_badge_never_full_proof() {
-        assert_eq!(terminal_badge(false, true), LadderTerminal::RetestPassedStaticOnly);
-        assert_eq!(terminal_badge(true, false), LadderTerminal::RetestPassed);
+        assert_eq!(terminal_badge(&RungOutcome::Skipped("skipped_unproven_poc".into())), LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(terminal_badge(&RungOutcome::Pass), LadderTerminal::RetestPassed);
         // a poc that exists but was skipped-unproven still downgrades
-        assert_eq!(terminal_badge(true, true), LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(terminal_badge(&RungOutcome::Skipped("poc did not detonate".into())), LadderTerminal::RetestPassedStaticOnly);
     }
 
     #[test]

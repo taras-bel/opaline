@@ -34,6 +34,22 @@ pub fn grep_paths(root: &std::path::Path, regex: &regex::Regex, cap: usize) -> V
     matches
 }
 
+/// Library-level file discovery without a UTF-8 requirement. Isolated PoC
+/// copies need binary fixtures too; snapshot diffing uses text_file_paths.
+pub fn file_paths(root: &std::path::Path, cap: usize) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in WalkBuilder::new(root).hidden(false).build().flatten() {
+        if out.len() >= cap {
+            break;
+        }
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Library-level UTF-8 text file discovery with the same gitignore-aware
 /// walker semantics as grep. Security snapshotting uses this to build a
 /// manifest without shelling out or inventing a second ignore engine.

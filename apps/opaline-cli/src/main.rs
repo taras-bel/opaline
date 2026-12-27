@@ -404,6 +404,21 @@ enum Commands {
         /// Max full patch cycles before the honest exhausted stop.
         #[arg(long, default_value = "3")]
         max_rounds: usize,
+        /// Recorded PoC argv as a simple whitespace-separated command (no shell operators/quoting). Runs only in an isolated workspace copy.
+        #[arg(long)]
+        poc_command: Option<String>,
+        /// Recorded PoC argv as a JSON array — exact form for arguments containing spaces. Overrides --poc-command.
+        #[arg(long)]
+        poc_command_json: Option<String>,
+        /// Exploit-success oracle: stdout/stderr contains this marker.
+        #[arg(long)]
+        poc_success_output_contains: Option<String>,
+        /// Exploit-success oracle: this relative path exists inside the isolated copy after the PoC.
+        #[arg(long)]
+        poc_success_path_exists: Option<PathBuf>,
+        /// Exploit-success oracle: the PoC command exits zero.
+        #[arg(long)]
+        poc_success_exit_zero: bool,
         /// Model id passed to the endpoint.
         #[arg(long, default_value = "qwen3")]
         model: String,
@@ -625,8 +640,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
-        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, model, base_url, kind, api_key } => {
-            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, &model, &base_url, &kind, api_key).await
+        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, model, base_url, kind, api_key } => {
+            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2987,6 +3002,49 @@ fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchO
     Ok(Some(md_path))
 }
 
+fn parse_poc_retest(
+    poc_command: Option<String>,
+    poc_command_json: Option<String>,
+    output_contains: Option<String>,
+    path_exists: Option<PathBuf>,
+    exit_zero: bool,
+) -> anyhow::Result<Option<opaline_core::sec_ladder::PocRetest>> {
+    let argv = if let Some(json) = poc_command_json {
+        let value: serde_json::Value = serde_json::from_str(&json)?;
+        let arr = value.as_array().ok_or_else(|| anyhow::anyhow!("--poc-command-json must be a JSON array of strings"))?;
+        let argv: Vec<String> = arr
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| anyhow::anyhow!("--poc-command-json must contain only strings")))
+            .collect::<anyhow::Result<_>>()?;
+        Some(argv)
+    } else {
+        poc_command.map(|cmd| cmd.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    };
+    let oracle_count = output_contains.is_some() as usize + path_exists.is_some() as usize + exit_zero as usize;
+    match (&argv, oracle_count) {
+        (None, 0) => return Ok(None),
+        (None, _) => anyhow::bail!("PoC oracle flags require --poc-command or --poc-command-json"),
+        (Some(_), 0) => anyhow::bail!("a recorded PoC requires exactly one exploit-success oracle flag"),
+        (Some(_), n) if n > 1 => anyhow::bail!("choose exactly one PoC exploit-success oracle, not {n}"),
+        _ => {}
+    }
+    let argv = argv.unwrap();
+    if argv.is_empty() || argv[0].is_empty() {
+        anyhow::bail!("PoC argv must not be empty");
+    }
+    if argv.iter().any(|arg| matches!(arg.as_str(), "|" | "||" | "&" | "&&" | ";" | ">" | ">>" | "<")) {
+        anyhow::bail!("PoC argv is executed without a shell; shell operators are rejected rather than silently inert");
+    }
+    let oracle = if let Some(marker) = output_contains {
+        opaline_core::sec_ladder::PocSuccessOracle::OutputContains(marker)
+    } else if let Some(path) = path_exists {
+        opaline_core::sec_ladder::PocSuccessOracle::PathExists(path)
+    } else {
+        opaline_core::sec_ladder::PocSuccessOracle::ExitZero
+    };
+    Ok(Some(opaline_core::sec_ladder::PocRetest { command: argv, oracle }))
+}
+
 /// The sec-patch orchestrator (O5-10). The children EDIT files; the
 /// machine runs the tests. Nothing ever commits — the final diff and
 /// the ladder table are presented to the human, ownership stays human.
@@ -2999,12 +3057,18 @@ async fn sec_patch(
     variant_pattern: Option<&str>,
     repo: &PathBuf,
     max_rounds: usize,
+    poc_command: Option<String>,
+    poc_command_json: Option<String>,
+    poc_success_output_contains: Option<String>,
+    poc_success_path_exists: Option<PathBuf>,
+    poc_success_exit_zero: bool,
     model: &str,
     base_url: &str,
     kind: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
     let repo = repo.canonicalize()?;
+    let poc = parse_poc_retest(poc_command, poc_command_json, poc_success_output_contains, poc_success_path_exists, poc_success_exit_zero)?;
     seed_security_skills(&repo);
     let store = opaline_storage::Store::open(&repo)?;
     let sec_ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
@@ -3164,6 +3228,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         &repo.join(&file_owned),
         line_effective,
         max_rounds,
+        poc,
         author_test,
         patch_round,
         reattack,

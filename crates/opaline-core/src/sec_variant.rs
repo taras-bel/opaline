@@ -27,6 +27,14 @@ pub fn variant_sweep(workspace: &Path, pattern: &str, patched_file: &Path, patch
     let canonical_patched = patched_file.canonicalize().unwrap_or_else(|_| patched_file.to_path_buf());
     let mut out = Vec::new();
     for (path, line, text) in hits {
+        // Machine evidence/baseline copies are not project variants. The
+        // sweep judges the user's source tree only; otherwise a successful
+        // run reports its own diff logs and snapshot copies as findings.
+        if let Ok(rel) = path.strip_prefix(workspace) {
+            if crate::sec_snapshot::excluded(rel) {
+                continue;
+            }
+        }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
         // Exclusion is (file AND line), not file alone: the patched file
         // may legitimately contain OTHER copies of the pattern away from
@@ -128,6 +136,19 @@ mod tests {
         let after = pin_variant_files(&hits);
         assert_eq!(before, after, "variant pins moved — something edited what it must only report");
         assert!(!before.is_empty());
+    }
+
+    #[test]
+    fn sweep_ignores_machine_evidence_and_snapshot_copies() {
+        let tmp = fixture_workspace();
+        let root = tmp.path();
+        let vuln = "let q = format!(\"SELECT * FROM users WHERE id = {}\", id);";
+        std::fs::create_dir_all(root.join(".opaline/sec-patch/run-x/baseline-files/src")).unwrap();
+        std::fs::write(root.join(".opaline/sec-patch/run-x/baseline-files/src/copy.rs"), format!("{vuln}\n")).unwrap();
+        std::fs::write(root.join(".opaline/sec-patch/run-x/round1-diff.log"), format!("{vuln}\n")).unwrap();
+        let pattern = r#"format!\("SELECT \* FROM users"#;
+        let hits = variant_sweep(root, pattern, &root.join("patched.rs"), 1).unwrap();
+        assert!(hits.iter().all(|h| !h.path.display().to_string().contains(".opaline")), "machine evidence self-reported as variants: {hits:?}");
     }
 
     #[test]
