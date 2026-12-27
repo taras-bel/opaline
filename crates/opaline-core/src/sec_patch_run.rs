@@ -81,6 +81,13 @@ pub trait ReAttacker: Send {
     async fn reattack(&mut self, diff: &str, finding_description: &str) -> anyhow::Result<String>;
 }
 
+/// Count files in a unified diff. The spec's simplification heuristic
+/// uses `>3 files` as a mechanical over-breadth signal; semantic line
+/// ownership still belongs to the independent reviewer.
+pub fn diff_file_count(diff: &str) -> usize {
+    diff.lines().filter(|l| l.starts_with("diff --git ")).count()
+}
+
 /// What the driver needs beyond the ladder config.
 pub struct PatchTask {
     pub cfg: LadderConfig,
@@ -106,14 +113,19 @@ pub async fn drive_ladder(
 ) -> anyhow::Result<LadderReport> {
     let cfg = &task.cfg;
     let baseline = capture_baseline(exec, cfg).await?;
+    let mut prelude_evidence = baseline.evidence.clone();
 
     // Step 0 — the reproduction contract. No proof, no patch: the tree
     // is never touched for a finding the test cannot demonstrate.
-    if !crate::sec_ladder::verify_fail_to_pass(exec, cfg).await? {
+    let (reproduces, step0_evidence) = crate::sec_ladder::verify_fail_to_pass(exec, cfg).await?;
+    prelude_evidence.extend(step0_evidence);
+    if !reproduces {
         return Ok(LadderReport {
             terminal: LadderTerminal::TestDoesNotReproduce,
             rounds: vec![],
             preexisting_failures: baseline.failing_tests.clone(),
+            prelude_evidence,
+            evidence_dir: cfg.evidence_dir.clone(),
         });
     }
 
@@ -125,12 +137,14 @@ pub async fn drive_ladder(
                 terminal: LadderTerminal::LadderExhausted,
                 rounds,
                 preexisting_failures: baseline.failing_tests.clone(),
+                prelude_evidence,
+                evidence_dir: cfg.evidence_dir.clone(),
             });
         }
-        let (report, terminal) = evaluate_round(exec, cfg, &baseline, round).await?;
+        let (mut report, terminal) = evaluate_round(exec, cfg, &baseline, round).await?;
         if let Some(term) = terminal {
             rounds.push(report);
-            return Ok(LadderReport { terminal: term, rounds, preexisting_failures: baseline.failing_tests.clone() });
+            return Ok(LadderReport { terminal: term, rounds, preexisting_failures: baseline.failing_tests.clone(), prelude_evidence, evidence_dir: cfg.evidence_dir.clone() });
         }
         let rungs_green = report.rung1.is_pass() && report.rung3.is_pass();
         if !rungs_green {
@@ -142,28 +156,70 @@ pub async fn drive_ladder(
         // Rungs 1-3 green — the right to rung 4 is earned. The re-attacker
         // sees the defect and the diff, nothing of the author's reasoning.
         let diff = (task.diff_capture)();
-        let raw_verdict = reattacker.reattack(&diff, &task.finding_description).await.unwrap_or_default();
+        let raw_verdict = match reattacker.reattack(&diff, &task.finding_description).await {
+            Ok(raw) => raw,
+            Err(e) => format!("re-attack transport error: {e}"),
+        };
         let verdict = parse_reattack_verdict(&raw_verdict);
+        if let Some(dir) = &cfg.evidence_dir {
+            let body = format!(
+                "patch_complete: {}\nbypass_found: {:?}\nover_broad_or_fragile: {}\nminimal: {}\nvariant_locations: {:?}\n\n--- raw verdict ---\n{}\n",
+                verdict.patch_complete,
+                verdict.bypass_found,
+                verdict.over_broad_or_fragile,
+                verdict.minimal,
+                verdict.variant_locations,
+                raw_verdict
+            );
+            let path = crate::sec_ladder::write_text_evidence(dir, &format!("round{round}-rung4-reattack"), &body)?;
+            report.evidence.push((format!("round{round}-rung4-reattack"), path));
+        }
+
+        let mut rejection_reasons: Vec<String> = Vec::new();
+        if !verdict.patch_complete {
+            rejection_reasons.push("re-attack did not confirm completeness".to_string());
+        }
+        if let Some(b) = &verdict.bypass_found {
+            rejection_reasons.push(format!("re-attack bypass: {b}"));
+        }
+        if verdict.over_broad_or_fragile {
+            rejection_reasons.push("re-attack marks the patch over-broad or fragile — simplify and re-run the ladder".to_string());
+        }
+        if !verdict.minimal {
+            rejection_reasons.push("re-attack marks the patch non-minimal — remove unrelated lines and re-run the ladder".to_string());
+        }
+        let files_touched = diff_file_count(&diff);
+        if files_touched > 3 {
+            rejection_reasons.push(format!("diff touches {files_touched} files (>3) without mechanical justification — simplify before acceptance"));
+        }
+
+        report.rung4 = if rejection_reasons.is_empty() {
+            crate::sec_ladder::RungOutcome::Pass
+        } else {
+            crate::sec_ladder::RungOutcome::Fail(rejection_reasons.join("; "))
+        };
         let poc_skipped = matches!(report.rung2, crate::sec_ladder::RungOutcome::Skipped(_));
+        let rung4_pass = report.rung4.is_pass();
         rounds.push(report);
-        if verdict.patch_complete && verdict.bypass_found.is_none() {
+        if rung4_pass {
             return Ok(LadderReport {
                 terminal: terminal_badge(cfg.has_poc, poc_skipped),
                 rounds,
                 preexisting_failures: baseline.failing_tests.clone(),
+                prelude_evidence,
+                evidence_dir: cfg.evidence_dir.clone(),
             });
         }
-        // A bypass or an incomplete verdict IS failure evidence — the
-        // next round's patch writer sees it verbatim.
-        last_failure = Some(match &verdict.bypass_found {
-            Some(b) => format!("re-attack bypass: {b}"),
-            None => "re-attack did not confirm completeness".to_string(),
-        });
+        // A bypass, an incomplete verdict, or required simplification IS
+        // failure evidence — the next round's patch writer sees it verbatim.
+        last_failure = Some(rejection_reasons.join("; "));
     }
     Ok(LadderReport {
         terminal: LadderTerminal::LadderExhausted,
         rounds,
         preexisting_failures: baseline.failing_tests.clone(),
+        prelude_evidence,
+        evidence_dir: cfg.evidence_dir.clone(),
     })
 }
 
@@ -257,6 +313,7 @@ mod tests {
                 max_rounds: 3,
                 cwd: dir.to_path_buf(),
                 timeout: Duration::from_secs(10),
+                evidence_dir: None,
             },
             finding_description: "traversal in the archive unpacker".into(),
             diff_capture: Box::new(|| "diff --git a/x b/x\n+sanitize(path)".to_string()),
@@ -326,6 +383,56 @@ mod tests {
         assert_eq!(v2.bypass_found.as_deref(), Some("//etc/passwd"));
         // missing patch_complete defaults FALSE, never true
         assert!(!parse_reattack_verdict(r#"{"minimal": true}"#).patch_complete);
+    }
+
+    #[tokio::test]
+    async fn evidence_files_exist_for_every_rung_and_are_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = task(tmp.path(), false);
+        let evidence_dir = tmp.path().join("evidence");
+        t.cfg.evidence_dir = Some(evidence_dir.clone());
+        let secret = "sk-live-abc123def456ghi789";
+        let green_with_secret = format!("{GREEN_ONE}\nleak in output: {secret}\n");
+        let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, green_with_secret.as_str())]);
+        let mut writer = ScriptedWriter { attempts: 1, calls: 0 };
+        let mut attacker = FixedReAttacker { verdict_json: COMPLETE_VERDICT.into() };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(report.terminal, LadderTerminal::RetestPassedStaticOnly);
+        assert_eq!(report.prelude_evidence.len(), 2, "baseline + step0 evidence: {:?}", report.prelude_evidence);
+        let labels: Vec<String> = report.rounds[0].evidence.iter().map(|(label, _)| label.clone()).collect();
+        for required in ["round1-rung1-target", "round1-rung3-suite", "round1-rung4-reattack"] {
+            assert!(labels.iter().any(|l| l == required), "missing {required} in {labels:?}");
+        }
+        assert!(matches!(report.rounds[0].rung4, crate::sec_ladder::RungOutcome::Pass), "{:?}", report.rounds[0].rung4);
+        let mut saw_redaction = false;
+        for (_, path) in report.prelude_evidence.iter().chain(report.rounds[0].evidence.iter()) {
+            assert!(path.exists(), "evidence path does not exist: {path:?}");
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains(secret), "secret reached evidence artifact {path:?}");
+            saw_redaction |= text.contains("[REDACTED:");
+        }
+        assert!(saw_redaction, "at least one command artifact carried the redacted marker");
+    }
+
+    #[tokio::test]
+    async fn non_minimal_or_overbroad_patch_cannot_pass_rung4() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = task(tmp.path(), false);
+        let exec = ScriptExec::new(vec![(101, RED_TARGET), (0, GREEN_ONE)], vec![(0, GREEN_ONE)]);
+        let mut writer = ScriptedWriter { attempts: 99, calls: 0 };
+        let mut attacker = FixedReAttacker {
+            verdict_json: r#"{"patch_complete": true, "bypass_found": null, "over_broad_or_fragile": true, "minimal": false, "variant_locations": []}"#.into(),
+        };
+        let report = drive_ladder(&exec, &t, &mut writer, &mut attacker).await.unwrap();
+        assert_eq!(report.terminal, LadderTerminal::LadderExhausted);
+        assert_eq!(writer.calls, 3, "simplification feedback iterates, then the mechanical cap stops it");
+        assert!(report.rounds.iter().all(|r| format!("{:?}", r.rung4).contains("non-minimal")), "{:?}", report.rounds);
+    }
+
+    #[test]
+    fn diff_file_count_is_a_mechanical_overbreadth_signal() {
+        assert_eq!(diff_file_count("diff --git a/a b/a\n+x\ndiff --git a/b b/b\n+y\n"), 2);
+        assert_eq!(diff_file_count("--- a/x\n+++ b/x\n+x\n"), 0, "no-index diffs are not counted as multi-file git diffs");
     }
 
     #[tokio::test]

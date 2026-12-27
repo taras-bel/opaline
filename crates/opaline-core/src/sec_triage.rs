@@ -24,6 +24,9 @@ pub enum FindingStatus {
     Patching,
     PatchLadderRunning,
     RetestPassed,
+    /// Rungs 1/3/4 passed but no dynamic PoC retest ever ran — useful
+    /// proof, explicitly weaker than full retest_passed.
+    RetestPassedStaticOnly,
 }
 
 impl FindingStatus {
@@ -40,6 +43,7 @@ impl FindingStatus {
             Self::Patching => "patching",
             Self::PatchLadderRunning => "patch_ladder_running",
             Self::RetestPassed => "retest_passed",
+            Self::RetestPassedStaticOnly => "retest_passed_static_only",
         }
     }
 
@@ -56,6 +60,7 @@ impl FindingStatus {
             "patching" => Self::Patching,
             "patch_ladder_running" => Self::PatchLadderRunning,
             "retest_passed" => Self::RetestPassed,
+            "retest_passed_static_only" => Self::RetestPassedStaticOnly,
             _ => return None,
         })
     }
@@ -73,6 +78,7 @@ impl FindingStatus {
             Self::Patching,
             Self::PatchLadderRunning,
             Self::RetestPassed,
+            Self::RetestPassedStaticOnly,
         ]
     }
 }
@@ -102,6 +108,7 @@ pub fn can_transition(from: FindingStatus, to: FindingStatus) -> bool {
         (ConfirmedExploitable, Patching),
         (Patching, PatchLadderRunning),
         (PatchLadderRunning, RetestPassed),
+        (PatchLadderRunning, RetestPassedStaticOnly),
         // ladder failure returns to the confirmed state it came from —
         // the failure report rides the ledger, the status honestly says
         // "still vulnerable, patch attempt failed"
@@ -407,6 +414,7 @@ mod tests {
             (ConfirmedExploitable, Patching),
             (Patching, PatchLadderRunning),
             (PatchLadderRunning, RetestPassed),
+            (PatchLadderRunning, RetestPassedStaticOnly),
             (PatchLadderRunning, StaticConfirmed),
             (PatchLadderRunning, ConfirmedExploitable),
         ];
@@ -423,7 +431,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(forbidden_count, 11 * 11 - 13, "the matrix audit counted every pair");
+        assert_eq!(forbidden_count, 12 * 12 - 14, "the matrix audit counted every pair");
     }
 
     #[test]

@@ -254,6 +254,7 @@ where
                     max_rounds: 1,
                     cwd: workspace.to_path_buf(),
                     timeout: std::time::Duration::from_secs(300),
+                    evidence_dir: None,
                 };
                 // Run the probe with the full outcome, not just the bool —
                 // error-red and green are different diseases needing
@@ -297,6 +298,11 @@ where
         anyhow::bail!("test-author never produced a valid reproduction contract in 3 attempts — refusing to patch without proof machinery");
     };
 
+    let evidence_run = format!(
+        "run-{}-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+        std::process::id()
+    );
     let cfg = LadderConfig {
         target_test: runnable.clone(),
         security_test_file: test_file,
@@ -307,6 +313,7 @@ where
         max_rounds,
         cwd: workspace.to_path_buf(),
         timeout: Duration::from_secs(600),
+        evidence_dir: Some(workspace.join(".opaline").join("sec-patch").join(evidence_run)),
     };
 
     // The diff capture reads the workspace through the read-only git

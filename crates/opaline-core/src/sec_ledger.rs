@@ -84,6 +84,30 @@ impl SecLedger {
         Ok(id)
     }
 
+    /// Load one finding by id regardless of which run owns it. Patch
+    /// orchestration consumes this boundary rather than re-implementing
+    /// SQL or duplicating ledger state.
+    pub fn get_finding(&self, finding_id: &str) -> anyhow::Result<LedgerFinding> {
+        let row = self.store.lock().query_row(
+            "SELECT id, fingerprint, rule_id, path, line, redacted_title, status, payload_json FROM sec_findings WHERE id = ?1",
+            rusqlite::params![finding_id],
+            |r| {
+                let status_s: String = r.get(6)?;
+                Ok(LedgerFinding {
+                    id: r.get(0)?,
+                    fingerprint: r.get(1)?,
+                    rule_id: r.get(2)?,
+                    path: r.get(3)?,
+                    line: r.get::<_, i64>(4)? as u32,
+                    redacted_title: r.get(5)?,
+                    status: FindingStatus::parse(&status_s).unwrap_or(FindingStatus::Candidate),
+                    payload_json: r.get(7)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
     pub fn status_of(&self, finding_id: &str) -> anyhow::Result<FindingStatus> {
         let s: String = self.store.lock().query_row(
             "SELECT status FROM sec_findings WHERE id = ?1",
@@ -293,6 +317,18 @@ mod ledger_tests {
         l.transition(&f, FindingStatus::PatchLadderRunning).unwrap();
         l.transition(&f, FindingStatus::RetestPassed).unwrap();
         assert_eq!(l.status_of(&f).unwrap(), FindingStatus::RetestPassed);
+
+        // static-only is a first-class terminal too — and candidate still
+        // cannot shortcut into it.
+        let f2 = l.upsert_finding(&run, "fp2", "sqli", "src/b.rs", 20, "t2", "{}").unwrap();
+        assert!(l.transition(&f2, FindingStatus::RetestPassedStaticOnly).is_err());
+        l.transition(&f2, FindingStatus::StaticTriaging).unwrap();
+        l.transition(&f2, FindingStatus::StaticConfirmed).unwrap();
+        l.transition(&f2, FindingStatus::Patching).unwrap();
+        l.transition(&f2, FindingStatus::PatchLadderRunning).unwrap();
+        l.transition(&f2, FindingStatus::RetestPassedStaticOnly).unwrap();
+        assert_eq!(l.status_of(&f2).unwrap(), FindingStatus::RetestPassedStaticOnly);
+        assert_eq!(l.get_finding(&f2).unwrap().path, "src/b.rs");
     }
 
     #[test]

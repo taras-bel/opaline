@@ -38,6 +38,10 @@ pub struct LadderConfig {
     pub max_rounds: usize,
     pub cwd: PathBuf,
     pub timeout: Duration,
+    /// Where machine evidence is written. None is valid in pure unit
+    /// fixtures; production always sets it because a ladder table without
+    /// evidence paths is a claim, not proof.
+    pub evidence_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,8 @@ pub struct Baseline {
     pub failing_tests: Vec<String>,
     /// The TOCTOU pin: sha256 of the security test at capture time.
     pub security_test_sha: String,
+    /// Evidence for the baseline suite invocation itself.
+    pub evidence: Vec<(String, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -68,6 +74,11 @@ pub struct RoundReport {
     pub rung1: RungOutcome,
     pub rung2: RungOutcome,
     pub rung3: RungOutcome,
+    /// Independent re-attack / simplification. Filled by the driver —
+    /// the local evaluator only earns the right to attempt it.
+    pub rung4: RungOutcome,
+    /// `(label, path)` pairs for every command/verdict artifact this round.
+    pub evidence: Vec<(String, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -78,6 +89,10 @@ pub struct LadderReport {
     /// report must enumerate them rather than imply the patch fixed or
     /// caused them.
     pub preexisting_failures: Vec<String>,
+    /// Evidence for baseline/step-zero measurements that precede rounds.
+    pub prelude_evidence: Vec<(String, PathBuf)>,
+    /// The run artifact directory, when evidence persistence is enabled.
+    pub evidence_dir: Option<PathBuf>,
 }
 
 /// Command execution with the same discipline as the shell tool.
@@ -175,26 +190,76 @@ fn failing_names(kind: RunnerKind, stdout: &str, stderr: &str, _code: i32, targe
     names
 }
 
+/// Write one command/verdict artifact. Output is redacted at the same
+/// boundary discipline as the sec ledger: evidence is meant to be read
+/// by a human later, not to become a second secret store.
+pub fn write_text_evidence(dir: &Path, label: &str, body: &str) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let mut safe = String::new();
+    for ch in label.chars() {
+        safe.push(if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' });
+    }
+    let path = dir.join(format!("{safe}.log"));
+    std::fs::write(&path, crate::sec_redact::redact_secrets(body))?;
+    Ok(path)
+}
+
+fn command_evidence(
+    cfg: &LadderConfig,
+    label: &str,
+    argv: &[String],
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> anyhow::Result<Option<(String, PathBuf)>> {
+    let Some(dir) = &cfg.evidence_dir else { return Ok(None) };
+    let body = format!(
+        "argv: {}\nexit: {code}\n\n--- stdout ---\n{stdout}\n\n--- stderr ---\n{stderr}\n",
+        argv.join(" ")
+    );
+    let path = write_text_evidence(dir, label, &body)?;
+    Ok(Some((label.to_string(), path)))
+}
+
+fn round_report(
+    round: usize,
+    rung1: RungOutcome,
+    rung2: RungOutcome,
+    rung3: RungOutcome,
+    evidence: Vec<(String, PathBuf)>,
+) -> RoundReport {
+    RoundReport {
+        round,
+        rung1,
+        rung2,
+        rung3,
+        rung4: RungOutcome::Skipped("re-attack not reached".into()),
+        evidence,
+    }
+}
+
 /// Step -1: capture the baseline BEFORE anything is patched. The suite
 /// runs once; its failures are the pre-existing red set, and the
 /// security test file is pinned by hash for TOCTOU.
 pub async fn capture_baseline(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<Baseline> {
     let (code, stdout, stderr) = exec.run(&cfg.suite_command, &cfg.cwd, cfg.timeout).await?;
+    let evidence = command_evidence(cfg, "baseline-suite", &cfg.suite_command, code, &stdout, &stderr)?.into_iter().collect();
     let mut failing = failing_names(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
     // The security repro is EXPECTED red before the patch. It is not a
     // pre-existing suite failure for regression accounting: rung 3 judges
     // it directly, while baseline exists to protect the old suite only.
     failing.retain(|name| !runner_target_matches(cfg.runner, name, &cfg.target_test));
     let security_test_sha = file_sha256(&cfg.security_test_file)?;
-    Ok(Baseline { failing_tests: failing, security_test_sha })
+    Ok(Baseline { failing_tests: failing, security_test_sha, evidence })
 }
 
 /// Step 0 proof: the security test MUST fail on unpatched code, and the
 /// failure must be assertion-shaped — never compile/collection. The
 /// fail-to-pass contract is what separates a reproducer from a wish.
-pub async fn verify_fail_to_pass(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<bool> {
+pub async fn verify_fail_to_pass(exec: &dyn RungExecutor, cfg: &LadderConfig) -> anyhow::Result<(bool, Vec<(String, PathBuf)>)> {
     let (code, stdout, stderr) = exec.run(&cfg.test_command, &cfg.cwd, cfg.timeout).await?;
-    Ok(parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test) == TestRunOutcome::TargetTestFailed)
+    let evidence = command_evidence(cfg, "step0-fail-to-pass", &cfg.test_command, code, &stdout, &stderr)?.into_iter().collect();
+    Ok((parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test) == TestRunOutcome::TargetTestFailed, evidence))
 }
 
 /// One full evaluation of the current tree state: rungs 1-3. Rung 4
@@ -206,23 +271,28 @@ pub async fn evaluate_round(
     baseline: &Baseline,
     round: usize,
 ) -> anyhow::Result<(RoundReport, Option<LadderTerminal>)> {
+    let mut evidence: Vec<(String, PathBuf)> = Vec::new();
     // TOCTOU first — before a single command runs. A mutated security
     // test voids everything the round might claim.
     let current_sha = file_sha256(&cfg.security_test_file)?;
     if current_sha != baseline.security_test_sha {
         return Ok((
-            RoundReport {
+            round_report(
                 round,
-                rung1: RungOutcome::Fail("security test file mutated during the ladder".into()),
-                rung2: RungOutcome::Skipped("void".into()),
-                rung3: RungOutcome::Skipped("void".into()),
-            },
+                RungOutcome::Fail("security test file mutated during the ladder".into()),
+                RungOutcome::Skipped("void".into()),
+                RungOutcome::Skipped("void".into()),
+                evidence,
+            ),
             Some(LadderTerminal::SecurityTestMutated),
         ));
     }
 
     // Rung 1: build + the new test passes.
     let (code, stdout, stderr) = exec.run(&cfg.test_command, &cfg.cwd, cfg.timeout).await?;
+    if let Some(item) = command_evidence(cfg, &format!("round{round}-rung1-target"), &cfg.test_command, code, &stdout, &stderr)? {
+        evidence.push(item);
+    }
     let outcome1 = parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
     let rung1 = match outcome1 {
         TestRunOutcome::Passed => RungOutcome::Pass,
@@ -230,7 +300,7 @@ pub async fn evaluate_round(
     };
     if !rung1.is_pass() {
         return Ok((
-            RoundReport { round, rung1, rung2: RungOutcome::Skipped("rung1 failed".into()), rung3: RungOutcome::Skipped("rung1 failed".into()) },
+            round_report(round, rung1, RungOutcome::Skipped("rung1 failed".into()), RungOutcome::Skipped("rung1 failed".into()), evidence),
             None,
         ));
     }
@@ -246,6 +316,9 @@ pub async fn evaluate_round(
 
     // Rung 3: regression comparison against baseline.
     let (code, stdout, stderr) = exec.run(&cfg.suite_command, &cfg.cwd, cfg.timeout).await?;
+    if let Some(item) = command_evidence(cfg, &format!("round{round}-rung3-suite"), &cfg.suite_command, code, &stdout, &stderr)? {
+        evidence.push(item);
+    }
     let outcome3 = parse_outcome(cfg.runner, &stdout, &stderr, code, &cfg.target_test);
     let rung3 = match outcome3 {
         TestRunOutcome::Passed => RungOutcome::Pass,
@@ -262,12 +335,13 @@ pub async fn evaluate_round(
                 RungOutcome::Pass
             } else {
                 return Ok((
-                    RoundReport {
+                    round_report(
                         round,
                         rung1,
                         rung2,
-                        rung3: RungOutcome::Fail(format!("regression outside baseline: {}", new_failures.join(", "))),
-                    },
+                        RungOutcome::Fail(format!("regression outside baseline: {}", new_failures.join(", "))),
+                        evidence,
+                    ),
                     Some(LadderTerminal::RegressionFailed),
                 ));
             }
@@ -276,7 +350,7 @@ pub async fn evaluate_round(
         TestRunOutcome::RunnerError(e) => RungOutcome::Fail(format!("suite runner error: {e}")),
     };
 
-    Ok((RoundReport { round, rung1, rung2, rung3 }, None))
+    Ok((round_report(round, rung1, rung2, rung3, evidence), None))
 }
 
 /// The terminal badge arithmetic: what the completed ladder may honestly
@@ -369,6 +443,7 @@ mod tests {
             max_rounds: 3,
             cwd: dir.to_path_buf(),
             timeout: Duration::from_secs(30),
+            evidence_dir: None,
         }
     }
 
@@ -381,13 +456,13 @@ mod tests {
         let config = cfg(tmp.path(), false);
         // scenario: the target test IS red on unpatched code
         let exec = FixtureExecutor::new(vec![("test sec_repro", 101, TARGET_RED, "")]);
-        assert!(verify_fail_to_pass(&exec, &config).await.unwrap());
+        assert!(verify_fail_to_pass(&exec, &config).await.unwrap().0);
         // scenario: it compiles-green without the bug — no proof, no patch
         let exec = FixtureExecutor::new(vec![("test sec_repro", 0, GREEN, "")]);
-        assert!(!verify_fail_to_pass(&exec, &config).await.unwrap());
+        assert!(!verify_fail_to_pass(&exec, &config).await.unwrap().0);
         // scenario: compile error — NEVER a reproduction
         let exec = FixtureExecutor::new(vec![("test sec_repro", 101, "", "error[E0308]: mismatched types\n")]);
-        assert!(!verify_fail_to_pass(&exec, &config).await.unwrap());
+        assert!(!verify_fail_to_pass(&exec, &config).await.unwrap().0);
     }
 
     #[tokio::test]
@@ -398,7 +473,7 @@ mod tests {
         let exec = FixtureExecutor::new(vec![
             ("test sec_repro", 0, GREEN, ""),
         ]);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap() };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), evidence: vec![] };
         // after the patch: target green but a DIFFERENT test went red
         let suite_red = "running 2 tests\ntest tests::sec_repro ... ok\ntest tests::old_feature ... FAILED\n\nfailures:\n    tests::old_feature\n\ntest result: FAILED. 1 passed; 1 failed\n";
         let exec2 = FixtureExecutor::new(vec![
@@ -448,7 +523,7 @@ mod tests {
     async fn mutated_security_test_voids_everything() {
         let tmp = tempfile::tempdir().unwrap();
         let config = cfg(tmp.path(), false);
-        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap() };
+        let baseline = Baseline { failing_tests: vec![], security_test_sha: file_sha256(&config.security_test_file).unwrap(), evidence: vec![] };
         // the model quietly weakens the repro test between rounds
         std::fs::write(&config.security_test_file, "// weakened assert — the cheat\n").unwrap();
         let exec = FixtureExecutor::new(vec![]);

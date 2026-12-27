@@ -381,11 +381,17 @@ enum Commands {
     /// validation, independent re-attack — never auto-commits (O5-10).
     SecPatch {
         /// What the defect is — the description the re-attacker sees.
+        /// Required unless --finding-id names a confirmed O5-09 ledger finding.
         #[arg(long)]
-        finding_desc: String,
+        finding_desc: Option<String>,
+        /// Confirmed finding id in the workspace O5-09 ledger. When present,
+        /// file/line/description are loaded from the ledger and its state
+        /// machine is driven by the ladder result.
+        #[arg(long)]
+        finding_id: Option<String>,
         /// The file the patch is expected to center on (variant exclusion).
         #[arg(long)]
-        file: String,
+        file: Option<String>,
         /// The line of the original defect.
         #[arg(long, default_value = "1")]
         line: u32,
@@ -619,8 +625,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::SecTriage { findings_path, repo, votes, fp_rules, fresh, out, resume, model, base_url, kind, api_key } => {
             sec_triage(findings_path, &repo, votes, fp_rules, fresh, &out, resume, &model, &base_url, &kind, api_key).await
         }
-        Commands::SecPatch { finding_desc, file, line, variant_pattern, repo, max_rounds, model, base_url, kind, api_key } => {
-            sec_patch(&finding_desc, &file, line, variant_pattern.as_deref(), &repo, max_rounds, &model, &base_url, &kind, api_key).await
+        Commands::SecPatch { finding_desc, finding_id, file, line, variant_pattern, repo, max_rounds, model, base_url, kind, api_key } => {
+            sec_patch(finding_desc, finding_id, file, line, variant_pattern.as_deref(), &repo, max_rounds, &model, &base_url, &kind, api_key).await
         }
         Commands::Mcp => mcp::serve_stdio(),
     }
@@ -2894,13 +2900,80 @@ fn subagents_import(
     Ok(())
 }
 
+fn md_cell_debug(value: &impl std::fmt::Debug) -> String {
+    format!("{value:?}").replace('|', "\\|").replace('\n', " ")
+}
+
+/// Persist the human/machine report beside the evidence artifacts. The
+/// stdout table is convenient; this file is the auditable artifact the
+/// spec asks for when it says every rung carries paths to evidence.
+fn export_sec_patch_report(outcome: &opaline_core::sec_patch_orchestrate::PatchOutcome) -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = outcome.report.evidence_dir.clone() else { return Ok(None) };
+    std::fs::create_dir_all(&dir)?;
+    let mut md = String::new();
+    md.push_str(&format!("# sec-patch ladder report\n\nterminal: `{}`\n\n", outcome.report.terminal.as_str()));
+    md.push_str(&format!("reproduction test: `{}` (`{}`)\n\n", outcome.test_file_rel, outcome.test_name));
+    if !outcome.report.preexisting_failures.is_empty() {
+        md.push_str(&format!("pre-existing failures (neither credit nor blame): {}\n\n", outcome.report.preexisting_failures.join(", ")));
+    }
+    md.push_str("| round | rung1 build+repro | rung2 PoC | rung3 regression | rung4 re-attack |\n");
+    md.push_str("|---|---|---|---|---|\n");
+    for round in &outcome.report.rounds {
+        md.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            round.round,
+            md_cell_debug(&round.rung1),
+            md_cell_debug(&round.rung2),
+            md_cell_debug(&round.rung3),
+            md_cell_debug(&round.rung4)
+        ));
+    }
+    md.push_str("\n## evidence\n\n");
+    for (label, path) in outcome.report.prelude_evidence.iter().chain(outcome.report.rounds.iter().flat_map(|r| r.evidence.iter())) {
+        md.push_str(&format!("- `{label}`: `{}`\n", path.display()));
+    }
+    if !outcome.variants.is_empty() {
+        md.push_str("\n## variant candidates (reported, not patched)\n\n");
+        for v in &outcome.variants {
+            md.push_str(&format!("- `{}:{}`: {}\n", v.path.display(), v.line, v.matched_text));
+        }
+    }
+    let md_path = dir.join("PATCH_REPORT.md");
+    std::fs::write(&md_path, md)?;
+
+    let rounds_json: Vec<_> = outcome
+        .report
+        .rounds
+        .iter()
+        .map(|r| serde_json::json!({
+            "round": r.round,
+            "rung1": format!("{:?}", r.rung1),
+            "rung2": format!("{:?}", r.rung2),
+            "rung3": format!("{:?}", r.rung3),
+            "rung4": format!("{:?}", r.rung4),
+            "evidence": r.evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
+        }))
+        .collect();
+    let json = serde_json::json!({
+        "terminal": outcome.report.terminal.as_str(),
+        "reproduction_test": {"file": outcome.test_file_rel, "name": outcome.test_name},
+        "preexisting_failures": outcome.report.preexisting_failures,
+        "prelude_evidence": outcome.report.prelude_evidence.iter().map(|(label, path)| serde_json::json!({"label": label, "path": path.display().to_string()})).collect::<Vec<_>>(),
+        "rounds": rounds_json,
+        "variants": outcome.variants.iter().map(|v| serde_json::json!({"path": v.path.display().to_string(), "line": v.line, "matched_text": v.matched_text})).collect::<Vec<_>>(),
+    });
+    std::fs::write(dir.join("patch_report.json"), serde_json::to_string_pretty(&json)?)?;
+    Ok(Some(md_path))
+}
+
 /// The sec-patch orchestrator (O5-10). The children EDIT files; the
 /// machine runs the tests. Nothing ever commits — the final diff and
 /// the ladder table are presented to the human, ownership stays human.
 #[allow(clippy::too_many_arguments)]
 async fn sec_patch(
-    finding_desc: &str,
-    file: &str,
+    finding_desc: Option<String>,
+    finding_id: Option<String>,
+    file: Option<String>,
     line: u32,
     variant_pattern: Option<&str>,
     repo: &PathBuf,
@@ -2913,6 +2986,32 @@ async fn sec_patch(
     let repo = repo.canonicalize()?;
     seed_security_skills(&repo);
     let store = opaline_storage::Store::open(&repo.join(".opaline").join("opaline.db"))?;
+    let sec_ledger = opaline_core::sec_ledger::SecLedger::new(store.clone());
+
+    // Resolve the two legal input shapes before any inference: either an
+    // explicit defect description+file, or a confirmed finding owned by the
+    // O5-09 ledger. Mixing them is ambiguous and refused rather than guessed.
+    let mut ledger_entry: Option<(String, opaline_core::sec_triage::FindingStatus)> = None;
+    let (desc_owned, file_owned, line_effective) = if let Some(id) = finding_id {
+        if finding_desc.is_some() || file.is_some() {
+            anyhow::bail!("--finding-id already carries description/file/line; do not mix it with --finding-desc or --file");
+        }
+        let lf = sec_ledger.get_finding(&id)?;
+        match lf.status {
+            opaline_core::sec_triage::FindingStatus::StaticConfirmed | opaline_core::sec_triage::FindingStatus::ConfirmedExploitable => {}
+            other => anyhow::bail!("finding {id} is {}, not a confirmed state that may enter patching", other.as_str()),
+        }
+        ledger_entry = Some((id.clone(), lf.status));
+        let desc = format!(
+            "{}\n\nledger rule: {}\nledger evidence payload (redacted):\n{}",
+            lf.redacted_title, lf.rule_id, lf.payload_json
+        );
+        (desc, lf.path.clone(), lf.line)
+    } else {
+        let desc = finding_desc.ok_or_else(|| anyhow::anyhow!("either --finding-id or --finding-desc is required"))?;
+        let file = file.ok_or_else(|| anyhow::anyhow!("either --finding-id or --file is required"))?;
+        (desc, file, line)
+    };
 
     // The write-set for the patch children: normal tools, normal
     // permission cards — NO shell. The machine runs the tests; the model
@@ -2958,8 +3057,6 @@ async fn sec_patch(
     // ONE session across rounds (it must remember its failed attempts);
     // the re-attacker is always a fresh context — it never sees the
     // author's reasoning, only the defect and the diff.
-    let desc_owned = finding_desc.to_string();
-    let file_owned = file.to_string();
 
     let author_rt = writer_rt.clone();
     let author_test = {
@@ -3030,28 +3127,64 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
         }
     };
 
+    // Enter the ledger-owned patch state only after provider/runtime setup
+    // succeeded. Every terminal path below either advances to the honest
+    // proof state or returns to the confirmed state it came from.
+    if let Some((id, _origin)) = &ledger_entry {
+        sec_ledger.transition(id, opaline_core::sec_triage::FindingStatus::Patching)?;
+        sec_ledger.transition(id, opaline_core::sec_triage::FindingStatus::PatchLadderRunning)?;
+    }
+
     eprintln!("[sec-patch] orchestrating: framework detection, then the fail-to-pass contract — at most {} patch cycles", max_rounds);
-    let outcome = opaline_core::sec_patch_orchestrate::orchestrate_patch(
+    let outcome_result = opaline_core::sec_patch_orchestrate::orchestrate_patch(
         &repo,
-        finding_desc,
+        &desc_owned,
         variant_pattern,
-        &repo.join(file),
-        line,
+        &repo.join(&file_owned),
+        line_effective,
         max_rounds,
         author_test,
         patch_round,
         reattack,
     )
-    .await?;
+    .await;
+    let outcome = match outcome_result {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if let Some((id, origin)) = &ledger_entry {
+                let _ = sec_ledger.transition(id, *origin);
+            }
+            return Err(e);
+        }
+    };
+    if let Some((id, origin)) = &ledger_entry {
+        use opaline_core::sec_patch::LadderTerminal;
+        let final_status = match outcome.report.terminal {
+            LadderTerminal::RetestPassed => opaline_core::sec_triage::FindingStatus::RetestPassed,
+            LadderTerminal::RetestPassedStaticOnly => opaline_core::sec_triage::FindingStatus::RetestPassedStaticOnly,
+            _ => *origin,
+        };
+        sec_ledger.transition(id, final_status)?;
+        println!("ledger finding {id}: {}", final_status.as_str());
+    }
 
     // The human-readable verdict: ladder table + honest terminal. The
     // diff is the user's to inspect and commit — never ours.
     println!("\n=== patch ladder result: {} ===", outcome.report.terminal.as_str());
     for round in &outcome.report.rounds {
         println!(
-            "round {}: rung1 {:?} | rung2 {:?} | rung3 {:?}",
-            round.round, round.rung1, round.rung2, round.rung3
+            "round {}: rung1 {:?} | rung2 {:?} | rung3 {:?} | rung4 {:?}",
+            round.round, round.rung1, round.rung2, round.rung3, round.rung4
         );
+        for (label, path) in &round.evidence {
+            println!("  evidence {label}: {}", path.display());
+        }
+    }
+    for (label, path) in &outcome.report.prelude_evidence {
+        println!("prelude evidence {label}: {}", path.display());
+    }
+    if let Some(report_path) = export_sec_patch_report(&outcome)? {
+        println!("report export: {}", report_path.display());
     }
     if !outcome.report.preexisting_failures.is_empty() {
         println!("pre-existing failures (neither credit nor blame): {}", outcome.report.preexisting_failures.join(", "));
