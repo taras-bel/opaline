@@ -25,7 +25,7 @@ use opaline_tools::{render, RiskClass, Tool, ToolContext, ToolOutput};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -165,18 +165,23 @@ pub struct ConversationControl {
 }
 
 impl ConversationControl {
-    pub fn send(&self, text: impl Into<String>) {
-        let _ = self.inbox.send(UserInput::text(text));
+    /// Deliver input to the driver. Returns false when the receiving end is
+    /// gone — the driver died and the message went nowhere. Callers that
+    /// ignore the result are how messages used to vanish silently: the
+    /// transcript showed the bubble, the channel was closed, and no turn
+    /// ever saw the text.
+    pub fn send(&self, text: impl Into<String>) -> bool {
+        self.inbox.send(UserInput::text(text)).is_ok()
     }
 
-    pub fn send_with_images(&self, text: impl Into<String>, images: Vec<(String, String)>) {
-        let _ = self.inbox.send(UserInput { text: text.into(), images, mode: InputMode::Steer });
+    pub fn send_with_images(&self, text: impl Into<String>, images: Vec<(String, String)>) -> bool {
+        self.inbox.send(UserInput { text: text.into(), images, mode: InputMode::Steer }).is_ok()
     }
 
     /// Queue for after the current turn — the input waits untouched instead
     /// of redirecting work in flight.
-    pub fn send_queued(&self, text: impl Into<String>) {
-        let _ = self.inbox.send(UserInput::queued(text));
+    pub fn send_queued(&self, text: impl Into<String>) -> bool {
+        self.inbox.send(UserInput::queued(text)).is_ok()
     }
 
     pub fn interrupt(&self) {
@@ -308,6 +313,17 @@ impl AgentRuntime {
             // driver never takes the input channel down with it.
             let mut inbox = rx;
             let mut consecutive_panics = 0u32;
+            // "Consecutive" is about cascade, not history: three panics in
+            // a row means the restart itself is poisoned, but three panics
+            // separated by hundreds of completed turns are three unrelated
+            // bugs, and killing the session over them punishes uptime. The
+            // exact spec signal is a COMPLETED TURN, not elapsed time —
+            // an idle driver surviving five minutes without processing a
+            // single message proves nothing about the restart's health,
+            // while a turn finishing end-to-end proves everything. drive()
+            // increments this counter at every TurnFinished.
+            let turn_counter = Arc::new(AtomicU64::new(0));
+            let mut turns_at_last_panic: Option<u64> = None;
             loop {
                 let outcome = AssertUnwindSafe(runtime.drive(
                     session_id.clone(),
@@ -315,13 +331,19 @@ impl AgentRuntime {
                     &mut inbox,
                     interrupt.clone(),
                     events.clone(),
+                    turn_counter.clone(),
                 ))
                 .catch_unwind()
                 .await;
                 match outcome {
                     Ok(result) => return result,
                     Err(payload) => {
-                        consecutive_panics += 1;
+                        let turns_now = turn_counter.load(Ordering::SeqCst);
+                        let turn_completed_since = turns_at_last_panic
+                            .map(|at| turns_now > at)
+                            .unwrap_or(false);
+                        consecutive_panics = if turn_completed_since { 1 } else { consecutive_panics + 1 };
+                        turns_at_last_panic = Some(turns_now);
                         let detail = panic_payload(&payload);
                         if consecutive_panics >= 3 {
                             let _ = events.send(RuntimeEvent::Error(format!(
@@ -346,6 +368,7 @@ impl AgentRuntime {
         inbox: &mut mpsc::UnboundedReceiver<UserInput>,
         interrupt: Arc<AtomicBool>,
         events: mpsc::UnboundedSender<RuntimeEvent>,
+        turn_counter: Arc<AtomicU64>,
     ) -> anyhow::Result<()> {
         let sessions = SessionStore::new(self.store.clone());
         // The session row is ensured, not assumed: the FK constraint
@@ -503,6 +526,7 @@ impl AgentRuntime {
             match result {
                 Ok((usage, stop)) => {
                     sessions.close_turn(&session_id, seq, honest_turn_status(&stop), usage)?;
+                    turn_counter.fetch_add(1, Ordering::SeqCst);
                     let _ = events.send(RuntimeEvent::TurnFinished { seq, usage, stop_reason: stop.clone() });
                     if !self.hooks.is_empty() {
                         let payload = serde_json::json!({
@@ -559,6 +583,7 @@ impl AgentRuntime {
                     // used to skip the emission here, leaking every errored
                     // turn as forever-open in the UI and hanging any waiter
                     // keyed on TurnFinished.
+                    turn_counter.fetch_add(1, Ordering::SeqCst);
                     let _ = events.send(RuntimeEvent::TurnFinished { seq, usage: Usage::default(), stop_reason: "error".into() });
                     // Deterministic-unrecoverable errors never heal by
                     // re-asking the model: a context-exhausted transcript
@@ -823,7 +848,7 @@ impl AgentRuntime {
         // O4-09: consecutive SCHEMA refusals per tool. Distinct from the
         // error streak deliberately: a runtime error is the world's answer
         // worth adapting to, a schema refusal is the model ignoring the
-        /// contract it can read — unbounded forgiveness there is a token
+        // contract it can read — unbounded forgiveness there is a token
         // furnace with a deterministic end.
         let mut schema_strikes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let has_mentor = self.tools.iter().any(|t| t.name() == crate::mentor::CONSULT_TOOL_NAME);
@@ -1635,7 +1660,7 @@ impl AgentRuntime {
         };
         let _ = events.send(RuntimeEvent::ToolCallStarted { id: id.into(), name: name.into(), args: args.clone() });
 
-        let summary = summarize_args(args);
+        let _summary = summarize_args(args);
         let risk = tool.risk(args);
         let verdict = self.permissions.check(name, args, risk);
         if let Verdict::Deny(reason) = &verdict {
@@ -2075,10 +2100,16 @@ impl AgentRuntime {
                 if let Part::ToolResult { content, .. } = part {
                     // Already-elided markers and already-compacted
                     // tombstones are never re-processed: re-preserving a
-                    // marker would store the marker, not the output.
+                    // marker would store the marker, not the output. The
+                    // elision marker is recognized STRUCTURALLY — it is
+                    // written by this same function with an exact prefix —
+                    // not by the substring "evidence_fetch" appearing
+                    // anywhere: a tool output that merely MENTIONS
+                    // evidence_fetch (documentation, this very file) is
+                    // legitimate elision content, not a marker.
                     if content.len() < min_size
                         || content.starts_with("[compacted")
-                        || content.contains("evidence_fetch")
+                        || content.starts_with("[output elided")
                     {
                         continue;
                     }

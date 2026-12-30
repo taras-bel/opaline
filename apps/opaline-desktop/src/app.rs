@@ -566,6 +566,15 @@ impl OpalineApp {
                     if let Some(host) = self.hosts.get_mut(&workspace) {
                         if host.active_session == session {
                             host.turn_active = false;
+                            // The driver is DEAD — its control handle is a
+                            // letter box with nobody behind it. Keeping it
+                            // meant driver_ready() stayed true, the composer
+                            // stayed editable, and every message typed after
+                            // death went silently into a channel whose
+                            // receiver was gone. Drop the handle so the UI
+                            // re-enters the no-driver state honestly; a
+                            // fresh driver spawns on the next send intent.
+                            host.control = None;
                         }
                     }
                     if visible {
@@ -1086,23 +1095,36 @@ impl OpalineApp {
                     AttachmentStatus::Processing => unreachable!("pending attachments block the send"),
                 }
             }
-            if steer || !self.turn_active {
-                control.send_with_images(expanded, images);
+            let delivered = if steer || !self.turn_active {
+                control.send_with_images(expanded, images)
             } else {
                 // Queue mode: the input waits for the running turn instead
                 // of redirecting it. Images ride along when the turn forms.
-                let _ = control.inbox.send(opaline_core::UserInput {
+                control.inbox.send(opaline_core::UserInput {
                     text: expanded,
                     images,
                     mode: opaline_core::InputMode::Queue,
-                });
+                }).is_ok()
                 // The strip is fed exclusively by the core's InputQueued
                 // events — one source of truth. An input sent in the seam
                 // between turns skips the strip and becomes the next turn
                 // directly, which is the truth of what happened to it.
+            };
+            if delivered {
+                self.items.push(DisplayItem::User { text, attachments: refs });
+                self.input.clear();
+            } else {
+                // The driver is dead and the channel is closed — showing the
+                // bubble here is how the message used to VANISH: the user
+                // saw their text in the transcript and no agent ever read
+                // it. Keep the draft in the input box instead, say so, and
+                // surface the death; re-sending is one Enter away once a
+                // driver exists again.
+                self.items.push(DisplayItem::System {
+                    text: "драйвер мёртв — сообщение не доставлено и сохранено в поле ввода; отправьте снова после перезапуска сессии".into(),
+                });
+                self.scroll_needed = true;
             }
-            self.items.push(DisplayItem::User { text, attachments: refs });
-            self.input.clear();
         }
     }
 

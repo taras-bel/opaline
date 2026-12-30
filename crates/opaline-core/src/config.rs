@@ -52,11 +52,17 @@ pub struct OpalineConfig {
     /// tests — a test must never write the user's real config.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
+    /// Keys this binary does not know — newer-version settings, experiments,
+    /// hand-edited sections. Round-tripped verbatim: a config save must never
+    /// silently DELETE settings it does not understand, or every downgrade /
+    /// shared-config scenario eats the other version's choices (O4-24).
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, sandbox: opaline_tools::SandboxPolicy::default(), config_path: None }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, sandbox: opaline_tools::SandboxPolicy::default(), config_path: None, extra: std::collections::BTreeMap::new() }
     }
 }
 
@@ -742,6 +748,26 @@ mod tests {
         assert_eq!(loaded.providers.len(), 1, "a sandbox typo must not make providers disappear");
         assert_eq!(loaded.providers[0].id, "kimi");
         assert_eq!(loaded.sandbox, opaline_tools::SandboxPolicy::default(), "malformed policy must fail closed");
+    }
+
+    #[test]
+    fn unknown_keys_round_trip_through_a_save() {
+        // O4-24 regression lock: settings written by a NEWER binary (or by
+        // hand) must survive a save by this one — a downgrade used to eat
+        // them silently because the struct had no place to keep them.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":[], "future_feature":{"enabled":true,"level":3}, "experimental_ui":"sidebar"}"#,
+        )
+        .unwrap();
+        let loaded = OpalineConfig::load_from(&path);
+        loaded.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_feature"]["level"], 3, "nested unknown objects survive verbatim");
+        assert_eq!(saved["experimental_ui"], "sidebar", "scalar unknown keys survive verbatim");
     }
 }
 

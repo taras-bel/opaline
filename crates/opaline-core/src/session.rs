@@ -133,12 +133,18 @@ impl SessionStore {
     }
 
     pub fn close_turn(&self, session_id: &str, seq: i64, status: &str, usage: Usage) -> anyhow::Result<()> {
-        self.store.lock().execute(
+        // One transaction for both updates: a crash between them used to
+        // leave the turn closed but the session totals never incremented —
+        // usage accounting silently undercounted, which is exactly the
+        // number the user watches for cost.
+        let mut conn = self.store.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE turns SET status = ?3, finished_at = ?4, input_tokens = ?5, output_tokens = ?6
              WHERE session_id = ?1 AND seq = ?2",
             rusqlite::params![session_id, seq, status, now_millis(), usage.input as i64, usage.output as i64],
         )?;
-        self.store.lock().execute(
+        tx.execute(
             "UPDATE sessions SET
                 input_tokens = input_tokens + ?2,
                 output_tokens = output_tokens + ?3,
@@ -146,6 +152,7 @@ impl SessionStore {
              WHERE id = ?1",
             rusqlite::params![session_id, usage.input as i64, usage.output as i64, now_millis()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
