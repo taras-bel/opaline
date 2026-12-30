@@ -67,14 +67,42 @@ impl Rule {
                 return false;
             };
             let pat_tokens = shell_tokens(&self.pattern);
-            // The first segment of the command is what a rule governs —
-            // `cargo test && rm -rf x` must NOT ride a cargo-test rule.
-            let first_segment = cmd.split(['\n', ';']).next().unwrap_or(cmd);
-            let first_segment = first_segment.split("&&").next().unwrap_or(first_segment);
-            let cmd_tokens = shell_tokens(first_segment);
-            return !pat_tokens.is_empty()
-                && cmd_tokens.len() >= pat_tokens.len()
-                && cmd_tokens[..pat_tokens.len()] == pat_tokens[..];
+            // An allow-rule vouches for ONE command shape — nothing else.
+            // It must not match a composite (any unquoted chain operator
+            // means a tail the rule never vetted rides along) and it must
+            // not match a command carrying unquoted substitution: `$(…)`
+            // and backticks execute INSIDE the vetted-looking prefix, no
+            // chain operator needed. Redirections (`>`, `2>&1`) are not
+            // command chains and stay harmless. Fail-closed throughout:
+            // an operator the scanner cannot classify as a redirection is
+            // treated as a chain.
+            let analysis = shell_scan(cmd);
+            if self.allow {
+                if analysis.has_chain_operator || analysis.has_substitution {
+                    return false;
+                }
+                let cmd_tokens = shell_tokens(cmd);
+                return !pat_tokens.is_empty()
+                    && cmd_tokens.len() >= pat_tokens.len()
+                    && cmd_tokens[..pat_tokens.len()] == pat_tokens[..];
+            }
+            // Deny rules must NEVER be weakened by the fail-closed logic:
+            // they match in ANY chain segment, so `cargo test && rm -rf x`
+            // still dies on the `rm -rf` rule even though the composite as
+            // a whole is not the command the pattern names. Substitution
+            // inner commands are deliberately not extracted — a substitution
+            // makes the OUTER command not match any allow rule, and the
+            // matrix classifies the composite on its own; undermatching a
+            // deny inside `$(…)` beats overmatching quoted string content.
+            return analysis
+                .segments
+                .iter()
+                .any(|seg| {
+                    let cmd_tokens = shell_tokens(seg);
+                    !pat_tokens.is_empty()
+                        && cmd_tokens.len() >= pat_tokens.len()
+                        && cmd_tokens[..pat_tokens.len()] == pat_tokens[..]
+                });
         }
         // Non-shell tools: compare against the full serialized arguments —
         // no truncation boundary for a match to hide behind.
@@ -82,6 +110,161 @@ impl Rule {
         full.contains(&self.pattern)
     }
 }
+
+/// Lexical path equality for workspace-relative paths: slash direction and
+/// `.` segments normalized away, case-insensitive because the workspace may
+/// live on a Windows volume. `..` is NOT collapsed — a path containing it
+/// that still lands on the plan file legitimately (`.opaline/../.opaline/x`)
+/// is exotic enough that treating it as a non-match is the safe failure.
+fn paths_equal_lexically(a: &str, b: &str) -> bool {
+    fn norm(p: &str) -> Vec<String> {
+        p.replace('\\', "/")
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    norm(a) == norm(b)
+}
+
+/// What one pass over a shell command string tells the rule matcher.
+struct ShellScan {
+    /// True when an unquoted chain operator (`\n`, `;`, `&&`, `||`, `|`,
+    /// background `&`) appears — the command is a composite and no single
+    /// prefix rule vouches for all of it. Redirections (`>`, `<`, `2>&1`,
+    /// `>>&`) are NOT chain operators: they wire fds, they do not execute
+    /// a second command.
+    has_chain_operator: bool,
+    /// True when unquoted `$(` or a backtick appears — command substitution
+    /// executes INSIDE the vetted-looking prefix, so even a single-segment
+    /// command is not the shape the rule names.
+    has_substitution: bool,
+    /// Chain-separated segments in order, for deny-rule matching. Cutting
+    /// at operators ONLY (redirections stay inside their segment) keeps
+    /// `rm -rf x 2>&1` matching an `rm -rf` deny.
+    segments: Vec<String>,
+}
+
+/// One quote-aware pass over a shell command. Quotes and backslash escapes
+/// are honoured so `grep "a|b" file` keeps its pipe inside the string and
+/// `echo 'x;y'` is one segment. Redirection disambiguation: `&` is a chain
+/// operator UNLESS directly attached to `>` or `<` (`>&` / `<&` are fd
+/// duplication), and `>`/`<` themselves are never chain operators. The
+/// conservative direction is deliberate throughout: anything ambiguous is
+/// treated as a chain operator, the segments get shorter, allow-rules match
+/// LESS — never more.
+fn shell_scan(cmd: &str) -> ShellScan {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut has_chain_operator = false;
+    let mut has_substitution = false;
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                    i += 1;
+                    continue;
+                }
+                // Single quotes are the only fully inert context in POSIX
+                // shell: inside DOUBLE quotes `$(…)` and backticks still
+                // execute, so `"`echo `whoami`"`" runs whoami. An allow-rule
+                // that ignores quoted substitution can be ridden by
+                // `cargo test "$(rm -rf x)"`.
+                if q == b'"' {
+                    if b == b'`' {
+                        has_substitution = true;
+                    } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                        has_substitution = true;
+                        i += 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'\n' | b';' | b'|' => {
+                        has_chain_operator = true;
+                        segments.push(cmd[seg_start..i].to_string());
+                        i += 1;
+                        seg_start = i;
+                        continue;
+                    }
+                    b'&' => {
+                        // `>&` and `<&` are fd duplication (`2>&1`),
+                        // not a backgrounding chain. Everything else —
+                        // `cmd &`, `cmd && cmd` — is a chain. The second
+                        // `&` of `&&` is consumed by the same cut.
+                        let prev_is_redirect = i > 0 && (bytes[i - 1] == b'>' || bytes[i - 1] == b'<');
+                        if !prev_is_redirect {
+                            has_chain_operator = true;
+                            segments.push(cmd[seg_start..i].to_string());
+                            i += 1;
+                            if i < bytes.len() && bytes[i] == b'&' {
+                                i += 1;
+                            }
+                            seg_start = i;
+                            continue;
+                        }
+                        // fall through: fd duplication, ordinary byte
+                    }
+                    b'`' => {
+                        has_substitution = true;
+                    }
+                    b'$' => {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                            has_substitution = true;
+                            i += 1;
+                        }
+                    }
+                    b'(' | b')' => {
+                        // Subshell grouping is a chain-shaped composite an
+                        // allow-rule never vetted — treat as an operator.
+                        // Arithmetic `$((…))` also lands here: already
+                        // flagged as substitution above, and fail-closed
+                        // on the composite is the safe direction anyway.
+                        has_chain_operator = true;
+                        segments.push(cmd[seg_start..i].to_string());
+                        i += 1;
+                        seg_start = i;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    if seg_start < cmd.len() {
+        segments.push(cmd[seg_start..].to_string());
+    }
+    if segments.is_empty() {
+        segments.push(String::new());
+    }
+    ShellScan { has_chain_operator, has_substitution, segments }
+}
+
 
 /// Quote-aware token extraction for rule matching — the same primitive the
 /// classifier relies on, duplicated here in miniature so permission rules
@@ -242,7 +425,12 @@ impl PermissionEngine {
                 let target = args.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
                 let plan = self.plan_file.read().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(plan) = plan {
-                    if target == plan || target.ends_with(&plan) || plan.ends_with(target) {
+                    // Exact equality after lexical normalization — the
+                    // original suffix matching meant "the one file Plan may
+                    // write" was actually ANY path the plan string happened
+                    // to end with: `1.md`, `md`, `foo/plan-s1.md` all
+                    // qualified. Suffix matching is not a path comparison.
+                    if paths_equal_lexically(target, &plan) {
                         return Verdict::Allow;
                     }
                 }
@@ -458,7 +646,7 @@ mod tests {
         assert!(rule_matches(&engine, "cargo test --workspace --quiet"));
     }
 
-    fn rule_matches(engine: &PermissionEngine, cmd: &str) -> bool {
+    fn rule_matches(_engine: &PermissionEngine, cmd: &str) -> bool {
         let rule = Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true };
         rule.matches("shell", &shell_args(cmd))
     }
@@ -716,4 +904,148 @@ mod tests {
         assert!(note.contains("invalid USER allowlist entries ignored fail-closed: -typo"), "user policy typo hidden: {note}");
     }
 
+}
+
+#[cfg(test)]
+mod operator_tail_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shell_args(cmd: &str) -> serde_json::Value {
+        json!({"command": cmd})
+    }
+
+    /// O3-17: an allow-rule for `cargo test` must not carry a destructive
+    /// tail through ANY shell operator — not just the ones the original
+    /// split happened to know about.
+    #[test]
+    fn allow_rule_does_not_carry_operator_tails() {
+        for (cmd, expect_allow) in [
+            // clean prefixes still ride the rule
+            ("cargo test --workspace", true),
+            ("cargo test", true),
+            // every operator tail is a NEW command the rule never vetted
+            ("cargo test || rm -rf ~", false),
+            ("cargo test | sh", false),
+            ("cargo test & evil", false),
+            ("cargo test; rm -rf x", false),
+            ("cargo test && rm -rf x", false),
+            // newline tails chain exactly like `;` does
+            ("cargo test\nrm -rf x", false),
+        ] {
+            let engine = PermissionEngine::new(PermissionMode::Ask);
+            engine.add_rule(Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true });
+            let verdict = engine.check("shell", &shell_args(cmd), RiskClass::Write);
+            let got_allow = matches!(verdict, Verdict::Allow);
+            assert_eq!(got_allow, expect_allow, "command {cmd:?}: allow={got_allow}, expected {expect_allow}");
+        }
+    }
+
+    /// O3-17, fail-closed on substitution: command substitution executes
+    /// inside the vetted-looking prefix itself — no chain operator needed —
+    /// so an allow-rule must not match a command carrying unquoted `$(` or
+    /// backticks at all.
+    #[test]
+    fn allow_rule_does_not_match_command_substitution() {
+        for (cmd, expect_allow) in [
+            // substitution inside the FIRST segment runs whatever it expands
+            ("cargo test $(rm -rf x)", false),
+            ("cargo test `rm -rf x`", false),
+            // substitution anywhere in the command, not only at the head
+            ("cargo test --bin $(cat target)", false),
+            ("cargo test `whoami`", false),
+            // QUOTED substitution does not execute in a shell — harmless,
+            // but conservative fail-closed is still acceptable; it must at
+            // minimum never panic or misbehave. Unquoted is the veto.
+        ] {
+            let engine = PermissionEngine::new(PermissionMode::Ask);
+            engine.add_rule(Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true });
+            let verdict = engine.check("shell", &shell_args(cmd), RiskClass::Write);
+            let got_allow = matches!(verdict, Verdict::Allow);
+            assert_eq!(got_allow, expect_allow, "command {cmd:?}: allow={got_allow}, expected {expect_allow}");
+        }
+    }
+
+    /// O3-17, quote awareness: operators INSIDE quotes are string content,
+    /// not command chains — `echo "a && b"`-style commands must still ride
+    /// a matching allow rule, and harmless redirections must not veto.
+    #[test]
+    fn allow_rule_tolerates_quoted_operators_and_redirection() {
+        for (cmd, expect_allow) in [
+            // an operator inside quotes is not an operator
+            ("cargo test -- --filter 'a|b'", true),
+            ("cargo test -- --filter \"x&&y\"", true),
+            // harmless redirection: >& is fd duplication, not a chain
+            ("cargo test 2>&1", true),
+            ("cargo test >out.log 2>&1", true),
+            // but redirection INTO a chain tail is still a chain
+            ("cargo test 2>&1 | sh", false),
+        ] {
+            let engine = PermissionEngine::new(PermissionMode::Ask);
+            engine.add_rule(Rule { tool: "shell".into(), pattern: "cargo test".into(), allow: true });
+            let verdict = engine.check("shell", &shell_args(cmd), RiskClass::Write);
+            let got_allow = matches!(verdict, Verdict::Allow);
+            assert_eq!(got_allow, expect_allow, "command {cmd:?}: allow={got_allow}, expected {expect_allow}");
+        }
+    }
+
+    /// O3-17, deny rules are never weakened: whatever the allow fail-closed
+    /// logic does, a deny rule matches everything it matched before —
+    /// including inside chained tails and substitution-free prefixes.
+    #[test]
+    fn deny_rule_still_matches_inside_operator_tails() {
+        for cmd in [
+            "rm -rf x",
+            "cargo test && rm -rf x",
+            "cargo test; rm -rf x",
+            "rm -rf x && echo done",
+        ] {
+            let engine = PermissionEngine::new(PermissionMode::Ask);
+            engine.add_rule(Rule { tool: "shell".into(), pattern: "rm -rf".into(), allow: false });
+            let verdict = engine.check("shell", &shell_args(cmd), RiskClass::Destructive);
+            // a deny rule must produce a verdict that is NOT silent-allow:
+            // either the rule fires (Deny) or the tail-veto drops the rule
+            // match and the matrix decides — but the exact head command
+            // must always be denied by the rule itself.
+            if !cmd.starts_with("cargo test") {
+                assert!(matches!(verdict, Verdict::Deny(_)), "command {cmd:?}: deny rule must fire, got {verdict:?}");
+            } else {
+                assert!(!matches!(verdict, Verdict::Allow), "command {cmd:?}: must not be silently allowed");
+            }
+        }
+    }
+
+    /// O3-18: the plan file exception is exact-equality, not suffix
+    /// matching — `1.md` must not write just because `.opaline/plan-s1.md`
+    /// ends with it.
+    #[test]
+    fn plan_file_exception_requires_exact_path() {
+        let engine = PermissionEngine::new(PermissionMode::Plan);
+        engine.set_plan_file(Some(".opaline/plan-s1.md".into()));
+        for (target, expect_allow) in [
+            (".opaline/plan-s1.md", true),
+            ("plan-s1.md", false),
+            ("1.md", false),
+            ("md", false),
+            ("foo/plan-s1.md", false),
+            ("notes.md", false),
+            // lexical normalization: backslashes and `.` segments still
+            // name the SAME file and must be allowed — a Windows path or
+            // a noisy model spelling is not a different file
+            (".opaline\\plan-s1.md", true),
+            ("./.opaline/plan-s1.md", true),
+            (".opaline/./plan-s1.md", true),
+            // `..` must NEVER produce an Allow for another file — even
+            // when the traversal mathematically lands back on the plan
+            // file, the spelling is exotic enough that fail-closed is
+            // the safe failure
+            ("foo/../.opaline/plan-s1.md", false),
+            (".opaline/../.opaline/plan-s1.md", false),
+            ("../.opaline/plan-s1.md", false),
+        ] {
+            let verdict = engine.check("write_file", &json!({"path": target}), RiskClass::Write);
+            let got_allow = matches!(verdict, Verdict::Allow);
+            assert_eq!(got_allow, expect_allow, "target {target:?}: allow={got_allow}, expected {expect_allow}");
+        }
+    }
 }

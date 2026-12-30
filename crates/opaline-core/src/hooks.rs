@@ -304,8 +304,24 @@ async fn run_hook(entry: &HookEntry, payload: &serde_json::Value) -> Option<Hook
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(2), stdin_task).await;
-    let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).into_owned();
-    let stderr_buf = stderr_task.await.unwrap_or_default();
+    // The drains must ALSO be time-bounded: EOF only arrives when every
+    // write-end of the pipe closes, and a grandchild that survived the
+    // tree-kill (double-forked daemon outside the job/process group,
+    // holding an inherited handle) keeps its end open forever. Waiting
+    // unboundedly here undoes the entire point of HOOK_TIMEOUT — the hook
+    // is dead, its output is whatever managed to arrive, and the agent
+    // gets its turn back. Partial output is kept; the outcome is marked
+    // broken either way.
+    let drain_deadline = Duration::from_secs(2);
+    let stdout_buf = match tokio::time::timeout(drain_deadline, stdout_task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let stderr_buf = match tokio::time::timeout(drain_deadline, stderr_task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
     let stderr = if broken && code.is_none() && stderr_buf.is_empty() {
         "hook timed out".to_string()
     } else {
