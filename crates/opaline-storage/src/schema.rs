@@ -202,10 +202,43 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE(finding_id, vote_index)
     );
     "#,
+    // evidence_evictions grows up (O4-23): the original table had no FK
+    // (deleting a session never cleaned it), no index (the eviction check
+    // in fetch_for_session full-scanned on every miss), and no horizon
+    // (it grew forever). SQLite cannot ALTER a FK in, so the table is
+    // rebuilt; rows whose session already vanished are diagnostic noise
+    // and do not survive the rebuild. The 30-day prune runs here once
+    // and at every eviction insert thereafter.
+    r#"
+    CREATE TABLE evidence_evictions_new (
+        evidence_id INTEGER NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        byte_len INTEGER NOT NULL,
+        evicted_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_evictions_session ON evidence_evictions_new(session_id, evidence_id);
+    INSERT INTO evidence_evictions_new (evidence_id, session_id, byte_len, evicted_at)
+        SELECT e.evidence_id, e.session_id, e.byte_len, e.evicted_at
+        FROM evidence_evictions e WHERE e.session_id IN (SELECT id FROM sessions);
+    DROP TABLE evidence_evictions;
+    ALTER TABLE evidence_evictions_new RENAME TO evidence_evictions;
+    DELETE FROM evidence_evictions WHERE evicted_at < (unixepoch() - 30 * 86400) * 1000;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A database written by a NEWER binary is not ours to open: the old
+    // `current >= version { continue }` accepted it silently, and this
+    // binary would then write rows shaped for a schema it does not know —
+    // corruption neither side can diagnose. Downgrade is not a migration
+    // path; refuse loudly.
+    if current > MIGRATIONS.len() as u32 {
+        anyhow::bail!(
+            "database schema version {current} is newer than this binary understands ({}): upgrade opaline rather than opening it with an older build",
+            MIGRATIONS.len()
+        );
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = (i + 1) as u32;
         if current >= version {
@@ -238,5 +271,82 @@ mod tests {
         migrate(&conn).unwrap();
         let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(version, MIGRATIONS.len() as u32);
+    }
+
+    /// O4-23 regression locks.
+
+    #[test]
+    fn a_newer_database_is_refused_not_corrupted() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.pragma_update(None, "user_version", MIGRATIONS.len() as u32 + 5).unwrap();
+        let err = migrate(&conn).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("newer than this binary"),
+            "the refusal is loud and actionable: {err:#}"
+        );
+    }
+
+    #[test]
+    fn evictions_carry_the_fk_index_and_cascade() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        // FK present: inserting an eviction for a nonexistent session fails.
+        conn.execute(
+            "INSERT INTO sessions (id, workspace, model, permission_mode, created_at, updated_at) VALUES ('s', 'w', 'm', 'ask', 0, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO evidence_evictions (evidence_id, session_id, byte_len, evicted_at) VALUES (1, 's', 10, 1)",
+            [],
+        ).unwrap();
+        let orphan = conn.execute(
+            "INSERT INTO evidence_evictions (evidence_id, session_id, byte_len, evicted_at) VALUES (2, 'nonexistent', 10, 1)",
+            [],
+        );
+        assert!(orphan.is_err(), "the FK refuses orphan eviction rows");
+        // Cascade: deleting the session cleans its eviction rows.
+        conn.execute("DELETE FROM sessions WHERE id = 's'", []).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM evidence_evictions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "session deletion cascades into the evictions journal");
+        // Index exists for the fetch-path check.
+        let idx: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_evictions_session'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(idx, 1, "the (session_id, evidence_id) index exists");
+    }
+
+    #[test]
+    fn the_migration_prunes_evictions_past_the_horizon() {
+        // Build a database at the pre-rebuild schema, seed old+new
+        // eviction rows, then migrate forward: old rows are pruned, new
+        // rows survive — for sessions that still exist.
+        let conn = Connection::open_in_memory().unwrap();
+        // Reach the pre-O4-23 state: apply all migrations except the last.
+        for sql in MIGRATIONS.iter().take(MIGRATIONS.len() - 1) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", MIGRATIONS.len() as u32 - 1).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, workspace, model, permission_mode, created_at, updated_at) VALUES ('s', 'w', 'm', 'ask', 0, 0)",
+            [],
+        ).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let old_ms = now_ms - 40 * 24 * 3600 * 1000; // 40 days out — past the horizon
+        conn.execute(
+            "INSERT INTO evidence_evictions (evidence_id, session_id, byte_len, evicted_at) VALUES (1, 's', 10, ?1)",
+            [old_ms],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO evidence_evictions (evidence_id, session_id, byte_len, evicted_at) VALUES (2, 's', 10, ?1)",
+            [now_ms],
+        ).unwrap();
+        migrate(&conn).unwrap();
+        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM evidence_evictions", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 1, "the 40-day row is pruned, the fresh row survives");
     }
 }

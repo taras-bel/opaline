@@ -113,6 +113,14 @@ impl EvidenceStore {
                 rusqlite::params![victim_id, session_id, victim_len, now_millis()],
             )?;
             conn.execute("DELETE FROM evidence WHERE id = ?1", [victim_id])?;
+            // The journal itself answers to retention: without a horizon
+            // it grew forever, and eviction rows past 30 days are noise —
+            // the fetch-path distinction they exist for is not aided by
+            // archaeology. Bounded cost: the journal is small by design.
+            conn.execute(
+                "DELETE FROM evidence_evictions WHERE evicted_at < ?1",
+                [now_millis() - 30 * 24 * 3600 * 1000],
+            )?;
         }
         Ok(EvidenceRef {
             id,

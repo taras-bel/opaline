@@ -537,11 +537,12 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Проверки**: unit: `offset=10, limit=u64::MAX` → валидное окно до конца контента, без panic (старый код паникует в debug — тест падает до фикса); `offset>=len` → пусто; нормальные offset/limit не регрессировали.
   - evidence 2026-12-31 (devin corrective): qoder закрыл только tool-слой (cap 256K + saturating header); storage-слой `(offset+limit)` оставался — добавлен `saturating_add` defense-in-depth в storage/evidence.rs.
 
-- [ ] `O4-23` **(P2) Миграции отвергают БД новее бинаря (`bail`); `evidence_evictions` получает FK CASCADE + индекс + retention.**
+- [x] `O4-23` **(P2) Миграции отвергают БД новее бинаря (`bail`); `evidence_evictions` получает FK CASCADE + индекс + retention.**
   - added by qoder 2026-12-29: найдено при аудите schema.rs:207–228 и :152–157 (тот же migration-паттерн в fleet/store.rs:57).
   - **Суть**: (1) `if current >= version { continue }` — БД, записанная более новой версией, молча принимается старым бинарём, который пишет в схему, которой не знает. (2) `evidence_evictions` без FK (каскад удаления сессии её не чистит), без индекса, без retention растёт вечно; `fetch_for_session` (evidence.rs:168–175) full-сканит при каждом промахе.
   - **Фикс**: `current > MIGRATIONS.len() → bail!("database version newer than binary")`; новая миграция: `REFERENCES sessions(id) ON DELETE CASCADE`, индекс `(session_id, evidence_id)`, pruning по retention-горизонту. Fleet store — аналогично.
   - **Проверки**: unit: `user_version > len` → migrate Err (старый код Ok — тест падает до фикса); удаление сессии каскадно чистит evictions; индекс используется (EXPLAIN QUERY PLAN); pruning удаляет старое.
+  - evidence 2026-12-31 (devin): version-guard в ОБОИХ store'ах — `current > len → bail` с actionable диагностикой (старый бинарь больше не пишет в схему новее себя). Новая миграция перестраивает evidence_evictions: FK CASCADE + индекс (session_id, evidence_id) + 30-дневный prune (в миграции разово и на каждом eviction-insert; единицы согласованы — evicted_at в МИЛЛИсекундах, unixepoch()×1000). Тесты: newer-db refused, FK отвергает orphan rows, cascade чистит при удалении сессии, индекс существует, prune удаляет 40-дневное и сохраняет свежее. storage 9/9.
 
 - [x] `O4-24` **(P2) Конфиг не стирает неизвестные поля при `save` и предупреждает о них; ошибка схемы отличается от «not valid JSON».**
   - added by qoder 2026-12-29: найдено при аудите config.rs:11–55, :388, :274–295.

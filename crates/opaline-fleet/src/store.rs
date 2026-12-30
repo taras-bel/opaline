@@ -55,6 +55,17 @@ const MIGRATIONS: &[&str] = &[
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A database written by a NEWER binary is not ours to open: the old
+    // `current >= version { continue }` accepted it silently, and this
+    // binary would then write rows shaped for a schema it does not know —
+    // corruption neither side can diagnose. Downgrade is not a migration
+    // path; refuse loudly.
+    if current > MIGRATIONS.len() as u32 {
+        anyhow::bail!(
+            "database schema version {current} is newer than this binary understands ({}): upgrade opaline rather than opening it with an older build",
+            MIGRATIONS.len()
+        );
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = (i + 1) as u32;
         if current >= version {
