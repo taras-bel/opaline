@@ -701,26 +701,9 @@ fn shell_command(command: &str) -> tokio::process::Command {
 /// shell's death and held the session's pipes hostage. Windows gets the
 /// tree-kill primitive; unix gets the process group the shell was made
 /// leader of at spawn.
-fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        // Negative pid: the process group. The shell was made its leader
-        // with process_group(0), so the group id is the shell's own pid.
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-}
+// Negative pid: the process group. The shell was made its leader with
+// process_group(0), so the group id is the shell's own pid.
+use crate::process_tree::kill_process_tree;
 
 fn which_exists(program: &str) -> bool {
     // A real PATH probe, not a spawn — executing a binary to learn whether

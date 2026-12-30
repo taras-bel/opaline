@@ -18,6 +18,31 @@
 //! Non-Windows: process groups already give the tree story (kill -- -pgid
 //! in the timeout paths); this module is a no-op there.
 
+/// Kill the whole tree rooted at pid — taskkill /T on Windows, the
+/// process group elsewhere. Callers that need the unix half MUST spawn
+/// the child with process_group(0) so the group id is the child's own
+/// pid; the negative-pid kill then reaches every descendant that did not
+/// itself break away. Used by the timeout paths: the browser and shell
+/// tools both owe their deadlines a tree, not just the direct child.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 /// Assign a freshly spawned child (by pid) to this process's kill job.
 /// Idempotent across threads; failures are silent by design — process
 /// grouping is defence-in-depth, never a reason to fail user work.

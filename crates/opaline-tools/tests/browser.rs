@@ -36,11 +36,19 @@ fn fixture_server() -> String {
 }
 
 fn ctx(tmp: &tempfile::TempDir) -> ToolContext {
+    let store = opaline_storage::Store::open_memory().unwrap();
+    // The evidence table is FK-bound to sessions — insert silently fails
+    // without the row, and cap_output degrades to no-spillover. drive()
+    // ensures it in production; the harness must do it by hand.
+    store.lock().execute(
+        "INSERT INTO sessions (id, workspace, model, permission_mode, created_at, updated_at) VALUES ('s', 'w', 'm', 'ask', 0, 0)",
+        [],
+    ).unwrap();
     ToolContext {
         cwd: tmp.path().to_path_buf(),
         session_id: "s".into(),
         turn_seq: 1,
-        evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
+        evidence: opaline_storage::EvidenceStore::new(store),
     }
 }
 
@@ -107,4 +115,63 @@ async fn eval_returns_page_facts() {
     assert!(!out.is_error, "eval errored: {}", out.content);
     assert!(out.content.contains("opaline-fixture"), "the title crosses over: {}", out.content);
     assert!(out.content.contains("js-hydration-marker-xyzzy"), "the hydrated text is evaluable");
+}
+/// O4-20 wiring half: a page beyond the context cap must arrive CAPPED
+/// with an evidence reference — the pre-fix code dumped the whole
+/// document into the context window. Runs against the real browser
+/// because the spillover only matters end-to-end.
+#[tokio::test]
+async fn a_large_page_is_capped_with_evidence_spillover() {
+    if resolve_browser().is_none() {
+        eprintln!("OPALINE-SKIP: obscura binary not installed — large-page spillover unverified");
+        return;
+    }
+    // Serve a page whose text content comfortably exceeds SEARCH_CAP.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let mut body = String::from("<!doctype html><html><body>");
+            for i in 0..4000 {
+                body.push_str(&format!("<p>line-{i} of the large fixture document</p>"));
+            }
+            body.push_str("</body></html>");
+            let response = format!(
+                "HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: {}
+Connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ctx(&tmp);
+    let out = BrowserFetch
+        .execute(serde_json::json!({"url": url}), &mut ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error, "fetch errored: {}", out.content.chars().take(300).collect::<String>());
+    assert!(
+        out.content.len() < 16 * 1024,
+        "the context window is capped regardless of page size: {} bytes",
+        out.content.len()
+    );
+    assert!(
+        out.evidence.is_some(),
+        "the whole document rides the evidence index, not the context: {:?}",
+        out.evidence
+    );
 }

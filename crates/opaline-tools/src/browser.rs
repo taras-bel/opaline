@@ -11,7 +11,7 @@
 //! honestly do. Deep session automation (click sequences across pages)
 //! belongs to the CDP serve mode and is deliberately not here yet.
 
-use crate::framework::{error_output, RiskClass, Tool, ToolContext, ToolOutput};
+use crate::framework::{cap_output, error_output, RiskClass, Tool, ToolContext, ToolOutput, SEARCH_CAP};
 use opaline_providers::ToolSpec;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -71,34 +71,101 @@ const MISSING_BROWSER_MSG: &str = "obscura binary not found — the browser tool
      binary (OPALINE_BROWSER env, PATH, or the managed %APPDATA%/opaline/bin install). \
      Download: https://github.com/h4ckf0r0day/obscura/releases";
 
+/// Generous capture ceiling for one browser invocation. The tool layer
+/// caps what reaches the CONTEXT (evidence spillover carries the rest);
+/// this cap is memory protection against a hostile or broken page that
+/// writes forever — past it the drain discards, because a full pipe is
+/// the deadlock this module exists to prevent.
+const BROWSER_CAPTURE_CAP: usize = 4 * 1024 * 1024;
+
+/// Drain one pipe to EOF on its own thread, capturing up to `cap` bytes
+/// and DISCARDING past it. The discard is the point: a pipe whose reader
+/// stops reading fills its kernel buffer (~64K) and the writer blocks —
+/// which is exactly the deadlock the pre-drain implementation hit on any
+/// page larger than the buffer, dying by timeout on healthy fetches.
+fn drain_pipe(mut pipe: impl std::io::Read + Send + 'static, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    // else: drained and discarded — backpressure is the enemy.
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    })
+}
+
 /// One browser subprocess with a hard deadline. The browser is a network
 /// client against arbitrary pages — a page that never settles must cost
-/// the timeout, never the session. Output capture is manual because the
-/// deadline is meaningless if grandchildren can hold the pipes open.
+/// the timeout, never the session. Output capture is manual AND drained
+/// concurrently because the deadline is meaningless twice over if
+/// grandchildren can hold the pipes open or the child blocks writing into
+/// a full one. On unix the child leads its own process group, so the
+/// timeout path kills the tree — an orphaned renderer grandchild is not
+/// a casualty the deadline accepts.
 fn run_browser(args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
     let Some(bin) = resolve_browser() else {
         anyhow::bail!(MISSING_BROWSER_MSG);
     };
-    let mut child = std::process::Command::new(bin)
+    run_browser_bin(&bin, args, timeout)
+}
+
+/// The executable half, split from resolution so tests can drive the
+/// drain discipline against fixture binaries without mutating the
+/// process-wide environment (a data race under parallel test runners).
+fn run_browser_bin(bin: &std::path::Path, args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
+    let mut command = std::process::Command::new(bin);
+    command
         .args(args)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    crate::process_tree::assign_to_kill_job(child.id());
+        .stderr(std::process::Stdio::piped());
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    crate::process_tree::assign_to_kill_job(pid);
+    // Drain BEFORE polling: the try_wait loop below can only ever observe
+    // a running child as long as these threads keep the pipes empty.
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_drain = drain_pipe(stdout_pipe, BROWSER_CAPTURE_CAP);
+    let stderr_drain = drain_pipe(stderr_pipe, BROWSER_CAPTURE_CAP);
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait()? {
-            Some(_) => return Ok(child.wait_with_output()?),
+            Some(status) => break status,
             None => {
                 if start.elapsed() > timeout {
+                    // Tree first, direct child second — on unix the child
+                    // is the group leader, on Windows taskkill /T walks
+                    // the tree; the kill() belt covers a leader that
+                    // some raspbian of reality detached from its group.
+                    crate::process_tree::kill_process_tree(pid);
                     let _ = child.kill();
-                    let _ = child.wait_with_output();
+                    let _ = child.wait();
+                    let _ = stdout_drain.join();
+                    let _ = stderr_drain.join();
                     anyhow::bail!("browser timed out after {}s", timeout.as_secs());
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
-    }
+    };
+    let stdout = stdout_drain.join().unwrap_or_default();
+    let stderr = stderr_drain.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
 }
 
 /// Blocking subprocess inside an async tool: the runtime's tool execution
@@ -145,7 +212,7 @@ impl Tool for BrowserFetch {
         RiskClass::Write
     }
 
-    async fn execute(&self, args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let Some(url) = args.get("url").and_then(Value::as_str) else {
             return Ok(error_output("missing required argument: url"));
         };
@@ -164,7 +231,10 @@ impl Tool for BrowserFetch {
         match run_browser_async(cmd, Duration::from_secs(90)).await {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                Ok(ok(stdout.to_string()))
+                // A rendered page is unbounded context — same contract as
+                // grep/read: the window carries the cap, the evidence
+                // index carries the whole document for evidence_fetch.
+                Ok(cap_output(stdout.to_string(), SEARCH_CAP, "browser_fetch", ctx, false))
             }
             Ok(out) => Ok(error_output(format!(
                 "browser fetch failed: {}",
@@ -339,5 +409,98 @@ impl Tool for BrowserEval {
             ))),
             Err(e) => Ok(error_output(format!("{e:#}"))),
         }
+    }
+}
+// ── O4-20 regression locks ───────────────────────────────────────────
+
+#[cfg(test)]
+mod drain_tests {
+    /// The pre-drain implementation deadlocked deterministically: a child
+    /// writing more than the kernel pipe buffer (~64K) blocked on write,
+    /// try_wait never observed an exit, and the healthy fetch died at the
+    /// timeout. This fixture floods 200K — three buffers deep — and the
+    /// drain discipline must return it in a fraction of the timeout.
+
+    fn flood_invocation() -> Option<(std::path::PathBuf, Vec<String>)> {
+        #[cfg(windows)]
+        {
+            let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+            let bin = std::path::PathBuf::from(comspec);
+            if !bin.exists() {
+                return None;
+            }
+            Some((
+                bin,
+                vec![
+                    "/c".into(),
+                    "powershell".into(),
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "[Console]::Out.Write(('x' * 200000))".into(),
+                ],
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let bin = std::path::PathBuf::from("/bin/sh");
+            if !bin.exists() {
+                return None;
+            }
+            Some((
+                bin,
+                vec![
+                    "-c".into(),
+                    "head -c 200000 /dev/zero | tr '\0' 'x'".into(),
+                ],
+            ))
+        }
+    }
+
+    #[test]
+    fn a_flooding_child_neither_deadlocks_nor_times_out() {
+        let Some((bin, args)) = flood_invocation() else {
+            eprintln!("OPALINE-SKIP: no shell fixture for the flood test");
+            return;
+        };
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let start = std::time::Instant::now();
+        let out = super::run_browser_bin(&bin, &arg_refs, std::time::Duration::from_secs(15))
+            .expect("a healthy flood completes — the pre-drain code deadlocked into the timeout");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "drained flood is fast, not timeout-shaped: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            out.stdout.len() >= 200_000,
+            "the whole flood is captured: {} bytes",
+            out.stdout.len()
+        );
+    }
+
+    #[test]
+    fn an_over_cap_flood_is_truncated_but_still_drained() {
+        let Some((bin, mut args)) = flood_invocation() else {
+            eprintln!("OPALINE-SKIP: no shell fixture");
+            return;
+        };
+        // Bigger than the capture cap: the drain must not choke, must not
+        // block the writer, and memory stays bounded by the cap.
+        #[cfg(not(windows))]
+        {
+            args[1] = "head -c 6000000 /dev/zero | tr '\0' 'y'".into();
+        }
+        #[cfg(windows)]
+        {
+            args[4] = "[Console]::Out.Write(('y' * 6000000))".into();
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = super::run_browser_bin(&bin, &arg_refs, std::time::Duration::from_secs(20))
+            .expect("an over-cap flood still completes");
+        assert_eq!(
+            out.stdout.len(),
+            super::BROWSER_CAPTURE_CAP,
+            "capture is exactly capped, the rest drained-and-discarded"
+        );
     }
 }
