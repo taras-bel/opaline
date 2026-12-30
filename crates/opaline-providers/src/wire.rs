@@ -160,11 +160,16 @@ pub fn iter_fields(buf: &[u8]) -> Vec<Field> {
             2 => match decode_varint(buf, &mut pos) {
                 Ok(len) => {
                     let len = len as usize;
-                    if pos + len > buf.len() {
+                    // A mangled frame can carry a near-MAX varint length:
+                    // pos+len then wraps instead of comparing, the slice
+                    // range inverts, and the parser panics inside what is
+                    // documented as degrade-never-panic territory.
+                    let Some(end) = pos.checked_add(len) else { break };
+                    if end > buf.len() {
                         break;
                     }
-                    out.push(Field { num, wire, value: FieldValue::Bytes(buf[pos..pos + len].to_vec()) });
-                    pos += len;
+                    out.push(Field { num, wire, value: FieldValue::Bytes(buf[pos..end].to_vec()) });
+                    pos = end;
                 }
                 Err(_) => break,
             },
@@ -267,6 +272,31 @@ mod tests {
         let truncated = &body[..body.len() - 2];
         // Must not panic — partial parse is the degradation contract.
         let _ = iter_fields(truncated);
+    }
+
+    /// O4-14: a mangled frame carrying a u64::MAX length varint must not
+    /// wrap `pos + len` and invert the slice range — the parser degrades
+    /// (drops the field) instead of panicking.
+    #[test]
+    fn max_length_varint_field_degrades_without_panic() {
+        // field 3, wire type 2 (length-delimited), length = u64::MAX
+        let mut body = encode_varint(((3u32 << 3) | 2) as u64);
+        body.extend(encode_varint(u64::MAX));
+        // a few real bytes after the length — a wrapping add would try to
+        // slice them into the field value; the checked path must not.
+        body.extend(b"ab");
+        let fields = iter_fields(&body);
+        // The field is unparseable garbage: either absent entirely or at
+        // minimum no panic and no inverted-range slice. Degrade-never-panic
+        // is the contract; the cleanest degradation is dropping the field.
+        assert!(fields.is_empty(), "u64::MAX-length field must be dropped, got {fields:?}");
+        // A valid leading field followed by the poisoned one still yields
+        // the valid prefix.
+        let mut mixed = encode_string(1, "good");
+        mixed.extend(&body);
+        let fields2 = iter_fields(&mixed);
+        assert_eq!(fields2.len(), 1);
+        assert_eq!(fields2[0].value.as_string().unwrap(), "good");
     }
 
     #[test]

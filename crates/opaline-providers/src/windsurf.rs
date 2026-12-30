@@ -422,7 +422,17 @@ impl Windsurf {
         // the reference project. Truncate with margin.
         const MAX_DESC: usize = 6998;
         let desc = if tool.description.len() > MAX_DESC {
-            format!("{}\n…(truncated for cloud)", &tool.description[..MAX_DESC - 24])
+            // Byte-slicing the description panics when the cut lands inside a
+            // multibyte character — MCP tools authored in Cyrillic or carrying
+            // emoji hit exactly that, and the panic kills the whole completion
+            // instead of trimming one description. (crate::truncate_on_boundary
+            // appends a bare `…`; the cloud contract here wants the explicit
+            // truncation notice instead, so only the boundary walk is shared.)
+            let mut end = MAX_DESC - 24;
+            while !tool.description.is_char_boundary(end) && end > 0 {
+                end -= 1;
+            }
+            format!("{}\n…(truncated for cloud)", &tool.description[..end])
         } else {
             tool.description.clone()
         };
@@ -853,6 +863,38 @@ mod tests {
         let done_pos = events.iter().position(|e| matches!(e, ProviderEvent::Done { .. }));
         assert!(delta_pos.is_some(), "trailing delta must not be dropped: {events:?}");
         assert!(delta_pos < end_pos && end_pos < done_pos, "order: delta, end, done — got {events:?}");
+    }
+
+    /// O4-13: a long Cyrillic/emoji description must truncate on a char
+    /// boundary — the naive byte cut lands inside a multibyte character
+    /// and panics, killing the completion. Cyrillic is 2 bytes/char and
+    /// emoji up to 4, so padding the description to exactly MAX_DESC + n
+    /// guarantees the byte cut at MAX_DESC - 24 falls mid-character for
+    /// almost every alignment.
+    #[test]
+    fn tool_spec_truncates_multibyte_description_without_panicking() {
+        // Build a description whose byte length exceeds MAX_DESC and whose
+        // byte position MAX_DESC - 24 sits inside a multibyte character.
+        // "А" is 2 bytes; an odd byte offset inside it is never a boundary.
+        let base: String = "А".repeat(4000); // 8000 bytes of Cyrillic
+        assert!(base.len() > 6998);
+        let tool = crate::types::ToolSpec {
+            name: "demo".into(),
+            description: base.clone(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        // Must not panic; the encoded spec must embed a boundary-cut string.
+        let spec = Windsurf::encode_tool_spec(&tool);
+        assert!(!spec.is_empty());
+        // Emoji variant: 4-byte characters, same guarantee.
+        let emoji: String = "🔥".repeat(2000); // 8000 bytes of emoji
+        let tool2 = crate::types::ToolSpec {
+            name: "demo2".into(),
+            description: emoji,
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let spec2 = Windsurf::encode_tool_spec(&tool2);
+        assert!(!spec2.is_empty());
     }
 
     #[test]
