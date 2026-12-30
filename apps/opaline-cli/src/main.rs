@@ -1761,6 +1761,11 @@ async fn run(
         // currently speaking and prints a voice marker at every change,
         // so two concurrent streams stay readable on one terminal.
         let mut voice = String::new();
+        // Exit-code honesty (O9-21): the one-shot contract is that a failed
+        // run exits non-zero, but the driver treats per-turn errors as
+        // recoverable and ends Ok. The renderer is the only place that saw
+        // every event — it reports whether the run carried a failure.
+        let mut saw_error = false;
         while let Some(raw) = events_rx.recv().await {
             let (chair, event) = match raw {
                 RuntimeEvent::Authored(chair, inner) => (chair, *inner),
@@ -1810,6 +1815,9 @@ async fn run(
                     println!("[permission] {name}: {}", if granted { "granted" } else { "declined" });
                 }
                 RuntimeEvent::TurnFinished { usage, stop_reason, .. } => {
+                    if stop_reason == "error" {
+                        saw_error = true;
+                    }
                     println!("\n[turn done: {stop_reason}, in={} out={} cached={}]",
                         usage.input, usage.output, usage.cache_read);
                 }
@@ -1821,7 +1829,10 @@ async fn run(
                 RuntimeEvent::InputQueued { text } => {
                     println!("[queued] {}", text.lines().next().unwrap_or(""));
                 }
-                RuntimeEvent::Error(e) => println!("[error] {e}"),
+                RuntimeEvent::Error(e) => {
+                    saw_error = true;
+                    println!("[error] {e}");
+                }
                 RuntimeEvent::Compacted { before_messages, after_messages } => {
                     println!("[compacted {before_messages}→{after_messages} messages]");
                 }
@@ -1830,15 +1841,27 @@ async fn run(
                 }
             }
         }
+        saw_error
     });
 
     control.send(message.to_string());
     // One-shot CLI: close input after the first message so the driver ends
     // when the turn finishes.
     drop(control);
-    handle.await??;
-    renderer.abort();
-    Ok(())
+    // Drain, then judge. The events channel closes when every sender drops
+    // — main never holds a copy — so awaiting the renderer lets it print
+    // the usage tail the old renderer.abort() truncated mid-drain. And the
+    // exit code is honest: a 401 or a dead endpoint surfaces as Error
+    // events inside an otherwise-Ok drive, and the one-shot contract is
+    // that automation sees a non-zero exit for a failed run.
+    let drive_result = handle.await;
+    let saw_error = renderer.await.unwrap_or(true);
+    match drive_result {
+        Ok(Ok(())) if !saw_error => Ok(()),
+        Ok(Ok(())) => Err(anyhow::anyhow!("the run reported errors — the [error] lines above carry the detail")),
+        Ok(Err(e)) => Err(e),
+        Err(join) => Err(anyhow::anyhow!("driver task join failure: {join}")),
+    }
 }
 
 fn brief(args: &serde_json::Value) -> String {

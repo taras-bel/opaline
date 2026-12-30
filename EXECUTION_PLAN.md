@@ -1204,11 +1204,12 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Фикс**: downscale до размера chip при ingestion ИЛИ lazy off-thread; хранить маленький bitmap.
   - **Проверки**: тест памяти/времени кадра на истории с N картинками → память ограничена размером chip, пересборка не блокирует UI (старый код ~4МБ×N синхронно — тест падает до фикса); качество chip не регрессировало.
 
-- [ ] `O9-21` **(P1) CLI one-shot `run` честен: ошибка провайдера/мёртвый эндпоинт → exit≠0, renderer до-drain'ивается (не abort) — usage-tail не теряется.**
+- [x] `O9-21` **(P1) CLI one-shot `run` честен: ошибка провайдера/мёртвый эндпоинт → exit≠0, renderer до-drain'ивается (не abort) — usage-tail не теряется.**
   - added by qoder 2026-12-29: найдено при аудите main.rs:1824,1838–1841 + agent.rs:554–593 — exit 0 на 401/мёртвом эндпоинте.
   - **Суть**: `RuntimeEvent::Error(e) => println!("[error] {e}")`; error-ветка закрывает ход «error», эмитит Error + TurnFinished{stop_reason:"error"}, продолжает, `drive` возвращает `Ok(())` (`:593`); one-shot run (control dropped `main.rs:1838`) exits 0 на 401/мёртвом эндпоинте/context exhausted. `main.rs:1839–1841` `handle.await??; renderer.abort(); Ok(())` — abort убивает renderer mid-drain → потеря хвоста.
   - **Фикс**: renderer отслеживает Error/stop_reason=error → bail после handle.await (GUI не меняется); `let _ = renderer.await` вместо abort.
   - **Проверки**: integration: мёртвый эндпоинт → exit≠0 (старый код exit 0 — тест падает до фикса); успех → exit 0, полный stdout включая usage-tail (старый код теряет хвост — тест падает до фикса); GUI-путь не регрессировал.
+  - evidence 2026-12-31 (devin): renderer больше не abort'ается — канал событий закрывается естественно при дропе всех sender'ов, usage-tail допечатывается; renderer возвращает saw_error (Error-события + stop_reason="error"), exit-код честен: Ok-драйвер с ошибками = bail. Integration-тесты против реального бинаря: dead endpoint (127.0.0.1:1) → exit≠0 + видимый [error]; SSE-мок (документированный wire order: deltas→finish→usage→DONE) → exit 0 + stdout несёт in=17/out=3. Честность: usage-tail assertion не детерминированно красен на старом коде (abort часто успевал за хвостом) — детерминированный regression-lock это exit-code половина.
 
 - [ ] `O9-22` **(P1) `release.yml`: Linux-зависимости зеркалят `ci.yml` (libdbus-1-dev, bubblewrap), один publish-job needs все build'ы, без `2>/dev/null` — нет частичного prerelease и молчаливого SKIP.**
   - added by qoder 2026-12-29: найдено при аудите release.yml:35–40,143–156 vs ci.yml:38,44–46.
