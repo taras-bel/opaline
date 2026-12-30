@@ -1220,11 +1220,12 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Проверки**: реальный workflow-run (не mock): Linux-гейт зелёный, O3-15 smoke без SKIP, publish атомарен (все ассеты или ни одного); при падении одного build'а release не создаётся частичным.
   - evidence 2026-12-31 (devin): libdbus-1-dev в обоих apt-линиях (test-gate + build — keyring тянет dbus-secret-service, без него linux-гейт красен), bubblewrap-шаг зеркалит ci.yml (O3-15 smokes не SKIP). Publish реструктурирован: per-OS `create||upload --clobber` с `2>/dev/null` заменён на artifact-upload + единый publish-job `needs: [build]` — все ассеты или ни одного, create-фейл = failed release. YAML проверен парсером: jobs [test, version-check, build, publish], реальных `2>/dev/null` ноль. Честный остаток: end-to-end workflow-run верифицируется только на GitHub при следующем теге.
 
-- [ ] `O9-23` **(P1) `*-install`: провал copy primary-бинаря и провал version-probe = жёсткие ошибки, probe сверяется с release-tag — старый exe не «verified».**
+- [x] `O9-23` **(P1) `*-install`: провал copy primary-бинаря и провал version-probe = жёсткие ошибки, probe сверяется с release-tag — старый exe не «verified».**
   - added by qoder 2026-12-29: найдено при аудите main.rs:1102–1106,1116–1122,1120,815–817,918–920,1206,1348.
   - **Суть**: failed copy только eprintln; старый exe → probe против СТАРОЙ версии → «verified»+Ok (`:1116–1122`); провал probe = WARNING+Ok (browser:1120, ffmpeg:815–817, concat:918–920, cqs:1206, onyxine:1348).
   - **Фикс**: провал copy primary-бинаря + провал probe = жёсткие ошибки; сверять probed-версию с release-tag.
   - **Проверки**: integration: copy фейлится (старый exe на месте) → install Err, не «verified» (старый код Ok — тест падает до фикса); probe возвращает старую версию ≠ tag → Err; успешный install с совпадающей версией → Ok.
+  - evidence 2026-12-31 (devin): verify_probe — жёсткая ошибка на launch-failure/non-zero во ВСЕХ пяти installer'ах (browser/ffmpeg/concat/cqs/onyxine); require_version_in_probe — probe обязан нести digits установленного тега (stale-exe сценарий отвергается), применён где тег известен (ffmpeg на rolling-zip — только probe). Копия primary obscura-бинаря фатальна; aux DLL — loud warning (probe re-proves). Unit-тесты 3/3: match pass, stale rejected с диагностикой, короткий тег не false-positive. Честный остаток: end-to-end install против реальных релизов — live-путь, offline не верифицируем.
 
 - [ ] `O9-24` **(P2) Installer PATH: broadcast `WM_SETTINGCHANGE` после записи реестра — Explorer/терминалы видят opaline без logoff; идемпотентный append сохранён.**
   - added by qoder 2026-12-29: найдено при аудите installer/src/install.rs:570–627 — broadcast отсутствует crate-wide.

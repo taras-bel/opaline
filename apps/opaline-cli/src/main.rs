@@ -807,13 +807,11 @@ async fn ffmpeg_install() -> anyhow::Result<()> {
     if !exe.exists() {
         anyhow::bail!("ffmpeg.exe missing after install — archive layout changed");
     }
-    match std::process::Command::new(&exe).arg("-version").output() {
-        Ok(o) if o.status.success() => {
-            let line = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string();
-            println!("[ffmpeg-install] {placed} binaries into {} — verified: {line}", bin_dir.display());
-        }
-        _ => println!("[ffmpeg-install] {placed} binaries into {} — WARNING: -version probe failed", bin_dir.display()),
-    }
+    // ffmpeg rides a rolling upstream zip, not a pinned tag — the probe
+    // is proof-of-runnability only, but that proof is hard-required.
+    let probe = verify_probe(&exe, "-version", "ffmpeg")?;
+    let line = probe.lines().next().unwrap_or("");
+    println!("[ffmpeg-install] {placed} binaries into {} — verified: {line}", bin_dir.display());
     Ok(())
 }
 
@@ -911,12 +909,9 @@ async fn concat_install(tag: Option<String>) -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&staging);
 
     let exe = target.join("concat.exe");
-    match std::process::Command::new(&exe).arg("--version").output() {
-        Ok(o) if o.status.success() => {
-            println!("[concat-install] installed into {} — verified: {}", target.display(), String::from_utf8_lossy(&o.stdout).trim());
-        }
-        _ => println!("[concat-install] installed into {} — WARNING: --version probe failed, runtime DLLs may be missing", target.display()),
-    }
+    let probe = verify_probe(&exe, "--version", "concat")?;
+    require_version_in_probe(&probe, &tag_name, "concat")?;
+    println!("[concat-install] installed into {} — verified: {}", target.display(), probe);
     Ok(())
 }
 
@@ -1100,6 +1095,13 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
             continue;
         }
         if let Err(e) = std::fs::copy(&entry, bin_dir.join(&name)) {
+            // A failed copy of the PRIMARY binary leaves the old exe in
+            // place — the exact stale-verified scenario O9-23 forbids —
+            // so it is fatal; a locked auxiliary DLL is loud but survivable
+            // because the version probe below re-proves runnability.
+            if name.starts_with("obscura") {
+                anyhow::bail!("copy of {name} failed ({e}) — if obscura is running, kill it and re-run; the install is NOT verified");
+            }
             eprintln!("[browser-install] copy of {name} failed ({e}) — if obscura is running, kill it and re-run");
         } else {
             placed += 1;
@@ -1111,14 +1113,11 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
     if !exe.exists() {
         anyhow::bail!("obscura binary missing after install — the archive layout may have changed in {tag_name}");
     }
-    // Proof, not hope: the installed binary must answer its version.
-    let probe = std::process::Command::new(&exe).arg("--version").output();
-    match probe {
-        Ok(o) if o.status.success() => {
-            println!("[browser-install] {placed} files into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
-        }
-        _ => println!("[browser-install] {placed} files into {} — WARNING: --version probe failed, DLLs may be missing", bin_dir.display()),
-    }
+    // Proof, not hope: the installed binary must answer its version,
+    // and the answer must carry the tag we installed.
+    let probe = verify_probe(&exe, "--version", "obscura")?;
+    require_version_in_probe(&probe, &tag_name, "obscura")?;
+    println!("[browser-install] {placed} files into {} — verified: {}", bin_dir.display(), probe);
     Ok(())
 }
 
@@ -1198,13 +1197,9 @@ async fn cqs_install(tag: Option<String>) -> anyhow::Result<()> {
     if !exe.exists() {
         anyhow::bail!("cqs binary missing after install — the archive layout may have changed in {tag}");
     }
-    let probe = std::process::Command::new(&exe).arg("--version").output();
-    match probe {
-        Ok(o) if o.status.success() => {
-            println!("[cqs-install] {placed} files into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
-        }
-        _ => println!("[cqs-install] {placed} files into {} — WARNING: --version probe failed", bin_dir.display()),
-    }
+    let probe = verify_probe(&exe, "--version", "cqs")?;
+    require_version_in_probe(&probe, &tag, "cqs")?;
+    println!("[cqs-install] {placed} files into {} — verified: {}", bin_dir.display(), probe);
     Ok(())
 }
 
@@ -1340,14 +1335,46 @@ async fn onyxine_install(tag: Option<String>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!(
             "onyxine binary missing after install — the archive layout may have changed in {tag_name}"
         ))?;
-    // Proof, not hope: the installed binary must answer its version.
-    match std::process::Command::new(&exe).arg("--version").output() {
-        Ok(o) if o.status.success() => {
-            println!("[onyxine-install] {placed} binaries into {} — verified: {}", bin_dir.display(), String::from_utf8_lossy(&o.stdout).trim());
-        }
-        _ => println!("[onyxine-install] {placed} binaries into {} — WARNING: --version probe failed", bin_dir.display()),
-    }
+    // Proof, not hope: the installed binary must answer its version,
+    // and the answer must be the version we think we installed.
+    let probe = verify_probe(&exe, "--version", "onyxine")?;
+    require_version_in_probe(&probe, &tag_name, "onyxine")?;
+    println!("[onyxine-install] {placed} binaries into {} — verified: {}", bin_dir.display(), probe);
     println!("next: onyxine serve --model <gguf> — opaline's provider scan finds the port on its own");
+    Ok(())
+}
+
+/// O9-23: a version probe is proof, not decoration. A probe that fails
+/// to launch or answers non-zero means the "installed" binary does not
+/// run — missing runtime libraries, a stale exe the failed copy never
+/// replaced, a corrupt extraction. The old WARNING+Ok path reported all
+/// of those as a successful install; they are hard errors now.
+fn verify_probe(exe: &Path, flag: &str, what: &str) -> anyhow::Result<String> {
+    let out = std::process::Command::new(exe)
+        .arg(flag)
+        .output()
+        .map_err(|e| anyhow::anyhow!("{what}: --version probe failed to launch ({e}) — the install is NOT verified"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "{what}: --version probe exited {} — the binary does not run (missing runtime libraries?); the install is NOT verified",
+            out.status
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The probe must answer the version we think we installed. The stale-exe
+/// scenario — copy failed, years-old binary still in place, probe runs
+/// against IT — reports "verified" against the wrong software unless the
+/// tag is checked. Digit containment, not equality: version strings carry
+/// build metadata upstream does not control us to match byte-exact.
+fn require_version_in_probe(probe: &str, tag: &str, what: &str) -> anyhow::Result<()> {
+    let digits = tag.trim_start_matches('v');
+    if digits.len() >= 3 && !probe.contains(digits) {
+        anyhow::bail!(
+            "{what}: probed version {probe:?} does not carry the installed tag {tag} — a stale binary survived, the install is NOT verified"
+        );
+    }
     Ok(())
 }
 
@@ -3957,4 +3984,32 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     }
     Ok(())
 }
+#[cfg(test)]
+mod install_probe_tests {
+    //! O9-23 regression locks for the version/tag honesty half. The
+    //! copy-failure half is structural (anyhow bail in the copy loop);
+    //! the tag-comparison half is pure logic and pinned here.
 
+    use super::require_version_in_probe;
+
+    #[test]
+    fn a_matching_probe_passes() {
+        assert!(require_version_in_probe("obscura 0.3.1", "v0.3.1", "obscura").is_ok());
+        assert!(require_version_in_probe("cqs 1.54.0 (build x)", "v1.54.0", "cqs").is_ok());
+    }
+
+    #[test]
+    fn a_stale_binary_is_rejected() {
+        // The exact scenario the audit pinned: old exe survives a failed
+        // copy and the probe runs against IT — the answer must not verify.
+        let err = require_version_in_probe("obscura 0.1.0", "v0.3.1", "obscura").unwrap_err();
+        assert!(format!("{err:#}").contains("stale"), "{err:#}");
+    }
+
+    #[test]
+    fn malformed_tags_do_not_false_positive() {
+        // A tag too short to carry digits must not gate at all — the
+        // containment rule exists for real versions, not noise.
+        assert!(require_version_in_probe("anything", "v1", "x").is_ok());
+    }
+}
