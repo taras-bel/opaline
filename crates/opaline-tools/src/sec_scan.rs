@@ -262,7 +262,7 @@ impl Tool for SecurityScan {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         let spawned = cmd.spawn();
-        let mut child = match spawned {
+        let child = match spawned {
             Ok(c) => c,
             Err(e) => return Ok(error_output(format!("security scan failed to launch kern: {e}"))),
         };

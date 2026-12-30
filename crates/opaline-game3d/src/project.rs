@@ -955,7 +955,7 @@ fn render(template: &str, game: &str, engine: &Path) -> String {
 /// Existing files are overwritten only where they are generated machinery —
 /// the script stub is user-owned after the first write and scaffolding an
 /// existing project leaves it alone.
-pub fn scaffold(workspace: &Path, game: &str, engine_checkout: &Path) -> Result<PathBuf> {
+pub fn scaffold(workspace: &Path, _game: &str, engine_checkout: &Path) -> Result<PathBuf> {
     let root = hidden_project_dir(workspace);
     // The hidden tree's package name is NOT the caller's game name: the
     // engine regenerates the project on every boot and derives the package

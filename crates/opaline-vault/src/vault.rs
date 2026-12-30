@@ -46,6 +46,7 @@ impl Vault {
     /// finds nothing; writes still need real files, so this is for index
     // unit tests only.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn open_memory_at(root: &Path) -> anyhow::Result<Vault> {
         let conn = Connection::open_in_memory()?;
         migrate(&conn)?;

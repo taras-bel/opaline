@@ -19,7 +19,7 @@ fn ok(text: String) -> ToolOutput {
     ToolOutput { content: text, evidence: None, is_error: false, images: Vec::new() }
 }
 use opaline_providers::ToolSpec;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 

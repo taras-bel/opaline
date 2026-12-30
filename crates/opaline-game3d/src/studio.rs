@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::client::PulsarClient;
 use crate::execute::{execute_material_build, execute_texture_paint, MaterialRecipe};
 use opaline_model3d::{box_mesh, write_glb};
 use crate::object::GameObject;

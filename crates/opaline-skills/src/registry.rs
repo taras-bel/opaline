@@ -2,7 +2,7 @@
 //! metadata — the marketplace half of the skills lifecycle.
 
 use crate::skill::{parse_frontmatter, scan};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;

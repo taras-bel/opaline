@@ -168,7 +168,7 @@ pub fn write_glb_parts(parts: &[Part], path: &Path) -> Result<()> {
     }
     // Bin layout: every attribute array and index list, 4-byte aligned.
     let mut bin: Vec<u8> = Vec::new();
-    let mut push_aligned = |bin: &mut Vec<u8>, bytes: &[u8]| {
+    let push_aligned = |bin: &mut Vec<u8>, bytes: &[u8]| {
         while bin.len() % 4 != 0 {
             bin.push(0);
         }
@@ -177,7 +177,7 @@ pub fn write_glb_parts(parts: &[Part], path: &Path) -> Result<()> {
 
     let mut buffer_views = Vec::new();
     let mut accessors = Vec::new();
-    let mut accessor_index = |bin: &mut Vec<u8>, views: &mut Vec<Value>, accessors: &mut Vec<Value>, bytes: &[u8], target: u16, count: usize, kind: &str, component: u32| -> u32 {
+    let accessor_index = |bin: &mut Vec<u8>, views: &mut Vec<Value>, accessors: &mut Vec<Value>, bytes: &[u8], target: u16, count: usize, kind: &str, component: u32| -> u32 {
         let offset = bin.len();
         push_aligned(bin, bytes);
         views.push(json!({

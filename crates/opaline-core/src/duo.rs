@@ -327,7 +327,7 @@ impl DuoOrchestrator {
         // watch the closing conditions, end the cycle cleanly. Consensus
         // detection itself lives in the side loops (they see their own
         // turn ends first) — here we only watch the flags they set.
-        let mut cycle_close: Option<String>;
+        let cycle_close: Option<String>;
         let mut inbox_open = true;
         loop {
             // Consensus is checked BEFORE the interrupt flag on purpose:

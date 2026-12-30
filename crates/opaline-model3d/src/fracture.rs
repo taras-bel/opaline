@@ -387,7 +387,7 @@ mod tests {
     /// a collapsed cell is visible in the failure output.
     #[test]
     fn cell_structure_is_polyhedral() {
-        let size = [1.2, 0.8, 1.5];
+        let _size = [1.2, 0.8, 1.5];
         let seeds: Vec<[f64; 3]> = [[0.1, -0.1, 0.2], [-0.2, 0.15, -0.05], [0.05, 0.2, -0.3], [-0.1, -0.2, 0.1]]
             .iter()
             .map(|p| [p[0] * 0.42 / 0.42, p[1], p[2]])

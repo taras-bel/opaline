@@ -688,7 +688,7 @@ fn emit_wrong_destination(config: &ProxyConfig, label: &str) {
 /// the header terminator (an early TLS ClientHello is legal pipelining)
 /// belong to the tunnel, not to the proxy.
 async fn relay_with_remainder(
-    mut client: tokio::net::TcpStream,
+    client: tokio::net::TcpStream,
     mut upstream: tokio::net::TcpStream,
     remainder: Vec<u8>,
 ) -> std::io::Result<()> {

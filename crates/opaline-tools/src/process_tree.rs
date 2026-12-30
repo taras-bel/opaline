@@ -99,7 +99,7 @@ mod tests {
         // In-process we can only verify assignment does not error and the
         // child keeps running normally (the kill happens at OUR death,
         // which a passing test by definition survives).
-        let mut child = std::process::Command::new("cmd")
+        let child = std::process::Command::new("cmd")
             .args(["/c", "echo alive"])
             .stdout(std::process::Stdio::piped())
             .spawn()

@@ -213,7 +213,7 @@ pub fn compile(timeline: &Timeline, output: &Path) -> anyhow::Result<CompiledRen
         bail!("no layer-0 clips — the primary sequence is the spine, overlays alone are not a video");
     }
 
-    let (mut cur_v, mut cur_a) = if layer0.len() == 1 {
+    let (mut cur_v, cur_a) = if layer0.len() == 1 {
         let (v, a) = streams[layer0[0]].clone();
         (v, a)
     } else {

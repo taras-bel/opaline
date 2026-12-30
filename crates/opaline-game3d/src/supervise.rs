@@ -273,10 +273,10 @@ pub fn every_visible_window_offscreen(pid: u32) -> bool {
                 if on_screen {
                     state.all_offscreen = false;
                     let mut buf = [0u16; 128];
-                    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 128) };
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
                     let title = String::from_utf16_lossy(&buf[..(len as usize).min(128)]);
                     let mut cls = [0u16; 128];
-                    let clen = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), 128) };
+                    let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), 128);
                     let class = String::from_utf16_lossy(&cls[..(clen as usize).min(128)]);
                     eprintln!(
                         "[headless-gauge] on-screen window: {:?} class={:?} rect=({},{},{},{})",

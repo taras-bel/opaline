@@ -64,7 +64,7 @@ impl MaterialRecipe {
         serde_json::from_str(&text).with_context(|| format!("parse material recipe {}", path.display()))
     }
 
-    pub fn uniform_color(name: &str, rgba: [f64; 4]) -> Self {
+    pub fn uniform_color(_name: &str, rgba: [f64; 4]) -> Self {
         Self {
             format: "opaline-material/v1".into(),
             size: default_size(),

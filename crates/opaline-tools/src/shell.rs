@@ -190,8 +190,8 @@ impl Tool for Shell {
         // Manual output collection — wait_with_output would consume the
         // child handle, and with it the ability to kill the process tree
         // while it is still a tree.
-        let mut stdout_pipe = spawned.stdout.take().expect("stdout piped");
-        let mut stderr_pipe = spawned.stderr.take().expect("stderr piped");
+        let stdout_pipe = spawned.stdout.take().expect("stdout piped");
+        let stderr_pipe = spawned.stderr.take().expect("stderr piped");
         let stdout_reader = tokio::spawn(async move {
             read_limited(stdout_pipe, SHELL_CAPTURE_CAP).await
         });
@@ -777,7 +777,7 @@ fn classify_command_depth(command: &str, depth: u8) -> RiskClass {
     let pipe_has_fetcher = segments.iter().any(|s| segment_is_network_fetch(s));
     let pipe_has_stdin_interpreter = segments.iter().any(|s| segment_is_stdin_interpreter(s));
     for segment in &segments {
-        let mut class = classify_segment_depth(segment.trim(), depth);
+        let class = classify_segment_depth(segment.trim(), depth);
         if class > worst {
             worst = class;
         }
