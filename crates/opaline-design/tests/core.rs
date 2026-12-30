@@ -261,9 +261,29 @@ fn backend_additions_land_in_package_and_server() {
     assert_eq!(pkg["scripts"]["dev:api"], "tsx watch server/index.ts", "the api runs as a script");
     let server = std::fs::read_to_string(dir.path().join("server/index.ts")).unwrap();
     assert!(server.contains("/api/health"), "the health route exists");
-    assert!(server.contains(&API_PORT.to_string()), "the api port is the studio contract port");
+    // O8-29: the listener port is the fleet-computed dev_port+1, never the
+    // bare constant — scaffold_into uses dev_port 4123, so 4124 it is.
+    assert!(server.contains("4124"), "the api port is the fleet-computed dev_port+1");
+    assert!(!server.contains(&API_PORT.to_string()) || API_PORT == 4124, "the bare constant must not leak into fleet scaffolds");
     let opaline = std::fs::read_to_string(dir.path().join("opaline.json")).unwrap();
     assert!(opaline.contains("dev:api"), "the run panel offers the api server");
+}
+
+/// O8-29 regression lock: on fleet ports the frontend proxy target and
+/// the backend listener must be the SAME computed port. The constant-era
+/// code pointed the proxy at dev_port+1 and the listener at 8787 — every
+/// /api call hit a void.
+#[test]
+fn fleet_scaffold_proxy_and_listener_share_the_computed_port() {
+    let dir = tempfile::tempdir().unwrap();
+    // dev_port 4100 — the fleet range where the bug was deterministic.
+    scaffold(dir.path(), StackSpec { frontend: Frontend::Solid, backend: Backend::Hono }, None, "Fleet App", 4100).unwrap();
+    let server = std::fs::read_to_string(dir.path().join("server/index.ts")).unwrap();
+    let vite = std::fs::read_to_string(dir.path().join("vite.config.ts")).unwrap();
+    assert!(server.contains("4101"), "listener on dev_port+1: {server}");
+    assert!(vite.contains("http://127.0.0.1:4101"), "proxy targets the same port: {vite}");
+    assert!(!vite.contains("8787"), "the constant never leaks into the proxy");
+    assert!(!server.contains("8787"), "the constant never leaks into the listener");
 }
 
 #[test]

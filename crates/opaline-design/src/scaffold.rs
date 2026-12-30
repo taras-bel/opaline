@@ -307,7 +307,11 @@ pub fn scaffold(
         package["scripts"] = serde_json::Value::Object(scripts);
     }
     let mut server_file: Option<String> = None;
-    for (kind, value) in backend_files(stack, API_PORT) {
+    // The fleet port math, not the constant: the frontend proxy template was
+// filled with api_port (dev_port+1) above — baking API_PORT here instead
+// pointed the hono listener at 8787 while the proxy aimed at dev_port+1,
+// and on fleet ports those never coincide. The proxy hit a void.
+for (kind, value) in backend_files(stack, api_port) {
         match kind.as_str() {
             "deps" => {
                 if let Some(add) = value.get("add").and_then(|v| v.as_object()) {
