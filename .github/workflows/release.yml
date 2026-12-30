@@ -37,7 +37,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
-            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libdbus-1-dev
+      # Mirrors ci.yml exactly: keyring pulls dbus-secret-service on linux
+      # (libdbus-1-dev, now in the apt line), and without bubblewrap the
+      # O3-15 native sandbox smokes OPALINE-SKIP — a gate that skips is
+      # not a gate.
+      - name: Linux bubblewrap (native sandbox backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y bubblewrap
       - name: Check all targets (libs, bins, tests, benches)
         run: cargo check --workspace --all-targets
       - name: Offline test suite
@@ -98,7 +105,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
-            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libdbus-1-dev
 
       - name: Build CLI + desktop
         run: cargo build --release -p opaline-cli -p opaline-desktop
@@ -140,17 +147,41 @@ jobs:
       # honest state of the project; the bootstrap installer resolves
       # through the LIST endpoint because releases/latest never carries
       # prereleases.
-      - name: Publish release
+      # Assets ride artifacts to the single publish job — a release is
+      # all-or-nothing, never the partial prerelease the per-OS publish
+      # produced when one matrix leg failed and the others uploaded anyway.
+      - name: Stage installer (windows)
+        if: runner.os == 'Windows'
         shell: bash
+        run: cp installer/target/release/opaline-setup.exe .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: |
+            ${{ matrix.asset }}
+            opaline-setup.exe
+          retention-days: 1
+
+  publish:
+    name: publish — all assets or none
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+      # gh CLI is preinstalled on every GitHub runner — one less
+      # third-party action in the supply chain. Prerelease marking is the
+      # honest state of the project; the bootstrap installer resolves
+      # through the LIST endpoint because releases/latest never carries
+      # prereleases. No 2>/dev/null: a create failure is a failed release,
+      # not a silent skip into a half-populated upload fallback.
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME:-manual-dev}"
-          EXTRA=""
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp installer/target/release/opaline-setup.exe .
-            EXTRA="opaline-setup.exe"
-          fi
-          gh release create "$TAG" "${{ matrix.asset }}" $EXTRA \
-            --title "$TAG" --prerelease --generate-notes 2>/dev/null || \
-          gh release upload "$TAG" "${{ matrix.asset }}" $EXTRA --clobber
+          ls -la
+          ASSETS=$(ls opaline-*.tar.gz opaline-*.zip) || { echo "::error::missing platform assets"; exit 1; }
+          gh release create "$TAG" $ASSETS opaline-setup.exe             --title "$TAG" --prerelease --generate-notes
