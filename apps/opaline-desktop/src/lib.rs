@@ -5,6 +5,7 @@ pub mod annotate;
 pub mod smart_select;
 pub mod app;
 pub mod bridge;
+pub mod cascade;
 pub mod concat_client;
 pub mod design;
 pub mod editor;

@@ -191,13 +191,7 @@ pub fn stitch_delegations(items: &mut [DisplayItem], ward_messages: &[opaline_pr
     }
 }
 
-pub fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(n).collect::<String>())
-    }
-}
+pub use crate::widgets::truncate;
 
 pub fn summarize_args(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) {

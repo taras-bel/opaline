@@ -622,6 +622,28 @@ fn add_to_path(dir: &Path) -> Result<bool, String> {
         if st != 0 {
             return Err(format!("RegSetValueExW: {st}"));
         }
+        // The registry write alone reaches nobody: running processes read
+        // their environment at CREATE time, and Explorer — the parent of
+        // every future terminal — refreshes only on this broadcast.
+        // Without it opaline is invisible until logoff, which read to the
+        // user as a broken install. Timeout-bounded so a hung shell window
+        // cannot hang the installer.
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+            };
+            let param = wide("Environment");
+            let mut result: usize = 0;
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut result,
+            );
+        }
         Ok(true)
     }
 }

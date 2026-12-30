@@ -2390,7 +2390,8 @@ fn model_cascade_filters_a_large_catalog() {
 /// composer around it.
 #[test]
 fn cascade_picker_groups_and_picks_at_scale() {
-    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    use crate::cascade::cascade_group;
+    use crate::widgets::{cascade_model_picker, CascadeProvider};
 
     struct PickApp {
         groups: Vec<CascadeProvider>,
@@ -2476,7 +2477,8 @@ fn cascade_picker_groups_and_picks_at_scale() {
 /// volume. Scrollability proof lives in cascade_keyboard_navigation_scrolls.
 #[test]
 fn cascade_picker_big_submenu_renders_at_scale() {
-    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    use crate::cascade::cascade_group;
+    use crate::widgets::{cascade_model_picker, CascadeProvider};
 
     struct PickApp {
         groups: Vec<CascadeProvider>,
@@ -2544,7 +2546,8 @@ fn cascade_picker_big_submenu_renders_at_scale() {
 /// always declared.
 #[test]
 fn cascade_keyboard_navigation_scrolls() {
-    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    use crate::cascade::cascade_group;
+    use crate::widgets::{cascade_model_picker, CascadeProvider};
     struct PickApp {
         groups: Vec<CascadeProvider>,
         picked: Option<(String, String)>,
@@ -2604,7 +2607,8 @@ fn cascade_keyboard_navigation_scrolls() {
 /// cascade, and the pick closes the chain with the right values.
 #[test]
 fn cascade_picker_filter_flattens_and_picks() {
-    use crate::widgets::{cascade_group, cascade_model_picker, CascadeProvider};
+    use crate::cascade::cascade_group;
+    use crate::widgets::{cascade_model_picker, CascadeProvider};
     struct PickApp {
         groups: Vec<CascadeProvider>,
         picked: Option<(String, String)>,

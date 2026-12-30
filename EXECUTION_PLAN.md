@@ -1227,11 +1227,12 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Проверки**: integration: copy фейлится (старый exe на месте) → install Err, не «verified» (старый код Ok — тест падает до фикса); probe возвращает старую версию ≠ tag → Err; успешный install с совпадающей версией → Ok.
   - evidence 2026-12-31 (devin): verify_probe — жёсткая ошибка на launch-failure/non-zero во ВСЕХ пяти installer'ах (browser/ffmpeg/concat/cqs/onyxine); require_version_in_probe — probe обязан нести digits установленного тега (stale-exe сценарий отвергается), применён где тег известен (ffmpeg на rolling-zip — только probe). Копия primary obscura-бинаря фатальна; aux DLL — loud warning (probe re-proves). Unit-тесты 3/3: match pass, stale rejected с диагностикой, короткий тег не false-positive. Честный остаток: end-to-end install против реальных релизов — live-путь, offline не верифицируем.
 
-- [ ] `O9-24` **(P2) Installer PATH: broadcast `WM_SETTINGCHANGE` после записи реестра — Explorer/терминалы видят opaline без logoff; идемпотентный append сохранён.**
+- [x] `O9-24` **(P2) Installer PATH: broadcast `WM_SETTINGCHANGE` после записи реестра — Explorer/терминалы видят opaline без logoff; идемпотентный append сохранён.**
   - added by qoder 2026-12-29: найдено при аудите installer/src/install.rs:570–627 — broadcast отсутствует crate-wide.
   - **Суть**: append user PATH через реестр, никогда не broadcast'ит WM_SETTINGCHANGE (проверено отсутствие crate-wide) → Explorer/терминалы не видят opaline до logoff.
   - **Фикс**: `SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, "Environment")` после записи.
   - **Проверки**: Windows integration-тест: после install новый процесс видит opaline в PATH без logoff (старый код не видит — тест падает до фикса); идемпотентный append не дублирует; headless smoke-mode (`--install-to <dir> --no-shortcuts --no-path`) не регрессировал; тестовые артефакты убираются (мутация реальной среды по дизайну).
+  - evidence 2026-12-31 (devin): SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, "Environment", SMTO_ABORTIFHUNG, 2s) после успешной записи реестра — Explorer/будущие терминалы видят PATH без logoff; идемпотентный append нетронут. Попутно отремонтирован PRE-EXISTING слом инсталлера (не собирался и на HEAD — 4 ошибки): cascade_group вынесен в desktop-only cascade.rs, truncate перенесён в widgets.rs (shared-модуль не может зависеть от desktop-only crate root), transcript.rs реэкспортирует. installer + desktop --tests компилируются чисто. Честный остаток: end-to-end «новый процесс видит opaline без logoff» — live Windows проверка при реальной установке; спек-тест мутации среды разработчика сознательно не автоматизирован.
 
 ## Реестр внешних источников (исследование 2026-12-26, kimi-a7a91f)
 

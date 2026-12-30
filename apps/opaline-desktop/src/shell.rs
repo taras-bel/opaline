@@ -1046,7 +1046,7 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     .providers
                     .iter()
                     .filter(|p| p.enabled)
-                    .map(crate::widgets::cascade_group)
+                    .map(crate::cascade::cascade_group)
                     .collect();
                 let mentor_pair = match &app.arrangement {
                     Arrangement::Mentor { driver, ward } => Some((driver.clone(), ward.clone())),

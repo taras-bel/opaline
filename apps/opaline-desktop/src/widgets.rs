@@ -192,6 +192,19 @@ mod tests {
     }
 }
 
+/// Char-bounded truncation with an ellipsis — the shared text helper.
+/// Lives here because widgets.rs is the module the installer includes:
+/// helpers it uses must not depend on the desktop-only crate root.
+pub fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        let mut cut: String = s.chars().take(n).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 /// One provider's models pre-grouped for the cascade: data preparation
 /// happens once outside the frame loop, the picker itself only declares.
 pub struct CascadeProvider {
@@ -200,23 +213,6 @@ pub struct CascadeProvider {
     pub paid: Vec<String>,
 }
 
-/// Group one provider entry's models by cost class, alphabetical inside
-/// each group so families cluster. Empty providers yield both vecs empty
-/// and the picker skips them.
-pub fn cascade_group(p: &opaline_core::config::ProviderEntry) -> CascadeProvider {
-    let mut free: Vec<String> = Vec::new();
-    let mut paid: Vec<String> = Vec::new();
-    for m in &p.models {
-        if p.cost_class_of(m) == opaline_providers::pricing::CostClass::Free {
-            free.push(m.clone());
-        } else {
-            paid.push(m.clone());
-        }
-    }
-    free.sort();
-    paid.sort();
-    CascadeProvider { id: p.id.clone(), free, paid }
-}
 
 /// The cascading provider→model picker: trigger shows the current
 /// selection, the popover opens with a filter input on top. Empty query
@@ -252,7 +248,7 @@ pub fn cascade_model_picker(
         _ => 200.0,
     };
     let budget = ((px - 40.0) / 7.0).max(8.0) as usize;
-    let trigger_label = crate::transcript::truncate(trigger_label, budget);
+    let trigger_label = truncate(trigger_label, budget);
     let trigger = ui
         .button(trigger_label)
         .icon(IconName::ChevronDown)
