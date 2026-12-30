@@ -877,7 +877,7 @@ impl AgentRuntime {
 
             if self.auto_compact {
                 if self
-                    .maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens, history_bytes_at_usage)
+                    .maybe_compact(session_id, seq, history, events, system_prompt.len(), last_input_tokens, history_bytes_at_usage, interrupt)
                     .await?
                 {
                     // The measurement predates the compression — trusting
@@ -1019,7 +1019,7 @@ impl AgentRuntime {
                         for round in 0..3usize {
                             let threshold = [4000usize, 1500, 600][round];
                             let (elided, saved) =
-                                self.compact_with_elision(session_id, seq, history, events, true, threshold).await?;
+                                self.compact_with_elision(session_id, seq, history, events, true, threshold, interrupt).await?;
                             let size: usize = history
                                 .iter()
                                 .map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0))
@@ -1174,7 +1174,7 @@ impl AgentRuntime {
                 // the history unchanged, so compaction plus the next loop
                 // iteration is an honest retry.
                 if self.auto_compact && is_context_overflow(&err) {
-                    self.compact(session_id, seq, history, events, true).await?;
+                    self.compact(session_id, seq, history, events, true, interrupt).await?;
                     continue;
                 }
                 // Retryable transport failure — truncated stream, dead
@@ -1824,6 +1824,7 @@ impl AgentRuntime {
         system_bytes: usize,
         last_input_tokens: u64,
         history_bytes_at_usage: usize,
+        interrupt: &Arc<AtomicBool>,
     ) -> anyhow::Result<bool> {
         let overhead = system_bytes + self.tools_bytes();
         let size: usize = history
@@ -1847,7 +1848,7 @@ impl AgentRuntime {
             if projected < (window_tokens * 3 / 4) as u64 && !emergency {
                 return Ok(false);
             }
-            self.compact(session_id, seq, history, events, emergency).await?;
+            self.compact(session_id, seq, history, events, emergency, interrupt).await?;
             return Ok(true);
         }
 
@@ -1857,7 +1858,7 @@ impl AgentRuntime {
         if size + overhead < budget && !emergency {
             return Ok(false);
         }
-        self.compact(session_id, seq, history, events, emergency).await?;
+        self.compact(session_id, seq, history, events, emergency, interrupt).await?;
         Ok(true)
     }
 
@@ -1883,11 +1884,12 @@ impl AgentRuntime {
         history: &mut Vec<Message>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         emergency: bool,
+        interrupt: &Arc<AtomicBool>,
     ) -> anyhow::Result<()> {
         // Default tail-elision floor for the scheduled/emergency paths
         // driven by estimates. The provider-rejection retreat passes its
         // own tightening floor per round.
-        self.compact_with_elision(session_id, seq, history, events, emergency, 4000).await?;
+        self.compact_with_elision(session_id, seq, history, events, emergency, 4000, interrupt).await?;
         Ok(())
     }
 
@@ -1899,6 +1901,7 @@ impl AgentRuntime {
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         emergency: bool,
         elide_floor: usize,
+        interrupt: &Arc<AtomicBool>,
     ) -> anyhow::Result<(usize, usize)> {
         let before = history.len();
         // Keep: the first user message (the task) and the newest third of
@@ -1983,7 +1986,7 @@ impl AgentRuntime {
             while drop_split < history.len() && matches!(history[drop_split].role, opaline_providers::Role::Tool) {
                 drop_split += 1;
             }
-            let summary = self.summarize_span(history, drop_split).await.unwrap_or_default();
+            let summary = self.summarize_span(history, drop_split, interrupt).await.unwrap_or_default();
             let dropped = drop_split - 1;
             // The drop is destruction, not truncation: every tool output
             // and call argument still intact in the span — including the
@@ -2405,7 +2408,7 @@ impl AgentRuntime {
     /// One non-streaming completion that compresses the compacted span into
     /// a compact journal: actions taken, decisions made, evidence pointers.
     /// Capped well under the 2KB survival-block budget from the plan.
-    async fn summarize_span(&self, history: &[Message], split: usize) -> Option<String> {
+    async fn summarize_span(&self, history: &[Message], split: usize, interrupt: &Arc<AtomicBool>) -> Option<String> {
         let span: Vec<Message> = history.iter().take(split).skip(1).cloned().collect();
         if span.len() < 4 {
             return None;
@@ -2450,10 +2453,27 @@ impl AgentRuntime {
             max_tokens: Some(600),
             temperature: None,
         };
-        let stream = self.provider.stream_completion(req).await.ok()?;
+        // The summarizer obeys the same discipline as every other
+        // provider wait in this runtime: interruptible by Stop, and
+        // bounded by the idle budget on BOTH the connect and every single
+        // event. A stalled endpoint during emergency compaction used to
+        // pin the turn forever — the summary is best-effort by contract,
+        // so a timeout degrades to no summary, never to a hung session.
+        let idle = self.stream_idle.unwrap_or_else(stream_idle_timeout);
+        let connect = tokio::select! {
+            res = self.provider.stream_completion(req) => res,
+            _ = wait_for_interrupt(interrupt) => return None,
+            _ = tokio::time::sleep(idle) => return None,
+        };
+        let mut s = connect.ok()?;
         let mut summary = String::new();
-        let mut s = stream;
-        while let Some(ev) = s.next().await {
+        loop {
+            let ev = tokio::select! {
+                ev = s.next() => ev,
+                _ = wait_for_interrupt(interrupt) => return None,
+                _ = tokio::time::sleep(idle) => return None,
+            };
+            let Some(ev) = ev else { break };
             if let ProviderEvent::TextDelta(t) = ev {
                 summary.push_str(&t);
             }
@@ -2671,6 +2691,87 @@ mod compaction_tests {
         }
     }
 
+    /// O4-15 regression locks: the summarizer obeys the idle budget and
+    /// the interrupt — a stalled endpoint must degrade to no-summary,
+    /// never pin the turn.
+
+    /// A provider whose stream connects fine and then pends forever —
+    /// the documented llama-server stall shape.
+    struct StallProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for StallProvider {
+        async fn stream_completion(&self, _req: CompletionRequest) -> anyhow::Result<EventStream> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+        fn name(&self) -> &str {
+            "stall"
+        }
+    }
+
+    fn stall_runtime(dir: &tempfile::TempDir) -> AgentRuntime {
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        AgentRuntime::new(
+            Arc::new(StallProvider),
+            vec![],
+            store,
+            PermissionEngine::new(crate::PermissionMode::FullAuto),
+            Arc::new(crate::ApproveAll),
+            "test-model",
+            dir.path().to_path_buf(),
+        )
+        // Millisecond-scale budget so the test measures the discipline,
+        // not the clock: the env-tunable default of 120s is a production
+        // value, not a test value.
+        .with_stream_idle_timeout(std::time::Duration::from_millis(300))
+    }
+
+    fn long_history() -> Vec<Message> {
+        let mut history = vec![Message::user("задача")];
+        for i in 0..8 {
+            history.push(Message::user(format!("step {i}")));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn a_stalled_summary_stream_degrades_within_the_idle_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = stall_runtime(&dir);
+        let flag = Arc::new(AtomicBool::new(false));
+        let history = long_history();
+        let start = std::time::Instant::now();
+        let out = rt.summarize_span(&history, 6, &flag).await;
+        let elapsed = start.elapsed();
+        assert!(out.is_none(), "a stalled stream yields no summary, by the best-effort contract");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the idle budget, not the timeout-of-forever, bounds the wait: {elapsed:?} — the pre-fix code hung here"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_summarization_returns_none_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        // Generous idle budget: the interrupt must win LONG before it.
+        let rt = stall_runtime(&dir);
+        let flag = Arc::new(AtomicBool::new(false));
+        let history = long_history();
+        let setter = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            setter.store(true, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        let out = rt.summarize_span(&history, 6, &flag).await;
+        let elapsed = start.elapsed();
+        assert!(out.is_none(), "an interrupted summarization yields no summary");
+        assert!(
+            elapsed < std::time::Duration::from_millis(290),
+            "Stop reaches the summarizer promptly, not at the idle budget: {elapsed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn compaction_survives_multibyte_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -2706,7 +2807,7 @@ mod compaction_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         // The regression assertion is that this RETURNS rather than
         // panicking — before the fix the driver died exactly here.
-        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         let compacted_any = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::Text { text } if text.ends_with("[compacted]")))
@@ -2769,7 +2870,7 @@ mod compaction_tests {
             });
         }
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0).await.unwrap();
+        rt.maybe_compact("s", 1, &mut history, &events_tx, 0, 0, 0, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         let compacted_args = history.iter().any(|m| {
             m.parts.iter().any(|p| matches!(p, Part::ToolCall { arguments, .. } if arguments.get("_compacted").is_some()))
@@ -2830,7 +2931,7 @@ mod compaction_tests {
         }
         let n_before = history.len();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+        rt.compact("s", 1, &mut history, &events_tx, true, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         assert!(history.len() < n_before, "the middle span was physically dropped: {} -> {}", n_before, history.len());
         assert_eq!(history[0].role, opaline_providers::Role::User, "the task survives");
@@ -2914,7 +3015,7 @@ mod compaction_tests {
         );
 
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+        rt.compact("s", 1, &mut history, &events_tx, true, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         let violations = opaline_providers::validate_wire_grammar(&history);
         assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
@@ -2997,7 +3098,7 @@ mod compaction_tests {
         );
 
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        rt.compact("s", 1, &mut history, &events_tx, true).await.unwrap();
+        rt.compact("s", 1, &mut history, &events_tx, true, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         let violations = opaline_providers::validate_wire_grammar(&history);
         assert!(violations.is_empty(), "post-compaction transcript must be wire-valid, got: {violations:?}");
@@ -3060,7 +3161,7 @@ mod compaction_tests {
         }
         ensure_session_row(&store, "sess-ev");
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        rt.compact("sess-ev", 1, &mut history, &events_tx, false).await.unwrap();
+        rt.compact("sess-ev", 1, &mut history, &events_tx, false, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         let evidence = opaline_storage::EvidenceStore::new(store.clone());
         let mut verified = 0;
@@ -3114,7 +3215,7 @@ mod compaction_tests {
         }
         ensure_session_row(&store, "sess-w");
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        rt.compact("sess-w", 1, &mut history, &events_tx, false).await.unwrap();
+        rt.compact("sess-w", 1, &mut history, &events_tx, false, &Arc::new(AtomicBool::new(false))).await.unwrap();
 
         // Every tombstoned call carries a real evidence id, and the fetch
         // returns the original arguments byte-for-byte.
@@ -3179,7 +3280,7 @@ mod compaction_tests {
 
         ensure_session_row(&store, "sess-drop");
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        rt.compact("sess-drop", 1, &mut history, &events_tx, true).await.unwrap();
+        rt.compact("sess-drop", 1, &mut history, &events_tx, true, &Arc::new(AtomicBool::new(false))).await.unwrap();
         assert!(history.len() < 26, "the drop actually happened");
 
         // Every small unique output is retrievable from evidence — query
@@ -3251,7 +3352,7 @@ mod compaction_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let mut history = load_history_loudly(&sessions, "sess-persist", &events_tx);
         assert_eq!(history.len(), raw_count, "pre-compaction load is the full raw transcript");
-        rt.compact("sess-persist", 1, &mut history, &events_tx, true).await.unwrap();
+        rt.compact("sess-persist", 1, &mut history, &events_tx, true, &Arc::new(AtomicBool::new(false))).await.unwrap();
         let compacted_len = history.len();
         assert!(compacted_len < raw_count, "compaction shrank the working copy");
 
@@ -3376,7 +3477,7 @@ mod compaction_tests {
         let mut h_small = mk_history(3, 100);
         let baseline = size_of(&h_small);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        rt.maybe_compact("sess-tok", 1, &mut h_small, &tx, 100, 7_800, baseline).await.unwrap();
+        rt.maybe_compact("sess-tok", 1, &mut h_small, &tx, 100, 7_800, baseline, &Arc::new(AtomicBool::new(false))).await.unwrap();
         let compacted = { let mut saw = false; while let Ok(ev) = rx.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
         assert!(compacted, "real token pressure must trigger compaction even when bytes look tiny");
 
@@ -3388,7 +3489,7 @@ mod compaction_tests {
         let baseline_big = size_of(&h_big);
         let len_before = h_big.len();
         let (tx2, mut rx2) = mpsc::unbounded_channel();
-        rt.maybe_compact("sess-tok", 1, &mut h_big, &tx2, 100, 2_000, baseline_big).await.unwrap();
+        rt.maybe_compact("sess-tok", 1, &mut h_big, &tx2, 100, 2_000, baseline_big, &Arc::new(AtomicBool::new(false))).await.unwrap();
         let compacted2 = { let mut saw = false; while let Ok(ev) = rx2.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
         assert!(!compacted2, "comfortable measured tokens must not compact on byte panic");
         assert_eq!(h_big.len(), len_before, "history untouched");
@@ -3403,7 +3504,7 @@ mod compaction_tests {
             parts: vec![Part::ToolResult { call_id: "g".into(), content: "y".repeat(14_000), is_error: false }],
         });
         let (tx3, mut rx3) = mpsc::unbounded_channel();
-        rt.maybe_compact("sess-tok", 1, &mut h_grow, &tx3, 100, 5_000, base).await.unwrap();
+        rt.maybe_compact("sess-tok", 1, &mut h_grow, &tx3, 100, 5_000, base, &Arc::new(AtomicBool::new(false))).await.unwrap();
         let compacted3 = { let mut saw = false; while let Ok(ev) = rx3.try_recv() { if matches!(ev, RuntimeEvent::Compacted { .. }) { saw = true; } } saw };
         assert!(compacted3, "tail growth since the measurement must project into the budget");
     }
@@ -3440,10 +3541,10 @@ mod compaction_tests {
         }
         let size: usize = h.iter().map(|m| serde_json::to_string(&m.parts).map(|s| s.len()).unwrap_or(0)).sum();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let did = rt.maybe_compact("sess-inv", 1, &mut h, &tx, 100, 9_000, size).await.unwrap();
+        let did = rt.maybe_compact("sess-inv", 1, &mut h, &tx, 100, 9_000, size, &Arc::new(AtomicBool::new(false))).await.unwrap();
         assert!(did, "over-pressure reports the compaction it ran");
         let (tx2, _rx2) = mpsc::unbounded_channel();
-        let did2 = rt.maybe_compact("sess-inv", 1, &mut h, &tx2, 100, 0, 0).await.unwrap();
+        let did2 = rt.maybe_compact("sess-inv", 1, &mut h, &tx2, 100, 0, 0, &Arc::new(AtomicBool::new(false))).await.unwrap();
         assert!(!did2, "with no measurement the small post-compaction bytes stay put");
     }
 

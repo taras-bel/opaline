@@ -482,11 +482,12 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Проверки**: unit: кадр с варинт-длиной `u64::MAX` → деградация (break/пустой результат), не panic (старый код паникует в debug — тест падает до фикса); валидные кадры не регрессировали.
   - evidence 2026-12-31 (devin verify): `checked_add` в iter_fields; suite opaline-providers 116/0.
 
-- [ ] `O4-15` **(P1) Summarizer компакции прерываем и ограничен idle-таймаутом: застрявший эндпоинт не пинит ход навсегда, Stop работает.**
+- [x] `O4-15` **(P1) Summarizer компакции прерываем и ограничен idle-таймаутом: застрявший эндпоинт не пинит ход навсегда, Stop работает.**
   - added by qoder 2026-12-29: найдено при аудите agent.rs:2422–2429 — `stream_completion(req).await.ok()?` + голый `while s.next().await` без interrupt-race и idle-таймаута, которые есть у каждого другого ожидания провайдера (`:941`, `:1094`).
   - **Суть**: документированный stall llama-server пинит ход навсегда во время emergency-компакции/overflow-retreat, Stop бессилен.
   - **Фикс**: тот же `select!` против `wait_for_interrupt` + idle-бюджет на connect и каждом `next()`; таймаут → `None` (summary best-effort по контракту).
   - **Проверки**: unit/integration со скриптовым in-process провайдером, никогда не завершающим стрим: `summarize_span` возвращается в пределах idle-бюджета; interrupt во время суммаризации прерывает (старый код висит — тест с таймаут-обёрткой падает до фикса); нормальная суммаризация не регрессировала.
+  - evidence 2026-12-31 (devin): summarize_span теперь под select! — interrupt-race + idle-бюджет (self.stream_idle или OPALINE_STREAM_IDLE_SECS, default 120s) на connect И на каждом next(); timeout/interrupt → None по best-effort контракту. Interrupt протянут через compact/compact_with_elision/maybe_compact — все call-sites включая тестовые обновлены. Regression-locks со StallProvider (stream::pending): stalled stream → None в пределах бюджета (ms-scale через with_stream_idle_timeout), interrupt за 150ms → None за <290ms — раньше оба висели навсегда. core 284/0.
 
 - [x] `O4-16` **(P2) `consecutive_panics` сбрасывается на любом завершённом ходе: три паники через сотни успешных ходов не убивают сессию.**
   - added by qoder 2026-12-29: найдено при аудите agent.rs:310,326–330 — счётчик растёт через всю жизнь сессии, `drive` возвращает Ok только при закрытии inbox; сообщение «driver panicked 3 times without completing» лжёт.
