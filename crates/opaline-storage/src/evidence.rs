@@ -199,7 +199,10 @@ impl EvidenceStore {
         if offset >= content.len() {
             return Ok(Some(String::new()));
         }
-        let mut end = (offset + limit).min(content.len());
+        // Defense in depth past the tool layer's cap: offset and limit
+        // cross this API as raw usize, and the debug-build overflow panic
+        // inside the agent loop is a worse failure than an empty window.
+        let mut end = offset.saturating_add(limit).min(content.len());
         while !content.is_char_boundary(end) {
             end -= 1;
         }

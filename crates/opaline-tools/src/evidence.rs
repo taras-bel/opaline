@@ -36,11 +36,22 @@ impl Tool for EvidenceFetch {
         let Some(id) = args.get("id").and_then(Value::as_i64) else {
             return Ok(error_output("missing required argument: id"));
         };
+        // Model-supplied numbers are adversarial input: `as usize` on a
+        // 64-bit u64 is identity here but the offset+len addition below can
+        // still overflow into a wrap (u64::MAX offsets are one hallucinated
+        // argument away), and an unbounded limit is an unbounded blob read.
+        // Saturating end keeps the header honest even at the extremes; the
+        // limit cap matches the largest cap this layer otherwise enforces.
+        const MAX_FETCH_LIMIT: u64 = 256 * 1024;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8192) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8192)
+            .min(MAX_FETCH_LIMIT) as usize;
         match ctx.evidence.fetch_for_session(&ctx.session_id, id, offset, limit) {
             Ok(opaline_storage::evidence::EvidenceFetch::Found(text)) => Ok(cap_output(
-                format!("[evidence #{id} bytes {offset}..{}]\n{text}", offset + text.len()),
+                format!("[evidence #{id} bytes {offset}..{}]\n{text}", offset.saturating_add(text.len())),
                 SEARCH_CAP,
                 &format!("evidence_fetch:{id}"),
                 ctx,

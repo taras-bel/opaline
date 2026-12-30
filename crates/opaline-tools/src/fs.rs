@@ -68,6 +68,19 @@ impl Tool for ReadFile {
             Err(e) => return Ok(error_output(format!("cannot read {}: {e}", full.display()))),
         };
         let file_len = meta.len() as usize;
+        if file_len == 0 {
+            // An empty file is empty content, not an error: the
+            // offset-beyond-end guard below is written for nonempty files
+            // and would otherwise reject offset 0 of 0 bytes, making an
+            // empty file indistinguishable from a broken one.
+            return Ok(cap_output(
+                format!("[{} — 0 bytes]\n", full.display()),
+                READ_CAP,
+                &format!("read_file:{}", full.display()),
+                ctx,
+                false,
+            ));
+        }
         if offset >= file_len {
             return Ok(error_output(format!(
                 "offset {offset} is beyond end of file ({} bytes)",
@@ -286,7 +299,24 @@ impl Tool for EditFile {
             Ok(b) => b,
             Err(e) => return Ok(error_output(format!("cannot read {}: {e}", full.display()))),
         };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Lossy-then-rewrite is file corruption in slow motion: any byte that
+        // is not valid UTF-8 (latin-1 sources, mixed encodings, a stray high
+        // byte in a comment) becomes U+FFFD in the lossy copy, and the write
+        // below rewrites the WHOLE file — bytes nowhere near the edited
+        // region included. Refuse honestly instead. Byte-level splice is the
+        // theoretical upgrade path, but the matching ladder below is
+        // char-indexed end to end, so honest refusal is what correctness
+        // looks like at this size.
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                return Ok(error_output(format!(
+                    "cannot edit {}: the file is not valid UTF-8 (latin-1 or mixed encoding) — \
+                     editing lossy would corrupt bytes outside the edited region. Convert it explicitly first",
+                    full.display()
+                )))
+            }
+        };
 
         // Matching ladder: the model sends LF while the file may store CRLF
         // (a git checkout on Windows carries CRLF for every repo file), and
@@ -428,15 +458,23 @@ fn find_normalized(text: &str, needle: &str, mode: Normalize) -> Vec<(usize, usi
         let start = from + pos;
         let end = start + ned.len();
         let start_byte = orig_start_at(&map, start);
-        // End boundary: the original start of the NEXT kept char, so any
-        // deleted bytes inside the span (the \r of a CRLF line ending the
-        // match covers) travel with the match — otherwise the replacement
-        // would leave orphan carriage returns behind. At the normalized
-        // end, the last kept char's original end is the boundary.
-        let end_byte = if end < hay.len() {
-            orig_start_at(&map, end)
-        } else {
-            map.last().map(|e| e.orig_end).unwrap_or(text.len())
+        // End boundary: the original end of the match's LAST kept
+        // character — never the start of the next one. Dropped bytes
+        // between the two (the \r of a CRLF line ending the match does
+        // NOT cover) belong to the following line, and swallowing them
+        // turns that line's ending into a bare LF — the mixed-endings
+        // corruption the O4-19 regression test pins. The orphan-\r worry
+        // of the first draft does not exist: a \r the match logically
+        // covers always sits BEFORE its \n, hence inside the span already.
+        let end_byte = {
+            let last_idx = map.partition_point(|e| e.norm_pos < end);
+            if last_idx == 0 {
+                // No kept character starts inside the match — cannot happen
+                // for a non-empty normalized needle, but the fallback is free.
+                map.last().map(|e| e.orig_end).unwrap_or(text.len())
+            } else {
+                map[last_idx - 1].orig_end
+            }
         };
         ranges.push((start_byte, end_byte));
         from = end.max(start + 1);
