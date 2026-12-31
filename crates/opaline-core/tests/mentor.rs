@@ -201,7 +201,10 @@ fn write_fake_cli(dir: &std::path::Path, name: &str, body: &str) -> std::path::P
 async fn cli_consult_trailing_arg_and_placeholder() {
     let dir = tempfile::tempdir().unwrap();
     // trailing-arg shape: echo the args back
-    let echo_args = write_fake_cli(dir.path(), "echoargs", "@echo off\r\necho ARGS:%*\r\n");
+    // The fixture both echoes argv AND dumps brief.md — the two halves of
+    // the new contract in one output: what the command line carries (the
+    // constant pointer only) and what the brief file carries (verbatim).
+    let echo_args = write_fake_cli(dir.path(), "echoargs", "@echo off\r\necho ARGS:%*\r\ntype brief.md\r\n");
     let cli = opaline_core::CliMentor {
         id: "t".into(),
         label: "t".into(),
@@ -218,8 +221,14 @@ async fn cli_consult_trailing_arg_and_placeholder() {
     // flatten them or the brief truncates and the tail executes as shell
     let out = mentor.consult("qqq\nsecond line", "").await.unwrap();
     assert!(out.contains("ARGS:run"), "trailing append keeps the leading args: {out}");
-    assert!(out.contains("qqq second line"), "multiline briefs flatten into the argument: {out}");
-    assert!(out.contains("MENTOR"), "the advisory preamble rides the brief — print-mode CLIs have no system prompt: {out}");
+    let args_line = out.lines().find(|l| l.starts_with("ARGS:")).unwrap_or("");
+    assert!(args_line.contains("brief.md"), "argv carries the constant pointer: {args_line}");
+    assert!(!args_line.contains("qqq"), "brief content NEVER touches argv anymore: {args_line}");
+    assert!(
+        out.contains("qqq\nsecond line") || out.contains("qqq\r\nsecond line"),
+        "multiline markdown survives VERBATIM through brief.md — the flattening contract is deliberately dead: {out}"
+    );
+    assert!(out.contains("MENTOR"), "the advisory preamble rides the brief file — print-mode CLIs have no system prompt: {out}");
 
     // placeholder shape: the brief lands exactly where the template says
     let echo_ph = write_fake_cli(dir.path(), "echoph", "@echo off\r\necho GOT:%2\r\n");
@@ -235,7 +244,8 @@ async fn cli_consult_trailing_arg_and_placeholder() {
     };
     let mentor2 = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli2), label: "t2".into() };
     let out2 = mentor2.consult("placeholder-question", "").await.unwrap();
-    assert!(out2.contains("placeholder-question"), "placeholder substitution: {out2}");
+    assert!(out2.contains("brief.md"), "placeholder substitution now lands the constant pointer: {out2}");
+    assert!(!out2.contains("placeholder-question"), "brief content never enters argv even at a placeholder: {out2}");
 }
 
 #[cfg(windows)]

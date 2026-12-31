@@ -26,8 +26,9 @@ toml_edit = "0.25"
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
 similar = "2.7.0"
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 opaline-skills = { path = "../opaline-skills" }
 tokio = { version = "1", features = ["full", "test-util"] }
 

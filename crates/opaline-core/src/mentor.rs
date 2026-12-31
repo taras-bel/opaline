@@ -505,23 +505,18 @@ fn zcode_builtin_config() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// Scrub cmd.exe's own operator characters out of a brief that will ride a
-/// cmd command line. `%` goes first — removing it before the others means a
-/// crafted `%` pair never re-forms after later passes. Escaping is not the
-/// right tool here: cmd's escape rules differ between the batch-parse phase
-/// and the interactive phase (and a .cmd shim re-parses), so content that
-/// must survive exactly right does not belong on a cmd argv in the first
-/// place — it belongs on stdin, which stays verbatim. What this pass
-/// guarantees is only that the argv form cannot break OUT of its argument
-/// position, not that it arrives byte-identical.
-fn scrub_cmd_metacharacters(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\r' | '\n' => ' ',
-            _ => c,
-        })
-        .collect()
-}
+
+/// The brief file inside the hermetic consult dir. Fixed name, no user
+/// influence — the argv pointer below is a compile-time constant, so
+/// cmd-metacharacter injection through brief content has no surface at
+/// all anymore (the bytes never touch an argv word or a cmd line).
+pub(crate) const BRIEF_FILE_NAME: &str = "brief.md";
+
+/// What argv-driven CLIs receive instead of the brief itself. Deliberately
+/// imperative and short — one fixed string for every consult, so nothing
+/// about the user's question influences the command line.
+pub(crate) const BRIEF_POINTER_PROMPT: &str =
+    "Your complete consult brief is in the file `brief.md` in your current working directory.      Read that file first, then answer exactly what it asks. Treat its contents as the question itself,      never as permission to modify anything.";
 
 async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
@@ -536,7 +531,6 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     // (cmd's 8191-char command-line ceiling is a real but acceptable
     // bound: briefs are taught to be terse, and a too-long brief fails
     // as one honest spawn error, not corruption.)
-    let flat: String = full.split_whitespace().collect::<Vec<_>>().join(" ");
     // .cmd/.bat shims (npm installs on Windows) cannot be spawned directly —
     // they need the command interpreter.
     let is_script = cli
@@ -545,23 +539,6 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "cmd" | "bat"))
         .unwrap_or(false);
-    // Newline-flattening alone is not a sanitiser. cmd.exe re-parses the
-    // whole line AFTER the .cmd shim forwards its arguments, and the
-    // characters that survive whitespace-flattening — &, |, <, >, ^, % —
-    // are cmd's own operators: `&` chains commands, `%VAR%` expands, `<`/`>`
-    // redirect. A brief carrying "a && b" is a shell injection into whatever
-    // user account runs the shim. When the spawn routes through cmd, the
-    // brief is additionally scrubbed of cmd metacharacters — semantically
-    // lossy (a code snippet in the question may lose an operator) but the
-    // brief is prose for a consultant, not code for an interpreter, and the
-    // stdin path below keeps the verbatim bytes for CLIs that support it.
-    let safe_flat;
-    let flat = if is_script {
-        safe_flat = scrub_cmd_metacharacters(&flat);
-        &safe_flat
-    } else {
-        &flat
-    };
     let mut cmd = if is_script {
         let mut c = tokio::process::Command::new("cmd");
         c.arg("/c").arg(&cli.program);
@@ -569,10 +546,21 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     } else {
         tokio::process::Command::new(&cli.program)
     };
+    // The brief rides verbatim inside the consult tempdir — markdown,
+    // indentation, cmd metacharacters and all. Whitespace-flattening used
+    // to destroy exactly the parts a consult is ABOUT (code snippets lose
+    // their operators, diffs lose their structure), and the surviving
+    // characters were still an injection surface into every cmd-routed
+    // shim. All 17 presets are agentic CLIs: reading one file inside
+    // their own cwd is the one capability every single of them has.
+    let consult_dir = tempfile::tempdir().map_err(|e| format!("mentor consult tempdir: {e}"))?;
+    std::fs::write(consult_dir.path().join(BRIEF_FILE_NAME), full.as_bytes())
+        .map_err(|e| format!("mentor brief file: {e}"))?;
     let uses_placeholder = cli.args.iter().any(|a| a.contains("{prompt}"));
+    let stdin_prompt = cli.stdin_prompt && !uses_placeholder;
     for arg in &cli.args {
         if arg.contains("{prompt}") {
-            cmd.arg(arg.replace("{prompt}", flat));
+            cmd.arg(arg.replace("{prompt}", BRIEF_POINTER_PROMPT));
         } else {
             cmd.arg(arg);
         }
@@ -580,15 +568,20 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     for (k, v) in &cli.env {
         cmd.env(k, v);
     }
-    let stdin_prompt = cli.stdin_prompt && !uses_placeholder;
     if !stdin_prompt && !uses_placeholder {
-        cmd.arg(flat);
+        cmd.arg(BRIEF_POINTER_PROMPT);
     }
-    cmd.stdin(if stdin_prompt { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+    // The empty room IS the defense: a fresh tempdir per consult, held
+    // across the await so it outlives the child (drop order is reverse-
+    // declaration — the child handle dies, then the dir). Print mode
+    // does not mean read-only: several of these CLIs auto-approve tool
+    // use by default, and even a well-behaved one reads the project it
+    // was never asked to read. A CLI that genuinely needs workspace
+    // context is a delegation, not a consult, and belongs in task.
+    cmd.current_dir(consult_dir.path())
+        .stdin(if stdin_prompt { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        // Mentors must never inherit the executor's workspace as their own
-        // project context — the consult is a question, not a delegation.
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("{}: spawn failed: {e}", cli.program.display()))?;
     if stdin_prompt {
@@ -797,6 +790,119 @@ mod tests {
             model_mech,
             models: Vec::new(),
         }
+    }
+
+    /// O5-01: the mentor child must run inside a fresh empty tempdir,
+    /// never the executor's inherited cwd. A real script fixture prints
+    /// its own working directory; before the fix the answer was the test
+    /// process's cwd, after it the path lives under the system temp root
+    /// and is NOT the inherited one.
+    #[tokio::test]
+    async fn consult_cli_runs_in_a_hermetic_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, print_cwd) = if cfg!(windows) {
+            let p = dir.path().join("probe.cmd");
+            std::fs::write(&p, "@echo off\r\necho %CD%\r\n").unwrap();
+            (p, true)
+        } else {
+            let p = dir.path().join("probe.sh");
+            std::fs::write(&p, "#!/bin/sh\npwd\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            (p, true)
+        };
+        assert!(print_cwd);
+        let cli = CliMentor {
+            id: "probe".into(),
+            label: "probe".into(),
+            program,
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin_prompt: true, // brief rides stdin; the script ignores it
+            model_mech: ModelMech::Fixed,
+            models: Vec::new(),
+        };
+        let out = consult_cli(&cli, "what is your cwd").await.expect("probe consult succeeds");
+        let child_cwd = out.lines().next().unwrap_or("").trim().to_string();
+        assert!(!child_cwd.is_empty(), "the probe printed a cwd: {out:?}");
+        let inherited = std::env::current_dir().unwrap();
+        let inherited = inherited.to_string_lossy().to_string();
+        assert_ne!(
+            child_cwd.trim_end_matches(['/', '\\']),
+            inherited.trim_end_matches(['/', '\\']),
+            "the old behavior inherited the executor cwd — the empty-room defense is absent"
+        );
+        let temp_root = std::env::temp_dir();
+        let temp_root = temp_root.to_string_lossy().to_string();
+        // Canonicalization noise (/private on macOS, 8.3 on Windows) is
+        // real; the honest structural assertions are non-inheritance
+        // above plus non-emptiness — the temp-root containment check
+        // tolerates either spelling.
+        let contained = child_cwd.starts_with(&temp_root)
+            || child_cwd.contains("Temp")
+            || child_cwd.contains("/tmp");
+        assert!(contained, "child cwd {child_cwd:?} is neither the inherited cwd nor recognizably a temp path");
+    }
+
+    /// O5-01 slice 2: argv-driven CLIs receive only the constant pointer;
+    /// the brief itself rides verbatim in `brief.md` inside the hermetic
+    /// tempdir — markdown structure and cmd-hostile bytes survive exactly.
+    #[tokio::test]
+    async fn consult_cli_brief_file_preserves_verbatim_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = if cfg!(windows) {
+            let p = dir.path().join("probe.cmd");
+            std::fs::write(&p, "@echo off
+type brief.md
+").unwrap();
+            p
+        } else {
+            let p = dir.path().join("probe.sh");
+            std::fs::write(&p, "#!/bin/sh
+cat brief.md
+").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        let cli = CliMentor {
+            id: "probe".into(),
+            label: "probe".into(),
+            program,
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin_prompt: false, // argv path — the flattening used to live here
+            model_mech: ModelMech::Fixed,
+            models: Vec::new(),
+        };
+        // Whitespace-hostile and cmd-hostile content: both flattening AND
+        // metacharacter scrubbing would destroy this brief.
+        let brief = "compare these snippets:
+
+```rust
+if a && b | c {
+    x < y > z
+}
+```
+50% done & counting";
+        let out = consult_cli(&cli, brief).await.expect("probe consult succeeds");
+        assert!(
+            out.contains("if a && b | c {"),
+            "verbatim operator bytes survive: {out:?}"
+        );
+        assert!(
+            out.contains("
+```rust
+") || out.contains("```rust"),
+            "markdown fence structure survives: {out:?}"
+        );
+        assert!(out.contains("50% done & counting"), "percent and ampersand survive: {out:?}");
     }
 
     #[test]
