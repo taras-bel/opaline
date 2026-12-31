@@ -495,27 +495,69 @@ async fn execute_sound_bounce_session(workspace: &Path, client: &CraftClient, ou
     Ok(joined)
 }
 
+/// Where a render output path actually lives: absolute paths pass through,
+/// relative ones key off the WORKSPACE, never the process CWD. Extracted
+/// pure because the CWD-keyed reading of a relative path was the O8-36
+/// defect — parent created in the wrong tree, success checked at a path
+/// the render never wrote.
+pub(crate) fn resolve_render_path(workspace: &Path, out_png: &Path) -> std::path::PathBuf {
+    if out_png.is_absolute() { out_png.to_path_buf() } else { workspace.join(out_png) }
+}
+
 async fn execute_effect_render_session(workspace: &Path, client: &CraftClient, out_png: &Path, times: Option<Vec<f64>>) -> Result<PathBuf> {
-    let absolute = {
-        let joined = if out_png.is_absolute() { out_png.to_path_buf() } else { workspace.join(out_png) };
-        joined.to_string_lossy().replace('\\', "/")
-    };
+    let absolute = resolve_render_path(workspace, out_png).to_string_lossy().replace('\\', "/");
     let mut render = json!({ "path": absolute, "max_side": 960, "inline": false });
     match times {
         Some(times) => render["times"] = json!(times),
         None => render["time"] = json!(0.0),
     }
+    // One absolute path for everything below: the raw relative out_png
+    // keys off the process CWD, so a `sub/out.png` used to create the
+    // parent in the WRONG directory (never the workspace one — the
+    // engine then failed with os error 3), and the success check tested
+    // a path the render never wrote — a correct render bailed
+    // "claims success but absent".
+    let absolute_path = resolve_render_path(workspace, out_png);
     // The engine does not create parent directories — measured: render into
     // a missing dir fails with os error 3.
-    if let Some(parent) = out_png.parent() {
+    if let Some(parent) = absolute_path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
     client
         .call_structured("render_frame", render)
         .await
         .context("effectcraft render_frame")?;
-    if !out_png.is_file() {
-        bail!("effectcraft claims success but {} is absent — render failed honestly", out_png.display());
+    if !absolute_path.is_file() {
+        bail!("effectcraft claims success but {} is absent — render failed honestly", absolute_path.display());
     }
-    Ok(out_png.to_path_buf())
+    Ok(absolute_path)
+}
+
+#[cfg(test)]
+mod render_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// O8-36 regression lock: a relative `sub/out.png` must resolve inside
+    /// the workspace — parent creation, the success check, and the return
+    /// value all keyed off it. The pre-fix code keyed everything off the
+    /// process CWD, so the parent dir was created in the wrong tree and a
+    /// correct render bailed "claims success but absent".
+    #[test]
+    fn relative_output_resolves_inside_the_workspace() {
+        let ws = Path::new(if cfg!(windows) { "C:\\wsroot" } else { "/wsroot" });
+        let resolved = resolve_render_path(ws, Path::new("sub").join("out.png").as_path());
+        assert!(resolved.starts_with(ws), "relative output escaped the workspace: {}", resolved.display());
+        assert!(resolved.ends_with(Path::new("sub").join("out.png").as_path()));
+        let parent = resolved.parent().unwrap();
+        assert!(parent.starts_with(ws), "the parent dir the engine needs is the workspace one");
+    }
+
+    #[test]
+    fn absolute_output_passes_through_untouched() {
+        let ws = Path::new(if cfg!(windows) { "C:\\wsroot" } else { "/wsroot" });
+        let abs = Path::new(if cfg!(windows) { "C:\\elsewhere\\out.png" } else { "/elsewhere/out.png" });
+        let resolved = resolve_render_path(ws, abs);
+        assert_eq!(resolved, abs);
+    }
 }
