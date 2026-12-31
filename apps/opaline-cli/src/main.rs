@@ -170,6 +170,18 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Detect MCP-integratable tooling on this machine and offer the
+    /// curated server catalog. Default is preview-only: nothing writes
+    /// without `--apply` naming exactly which servers to mount — the
+    /// explicit list IS the consent, per the trust model.
+    #[command(name = "mcp-setup")]
+    McpSetup {
+        /// Comma-separated catalog ids to install (e.g.
+        /// "chrome-devtools,sequential-thinking"). Writes to
+        /// ~/.opaline/mcp.json with a backup; servers stay trusted:false.
+        #[arg(long)]
+        apply: Option<String>,
+    },
     /// Install the game-studio tool family into the managed bin dir:
     /// the patched Pulsar engine (headless backend), the four Craft
     /// tools and the vork renderer — whatever is missing, each
@@ -602,6 +614,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
         Commands::OnyxineInstall { tag } => onyxine_install(tag).await,
+        Commands::McpSetup { apply } => mcp_setup(apply),
         Commands::GameToolsInstall { pulsar_from } => game_tools_install(pulsar_from).await,
         Commands::GameDoctor => { game_doctor(); Ok(()) }
         Commands::VorkInstall { tag } => vork_install(tag).await,
@@ -4034,3 +4047,80 @@ mod install_probe_tests {
         assert!(require_version_in_probe("anything", "v1", "x").is_ok());
     }
 }
+
+/// The mcp-setup flow: scan the machine, present the catalog with honest
+/// states, apply only what is explicitly named. Preview is the default
+/// because an installer that writes on invocation is not a consent flow —
+/// it is the auto-install supply-chain hole this feature exists to NOT be.
+fn mcp_setup(apply: Option<String>) -> anyhow::Result<()> {
+    use opaline_tools::mcp_setup as ms;
+    let probes = ms::probe_runtimes();
+    println!("machine probes:");
+    println!("  node:   {}", probes.node_version.as_deref().unwrap_or("—"));
+    println!("  uvx:    {}", probes.uvx_version.as_deref().unwrap_or("—"));
+    println!("  docker: {}", probes.docker_version.as_deref().unwrap_or("—"));
+    println!("  git:    {}", probes.git_version.as_deref().unwrap_or("—"));
+    println!("  chrome: {}", if probes.chrome_present { "detected" } else { "—" });
+    println!();
+
+    let configured = ms::configured_server_names();
+    let offers = ms::evaluate_offers(&probes, &configured);
+    println!("curated MCP server catalog:");
+    for (entry, state) in &offers {
+        let marker = match state {
+            ms::OfferState::Ready => "ready     ",
+            ms::OfferState::Blocked(_) => "blocked   ",
+            ms::OfferState::AlreadyConfigured => "configured",
+        };
+        println!("  [{marker}] {} — {}", entry.id, entry.title);
+        println!("      gains: {}", entry.capabilities);
+        match state {
+            ms::OfferState::Blocked(reason) => println!("      blocked: {reason}"),
+            ms::OfferState::AlreadyConfigured => println!("      already in ~/.opaline/mcp.json"),
+            ms::OfferState::Ready => {}
+        }
+        println!("      risk:  {}", entry.consent_note);
+        println!();
+    }
+
+    let Some(list) = apply else {
+        println!("preview only — nothing was written. mount with:");
+        println!("  opaline mcp-setup --apply <id>[,<id>...]");
+        return Ok(());
+    };
+
+    let wanted: Vec<&str> = list.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let mut selected = Vec::new();
+    let mut refused = Vec::new();
+    for name in &wanted {
+        let Some((entry, state)) = offers.iter().find(|(e, _)| e.id == *name || e.server_name == *name) else {
+            refused.push(format!("{name}: not in the catalog — the catalog is curated on purpose, add custom servers to mcp.json by hand"));
+            continue;
+        };
+        match state {
+            ms::OfferState::Ready => selected.push(*entry),
+            ms::OfferState::Blocked(reason) => refused.push(format!("{}: {reason}", entry.id)),
+            ms::OfferState::AlreadyConfigured => refused.push(format!("{}: already configured — edit mcp.json to change it", entry.id)),
+        }
+    }
+    for r in &refused {
+        eprintln!("refused: {r}");
+    }
+    if selected.is_empty() {
+        anyhow::bail!("nothing to install — every selection was refused");
+    }
+    // Consent echo: the risk text of exactly what is about to be mounted,
+    // one more time, immediately before the write.
+    println!("about to mount (all stay trusted:false — annotation trust is earned separately):");
+    for entry in &selected {
+        println!("  {} — risk: {}", entry.server_name, entry.consent_note);
+    }
+    let installed = ms::apply_selection(&selected)?;
+    println!("installed: {}", installed.join(", "));
+    println!("backup of the previous mcp.json sits next to it as mcp.json.mcp-setup-bak; servers mount on the next session start.");
+    if !refused.is_empty() {
+        anyhow::bail!("partial install — {} selection(s) were refused above", refused.len());
+    }
+    Ok(())
+}
+

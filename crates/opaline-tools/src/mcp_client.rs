@@ -656,6 +656,66 @@ impl Plumbing {
 /// Live connection to one server. The child is held so Drop kills it —
 /// an MCP server must never outlive the session that spawned it; orphaned
 /// browser processes are how machines fill with invisible chromium.
+/// Windows script-shim resolution: the Node/Python toolchain launchers
+/// (npx, uvx, npm, pipx…) exist on Windows only as `.cmd`/`.bat` shims —
+/// there is no `npx.exe`. CreateProcess does not resolve extension-less
+/// batch names, so `Command::new("npx")` fails with NotFound on Windows
+/// even when npx is plainly on PATH (probed live 2026-12-31). Every MCP
+/// setup guide in the ecosystem writes `{"command": "npx"}` — coping
+/// with that reality is the client's job, not the user's.
+///
+/// Resolution is upfront and deterministic: scan PATH in order; in the
+/// first directory carrying any form of the name, prefer the `.exe`
+/// (CreateProcess would find it anyway — bare name stays) but accept
+/// `.cmd`/`.bat` as the full-path replacement. Anything with a path
+/// separator or an extension in the configured command is already an
+/// explicit path decision and passes through untouched.
+/// Pure resolution core, cfg-free so tests exercise it on every OS:
+/// given the PATH directories, what should a bare extensionless command
+/// resolve to — the full shim path, or None when a real executable (or
+/// nothing shim-shaped) carries the name.
+fn resolve_script_shim_in_dirs(name: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || std::path::Path::new(name).extension().is_some() {
+        return None;
+    }
+    for dir in dirs {
+        let exe = dir.join(format!("{name}.exe"));
+        if exe.is_file() {
+            return None; // CreateProcess resolves the bare name fine
+        }
+        for ext in ["cmd", "bat"] {
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_script_shim(name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+    resolve_script_shim_in_dirs(name, &dirs)
+}
+
+/// The spawn-facing half: what program path should actually be exec'd
+/// for a configured command. Non-Windows is identity; Windows resolves
+/// batch shims. Kept as one function so the fallback logic lives in
+/// exactly one place — a retry-based version duplicated the whole
+/// command builder once, and diverging copies of spawn configuration
+/// are how env-whitelisting silently dies.
+fn resolved_program(command: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(shim) = resolve_script_shim(command) {
+            return shim;
+        }
+    }
+    std::path::PathBuf::from(command)
+}
+
 pub struct McpConnection {
     pub server_name: String,
     pub trusted: bool,
@@ -687,7 +747,9 @@ impl McpConnection {
         if spec.command.is_empty() {
             anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
         }
-        let mut command = Command::new(&spec.command);
+        // Windows batch-shim resolution happens once here — see
+        // resolved_program for why this is not a spawn-retry.
+        let mut command = Command::new(resolved_program(&spec.command));
         // O3-16: MCP servers get a whitelist, not the inherited environment —
         // base system variables, whatever mcp.json declares for this server,
         // and nothing else. An undeclared provider key exported for opaline
@@ -1561,3 +1623,38 @@ mod upsert_tests {
         assert_eq!(text.matches("mcpServers").count(), 1, "no duplicated wrapper keys");
     }
 }
+
+#[cfg(test)]
+mod shim_tests {
+    /// The Windows batch-shim hole is probed logic, not hope: resolution
+    /// prefers .exe pass-through, accepts .cmd/.bat as full paths, and
+    /// PATH order is honored exactly.
+
+    #[test]
+    fn shim_resolution_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let d1 = dir.path().join("d1");
+        let d2 = dir.path().join("d2");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        // d1 carries only the cmd shim; d2 carries nothing relevant
+        std::fs::write(d1.join("npx.cmd"), "shim").unwrap();
+        let dirs = vec![d1.clone(), d2.clone()];
+        let hit = super::resolve_script_shim_in_dirs("npx", &dirs);
+        assert_eq!(hit, Some(d1.join("npx.cmd")));
+        // a real exe anywhere in the winning dir means bare-name pass-through
+        std::fs::write(d1.join("node.exe"), "exe").unwrap();
+        assert_eq!(super::resolve_script_shim_in_dirs("node", &dirs), None);
+        // explicit paths and extensions are user decisions, untouched
+        assert_eq!(super::resolve_script_shim_in_dirs("C:\\tools\\npx", &dirs), None);
+        assert_eq!(super::resolve_script_shim_in_dirs("npx.cmd", &dirs), None);
+        assert_eq!(super::resolve_script_shim_in_dirs("./npx", &dirs), None);
+        // nothing present: nothing invented
+        assert_eq!(super::resolve_script_shim_in_dirs("definitely-absent-tool", &dirs), None);
+        // PATH-order: a shim in d1 beats one in d2
+        std::fs::write(d2.join("uvx.bat"), "shim2").unwrap();
+        std::fs::write(d1.join("uvx.bat"), "shim1").unwrap();
+        assert_eq!(super::resolve_script_shim_in_dirs("uvx", &dirs), Some(d1.join("uvx.bat")));
+    }
+}
+

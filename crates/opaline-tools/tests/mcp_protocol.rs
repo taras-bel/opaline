@@ -974,3 +974,67 @@ async fn rug_pull_drift_revokes_read_only_hint_until_reconfirmed() {
     let rebaselined = stored2.pointer(&format!("/{}/tools/watched_tool", keys[0])).and_then(|v| v.as_str()).unwrap();
     assert_ne!(first, rebaselined, "re-baseline records the new shape after re-confirmation");
 }
+
+// ---------------------------------------------------------------------------
+// live npx shim verification — the exact spec shape mcp-setup writes
+// ---------------------------------------------------------------------------
+
+/// Probes whether ANY form of npx is resolvable on this machine — the
+/// skip gate for the live test. Mirrors the resolver's logic loosely
+/// (exe or cmd/bat shim anywhere on PATH, either platform).
+fn npx_resolvable() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else { return false };
+    for dir in std::env::split_paths(&path_var) {
+        for cand in ["npx", "npx.exe", "npx.cmd", "npx.bat"] {
+            if dir.join(cand).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// End-to-end honesty test for the mcp-setup feature's core promise:
+/// the ecosystem-standard config shape `{"command": "npx"}` must spawn
+/// and hand real tools back ON THIS MACHINE — including through the
+/// Windows .cmd-shim hole. Uses the pinned package exactly as the
+/// catalog writes it. First run downloads the package through npm's
+/// cache; later runs ride the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_npx_sequential_thinking_handshake() {
+    if !npx_resolvable() {
+        eprintln!("OPALINE-SKIP live-npx: no npx in any spelling on PATH");
+        return;
+    }
+    if std::env::var("OPALINE_LIVE_MCP").is_err() {
+        eprintln!("OPALINE-SKIP live-npx: set OPALINE_LIVE_MCP=1 to run networked MCP verification");
+        return;
+    }
+    let spec = McpServerSpec {
+        command: "npx".into(),
+        args: vec![
+            "-y".into(),
+            "@modelcontextprotocol/server-sequential-thinking@2.2.2".into(),
+        ],
+        env: Default::default(),
+        url: None,
+        headers: Default::default(),
+        timeout_secs: Some(120),
+        trusted: false,
+        on_injection_lint: None,
+        tools: vec![],
+    };
+    let conn = McpConnection::spawn("seqthink-live", &spec)
+        .await
+        .expect("npx shim resolution + handshake must succeed on a machine with npx");
+    let names: Vec<&str> = conn.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        names.iter().any(|n| n.contains("sequentialthinking") || n.contains("sequential_thinking")),
+        "sequential-thinking server must expose its tool, got: {names:?}"
+    );
+    // kill_process_blocking panics inside a tokio runtime (blocking_lock);
+    // dropping the Arc relies on kill_on_drop, which is the ordinary path
+    // every other test in this suite already takes.
+    drop(conn);
+}
+

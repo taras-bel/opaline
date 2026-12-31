@@ -23,6 +23,7 @@ pub mod cqs;
 pub mod evidence;
 pub mod mcp_client;
 pub mod mcp_integrity;
+pub mod mcp_setup;
 pub mod memory;
 pub mod skill;
 pub mod todo;
