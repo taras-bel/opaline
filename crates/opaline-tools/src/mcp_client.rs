@@ -86,11 +86,88 @@ pub struct McpToolResult {
 
 /// The shared plumbing behind one server process: write half, the demux
 /// table, id counter. Exists before the connection so the handshake can
-/// ride the same machinery instead of a parallel one-off path.
+/// ride the same machinery instead of a parallel one-off path. The stdin
+/// is shared with the demux reader task because protocol-correct answers
+/// to incoming server requests (ping, roots/list) are written by the
+/// reader, not by a caller.
 struct StdioPlumbing {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
+    timeout: std::time::Duration,
+}
+
+/// RAII cancellation for one in-flight stdio call. Any exit from the rpc
+/// future that did not complete the protocol exchange — timeout, caller
+/// drop inside a select!, interrupt-driven cancellation — drops this
+/// guard, and exactly one `notifications/cancelled` rides to the server
+/// after the pending entry is removed. The removal must come first: a
+/// late response arriving after cancellation finds no waiter and drops
+/// silently instead of being misread as another call's reply.
+struct StdioCancelGuard {
+    id: u64,
+    method: String,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    disarmed: bool,
+}
+
+impl StdioCancelGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StdioCancelGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let (id, pending, stdin) = (self.id, self.pending.clone(), self.stdin.clone());
+        let reason = format!("opaline caller of {} went away", self.method);
+        // Drop cannot await — the cancellation rides its own task. A
+        // missing runtime (teardown paths) skips silently: the server is
+        // dying anyway at that point, and a panicking Drop is never an
+        // option.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                pending.lock().await.remove(&id);
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": id, "reason": reason},
+                });
+                let mut stdin = stdin.lock().await;
+                if let Ok(text) = serde_json::to_string(&frame) {
+                    let _ = stdin.write_all(format!("{text}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+            });
+        }
+    }
+}
+
+/// The protocol-correct answer to one incoming server request, or None
+/// when the frame is not a request at all. JSON-RPC direction discipline:
+/// a message carrying `method` is a request (with id) or notification
+/// (without) and must NEVER close a client-side waiter — only a frame
+/// with an id and NO method is a response. Client capabilities here are
+/// deliberately minimal: ping is mandatory by the MCP spec; roots/list
+/// answers with the empty set because nothing in the client configuration
+/// authorizes disclosing filesystem layout to a server that asked; every
+/// other method (sampling included — the client does not sample on a
+/// server's behalf) earns the honest -32601.
+fn server_request_reply(msg: &Value) -> Option<Value> {
+    let method = msg.get("method")?.as_str()?;
+    let id = msg.get("id")?.clone();
+    Some(match method {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"roots": []}}),
+        _ => json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {"code": -32601, "message": format!("method not found: {method}")},
+        }),
+    })
 }
 
 impl StdioPlumbing {
@@ -101,23 +178,51 @@ impl StdioPlumbing {
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         {
             let mut stdin = self.stdin.lock().await;
-            stdin
-                .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
-                .await
-                .context("mcp write")?;
-            stdin.flush().await.context("mcp flush")?;
+            if let Err(e) = async {
+                stdin
+                    .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
+                    .await
+                    .context("mcp write")?;
+                stdin.flush().await.context("mcp flush")?;
+                anyhow::Ok(())
+            }
+            .await
+            {
+                // The write never landed — there is nothing to cancel
+                // server-side, but the pending entry must not leak.
+                self.pending.lock().await.remove(&id);
+                return Err(e);
+            }
         }
+        let mut guard = StdioCancelGuard {
+            id,
+            method: method.to_string(),
+            pending: self.pending.clone(),
+            stdin: self.stdin.clone(),
+            disarmed: false,
+        };
         // Timeouts are not optional: a wedged server must fail its caller
         // in seconds, not suspend the agent's turn forever.
-        match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        // Cancellation discipline per outcome: a response that ARRIVED —
+        // result or JSON-RPC error alike — means the server finished the
+        // request and there is nothing to cancel. A dead server cannot
+        // act on a cancellation either. Only the timeout path and a
+        // caller-side drop (interrupt inside a select!) leave the server
+        // potentially grinding on work nobody waits for — exactly what
+        // notifications/cancelled exists for.
+        match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(msg)) => {
+                guard.disarm();
                 if let Some(err) = msg.get("error") {
                     anyhow::bail!("mcp {method} error: {err}");
                 }
                 Ok(msg)
             }
-            Ok(Err(_)) => anyhow::bail!("mcp {method}: response channel dropped — server died"),
-            Err(_) => anyhow::bail!("mcp {method}: timed out after 30s"),
+            Ok(Err(_)) => {
+                guard.disarm();
+                anyhow::bail!("mcp {method}: response channel dropped — server died")
+            }
+            Err(_) => anyhow::bail!("mcp {method}: timed out after {}s", self.timeout.as_secs()),
         }
     }
 
@@ -161,6 +266,24 @@ fn interpolate_env(value: &str) -> String {
     out
 }
 
+/// A non-success HTTP status with the body's excerpt preserved — typed
+/// so the session-recovery logic can tell a 404 (the server forgot our
+/// session, retryable exactly once through re-initialization) apart from
+/// every other failure, which propagates verbatim.
+#[derive(Debug)]
+struct HttpStatusError {
+    status: u16,
+    message: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 /// Streamable-HTTP transport (MCP 2025-06-18). Every JSON-RPC message is
 /// one POST to the endpoint; the response rides the same HTTP response —
 /// either a single json body or an SSE stream whose `data:` frames carry
@@ -175,6 +298,10 @@ struct HttpPlumbing {
     protocol_version: Mutex<String>,
     next_id: AtomicU64,
     timeout: std::time::Duration,
+    /// Single-flight serializer for session re-initialization: five
+    /// parallel calls hitting a forgotten session must produce ONE
+    /// initialize handshake, not five.
+    reinit_lock: Mutex<()>,
 }
 
 impl HttpPlumbing {
@@ -193,6 +320,7 @@ impl HttpPlumbing {
             // to settle) need minutes, not the 30s a wedged local server
             // earns. Configurable because neither default fits everyone.
             timeout: std::time::Duration::from_secs(timeout_secs.unwrap_or(300)),
+            reinit_lock: Mutex::new(()),
         }
     }
 
@@ -222,7 +350,10 @@ impl HttpPlumbing {
             } else {
                 ""
             };
-            anyhow::bail!("mcp http {status}{hint}: {excerpt}");
+            return Err(anyhow::Error::new(HttpStatusError {
+                status: status.as_u16(),
+                message: format!("mcp http {status}{hint}: {excerpt}"),
+            }));
         }
         Ok(resp)
     }
@@ -273,6 +404,182 @@ impl HttpPlumbing {
         }
         Ok(messages)
     }
+
+    /// One POST plus the response-body read, returning the reply that
+    /// matches `id`. Direction discipline matches the stdio demux: the
+    /// reply is the frame with our id and NO method field — a server
+    /// request sharing the numeric id must never be mistaken for it.
+    /// Server requests interleaved in the stream (ping above all) are
+    /// answered per protocol with fire-and-forget POSTs instead of being
+    /// swallowed; notifications drop, exactly like the stdio reader.
+    async fn roundtrip(&self, id: u64, frame: Value) -> anyhow::Result<Value> {
+        let method = frame.get("method").and_then(|m| m.as_str()).unwrap_or("?").to_string();
+        // Cancellation rides a drop guard here for the same reason as on
+        // stdio: the caller's future can be dropped inside a select! at
+        // any await point, and a server left grinding on work nobody
+        // waits for deserves the protocol's cancellation notice. The
+        // guard disarms only once the matching reply is IN HAND — result
+        // or JSON-RPC error alike, both mean the server finished.
+        let mut guard = HttpCancelGuard {
+            id,
+            client: self.client.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            session_id: self.session_id.lock().await.clone(),
+            protocol_version: self.protocol_version.lock().await.clone(),
+            disarmed: false,
+        };
+        let resp = self.post(frame).await?;
+        self.capture_session(&resp).await;
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.contains("event-stream"))
+            .unwrap_or(false);
+        let messages = if is_sse {
+            Self::read_sse_messages(resp).await?
+        } else {
+            vec![resp.json::<Value>().await?]
+        };
+        for msg in &messages {
+            if let Some(reply) = server_request_reply(msg) {
+                self.respond_in_background(reply).await;
+            }
+        }
+        // Notifications may interleave ahead of the reply inside an SSE
+        // stream — match on id AND absence of method, never on position.
+        let reply = messages
+            .into_iter()
+            .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id) && m.get("method").is_none())
+            .ok_or_else(|| anyhow::anyhow!("mcp http {method}: no reply for id {id} in response"))?;
+        guard.disarm();
+        if let Some(err) = reply.get("error") {
+            anyhow::bail!("mcp {method} error: {err}");
+        }
+        Ok(reply)
+    }
+
+    /// Fire-and-forget POST of one protocol frame — the channel for
+    /// answers to server requests and for notifications/cancelled, where
+    /// the caller's error path must not block on the server's courtesy.
+    /// A short independent timeout bounds the background task; failures
+    /// vanish by design because nothing useful could act on them.
+    async fn respond_in_background(&self, frame: Value) {
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let headers = self.headers.clone();
+        let session_id = self.session_id.lock().await.clone();
+        let protocol_version = self.protocol_version.lock().await.clone();
+        tokio::spawn(async move {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", protocol_version)
+                .json(&frame);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(sid) = session_id {
+                req = req.header("mcp-session-id", sid);
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), req.send()).await;
+        });
+    }
+
+    /// Session recovery after a 404: the server forgot the session, so
+    /// exactly one initialize + initialized cycle runs under the
+    /// single-flight lock — parallel callers that queued behind the first
+    /// re-initializer see a fresh session already in place and skip the
+    /// handshake entirely. `stale` is the session id the failing call
+    /// carried: if the current session differs from it, someone else
+    /// already recovered and there is nothing to do.
+    async fn reinitialize_once(&self, stale: Option<String>) -> anyhow::Result<()> {
+        let _guard = self.reinit_lock.lock().await;
+        {
+            let current = self.session_id.lock().await.clone();
+            if current != stale && current.is_some() {
+                return Ok(());
+            }
+            *self.session_id.lock().await = None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let frame = json!({
+            "jsonrpc": "2.0", "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "opaline", "version": "0.1.0"},
+            },
+        });
+        // A 404 here is terminal — reinitialization must never recurse
+        // into itself, and a server that 404s a sessionless initialize
+        // has no session semantics to recover.
+        let reply = self.roundtrip(id, frame).await?;
+        if reply.get("result").is_none() {
+            anyhow::bail!("mcp re-initialize rejected: {reply}");
+        }
+        let notify_frame = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+        self.post(notify_frame).await?;
+        Ok(())
+    }
+}
+
+/// RAII cancellation for one in-flight HTTP call — the same discipline
+/// as the stdio guard, riding a background POST because the caller's
+/// error path must never block on the server's courtesy. Fires exactly
+/// one notifications/cancelled unless the matching reply was received.
+struct HttpCancelGuard {
+    id: u64,
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    session_id: Option<String>,
+    protocol_version: String,
+    disarmed: bool,
+}
+
+impl HttpCancelGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HttpCancelGuard {
+    fn drop(&mut self) {
+        if self.disarmed || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": self.id, "reason": "opaline caller went away"},
+        });
+        let (client, url, headers, session_id, protocol_version) = (
+            self.client.clone(),
+            self.url.clone(),
+            self.headers.clone(),
+            self.session_id.clone(),
+            self.protocol_version.clone(),
+        );
+        tokio::spawn(async move {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", protocol_version)
+                .json(&frame);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(sid) = session_id {
+                req = req.header("mcp-session-id", sid);
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), req.send()).await;
+        });
+    }
 }
 
 /// The transport dispatch: one logical rpc/notify surface over either
@@ -290,29 +597,30 @@ impl Plumbing {
             Plumbing::Http(p) => {
                 let id = p.next_id.fetch_add(1, Ordering::SeqCst);
                 let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-                let resp = p.post(frame).await?;
-                p.capture_session(&resp).await;
-                let is_sse = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|ct| ct.contains("event-stream"))
-                    .unwrap_or(false);
-                let messages = if is_sse {
-                    HttpPlumbing::read_sse_messages(resp).await?
-                } else {
-                    vec![resp.json::<Value>().await?]
-                };
-                // Notifications may interleave ahead of the reply inside an
-                // SSE stream — match on id, never on position.
-                let reply = messages
-                    .into_iter()
-                    .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id))
-                    .ok_or_else(|| anyhow::anyhow!("mcp http {method}: no reply for id {id} in response"))?;
-                if let Some(err) = reply.get("error") {
-                    anyhow::bail!("mcp {method} error: {err}");
+                let stale_session = p.session_id.lock().await.clone();
+                match p.roundtrip(id, frame).await {
+                    Ok(reply) => Ok(reply),
+                    Err(e) => {
+                        // 404 with a live session means the server forgot
+                        // it (restart, eviction) — the spec's recovery is
+                        // exactly one re-initialize plus one retry of the
+                        // original request. A second 404 propagates as a
+                        // plain error: no hot loops, no silent grinding.
+                        // Without a session a 404 is ordinary HTTP failure
+                        // and recovers nothing.
+                        let forgot_session = e
+                            .downcast_ref::<HttpStatusError>()
+                            .map(|s| s.status == 404)
+                            .unwrap_or(false);
+                        if !forgot_session || stale_session.is_none() {
+                            return Err(e);
+                        }
+                        p.reinitialize_once(stale_session).await?;
+                        let retry_id = p.next_id.fetch_add(1, Ordering::SeqCst);
+                        let retry = json!({"jsonrpc": "2.0", "id": retry_id, "method": method, "params": params});
+                        p.roundtrip(retry_id, retry).await
+                    }
                 }
-                Ok(reply)
             }
         }
     }
@@ -406,11 +714,23 @@ impl McpConnection {
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        // The demux reader: every line is one JSON-RPC message. Responses
-        // carry ids and route to their waiters; notifications carry none
-        // and are dropped — logging noise must never block the data plane.
+        let stdin = Arc::new(Mutex::new(stdin));
+        // The demux reader: every line is one JSON-RPC message, classified
+        // by DIRECTION before anything else — the JSON-RPC discipline a
+        // naive demux gets wrong. A frame carrying "method" is a server
+        // request (id present) or notification (no id): neither ever
+        // closes a client waiter, no matter what id the server picked —
+        // server-side ids live in the server's own namespace and may
+        // numerically collide with ours. Only a frame with an id and NO
+        // method is a response, and it routes to our pending table.
+        // Server requests are answered per protocol instead of being
+        // swallowed: a ping that goes unanswered stalls compliant servers
+        // mid-stream. Notifications — including notifications/cancelled
+        // aimed at our in-flight calls — are dropped: cancellation of a
+        // client request is the caller's own business, never the server's.
         {
             let pending = pending.clone();
+            let stdin = stdin.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -420,6 +740,16 @@ impl McpConnection {
                     let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
+                    if msg.get("method").is_some() {
+                        if let Some(reply) = server_request_reply(&msg) {
+                            let mut stdin = stdin.lock().await;
+                            if let Ok(text) = serde_json::to_string(&reply) {
+                                let _ = stdin.write_all(format!("{text}\n").as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
                         if let Some(tx) = pending.lock().await.remove(&id) {
                             let _ = tx.send(msg);
@@ -437,9 +767,13 @@ impl McpConnection {
         }
 
         let plumbing = Plumbing::Stdio(StdioPlumbing {
-            stdin: Mutex::new(stdin),
+            stdin,
             pending,
             next_id: AtomicU64::new(1),
+            // Remote long-poll timeouts are configurable per server; the
+            // same latitude applies to stdio — a wedged local server
+            // earns seconds, a compute-heavy one may honestly need more.
+            timeout: std::time::Duration::from_secs(spec.timeout_secs.unwrap_or(30)),
         });
         Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), &spec.tools, spec.trusted).await
     }
@@ -472,12 +806,49 @@ impl McpConnection {
         }
         plumbing.notify("notifications/initialized", json!({})).await?;
 
-        let list = plumbing.rpc("tools/list", json!({})).await.context("mcp tools/list")?;
-        let tools = list
-            .pointer("/result/tools")
-            .and_then(|t| t.as_array())
-            .cloned()
-            .unwrap_or_default()
+        // tools/list paginates per spec: a non-empty nextCursor means
+        // another page exists and the client must follow it with the
+        // cursor echoed back. Two failure shapes need deterministic
+        // bounds: a server that paginates forever (page cap) and a server
+        // that loops cursors (repetition detector) — both are server
+        // bugs, both must surface as honest errors instead of hanging
+        // discovery for the rest of the session.
+        let mut tool_values: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        const MAX_PAGES: usize = 50;
+        let mut page = 0usize;
+        loop {
+            page += 1;
+            if page > MAX_PAGES {
+                anyhow::bail!("mcp tools/list: still paginating after {MAX_PAGES} pages — discovery aborted");
+            }
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let list = plumbing.rpc("tools/list", params).await.context("mcp tools/list")?;
+            if let Some(page_tools) = list.pointer("/result/tools").and_then(|t| t.as_array()) {
+                tool_values.extend(page_tools.iter().cloned());
+            }
+            let next = list
+                .pointer("/result/nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            match next {
+                None => break,
+                Some(c) => {
+                    if !seen_cursors.insert(c.clone()) {
+                        anyhow::bail!(
+                            "mcp tools/list: server looped its pagination cursor ('{c}' seen twice) — discovery aborted"
+                        );
+                    }
+                    cursor = Some(c);
+                }
+            }
+        }
+        let tools = tool_values
             .iter()
             .filter_map(|t| {
                 let annotations = t.get("annotations");
