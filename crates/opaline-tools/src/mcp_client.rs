@@ -383,40 +383,108 @@ impl HttpPlumbing {
         }
     }
 
-    /// Parse one SSE body into its JSON-RPC messages. Frames are
-    /// `data: {json}` lines grouped by blank-line separators; event/id/
-    /// retry fields carry no payload for us. Chunked reading must
-    /// tolerate frame splits anywhere, so the buffer drains complete
-    /// lines only and the remainder waits for the next chunk.
-    async fn read_sse_messages(resp: reqwest::Response) -> anyhow::Result<Vec<Value>> {
+    /// Incremental SSE reading (O6-03): the reply is returned the moment
+    /// its frame completes — the spec explicitly allows a server to hold
+    /// the stream open past the response (long-poll tools, server-initiated
+    /// traffic), so reading to EOF was a guaranteed hang against compliant
+    /// servers. Three wire-correctness invariants ride along:
+    ///
+    /// 1. BYTE-level line splitting. `\n` (0x0A) can never appear inside a
+    ///    multi-byte UTF-8 sequence, so a completed line is always whole
+    ///    characters — decoding per-chunk with from_utf8_lossy used to turn
+    ///    a packet-split cyrillic character into U+FFFD inside the JSON.
+    /// 2. SSE frame state machine: `data:` lines accumulate per frame and
+    ///    concatenate with `\n` at the blank-line boundary — multi-line
+    ///    data frames are one JSON document, not fragments that silently
+    ///    fail to parse line by line.
+    /// 3. Idle deadline per chunk, not a whole-body hang: a stream that
+    ///    goes silent for the configured timeout is dead, but a server
+    ///    streaming progress keepalives rightfully holds the call open.
+    async fn read_sse_reply(&self, resp: reqwest::Response, want_id: u64) -> anyhow::Result<Value> {
         use futures::StreamExt;
-        let mut messages = Vec::new();
-        let mut buf = String::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim_end_matches('\r').to_string();
-                buf = buf[nl + 1..].to_string();
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data.trim();
-                    if !data.is_empty() {
-                        if let Ok(msg) = serde_json::from_str::<Value>(data) {
-                            messages.push(msg);
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let mut frame_data: Vec<String> = Vec::new();
+
+        // One completed SSE frame -> its JSON-RPC message, if parseable.
+        // Returning early here is the entire point: the caller matches on
+        // id, and a matching frame ends the read regardless of what the
+        // server intends to do with the connection afterwards.
+        fn finish_frame(frame_data: &mut Vec<String>) -> Option<Value> {
+            if frame_data.is_empty() {
+                return None;
+            }
+            let joined = frame_data.join("\n");
+            frame_data.clear();
+            serde_json::from_str::<Value>(&joined).ok()
+        }
+
+        loop {
+            let next = tokio::time::timeout(self.timeout, stream.next()).await;
+            let chunk = match next {
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "mcp http: SSE stream idle for {}s with no reply for id {want_id}",
+                        self.timeout.as_secs()
+                    ))
+                }
+                Ok(None) => None,     // EOF
+                Ok(Some(Ok(c))) => Some(c),
+                Ok(Some(Err(e))) => return Err(e.into()),
+            };
+            let eof = chunk.is_none();
+            if let Some(c) = chunk {
+                byte_buf.extend_from_slice(&c);
+            }
+            loop {
+                let Some(nl) = byte_buf.iter().position(|b| *b == b'\n') else { break };
+                let line_bytes: Vec<u8> = byte_buf.drain(..nl).collect();
+                byte_buf.remove(0); // the newline itself
+                let line_slice: &[u8] = if line_bytes.last() == Some(&b'\r') {
+                    &line_bytes[..line_bytes.len() - 1]
+                } else {
+                    &line_bytes[..]
+                };
+                // A completed line is always whole UTF-8 characters (0x0A
+                // never appears inside a multibyte sequence); lossy here is
+                // only a courtesy to genuinely invalid servers.
+                let line = String::from_utf8_lossy(line_slice);
+                if line.is_empty() {
+                    // Frame boundary.
+                    if let Some(msg) = finish_frame(&mut frame_data) {
+                        if let Some(reply) = server_request_reply(&msg) {
+                            self.respond_in_background(reply).await;
+                        }
+                        if msg.get("id").and_then(|v| v.as_u64()) == Some(want_id) && msg.get("method").is_none() {
+                            return Ok(msg);
                         }
                     }
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    // SSE spec: one optional leading space after the colon
+                    // is framing, not payload. Trimming more would corrupt
+                    // JSON strings whose meaningful content starts or ends
+                    // with whitespace inside a multi-line frame.
+                    let data = data.strip_prefix(' ').unwrap_or(data);
+                    frame_data.push(data.to_string());
                 }
+                // event:/id:/retry:/comment lines carry no payload for us.
+            }
+            if eof {
+                // Lenient tail: an unterminated final frame still counts,
+                // matching the pre-incremental behavior — strictness here
+                // would punish real servers for a missing trailing newline.
+                let tail = String::from_utf8_lossy(&byte_buf).trim_end_matches('\r').to_string();
+                if let Some(data) = tail.strip_prefix("data:") {
+                    frame_data.push(data.strip_prefix(' ').unwrap_or(data).to_string());
+                }
+                if let Some(msg) = finish_frame(&mut frame_data) {
+                    if msg.get("id").and_then(|v| v.as_u64()) == Some(want_id) && msg.get("method").is_none() {
+                        return Ok(msg);
+                    }
+                }
+                return Err(anyhow::anyhow!("mcp http: stream ended without a reply for id {want_id}"));
             }
         }
-        // A trailing unterminated data line is still a valid final frame.
-        let tail = buf.trim_end_matches('\r');
-        if let Some(data) = tail.strip_prefix("data:") {
-            if let Ok(msg) = serde_json::from_str::<Value>(data.trim()) {
-                messages.push(msg);
-            }
-        }
-        Ok(messages)
     }
 
     /// One POST plus the response-body read, returning the reply that
@@ -451,22 +519,25 @@ impl HttpPlumbing {
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.contains("event-stream"))
             .unwrap_or(false);
-        let messages = if is_sse {
-            Self::read_sse_messages(resp).await?
+        // The SSE half streams incrementally and returns the moment the
+        // matching frame completes — never at EOF, because a compliant
+        // server may hold the stream open indefinitely. Server requests
+        // interleaved in the stream are answered inside the reader as
+        // they arrive; notifications drop, exactly like the stdio reader.
+        // The plain-JSON half is one document by definition.
+        let reply = if is_sse {
+            self.read_sse_reply(resp, id).await?
         } else {
-            vec![resp.json::<Value>().await?]
-        };
-        for msg in &messages {
-            if let Some(reply) = server_request_reply(msg) {
-                self.respond_in_background(reply).await;
+            let msg = resp.json::<Value>().await?;
+            if let Some(server_reply) = server_request_reply(&msg) {
+                self.respond_in_background(server_reply).await;
             }
-        }
-        // Notifications may interleave ahead of the reply inside an SSE
-        // stream — match on id AND absence of method, never on position.
-        let reply = messages
-            .into_iter()
-            .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id) && m.get("method").is_none())
-            .ok_or_else(|| anyhow::anyhow!("mcp http {method}: no reply for id {id} in response"))?;
+            if msg.get("id").and_then(|v| v.as_u64()) == Some(id) && msg.get("method").is_none() {
+                msg
+            } else {
+                return Err(anyhow::anyhow!("mcp http {method}: no reply for id {id} in response"));
+            }
+        };
         guard.disarm();
         if let Some(err) = reply.get("error") {
             anyhow::bail!("mcp {method} error: {err}");

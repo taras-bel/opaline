@@ -427,6 +427,18 @@ mod http_fixture {
         AmnesiaWindow,
         /// Every session-bearing tools/call 404s forever.
         AmnesiaPermanent,
+        /// Replies ride SSE frames and the connection NEVER closes —
+        /// the spec-compliant long-poll shape that used to hang the
+        /// read-to-EOF client forever.
+        SseOpen,
+        /// The reply JSON is split across two `data:` lines of one
+        /// frame — multi-line data frames are one document per SSE.
+        SseMultiline,
+        /// Cyrillic reply text whose bytes are split mid-character
+        /// across TCP writes — a lossy-per-chunk decoder would eat it.
+        SseSplitUtf8,
+        /// notifications/progress frames arrive before the reply frame.
+        SseProgressFirst,
     }
 
     #[derive(Debug)]
@@ -659,6 +671,80 @@ mod http_fixture {
             404 => "Not Found",
             _ => "Error",
         };
+        let sse = matches!(
+            mode,
+            Mode::SseOpen | Mode::SseMultiline | Mode::SseSplitUtf8 | Mode::SseProgressFirst
+        );
+        if sse && status == 200 {
+            // SSE framing. NO content-length and no chunked encoding:
+            // the body is delimited by EOF, which for SseOpen never
+            // arrives — exactly the compliant-server shape the client
+            // must survive by returning early.
+            let cyrillic = mode == Mode::SseSplitUtf8;
+            let mut payload = payload;
+            if cyrillic {
+                // Inject cyrillic so the split has something to break:
+                // the echo text gains a multi-byte character sequence.
+                payload = payload.replace("echo-reply", "echo-привет-проверка");
+            }
+            let frames = if mode == Mode::SseMultiline {
+                // Split at a comma — the blank-line join reinserts \n,
+                // valid JSON whitespace, so the document survives whole.
+                let cut = payload.find(',').unwrap_or(payload.len() / 2) + 1;
+                format!("data: {}\ndata: {}\n\n", &payload[..cut], &payload[cut..])
+            } else if mode == Mode::SseProgressFirst {
+                format!(
+                    "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":0.5}}}}\n\ndata: {}\n\n",
+                    payload
+                )
+            } else {
+                format!("data: {}\n\n", payload)
+            };
+            let mut resp = format!("HTTP/1.1 {status} {status_text}\r\ncontent-type: text/event-stream\r\n");
+            for (k, v) in &resp_headers {
+                if !k.eq_ignore_ascii_case("content-type") {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+            resp.push_str("\r\n");
+            let _ = stream.write_all(resp.as_bytes());
+            let bytes = frames.into_bytes();
+            if cyrillic {
+                // Split INSIDE a cyrillic character: find a multi-byte
+                // boundary — cyrillic is two bytes in UTF-8 — and cut
+                // after the first byte of one, with a pause between the
+                // writes so the two halves really are separate chunks.
+                let pos = bytes
+                    .windows(2)
+                    .position(|w| w[0] >= 0xC0 && w[0] < 0xE0 && w[1] >= 0x80 && w[1] < 0xC0)
+                    .unwrap_or(bytes.len() / 2);
+                let _ = stream.write_all(&bytes[..pos + 1]);
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = stream.write_all(&bytes[pos + 1..]);
+                let _ = stream.flush();
+            } else {
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+            if mode == Mode::SseOpen {
+                // The point of the fixture: EOF never comes. Hold the
+                // socket until the client gives up on the body — the
+                // drop of the response stream closes its side, the next
+                // write errors, and this thread exits. Sleep-bounded so
+                // a leaked test never wedges the fixture process.
+                for _ in 0..200 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let mut probe = [0u8; 1];
+                    match stream.peek(&mut probe) {
+                        Ok(0) => break,   // client closed
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
         let mut resp = format!(
             "HTTP/1.1 {status} {status_text}\r\ncontent-length: {}\r\nconnection: close\r\n",
             payload.len()
@@ -687,7 +773,15 @@ mod http_fixture {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            serve_conn(stream, mode, &requests2, &state);
+                            // One thread per connection — an SSE fixture
+                            // mode holds its connection open BY DESIGN,
+                            // and serving it on the accept loop would
+                            // block every later request of the handshake.
+                            let requests3 = requests2.clone();
+                            let state2 = state.clone();
+                            thread::spawn(move || {
+                                serve_conn(stream, mode, &requests3, &state2);
+                            });
                         }
                         Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
                     }
@@ -721,6 +815,89 @@ async fn tools_list_pagination_collects_every_page() {
     // Three pages means exactly three tools/list posts, the latter two
     // carrying cursors.
     assert_eq!(mock.count_method("tools/list"), 3);
+    mock.stop();
+}
+
+/// O6-03 spec test 1: a spec-compliant server may hold the SSE stream
+/// open past the reply — the client must return the moment the matching
+/// frame completes, not at EOF. The fixture never closes; a read-to-EOF
+/// client (the pre-O6-03 shape) hangs the full timeout here.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_ended_sse_stream_returns_the_reply_without_waiting_for_eof() {
+    let mut mock = http_fixture::Mock::start(http_fixture::Mode::SseOpen);
+    let t0 = std::time::Instant::now();
+    let conn = McpConnection::spawn("mock", &http_spec(mock.port))
+        .await
+        .expect("handshake over open SSE");
+    let (text, is_err, _images) = conn
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect("call over open SSE");
+    let elapsed = t0.elapsed();
+    assert!(!is_err && text.contains("echo-reply"), "the reply document arrived whole: {text}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "no EOF ever came — the reply must complete frames early, took {elapsed:?}"
+    );
+    mock.stop();
+}
+
+/// O6-03 spec test 2: a frame whose JSON is split across several data:
+/// lines is ONE document — joined with \n at the frame boundary. The
+/// line-by-line parser used to feed fragments to serde and lose them.
+#[tokio::test(flavor = "multi_thread")]
+async fn multiline_data_frame_is_one_json_document() {
+    let mut mock = http_fixture::Mock::start(http_fixture::Mode::SseMultiline);
+    let conn = McpConnection::spawn("mock", &http_spec(mock.port))
+        .await
+        .expect("handshake over multiline SSE");
+    let (text, is_err, _images) = conn
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect("call over multiline SSE");
+    assert!(
+        !is_err && text.contains("echo-reply"),
+        "the joined document parsed whole, not as fragments: {text}"
+    );
+    mock.stop();
+}
+
+/// O6-03 spec test 3: a cyrillic character split across TCP chunks must
+/// survive byte-exact — per-chunk lossy decoding used to replace it with
+/// U+FFFD inside the JSON payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_split_cyrillic_character_survives_byte_exact() {
+    let mut mock = http_fixture::Mock::start(http_fixture::Mode::SseSplitUtf8);
+    let conn = McpConnection::spawn("mock", &http_spec(mock.port))
+        .await
+        .expect("handshake over split SSE");
+    let (text, is_err, _images) = conn
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect("call over split SSE");
+    assert!(
+        !is_err && text.contains("echo-привет-проверка") && !text.contains('\u{FFFD}'),
+        "cyrillic whole, no replacement characters: {text}"
+    );
+    mock.stop();
+}
+
+/// O6-03 spec test 4: notifications/progress frames interleave ahead of
+/// the reply — matched by id-and-no-method, never by position.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_notification_before_the_reply_does_not_confuse_matching() {
+    let mut mock = http_fixture::Mock::start(http_fixture::Mode::SseProgressFirst);
+    let conn = McpConnection::spawn("mock", &http_spec(mock.port))
+        .await
+        .expect("handshake over progress SSE");
+    let (text, is_err, _images) = conn
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect("call over progress SSE");
+    assert!(
+        !is_err && text.contains("echo-reply"),
+        "the actual reply matched past the progress noise: {text}"
+    );
     mock.stop();
 }
 
