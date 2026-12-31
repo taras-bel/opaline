@@ -712,3 +712,98 @@ fn live_skip(reason: &str) -> bool {
     eprintln!("OPALINE-SKIP: {reason}");
     true
 }
+
+// ---------- O6-01: spawn cwd ----------
+
+fn python_bin() -> Option<String> {
+    for cand in ["python3", "python"] {
+        if std::process::Command::new(cand)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// The end-to-end cwd proof: a real spawned process — python, present on
+/// the verification host — writes its ACTUAL working directory to a file
+/// and exits before any handshake. The handshake failure that follows is
+/// the expected shape; what matters is which directory the OS put the
+/// child in. cwd application happens at spawn time, so a failed mount
+/// still proves the fact. The probe is not a mock server testing
+/// protocol imagination — it measures an OS-level spawn property through
+/// a real process, which is exactly the contract O6-01 added.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_server_spawns_in_the_workspace_directory() {
+    let Some(python) = python_bin() else {
+        live_skip("no python interpreter for the cwd probe");
+        return;
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let report = workspace.path().join("cwd-report.txt");
+    // The script writes its cwd and exits — no MCP, no handshake. Report
+    // path is passed absolute so the write is independent of the cwd
+    // under test.
+    let script = format!(
+        "import os,sys;open(sys.argv[1],'w').write(os.getcwd())"
+    );
+    let spec = McpServerSpec {
+        command: python,
+        args: vec!["-c".into(), script, report.display().to_string()],
+        env: Default::default(),
+        url: None,
+        headers: Default::default(),
+        timeout_secs: None,
+        trusted: false,
+        on_injection_lint: None,
+        tools: vec![],
+    };
+    let outcome = McpConnection::spawn_with_cwd("cwdprobe", &spec, Some(workspace.path())).await;
+    assert!(outcome.is_err(), "a non-MCP process must fail the handshake — the cwd fact is what this test measures");
+    let reported = std::fs::read_to_string(&report)
+        .expect("the probe wrote its cwd before dying — spawn never even ran otherwise");
+    // Normalize both sides: Windows reports backslashes through python
+    // verbatim; canonical forms compare equal regardless.
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let want = norm(&workspace.path().canonicalize().unwrap().display().to_string());
+    let got = norm(&std::path::Path::new(reported.trim()).canonicalize().unwrap().display().to_string());
+    assert_eq!(want, got, "the server process ran in the workspace, not in Opaline's ambient cwd");
+}
+
+/// The missing-workspace fallback: a cwd that does not exist must not
+/// prevent the spawn — the mount degrades with a warning instead of
+/// dying, because a missing workspace is the driver's fact to report.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_workspace_falls_back_without_killing_the_spawn() {
+    let Some(python) = python_bin() else {
+        live_skip("no python interpreter for the cwd probe");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("fallback-report.txt");
+    let script = "import os,sys;open(sys.argv[1],'w').write(os.getcwd())";
+    let spec = McpServerSpec {
+        command: python,
+        args: vec!["-c".into(), script.into(), report.display().to_string()],
+        env: Default::default(),
+        url: None,
+        headers: Default::default(),
+        timeout_secs: None,
+        trusted: false,
+        on_injection_lint: None,
+        tools: vec![],
+    };
+    let missing = dir.path().join("definitely-not-there");
+    let outcome = McpConnection::spawn_with_cwd("cwdprobe", &spec, Some(&missing)).await;
+    assert!(outcome.is_err(), "handshake still fails — the probe is not a server");
+    assert!(
+        report.exists(),
+        "the spawn happened despite the missing cwd — the fallback is ambient cwd plus a warning, never a dead mount"
+    );
+}

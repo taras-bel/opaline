@@ -736,6 +736,21 @@ impl McpConnection {
     /// handshake is not a connection — the error propagates and the
     /// caller degrades honestly.
     pub async fn spawn(server_name: &str, spec: &McpServerSpec) -> anyhow::Result<Arc<Self>> {
+        Self::spawn_with_cwd(server_name, spec, None).await
+    }
+
+    /// The cwd-carrying form (O6-01): a stdio server spawned without a
+    /// working directory inherits Opaline's own — System32 when launched
+    /// from a shortcut, the build shell's leftover directory otherwise —
+    /// and servers DO read their cwd (relative fixture paths, git
+    /// discovery, file servers rooted at "."). Workspace-driven mounts
+    /// pass the workspace root; internal engine clients keep the legacy
+    /// ambient cwd by passing None.
+    pub async fn spawn_with_cwd(
+        server_name: &str,
+        spec: &McpServerSpec,
+        cwd: Option<&std::path::Path>,
+    ) -> anyhow::Result<Arc<Self>> {
         // A url makes the server remote: it already runs somewhere, so no
         // process spawns — the transport switches to streamable HTTP and
         // everything above the wire (handshake, discovery, proxies) is
@@ -757,6 +772,19 @@ impl McpConnection {
         command.env_clear();
         for (k, v) in crate::child_env::mcp_child_env(&spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()) {
             command.env(k, v);
+        }
+        if let Some(dir) = cwd {
+            if dir.exists() {
+                command.current_dir(dir);
+            } else {
+                // Fallback-with-warning, never a silent ambient cwd: the
+                // user sees exactly why the server is NOT rooted where
+                // they expect, and the mount proceeds because a missing
+                // workspace is the driver's problem to report, not ours
+                // to hide behind a spawn failure.
+                eprintln!("[mcp] {server_name}: workspace dir {} does not exist — spawning with ambient cwd",
+                    dir.display());
+            }
         }
         command
             .args(&spec.args)
@@ -1393,10 +1421,19 @@ pub fn user_server_spec_at(path: &std::path::Path, name: &str) -> Option<McpServ
 pub async fn spawn_all(
     specs: Vec<(String, McpServerSpec)>,
 ) -> (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>) {
+    spawn_all_in(specs, None).await
+}
+
+/// The workspace-rooted form (O6-01): every stdio server in the set
+/// spawns with the workspace as its working directory.
+pub async fn spawn_all_in(
+    specs: Vec<(String, McpServerSpec)>,
+    cwd: Option<&std::path::Path>,
+) -> (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>) {
     let mut connections = Vec::new();
     let mut tools: Vec<Arc<dyn crate::framework::Tool>> = Vec::new();
     for (name, spec) in specs {
-        match McpConnection::spawn(&name, &spec).await {
+        match McpConnection::spawn_with_cwd(&name, &spec, cwd).await {
             Ok(conn) => {
                 eprintln!("[mcp] {name}: {} tools", conn.tools.len());
                 for info in &conn.tools {
@@ -1473,6 +1510,27 @@ pub fn specs_fingerprint(specs: &[(String, McpServerSpec)]) -> u64 {
     hasher.finish()
 }
 
+/// The pool's key — spec fingerprint bound to the canonicalized
+/// workspace when one rides. Extracted because key computation is a
+/// security boundary (server-state isolation between projects) and must
+/// be pinnable without spinning up a single server.
+pub fn pool_key(specs: &[(String, McpServerSpec)], workspace: Option<&std::path::Path>) -> u64 {
+    match workspace {
+        Some(ws) => {
+            let canonical = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            // Combine into a fresh hasher — XOR-folding two hashes would
+            // collide a swapped pair, and pool keys are security
+            // boundaries now, not just caches.
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            specs_fingerprint(specs).hash(&mut hasher);
+            canonical.hash(&mut hasher);
+            hasher.finish()
+        }
+        None => specs_fingerprint(specs),
+    }
+}
+
 /// Process-wide pool of MCP mounts, keyed by spec fingerprint. The GUI
 /// rebuilds its agent driver on every session/workspace/model switch, and
 /// the handshake behind `spawn_all` is network-scale for remote servers
@@ -1502,11 +1560,19 @@ impl McpPool {
     /// no corruption); the GUI never does this because its builds are
     /// serialized on one thread.
     pub async fn mount(&self, specs: Vec<(String, McpServerSpec)>) -> Arc<McpMount> {
-        let key = specs_fingerprint(&specs);
+        self.mount_in(specs, None).await
+    }
+
+    /// The workspace-scoped form (O6-01): the pool key binds the
+    /// canonicalized workspace, because the processes it holds are
+    /// workspace-rooted — two projects sharing one mcp.json must never
+    /// inherit each other's browser/git server state through the pool.
+    pub async fn mount_in(&self, specs: Vec<(String, McpServerSpec)>, workspace: Option<&std::path::Path>) -> Arc<McpMount> {
+        let key = pool_key(&specs, workspace);
         if let Some(mount) = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
             return mount.clone();
         }
-        let mount: McpMount = spawn_all(specs).await;
+        let mount: McpMount = spawn_all_in(specs, workspace).await;
         if mount.0.is_empty() {
             // Nothing connected — do not cache failure. Retry semantics
             // stay exactly what they were before pooling existed.
@@ -1552,6 +1618,27 @@ mod pool_tests {
         // A rotated key is a DIFFERENT fingerprint — stale auth never serves.
         let rotated = vec![("devin".to_string(), spec_with_headers(&[("Authorization", "Bearer k2"), ("X-Trace", "1")]))];
         assert_ne!(specs_fingerprint(&a), specs_fingerprint(&rotated), "key rotation must re-spawn");
+    }
+
+    #[test]
+    fn pool_key_binds_the_workspace() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let specs = vec![("s".to_string(), spec_with_headers(&[]))];
+        let bare = pool_key(&specs, None);
+        let in_a = pool_key(&specs, Some(dir_a.path()));
+        let in_b = pool_key(&specs, Some(dir_b.path()));
+        assert_ne!(in_a, in_b, "two projects sharing one mcp.json must never share server state");
+        assert_ne!(bare, in_a, "the unscoped legacy key stays distinct from scoped ones");
+        // Stability: the same workspace keys identically across calls —
+        // a pool that re-keys itself is a cache that never hits.
+        assert_eq!(in_a, pool_key(&specs, Some(dir_a.path())));
+        // Canonicalization: a redundant-but-equal spelling lands on the
+        // same key, or the pool fragments per spelling.
+        let spelling = dir_a.path().join("..").join(dir_a.path().file_name().unwrap());
+        if spelling.canonicalize().ok() == dir_a.path().canonicalize().ok() {
+            assert_eq!(in_a, pool_key(&specs, Some(&spelling)), "spelling variants of one workspace share the key");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

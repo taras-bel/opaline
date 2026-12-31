@@ -1719,7 +1719,8 @@ async fn run(
     // reason. The connections MUST outlive the run: dropped connections
     // kill their servers mid-conversation.
     let mcp_specs = if freehand { Vec::new() } else { opaline_tools::mcp_client::load_mcp_specs(&workspace) };
-    let (_mcp_connections, mcp_tools) = opaline_tools::mcp_client::spawn_all(mcp_specs).await;
+    let (_mcp_connections, mcp_tools) =
+        opaline_tools::mcp_client::spawn_all_in(mcp_specs, Some(&workspace)).await;
     tools.extend(mcp_tools);
 
     // The mentor rides the user-level config — headless runs get the same

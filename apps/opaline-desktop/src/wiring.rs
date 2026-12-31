@@ -583,7 +583,10 @@ impl OpalineApp {
                     let mcp_mount = if mcp_specs.is_empty() {
                         None
                     } else {
-                        Some(wiring.tokio.block_on(wiring.mcp_pool.mount(mcp_specs)))
+                        Some(wiring.tokio.block_on(wiring.mcp_pool.mount_in(
+                            mcp_specs,
+                            Some(std::path::Path::new(&workspace_path)),
+                        )))
                     };
                     if let Some(mount) = mcp_mount {
                         tools.extend(mount.1.iter().cloned());
