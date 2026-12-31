@@ -22,3 +22,6 @@ target-live/
 
 # Engine binaries dropped into the repo root by local game3d supervision — machine state
 /pulsar.dll
+
+# Session-local python patch scripts — one-shot working artifacts
+.tmp-*
