@@ -87,6 +87,29 @@ pub enum MentorSelection {
     },
 }
 
+/// Origins the user explicitly cleared from untrusted-output framing
+/// (O6-07): `security.trusted_output_servers` in `~/.opaline/config.json`,
+/// exact strings matched against tool origin keys (MCP server names,
+/// `browser_fetch`, `browser_eval`). Read mirror-style like the
+/// credentials section — security keys live user-side, outside the
+/// typed config, because the security subsection degrades as a unit and
+/// a typo must never silently widen trust. Malformed entries are
+/// dropped, never interpreted.
+pub fn trusted_output_servers_from_user_config() -> Vec<String> {
+    let text = match std::fs::read_to_string(config_dir().join("config.json")) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    root.get("security")
+        .and_then(|s| s.get("trusted_output_servers"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|e| e.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
 fn deserialize_sandbox_policy<'de, D>(deserializer: D) -> Result<opaline_tools::SandboxPolicy, D::Error>
 where
     D: serde::Deserializer<'de>,

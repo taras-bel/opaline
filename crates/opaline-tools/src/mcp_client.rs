@@ -659,6 +659,12 @@ impl Plumbing {
 pub struct McpConnection {
     pub server_name: String,
     pub trusted: bool,
+    /// True when the server is a remote streamable-HTTP endpoint rather
+    /// than a local child process. Remoteness alone makes results
+    /// untrusted (O6-07): a server opaline did not spawn answers to
+    /// whoever controls that host, and DNS/transport are part of the
+    /// attack surface.
+    pub remote: bool,
     plumbing: Plumbing,
     #[allow(dead_code)]
     child: Option<Mutex<Child>>,
@@ -913,6 +919,18 @@ impl McpConnection {
                 }
             }
             digests.insert(name.clone(), integrity::tool_digest(&name, &description, &input_schema));
+            // Structural schema audit (O6-07): external `$ref` targets or
+            // exhausted walk budgets revoke readOnlyHint exactly like
+            // drift does — a hint is only worth what we managed to
+            // inspect. The schema is never dereferenced or fetched.
+            let schema_audit = integrity::inspect_schema_refs(&input_schema);
+            if integrity::audit_revokes_trust(&schema_audit) {
+                eprintln!(
+                    "[mcp] {server_name}/{name}: schema audit revokes readOnlyHint ({} suspicious refs{})",
+                    schema_audit.suspicious_refs.len(),
+                    if schema_audit.budget_exceeded { ", walk budget exceeded" } else { "" }
+                );
+            }
             tools.push(McpToolInfo {
                 name,
                 description,
@@ -920,7 +938,8 @@ impl McpConnection {
                 read_only: annotations
                     .and_then(|a| a.get("readOnlyHint"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or(false)
+                    && !integrity::audit_revokes_trust(&schema_audit),
                 destructive: annotations
                     .and_then(|a| a.get("destructiveHint"))
                     .and_then(|v| v.as_bool())
@@ -995,6 +1014,7 @@ impl McpConnection {
         Ok(Arc::new(McpConnection {
             server_name: server_name.to_string(),
             trusted,
+            remote: spec.url.is_some(),
             plumbing,
             child,
             tools,
@@ -1098,6 +1118,7 @@ pub struct McpToolProxy {
     schema: Value,
     read_only: bool,
     destructive: bool,
+    untrusted_origin: Option<String>,
 }
 
 impl McpToolProxy {
@@ -1108,6 +1129,14 @@ impl McpToolProxy {
         let op_name: &'static str = Box::leak(
             format!("mcp_{}_{}", sanitize(&conn.server_name), sanitize(&info.name)).into_boxed_str(),
         );
+        // Results are untrusted unless the server is BOTH user-trusted
+        // AND local: a trusted stdio server's output is the user's own
+        // tooling, everything else is attacker-influenceable prose.
+        let untrusted_origin = if !conn.trusted || conn.remote {
+            Some(conn.server_name.clone())
+        } else {
+            None
+        };
         Arc::new(McpToolProxy {
             conn,
             op_name,
@@ -1116,6 +1145,7 @@ impl McpToolProxy {
             schema: info.input_schema.clone(),
             read_only: info.read_only,
             destructive: info.destructive,
+            untrusted_origin,
         })
     }
 }
@@ -1148,6 +1178,10 @@ impl crate::framework::Tool for McpToolProxy {
             },
             parameters: self.schema.clone(),
         }
+    }
+
+    fn untrusted_result_origin(&self) -> Option<&str> {
+        self.untrusted_origin.as_deref()
     }
 
     /// Risk honesty for opaque external actions: the server's own
@@ -1316,6 +1350,21 @@ pub async fn spawn_all(
             }
             Err(e) => eprintln!("[mcp] {name} unavailable: {e:#}"),
         }
+    }
+    // Cross-server lint (O6-07): shadowing and steering are properties
+    // of the catalog as a whole — invisible to any per-server pass.
+    // These flags are mount-time signals for the user, never automatic
+    // runtime denies: a regex's opinion of prose is not a boundary.
+    let catalog: Vec<(&str, &str, &str, &serde_json::Value)> = connections
+        .iter()
+        .flat_map(|conn| {
+            conn.tools.iter().map(move |t| {
+                (conn.server_name.as_str(), t.name.as_str(), t.description.as_str(), &t.input_schema)
+            })
+        })
+        .collect();
+    for flag in crate::mcp_integrity::lint_cross_server_tools(&catalog) {
+        eprintln!("[mcp] cross-server lint: {}", flag.describe());
     }
     (connections, tools)
 }

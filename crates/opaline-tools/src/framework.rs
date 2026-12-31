@@ -291,6 +291,20 @@ pub trait Tool: Send + Sync {
     fn parallel_safe(&self, args: &Value) -> bool {
         self.risk(args) == RiskClass::Read
     }
+    /// Provenance class of this tool's RESULT content (O6-07): `Some(key)`
+    /// means the output is attacker-controllable data — web pages, remote
+    /// MCP server output — and the runtime wraps it in a nonce-delimited
+    /// untrusted frame before it enters the transcript. The key is the
+    /// user-facing origin identity (`browser_fetch`, or the MCP server
+    /// name): `security.trusted_output_servers` in user config can clear
+    /// individual origins explicitly. `None` — workspace-local tooling
+    /// whose output the user already controls (files, cargo, shell).
+    /// Honest boundary: a model curling a page through `shell` is not
+    /// distinguished by this mechanism — outbound exfiltration control,
+    /// not framing, is the real boundary there.
+    fn untrusted_result_origin(&self) -> Option<&str> {
+        None
+    }
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput>;
 }
 

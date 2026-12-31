@@ -1657,6 +1657,11 @@ async fn run(
     }
     let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(CliPermissionHandler);
     let hooks = opaline_core::HookSet::load(&workspace);
+    // User-cleared trusted output origins (O6-07) — exact-match keys
+    // against MCP server names / browser tool names; empty without
+    // explicit user config means everything attacker-influenceable
+    // rides framed, which is the correct strict default.
+    let trusted_out = opaline_core::config::trusted_output_servers_from_user_config();
     if let Some((driver_ref, ward_ref)) = &mentor_refs {
         if freehand {
             anyhow::bail!("mentor arrangement contradicts the freehand profile — one shell tool is the measurement");
@@ -1752,7 +1757,8 @@ async fn run(
             .with_author(author)
             .with_auto_compact(false)
             .with_hooks(hooks.clone())
-            .with_context_window_opt(context_bytes);
+            .with_context_window_opt(context_bytes)
+            .with_trusted_output_servers(trusted_out.clone());
             opaline_core::duo::DuoSide { runtime: Arc::new(runtime), author, label: model.to_string() }
         };
         let side_a = mk_side(provider_a, &model_a, "a", ctx_a);
@@ -1771,6 +1777,7 @@ async fn run(
             workspace.clone(),
         )
         .with_hooks(hooks)
+        .with_trusted_output_servers(trusted_out.clone())
         .with_transcript_editing(freehand)
         // Editable history INSTEAD of forced compaction is the thesis —
         // enabling one while keeping the other is two gardeners, one plot.

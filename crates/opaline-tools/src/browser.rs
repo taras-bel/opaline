@@ -186,6 +186,13 @@ impl Tool for BrowserFetch {
         "browser_fetch"
     }
 
+    /// Rendered pages are attacker-controlled prose by construction — the
+    /// entire point of the tool is reading content written by someone
+    /// else. The runtime frames the result as untrusted data (O6-07).
+    fn untrusted_result_origin(&self) -> Option<&str> {
+        Some("browser_fetch")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name().into(),
@@ -355,6 +362,12 @@ pub struct BrowserEval;
 impl Tool for BrowserEval {
     fn name(&self) -> &'static str {
         "browser_eval"
+    }
+
+    /// Script results are shaped by the page's own JavaScript context —
+    /// attacker-controllable output, framed untrusted like fetch (O6-07).
+    fn untrusted_result_origin(&self) -> Option<&str> {
+        Some("browser_eval")
     }
 
     fn spec(&self) -> ToolSpec {

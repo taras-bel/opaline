@@ -585,6 +585,7 @@ impl OpalineApp {
                     }
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
+                    let trusted_out = opaline_core::config::trusted_output_servers_from_user_config();
                     let mut driver_provider = provider.clone();
                     let mut driver_model = model.clone();
                     let mut driver_ctx = solo_ctx;
@@ -695,6 +696,7 @@ impl OpalineApp {
                             .with_auto_compact(false)
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
                             .with_hooks(hooks.clone())
+                            .with_trusted_output_servers(trusted_out.clone())
                             .with_context_window_opt(context_bytes);
                             opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
                         };
@@ -718,6 +720,7 @@ impl OpalineApp {
                             )
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
                             .with_hooks(hooks)
+                            .with_trusted_output_servers(trusted_out.clone())
                             .with_context_window_opt(driver_ctx),
                         );
                         wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })
