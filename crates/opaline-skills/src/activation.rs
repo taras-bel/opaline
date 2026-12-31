@@ -13,6 +13,19 @@ pub fn activation_file(workspace: &Path) -> PathBuf {
 }
 
 pub fn record_activation(workspace: &Path, slug: &str) {
+    // O7-05: the read-modify-write used to race unlocked — two parallel
+    // sessions in one workspace interleaved into lost updates, and the
+    // contract record then lied about what fired. The process-wide mutex
+    // covers in-process parallelism (the case that actually happens:
+    // sessions share one runtime), and tmp+rename makes the file itself
+    // atomic — a reader never sees a half-written slug list even if a
+    // crash lands mid-write. Cross-PROCESS writers can still race the
+    // read-modify-write window; the honest per-session redesign (record
+    // in runtime state, file derived) is documented remaining work in
+    // the execution plan, and the atomic write is its prerequisite
+    // either way.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let file = activation_file(workspace);
     let mut slugs: Vec<String> = fs::read_to_string(&file)
         .ok()
@@ -25,7 +38,12 @@ pub fn record_activation(workspace: &Path, slug: &str) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(&slugs) {
-        let _ = fs::write(file, json);
+        let tmp = file.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            // rename-over is atomic on both NTFS and POSIX for same-dir
+            // pairs; a failure leaves the OLD file whole, never a hole.
+            let _ = fs::rename(&tmp, &file);
+        }
     }
 }
 

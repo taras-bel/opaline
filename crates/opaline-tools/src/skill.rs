@@ -44,7 +44,10 @@ impl Tool for SkillUse {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "The skill slug from the catalog"}
+                    "name": {"type": "string", "description": "The skill slug from the catalog"},
+                    "allow_draft": {"type": "boolean", "default": false,
+                        "description": "Permit activating a draft-state skill — drafts are excluded from the catalog \
+                        precisely because they are not ready; activating one is a deliberate development act, never an accident"}
                 },
                 "required": ["name"]
             }),
@@ -84,6 +87,27 @@ impl Tool for SkillUse {
                 if available.is_empty() { "(none)".into() } else { available.join(", ") }
             )));
         };
+        // State gates (O7-05): the catalog hides drafts, but skill_use
+        // scanned the directory fresh — a guessed slug used to activate
+        // a draft anyway, the filter betrayed by the back door. Drafts
+        // need the explicit allow_draft; deprecated skills activate with
+        // their replacement named because blocking them outright would
+        // strand sessions mid-migration.
+        let allow_draft = args.get("allow_draft").and_then(Value::as_bool).unwrap_or(false);
+        if skill.is_draft() && !allow_draft {
+            return Ok(error_output(format!(
+                "'{name}' is a draft — deliberately excluded from the catalog as not-ready. \
+                 If you are developing it, activate with allow_draft: true; otherwise pick a published skill."
+            )));
+        }
+        let deprecated_warning = if skill.is_deprecated() {
+            format!(
+                "\n\nWARNING: this skill is DEPRECATED — it fires because removal would strand sessions, \
+                 but prefer its replacement if the catalog offers one and do not crystallize new work on it."
+            )
+        } else {
+            String::new()
+        };
         // Activation is a fact the machine keeps: the contract check at
         // turn end reads this record. Without it, enforcement would have
         // to guess which skills fired from the transcript — the record
@@ -101,7 +125,7 @@ impl Tool for SkillUse {
         };
         Ok(ok(format!(
             "# Skill: {}\n\n{}\n\n---\nThis procedure is now active — follow it for the task at hand, \
-             and say where you deviate and why if you do.{contract_note}",
+             and say where you deviate and why if you do.{contract_note}{deprecated_warning}",
             skill.name, skill.body
         )))
     }
@@ -125,4 +149,93 @@ pub fn skill_wiring(workspace_path: &Path, repo_path: Option<&Path>) -> (Vec<std
         vec![std::sync::Arc::new(SkillUse { dir: Arc::new(dir) }) as std::sync::Arc<dyn Tool>],
         catalog,
     )
+}
+
+
+// O7-05 pins: the draft back door is shut, deprecation warns, and the
+// activation record writes atomically.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(root: &std::path::Path) -> ToolContext {
+        let store = opaline_storage::Store::open_memory().expect("memory store");
+        ToolContext {
+            cwd: root.to_path_buf(),
+            session_id: "test".into(),
+            turn_seq: 0,
+            evidence: opaline_storage::EvidenceStore::new(store),
+        }
+    }
+
+    fn write_skill(dir: &std::path::Path, slug: &str, state: &str) {
+        let d = dir.join(slug);
+        std::fs::create_dir_all(&d).unwrap();
+        let fm = format!(
+            "---
+name: {slug}
+description: test skill {slug}
+state: {state}
+---
+
+Body of {slug}.
+"
+        );
+        std::fs::write(d.join("SKILL.md"), fm).unwrap();
+    }
+
+    fn make_tool(dir: &std::path::Path) -> SkillUse {
+        SkillUse { dir: std::sync::Arc::new(dir.to_path_buf()) }
+    }
+
+    #[tokio::test]
+    async fn draft_skill_refused_without_explicit_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill(tmp.path(), "half-baked", "draft");
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+
+        let out = tool.execute(serde_json::json!({"name": "half-baked"}), &mut ctx).await.unwrap();
+        assert!(out.is_error, "a draft must NOT activate on a bare call: {:?}", out.content);
+        assert!(out.content.contains("draft"), "the refusal names why: {}", out.content);
+
+        // the back door exists but is explicit and honest
+        let out = tool.execute(
+            serde_json::json!({"name": "half-baked", "allow_draft": true}), &mut ctx,
+        ).await.unwrap();
+        assert!(!out.is_error, "allow_draft: true is the deliberate development act: {}", out.content);
+        assert!(out.content.contains("Body of half-baked"));
+    }
+
+    #[tokio::test]
+    async fn deprecated_skill_activates_with_a_visible_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill(tmp.path(), "old-way", "deprecated");
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "old-way"}), &mut ctx).await.unwrap();
+        assert!(!out.is_error, "deprecated fires — blocking would strand mid-migration sessions");
+        assert!(out.content.contains("DEPRECATED"), "the warning rides the activation: {}", out.content);
+    }
+
+    #[tokio::test]
+    async fn approved_skill_activation_writes_no_tmp_residue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill(tmp.path(), "solid", "approved");
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "solid"}), &mut ctx).await.unwrap();
+        assert!(!out.is_error);
+        // atomic write: the tmp file never survives, the record is whole
+        let opaline_dir = ws.path().join(".opaline");
+        let entries: Vec<String> = std::fs::read_dir(&opaline_dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        assert!(!entries.iter().any(|e| e.ends_with(".tmp")),
+            "no torn-write residue: {entries:?}");
+        let slugs = opaline_skills::activated_slugs(ws.path());
+        assert_eq!(slugs, vec!["solid"]);
+    }
 }
