@@ -349,7 +349,7 @@ fn fixture_spec(scenario: &str, timeout_secs: u64) -> McpServerSpec {
         timeout_secs: Some(timeout_secs),
         trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     }
 }
 
@@ -1033,6 +1033,7 @@ fn fixture_spec_env(scenario: &str, extra_env: &[(&str, &str)], trusted: bool, l
         timeout_secs: Some(10),
         trusted,
         tools: allow,
+        exclude_tools: vec![],
         on_injection_lint: lint_mode.map(|s| s.to_string()),
     }
 }
@@ -1199,7 +1200,7 @@ async fn live_npx_sequential_thinking_handshake() {
         timeout_secs: Some(120),
         trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     };
     let conn = McpConnection::spawn("seqthink-live", &spec)
         .await

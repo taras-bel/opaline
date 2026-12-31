@@ -46,6 +46,11 @@ pub struct SettingsState {
     /// which keeps snapshots host-independent by construction.
     pub mcp_scan: Option<Vec<(&'static opaline_tools::mcp_setup::CatalogEntry, opaline_tools::mcp_setup::OfferState)>>,
     pub mcp_scanning: bool,
+    /// Context weight of the currently warm MCP mount (O6-04), refreshed
+    /// by the wiring while this dialog is open — never read per frame
+    /// here. None means the pool is cold (servers not yet connected in
+    /// the active workspace) and the surface says exactly that.
+    pub mcp_weight: Option<(Vec<opaline_tools::mcp_client::ServerWeight>, usize)>,
     /// O5-02 budget inputs — raw text because empty means "unbudgeted"
     /// and a numeric widget cannot say that. Prefilled on dialog open.
     pub budget_tokens_input: String,
@@ -82,6 +87,7 @@ impl SettingsState {
             devin_mcp_mounted: None,
             mcp_scan: None,
             mcp_scanning: false,
+            mcp_weight: None,
             budget_tokens_input: String::new(),
             budget_wall_input: String::new(),
         }
@@ -315,6 +321,51 @@ pub fn render_dialog(
                         .text_size(12)
                         .text_color(tk.faint)
                         .line_height(16);
+                }
+
+                // ── MCP context weight (O6-04) ──
+                // The honest number: what every mounted server costs on
+                // EVERY turn. Crude by design (chars/4) — it exists to
+                // warn, not to bill. Cold pool is stated as cold pool,
+                // never as zero.
+                match &state.mcp_weight {
+                    Some((weights, total)) if !weights.is_empty() => {
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .gap(6)
+                            .rounded(10)
+                            .border(1, t.border)
+                            .children(|ui| {
+                                let over_warn = *total >= opaline_tools::mcp_client::CONTEXT_WEIGHT_WARN_TOKENS;
+                                let color = if over_warn { tk.warning } else { tk.faint };
+                                ui.text(format!(
+                                    "Вес контекста: ~{total} токенов инструментов MCP — на каждом ходу каждой сессии",
+                                ))
+                                .text_size(12)
+                                .font_semibold()
+                                .text_color(color)
+                                .line_height(16);
+                                for w in weights {
+                                    ui.text(format!("{} — {} инструментов, ~{} токенов", w.server, w.tools, w.tokens))
+                                        .text_size(12)
+                                        .text_color(tk.faint)
+                                        .line_height(15);
+                                }
+                                if over_warn {
+                                    ui.text("Много. Обрежьте список в .opaline/mcp.json: tools — разрешённые (префикс с *), exclude_tools — исключения, они сильнее.")
+                                        .text_size(12)
+                                        .text_color(tk.warning)
+                                        .line_height(16);
+                                }
+                            });
+                    }
+                    _ => {
+                        ui.text("Вес контекста MCP появится после первого подключения серверов в этом workspace — считается по живому маунту, не по конфигу.")
+                            .text_size(12)
+                            .text_color(tk.faint)
+                            .line_height(16);
+                    }
                 }
 
                 // ── Subagent budgets (O5-02) ──

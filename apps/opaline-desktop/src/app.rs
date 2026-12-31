@@ -1657,6 +1657,20 @@ impl App for OpalineApp {
         });
 
         // The settings dialog lives outside the layout rows — it is modal.
+        // O6-04: the context-weight surface reads the warm pool — a peek
+        // is a hashmap lookup plus a microsecond estimator pass, cheap
+        // enough per frame while the dialog is open and honest by
+        // construction (cold pool renders as cold pool, never as zero).
+        if ui.is_dialog_open(settings::DIALOG_KEY) && !self.workspace_path.as_os_str().is_empty() {
+            let weight = self.wiring.as_ref().and_then(|wiring| {
+                let specs = self.mcp_specs_for(&self.workspace_path);
+                wiring
+                    .mcp_pool
+                    .peek_in(&specs, Some(&self.workspace_path))
+                    .map(|mount| opaline_tools::mcp_client::mount_context_weight(&mount))
+            });
+            self.settings.mcp_weight = weight;
+        }
         let intents = settings::render_dialog(ui, &self.config, &mut self.settings);
         if intents.close {
             ui.close_dialog(settings::DIALOG_KEY);

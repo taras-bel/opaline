@@ -35,7 +35,7 @@ fn obscura_spec() -> Option<McpServerSpec> {
         headers: Default::default(),
         timeout_secs: None, trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     })
 }
 
@@ -111,7 +111,7 @@ async fn garbage_command_degrades_to_error_not_hang() {
         headers: Default::default(),
         timeout_secs: None, trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -130,7 +130,7 @@ async fn spawn_all_swallows_one_rotten_server() {
     let mut specs = vec![(
         "rotten".to_string(),
         McpServerSpec { command: "nope-not-real".into(), args: vec![], env: Default::default(), url: None, headers: Default::default(), timeout_secs: None, trusted: false,
-        on_injection_lint: None, tools: vec![] },
+        on_injection_lint: None, tools: vec![], exclude_tools: vec![] },
     )];
     if let Some(good) = obscura_spec() {
         specs.push(("obscura".to_string(), good));
@@ -762,7 +762,7 @@ async fn stdio_server_spawns_in_the_workspace_directory() {
         timeout_secs: None,
         trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     };
     let outcome = McpConnection::spawn_with_cwd("cwdprobe", &spec, Some(workspace.path())).await;
     assert!(outcome.is_err(), "a non-MCP process must fail the handshake — the cwd fact is what this test measures");
@@ -797,7 +797,7 @@ async fn missing_workspace_falls_back_without_killing_the_spawn() {
         timeout_secs: None,
         trusted: false,
         on_injection_lint: None,
-        tools: vec![],
+        tools: vec![], exclude_tools: vec![],
     };
     let missing = dir.path().join("definitely-not-there");
     let outcome = McpConnection::spawn_with_cwd("cwdprobe", &spec, Some(&missing)).await;

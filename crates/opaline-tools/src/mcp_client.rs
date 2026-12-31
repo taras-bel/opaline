@@ -19,6 +19,89 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 
+/// Context weight of one mounted server (O6-04): how much of every
+/// turn's prompt this server's tool surface costs. The estimate is
+/// deliberately crude — chars/4 — because it exists to warn, not to
+/// bill: an honest order-of-magnitude number next to a 10–15k threshold
+/// catches the "32 tools ate my context" surprise, which is the entire
+/// point. Tools invisible to the model pay no schema tax and do not
+/// count.
+#[derive(Debug, Clone)]
+pub struct ServerWeight {
+    pub server: String,
+    pub tools: usize,
+    pub tokens: usize,
+}
+
+fn tool_weight_tokens(info: &McpToolInfo) -> usize {
+    let schema_len = serde_json::to_string(&info.input_schema).map(|s| s.len()).unwrap_or(0);
+    (info.name.len() + info.description.len() + schema_len + 3) / 4
+}
+
+/// Per-server breakdown plus the total over plain (server, tools) pairs
+/// — the pure core, pinnable without constructing a single connection.
+/// Extracted because both the GUI settings surface and any future
+/// lazy-catalog decision need the SAME number — diverging estimators
+/// are how warnings lie.
+pub fn context_weight_of(servers: &[(String, Vec<McpToolInfo>)]) -> (Vec<ServerWeight>, usize) {
+    let mut rows: Vec<ServerWeight> = servers
+        .iter()
+        .map(|(name, tools)| {
+            let visible: Vec<&McpToolInfo> = tools.iter().filter(|t| t.model_visible).collect();
+            let tokens = visible.iter().map(|t| tool_weight_tokens(t)).sum();
+            ServerWeight {
+                server: name.clone(),
+                tools: visible.len(),
+                tokens,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    let total = rows.iter().map(|r| r.tokens).sum();
+    (rows, total)
+}
+
+/// The mount-shaped wrapper — extraction is trivial, the math is not here.
+pub fn mount_context_weight(mount: &McpMount) -> (Vec<ServerWeight>, usize) {
+    let pairs: Vec<(String, Vec<McpToolInfo>)> = mount
+        .0
+        .iter()
+        .map(|conn| (conn.server_name.clone(), conn.tools.clone()))
+        .collect();
+    context_weight_of(&pairs)
+}
+
+/// The warning threshold band (tokens) — below it the tax is a fair
+/// price for capability, inside it the user should know the number,
+/// above the upper edge the UI says so in warning color. One source so
+/// copy never drifts from the fact.
+pub const CONTEXT_WEIGHT_WARN_TOKENS: usize = 10_000;
+pub const CONTEXT_WEIGHT_HIGH_TOKENS: usize = 15_000;
+
+/// One filter pattern against one tool name (O6-04): exact match, or a
+/// trailing-`*` prefix pattern. The glob is deliberately this small —
+/// full glob syntax in a security-adjacent filter invites subtle
+/// mismatches, and prefix covers every real family use case.
+pub fn tool_pattern_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        // Bare "*" is the prefix pattern with an empty prefix — it
+        // matches everything, which is the only honest reading of the
+        // user's intent; a tool literally named "*" cannot exist.
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
+/// Whether a tool mounts at all under the spec's filter pair: included
+/// when the allow-list is empty or matches, never when the exclude-list
+/// matches. Exclusion winning over inclusion is the safe direction.
+pub fn tool_mounted(spec: &McpServerSpec, name: &str) -> bool {
+    if spec.exclude_tools.iter().any(|p| tool_pattern_matches(p, name)) {
+        return false;
+    }
+    spec.tools.is_empty() || spec.tools.iter().any(|p| tool_pattern_matches(p, name))
+}
+
 /// One configured server, from `.opaline/mcp.json` — the widespread
 /// claude-desktop shape so users reuse configurations they already have
 /// instead of learning yet another format. Two server kinds share the
@@ -64,6 +147,14 @@ pub struct McpServerSpec {
     /// decision to mount it anyway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// Tool deny-list (O6-04): named tools never mount, even when they
+    /// match the allow-list — exclusion wins because it is the safe
+    /// direction, and "everything except the browser's screenshot" is a
+    /// one-line config instead of a 37-entry allow-list. Both lists take
+    /// exact names or prefix patterns: a trailing `*` matches any suffix
+    /// (`browser_*` covers the family without naming 38 tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
     /// Injection-lint mode (O6-06): "warn" (default) mounts tools whose
     /// descriptions carry word-level flags, logging loudly; "quarantine"
     /// keeps them away from the model. Invisible Unicode (zero-width,
@@ -1046,7 +1137,7 @@ impl McpConnection {
                 continue;
             };
             let name = name.to_string();
-            if !allow.is_empty() && !allow.iter().any(|a| a == &name) {
+            if !tool_mounted(spec, &name) {
                 continue;
             }
             let description = t
@@ -1063,7 +1154,7 @@ impl McpConnection {
                     eprintln!("[mcp] {server_name}/{name}: injection-lint warnings: {}", details.join("; "));
                 }
                 integrity::LintVerdict::Quarantined(flags) => {
-                    let explicitly_allowed = !allow.is_empty() && allow.iter().any(|a| a == &name);
+                    let explicitly_allowed = !allow.is_empty() && allow.iter().any(|a| tool_pattern_matches(a, &name));
                     let details: Vec<String> = flags.iter().map(|f| f.describe()).collect();
                     if explicitly_allowed {
                         eprintln!(
@@ -1630,6 +1721,9 @@ pub fn specs_fingerprint(specs: &[(String, McpServerSpec)]) -> u64 {
         let mut tool_filter = spec.tools.clone();
         tool_filter.sort();
         tool_filter.hash(&mut hasher);
+        let mut tool_exclude = spec.exclude_tools.clone();
+        tool_exclude.sort();
+        tool_exclude.hash(&mut hasher);
         let mut env: Vec<_> = spec.env.iter().collect();
         env.sort();
         for (k, v) in env {
@@ -1962,6 +2056,7 @@ for line in sys.stdin:
             trusted: false,
             on_injection_lint: None,
             tools: vec![],
+            exclude_tools: vec![],
         })
     }
 
@@ -2247,6 +2342,158 @@ mod upsert_tests {
         assert_eq!(back.headers.get("Authorization").map(|s| s.as_str()), Some("Bearer new"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("mcpServers").count(), 1, "no duplicated wrapper keys");
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn spec_with(tools: &[&str], exclude: &[&str]) -> McpServerSpec {
+        McpServerSpec {
+            tools: tools.iter().map(|s| s.to_string()).collect(),
+            exclude_tools: exclude.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_and_prefix_patterns_match_as_documented() {
+        assert!(tool_pattern_matches("browser_click", "browser_click"));
+        assert!(tool_pattern_matches("browser_*", "browser_click"));
+        assert!(tool_pattern_matches("browser_*", "browser_"));
+        assert!(!tool_pattern_matches("browser_*", "browserless"));
+        assert!(!tool_pattern_matches("browser_click", "browser_click2"));
+        // A bare "*" matches everything — the honest read of the user's intent.
+        assert!(tool_pattern_matches("*", "anything"));
+        // A trailing star with no prefix is NOT treated as exact-star-text:
+        // "*" alone is the prefix pattern with empty prefix.
+    }
+
+    #[test]
+    fn exclude_wins_over_include_even_for_exact_names() {
+        let spec = spec_with(&["browser_click", "browser_*"], &["browser_click"]);
+        assert!(
+            !tool_mounted(&spec, "browser_click"),
+            "exclusion is the safe direction — the user cannot widen with the allow-list what they narrowed with the deny-list"
+        );
+        assert!(tool_mounted(&spec, "browser_type"), "sibling prefix entry still mounts");
+    }
+
+    #[test]
+    fn empty_lists_mount_everything_and_exclude_alone_narrows() {
+        let spec = spec_with(&[], &[]);
+        assert!(tool_mounted(&spec, "anything"));
+        let narrowed = spec_with(&[], &["browser_*"]);
+        assert!(!tool_mounted(&narrowed, "browser_click"));
+        assert!(tool_mounted(&narrowed, "filesystem_read"));
+    }
+
+    #[test]
+    fn pool_fingerprint_reacts_to_exclude_changes() {
+        let base = vec![("srv".to_string(), spec_with(&["a"], &[]))];
+        let excluded = vec![("srv".to_string(), spec_with(&["a"], &["b"]))];
+        assert_ne!(
+            super::specs_fingerprint(&base),
+            super::specs_fingerprint(&excluded),
+            "a changed exclude list is a different mount — the pool must not serve the stale one"
+        );
+    }
+
+    /// The discovery-path pin: filtering happens BEFORE proxies exist,
+    /// against a real handshake — a server offering three tools mounts
+    /// exactly the survivors of the filter pair.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_applies_the_filter_pair_end_to_end() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("mini.py");
+        std::fs::write(
+            &server,
+            concat!(
+                "import sys, json
+",
+                "for line in sys.stdin:
+",
+                "    try: msg = json.loads(line)
+",
+                "    except Exception: continue
+",
+                "    if msg.get('method') == 'initialize':
+",
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'mini','version':'0'}}}), flush=True)
+",
+                "    elif msg.get('method') == 'tools/list':
+",
+                "        tools = [{'name': n, 'description': 'x', 'inputSchema': {'type':'object'}} for n in ['browser_click','browser_type','fs_read']]
+",
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'tools': tools}}), flush=True)
+",
+            ),
+        )
+        .unwrap();
+        let mut spec = McpServerSpec {
+            command: "python3".into(),
+            args: vec![server.to_string_lossy().into_owned()],
+            tools: vec!["browser_*".into()],
+            exclude_tools: vec!["browser_click".into()],
+            ..Default::default()
+        };
+        if which_python().is_none() {
+            eprintln!("OPALINE-SKIP: no python3 for the mini fixture");
+            return;
+        }
+        spec.command = which_python().unwrap();
+        let conn = McpConnection::spawn("mini", &spec).await.expect("handshake");
+        let names: Vec<&str> = conn.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["browser_type"],
+            "prefix include minus exact exclude, at discovery — the model never sees the rest"
+        );
+    }
+
+    #[test]
+    fn weight_counts_only_model_visible_tools_and_scales_with_schema() {
+        let mk = |name: &str, desc_len: usize, schema: Value, visible: bool| McpToolInfo {
+            name: name.to_string(),
+            description: "x".repeat(desc_len),
+            input_schema: schema,
+            read_only: false,
+            destructive: false,
+            model_visible: visible,
+        };
+        let small = mk("a", 0, json!({"type": "object"}), true);
+        let fat = mk("a", 400, json!({"type": "object", "properties": {"p": {"type": "string", "description": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}}}), true);
+        assert!(tool_weight_tokens(&fat) > tool_weight_tokens(&small) + 100,
+            "descriptions and schema text dominate: {} vs {}", tool_weight_tokens(&fat), tool_weight_tokens(&small));
+        // Invisible tools pay nothing — the whole point of the visibility bit.
+        let servers = vec![(
+            "srv".to_string(),
+            vec![small.clone(), fat.clone(), mk("hidden", 4000, json!({"type": "object"}), false)],
+        )];
+        let (rows, total) = context_weight_of(&servers);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tools, 2, "hidden tool not counted");
+        let expected = tool_weight_tokens(&small) + tool_weight_tokens(&fat);
+        assert_eq!(rows[0].tokens, expected);
+        assert_eq!(total, expected);
+    }
+
+    fn which_python() -> Option<String> {
+        for cand in ["python3", "python"] {
+            if std::process::Command::new(cand)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return Some(cand.to_string());
+            }
+        }
+        None
     }
 }
 
