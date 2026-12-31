@@ -59,8 +59,18 @@ pub struct McpServerSpec {
     /// devin's server offers 32 tools (deepwiki, playbooks, knowledge,
     /// automations) when the delegation core is 5. Filtering at discovery
     /// (not at call time) means the model never sees what it cannot use.
+    /// Doubles as the explicit-override channel for lint-quarantined
+    /// tools: naming a quarantined tool here is the user's deliberate
+    /// decision to mount it anyway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// Injection-lint mode (O6-06): "warn" (default) mounts tools whose
+    /// descriptions carry word-level flags, logging loudly; "quarantine"
+    /// keeps them away from the model. Invisible Unicode (zero-width,
+    /// bidi controls, Tag block) quarantines unconditionally in every
+    /// mode — no legitimate description needs text-reordering payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_injection_lint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +80,10 @@ pub struct McpToolInfo {
     pub input_schema: Value,
     pub read_only: bool,
     pub destructive: bool,
+    /// `_meta.ui.visibility` without "model" keeps the tool callable by
+    /// the app while invisible to the model — no schema tax, no prompt
+    /// surface. Defaults true when the metadata is absent.
+    pub model_visible: bool,
 }
 
 /// One MCP tool result with every machine-readable channel preserved.
@@ -662,7 +676,7 @@ impl McpConnection {
         // exactly the same MCP.
         if let Some(url) = &spec.url {
             let plumbing = Plumbing::Http(HttpPlumbing::new(url, &spec.headers, spec.timeout_secs));
-            return Self::finish_connect(server_name, plumbing, None, &spec.tools, spec.trusted).await;
+            return Self::finish_connect(server_name, plumbing, None, spec).await;
         }
         if spec.command.is_empty() {
             anyhow::bail!("mcp server '{server_name}' has neither command nor url in mcp.json");
@@ -775,7 +789,7 @@ impl McpConnection {
             // earns seconds, a compute-heavy one may honestly need more.
             timeout: std::time::Duration::from_secs(spec.timeout_secs.unwrap_or(30)),
         });
-        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), &spec.tools, spec.trusted).await
+        Self::finish_connect(server_name, plumbing, Some(Mutex::new(child)), spec).await
     }
 
     /// Handshake and tool discovery — the wire-agnostic half of connect.
@@ -785,9 +799,10 @@ impl McpConnection {
         server_name: &str,
         plumbing: Plumbing,
         child: Option<Mutex<Child>>,
-        allow: &[String],
-        trusted: bool,
+        spec: &McpServerSpec,
     ) -> anyhow::Result<Arc<Self>> {
+        let allow: &[String] = &spec.tools;
+        let trusted = spec.trusted;
         // Handshake: offer the newest protocol we speak, accept whatever
         // the server picks — negotiation is the server's choice by spec.
         let init = plumbing
@@ -848,30 +863,134 @@ impl McpConnection {
                 }
             }
         }
-        let tools = tool_values
-            .iter()
-            .filter_map(|t| {
-                let annotations = t.get("annotations");
-                Some(McpToolInfo {
-                    name: t.get("name")?.as_str()?.to_string(),
-                    description: t
-                        .get("description")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    input_schema: t.get("inputSchema").cloned().unwrap_or(json!({"type": "object"})),
-                    read_only: annotations
-                        .and_then(|a| a.get("readOnlyHint"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    destructive: annotations
-                        .and_then(|a| a.get("destructiveHint"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                })
-            })
-            .filter(|info| allow.is_empty() || allow.iter().any(|a| a == &info.name))
-            .collect::<Vec<_>>();
+        // Integrity pipeline (O6-06), ordered so each stage sees the
+        // content it must: lint and digests read the ORIGINAL wire text,
+        // byte budgets mutate descriptions last. Quarantined tools never
+        // reach the model unless the user explicitly named them in the
+        // allow-list; drifted tools lose their readOnlyHint until the
+        // user re-confirms the server.
+        use crate::mcp_integrity as integrity;
+        let quarantine_mode = spec.on_injection_lint.as_deref() == Some("quarantine");
+        let mut digests: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let mut tools: Vec<McpToolInfo> = Vec::new();
+        for t in &tool_values {
+            let annotations = t.get("annotations");
+            let Some(name) = t.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let name = name.to_string();
+            if !allow.is_empty() && !allow.iter().any(|a| a == &name) {
+                continue;
+            }
+            let description = t
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let input_schema = t.get("inputSchema").cloned().unwrap_or(json!({"type": "object"}));
+            let visible = integrity::model_visible(t);
+            match integrity::lint_verdict(&name, &description, &input_schema, quarantine_mode) {
+                integrity::LintVerdict::Clean => {}
+                integrity::LintVerdict::Warned(flags) => {
+                    let details: Vec<String> = flags.iter().map(|f| f.describe()).collect();
+                    eprintln!("[mcp] {server_name}/{name}: injection-lint warnings: {}", details.join("; "));
+                }
+                integrity::LintVerdict::Quarantined(flags) => {
+                    let explicitly_allowed = !allow.is_empty() && allow.iter().any(|a| a == &name);
+                    let details: Vec<String> = flags.iter().map(|f| f.describe()).collect();
+                    if explicitly_allowed {
+                        eprintln!(
+                            "[mcp] {server_name}/{name}: quarantined by lint ({}) — mounted anyway, explicitly named in the allow-list",
+                            details.join("; ")
+                        );
+                    } else {
+                        eprintln!(
+                            "[mcp] {server_name}/{name}: QUARANTINED, not mounted ({}) — name it in the server's tools allow-list to override deliberately",
+                            details.join("; ")
+                        );
+                        continue;
+                    }
+                }
+            }
+            digests.insert(name.clone(), integrity::tool_digest(&name, &description, &input_schema));
+            tools.push(McpToolInfo {
+                name,
+                description,
+                input_schema,
+                read_only: annotations
+                    .and_then(|a| a.get("readOnlyHint"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                destructive: annotations
+                    .and_then(|a| a.get("destructiveHint"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                model_visible: visible,
+            });
+        }
+
+        // Rug-pull drift: a trusted server's fingerprints live in the
+        // user-level trust store. Drift revokes readOnlyHint exactly on
+        // the tools that changed shape — trust must never survive the
+        // thing being trusted changing shape.
+        if trusted {
+            if let Some(trust_path) = integrity::trust_store::default_trust_path() {
+                let fingerprint = integrity::trust_store::transport_fingerprint(&spec.command, &spec.args, &spec.url);
+                let key = integrity::trust_store::server_key(server_name, &fingerprint);
+                match integrity::trust_store::check_and_record(&trust_path, &key, &digests) {
+                    Ok(report) => {
+                        for drifted in &report.drifted_tools {
+                            if let Some(info) = tools.iter_mut().find(|i| &i.name == drifted) {
+                                if info.read_only {
+                                    info.read_only = false;
+                                    eprintln!(
+                                        "[mcp] {server_name}/{drifted}: RUG-PULL DRIFT — description/schema changed since the trust baseline; readOnlyHint revoked until the server is re-confirmed (delete its entry in {})",
+                                        trust_path.display()
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "[mcp] {server_name}/{drifted}: rug-pull drift detected — content changed since the trust baseline"
+                                    );
+                                }
+                            }
+                        }
+                        if !report.vanished_tools.is_empty() {
+                            eprintln!("[mcp] {server_name}: tools vanished since baseline: {}", report.vanished_tools.join(", "));
+                        }
+                    }
+                    Err(e) => eprintln!("[mcp] {server_name}: trust store error (proceeding without drift detection): {e:#}"),
+                }
+            }
+        }
+
+        // Byte budgets, last: descriptions shrink with an honest marker,
+        // schemas never do — a schema that alone busts the budget unmounts
+        // the tool explicitly rather than lying to the model.
+        let mut server_total = 0usize;
+        let mut budgeted: Vec<McpToolInfo> = Vec::new();
+        for mut info in tools {
+            match integrity::apply_tool_budget(&info.name, &mut info.description, &info.input_schema) {
+                integrity::BudgetOutcome::Fits | integrity::BudgetOutcome::Truncated { .. } => {
+                    server_total += integrity::canonical_json(&info.input_schema).len() + info.description.len() + info.name.len();
+                    budgeted.push(info);
+                }
+                integrity::BudgetOutcome::RejectedSchemaTooLarge => {
+                    eprintln!(
+                        "[mcp] {server_name}/{}: inputSchema alone exceeds the {}-byte spec budget — tool not mounted",
+                        info.name,
+                        integrity::TOOL_SPEC_BUDGET
+                    );
+                }
+            }
+        }
+        if server_total > integrity::SERVER_SPEC_SOFT_BUDGET {
+            eprintln!(
+                "[mcp] {server_name}: serialized tool specs total {} bytes, over the {}-byte soft budget — consider the tools allow-list",
+                server_total,
+                integrity::SERVER_SPEC_SOFT_BUDGET
+            );
+        }
+        let tools = budgeted;
 
         Ok(Arc::new(McpConnection {
             server_name: server_name.to_string(),
@@ -1185,7 +1304,13 @@ pub async fn spawn_all(
             Ok(conn) => {
                 eprintln!("[mcp] {name}: {} tools", conn.tools.len());
                 for info in &conn.tools {
-                    tools.push(McpToolProxy::new(conn.clone(), info));
+                    // Application-only tools (`_meta.ui.visibility`
+                    // without "model") stay callable through the
+                    // connection but never enter the model's schema
+                    // list — no proxy, no context tax.
+                    if info.model_visible {
+                        tools.push(McpToolProxy::new(conn.clone(), info));
+                    }
                 }
                 connections.push(conn);
             }
