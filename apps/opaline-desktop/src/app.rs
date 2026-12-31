@@ -570,6 +570,27 @@ impl OpalineApp {
                 GuiEvent::RuntimeEnded { workspace, session, error } => {
                     self.handle_runtime_ended(&workspace, &session, error);
                 }
+                GuiEvent::ToolsReady { workspace, session } => {
+                    // The deferred MCP build's retry trigger. Valid only
+                    // while everything it assumes still holds: same
+                    // workspace in front, same session, and still no
+                    // driver — a driver that materialized meanwhile (the
+                    // user navigated and something else built one) makes
+                    // the event stale, and re-entering would retire a
+                    // live driver for no reason. control=None means no
+                    // turn can have started — the composer is dead
+                    // without a driver — so the rebuild interrupts
+                    // nothing, structurally.
+                    let current = workspace == self.active_workspace && session == self.session_id;
+                    let driverless = self
+                        .hosts
+                        .get(&workspace)
+                        .map(|h| h.control.is_none())
+                        .unwrap_or(false);
+                    if current && driverless {
+                        self.switch_session(session);
+                    }
+                }
             }
         }
         for event in settings_events {
@@ -1184,6 +1205,16 @@ impl OpalineApp {
                 });
                 self.scroll_needed = true;
             }
+        } else {
+            // No driver at all — O6-02 makes this reachable in the wild:
+            // during the deferred-MCP window the composer is replaced by
+            // the connecting panel, but a send intent can still arrive
+            // through a stale frame. Without this branch the message
+            // vanished silently: no bubble, no error, no delivery.
+            self.items.push(DisplayItem::System {
+                text: "инструменты ещё подключаются — сообщение сохранено в поле ввода; отправьте снова, когда драйвер появится".into(),
+            });
+            self.scroll_needed = true;
         }
     }
 

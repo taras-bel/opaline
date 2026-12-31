@@ -37,7 +37,7 @@ pub struct Wiring {
     /// seconds of network, and switch_session rebuilds the driver on
     /// every switch, so without the pool each switch froze the UI thread
     /// for the full handshake. One mount per unique spec set per process.
-    pub mcp_pool: opaline_tools::mcp_client::McpPool,
+    pub mcp_pool: std::sync::Arc<opaline_tools::mcp_client::McpPool>,
 }
 
 /// Everything the app knows about one fleet workspace beyond its registry
@@ -81,6 +81,19 @@ pub struct WorkspaceHost {
     /// to be active then. Awaiting-adoption, distinct from
     /// awaiting-teardown above — conflating them deadlocks.
     pub spawn_on_return: Option<String>,
+    /// Sessions that already spent their one MCP-warm retry (O6-02):
+    /// the deferred build re-enters switch_session when the pool heats,
+    /// and without this guard a fully-dead server set would loop the
+    /// deferral forever. One retry per session, then an honest MCP-less
+    /// driver with the partial-mount message doing the explaining.
+    pub mcp_retry_exhausted: std::collections::HashSet<String>,
+    /// The session whose driver build is parked waiting for the warm
+    /// pool — set when the deferral fires, cleared when a build for it
+    /// actually produces a driver. Adoption escalates ONLY on this
+    /// marker: inferring expectation from control=None catches every
+    /// test harness that never builds drivers, and the dead-driver case
+    /// deliberately rebuilds lazily, not on return.
+    pub mcp_pending: Option<String>,
     /// The workspace's opaline.json — run actions and scripts. Loaded at
     /// host open; edits mid-session are reread on workspace re-entry,
     /// which is the honest cadence for a file the agent itself may write.
@@ -128,6 +141,8 @@ impl WorkspaceHost {
             parked_permissions: HashMap::new(),
             deferred_session: None,
             spawn_on_return: None,
+            mcp_retry_exhausted: Default::default(),
+            mcp_pending: None,
             project_config,
             run_snapshot: Vec::new(),
             terminal_focus: None,
@@ -167,7 +182,7 @@ impl OpalineApp {
                 events_tx,
                 wake,
                 workspaces_root,
-                mcp_pool: opaline_tools::mcp_client::McpPool::default(),
+                mcp_pool: std::sync::Arc::new(opaline_tools::mcp_client::McpPool::default()),
             })
         })();
         match result {
@@ -269,12 +284,46 @@ impl OpalineApp {
     /// The host for a workspace, opening it on first use. Failure surfaces
     /// as a system line — a workspace whose store won't open is broken,
     /// not invisible.
+    /// MCP specs for a workspace, resolved through the app's machine-state
+    /// seam: when the test harness pins mcp_path_override, the user-level
+    /// file is THAT path (typically nonexistent — hermetic), not whatever
+    /// the host machine really has mounted. Production never sets the
+    /// override, so production reads exactly what it always did.
+    pub(crate) fn mcp_specs_for(&self, workspace_path: impl AsRef<std::path::Path>) -> Vec<(String, opaline_tools::mcp_client::McpServerSpec)> {
+        let user_path = self
+            .mcp_path_override
+            .clone()
+            .or_else(opaline_tools::mcp_client::user_mcp_path);
+        opaline_tools::mcp_client::load_mcp_specs_in(
+            workspace_path.as_ref(),
+            user_path.as_deref(),
+        )
+    }
+
     pub(crate) fn host_open(&mut self, workspace: &Workspace) -> anyhow::Result<()> {
         if self.hosts.contains_key(&workspace.id) {
             return Ok(());
         }
         let host = WorkspaceHost::open(&workspace.id, Path::new(&workspace.path))?;
         self.hosts.insert(workspace.id.clone(), host);
+        // MCP pre-warm (O6-02 bullet 5): the build itself never blocks
+        // anymore — it peeks or defers — so this warm is pure overlap:
+        // started at host-open, it covers the seconds the user spends
+        // looking at transcripts before clicking a session, turning the
+        // statistically-common build into a warm peek with no deferral
+        // panel at all. Idempotent through the pool's singleflight: the
+        // deferral's own warm task shares one handshake generation with
+        // this, never two.
+        if let Some(wiring) = &self.wiring {
+            let specs = self.mcp_specs_for(&workspace.path);
+            if !specs.is_empty() {
+                let pool = wiring.mcp_pool.clone();
+                let root = std::path::PathBuf::from(&workspace.path);
+                wiring.tokio.spawn(async move {
+                    let _ = pool.mount_in(specs, Some(&root)).await;
+                });
+            }
+        }
         Ok(())
     }
 
@@ -378,6 +427,21 @@ impl OpalineApp {
             .and_then(|h| h.spawn_on_return.take());
         if let Some(target) = spawn_target {
             self.switch_session(target);
+            return;
+        }
+        // The MCP-deferred session is the one adoption must rebuild:
+        // its warm-pool retry may have gone stale while the user was
+        // away, and adopting it as-is means driverless forever. Narrow
+        // by the explicit marker — never by control=None, which is the
+        // resting state of every test harness and of dead drivers that
+        // deliberately rebuild lazily.
+        let mcp_waiting = self
+            .hosts
+            .get(&self.active_workspace)
+            .map(|h| h.mcp_pending.as_deref() == Some(session_id))
+            .unwrap_or(false);
+        if mcp_waiting {
+            self.switch_session(session_id.to_string());
             return;
         }
         self.session_id = session_id.to_string();
@@ -532,7 +596,65 @@ impl OpalineApp {
         let provider_entry = self.config.provider(&provider_id).cloned();
         let solo_ctx = provider_entry.as_ref().and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
         let mut control = None;
+        // MCP cold-mount deferral (O6-02 bullet 5): a cold pool means the
+        // mount handshake is network-scale, and paying it inside block_on
+        // here freezes the UI thread solid — the first-launch freeze this
+        // machinery exists to kill. The deferral builds NOTHING (control
+        // stays None, the composer is honestly dead, the transcript is
+        // already visible — it is just data), warms the pool in the
+        // background, and re-enters this exact path when ToolsReady
+        // arrives. One retry per session: a fully-dead server set would
+        // otherwise loop the deferral forever, so the second miss builds
+        // MCP-less and lets the partial-mount message do the explaining.
+        let mut mcp_defer = false;
+        // The peeked mount is not just a precheck — it IS the toolset the
+        // build consumes. The driver build never calls mount_in at all:
+        // either the pool is warm and this Arc cost microseconds, or the
+        // build defers / goes MCP-less. A blocking handshake on the UI
+        // thread is structurally impossible, not merely unlikely.
+        let mut warm_mount: Option<std::sync::Arc<opaline_tools::mcp_client::McpMount>> = None;
         if !deferred {
+            if let Some(wiring) = &self.wiring {
+                let precheck_specs = self.mcp_specs_for(&workspace_path);
+                warm_mount = if precheck_specs.is_empty() {
+                    None
+                } else {
+                    wiring
+                        .mcp_pool
+                        .peek_in(&precheck_specs, Some(std::path::Path::new(&workspace_path)))
+                };
+                if !precheck_specs.is_empty() && warm_mount.is_none() {
+                    let exhausted = self
+                        .hosts
+                        .get(&ws_id)
+                        .map(|h| h.mcp_retry_exhausted.contains(&session_id))
+                        .unwrap_or(false);
+                    if !exhausted {
+                        if let Some(host) = self.hosts.get_mut(&ws_id) {
+                            host.mcp_retry_exhausted.insert(session_id.clone());
+                            host.mcp_pending = Some(session_id.clone());
+                        }
+                        let pool = wiring.mcp_pool.clone();
+                        let tx = wiring.events_tx.clone();
+                        let wake = wiring.wake.clone();
+                        let root = std::path::PathBuf::from(&workspace_path);
+                        let ws = ws_id.clone();
+                        let sess = session_id.clone();
+                        wiring.tokio.spawn(async move {
+                            let _ = pool.mount_in(precheck_specs, Some(&root)).await;
+                            let _ = tx.send(crate::bridge::GuiEvent::ToolsReady {
+                                workspace: ws,
+                                session: sess,
+                            });
+                            wake();
+                        });
+                        self.status_line = "подключаю инструменты…".into();
+                        mcp_defer = true;
+                    }
+                }
+            }
+        }
+        if !deferred && !mcp_defer {
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry, &self.config) {
                 if let Some(wiring) = &self.wiring {
@@ -575,20 +697,13 @@ impl OpalineApp {
                     tools.push(Arc::new(opaline_tools::todo::TodoWrite::new(host.store.clone())));
                     // MCP wiring — same contract as the CLI: external
                     // tool ecosystems join as namespaced proxies, children
-                    // inherit them. Spawned on the wiring runtime because
-                    // this closure is synchronous but the handshake is not.
-                    // The proxies hold Arcs to their connections, so the
+                    // inherit them. The mount is the PEEKED Arc from the
+                    // precheck above: never a fresh mount_in call, so this
+                    // synchronous closure can never pay a handshake. The
+                    // proxies hold Arcs to their connections, so the
                     // servers live exactly as long as the toolset does.
-                    let mcp_specs = opaline_tools::mcp_client::load_mcp_specs(&workspace_path);
-                    let mcp_mount = if mcp_specs.is_empty() {
-                        None
-                    } else {
-                        Some(wiring.tokio.block_on(wiring.mcp_pool.mount_in(
-                            mcp_specs,
-                            Some(std::path::Path::new(&workspace_path)),
-                        )))
-                    };
-                    if let Some(mount) = mcp_mount {
+                    let mcp_specs_nonempty = !self.mcp_specs_for(&workspace_path).is_empty();
+                    if let Some(mount) = warm_mount {
                         tools.extend(mount.1.iter().cloned());
                         // Partial-mount honesty (O6-02): a server missing
                         // from the toolset must be VISIBLE — silent absence
@@ -606,6 +721,17 @@ impl OpalineApp {
                                 ),
                             });
                         }
+                    } else if mcp_specs_nonempty {
+                        // The retry is spent and the pool is still cold —
+                        // this build carries no MCP tools at all. Silent
+                        // absence would read exactly like the servers not
+                        // existing; the message also names the recovery
+                        // path, because there IS one: a new session gets
+                        // a fresh deferral, and by then the backoff
+                        // retries may have healed the pool.
+                        self.items.push(DisplayItem::System {
+                            text: "MCP-серверы недоступны — сессия работает без внешних инструментов; подключение повторится в новой сессии".into(),
+                        });
                     }
                     // Video-studio tools ride the editor's backend pool.
                     // This is the crucial process discipline: agent edits
@@ -855,6 +981,15 @@ impl OpalineApp {
         }
 
         if let Some(host) = self.hosts.get_mut(&ws_id) {
+            if control.is_some() && host.mcp_pending.as_deref() == Some(session_id.as_str()) {
+                host.mcp_pending = None;
+                // The deferral's status line is a promise; the build
+                // completing is the promise kept — leaving "connecting"
+                // up after the driver exists would be a stale lie.
+                if self.status_line == "подключаю инструменты…" {
+                    self.status_line = "готов".into();
+                }
+            }
             host.control = control;
             host.active_session = session_id.clone();
             host.turn_active = false;

@@ -1316,8 +1316,17 @@ impl crate::framework::Tool for McpToolProxy {
 /// user. Tolerates both the bare `{"name": {...}}` shape and the
 /// claude-desktop `{"mcpServers": {...}}` envelope.
 pub fn load_mcp_specs(workspace: &std::path::Path) -> Vec<(String, McpServerSpec)> {
+    load_mcp_specs_in(workspace, user_mcp_path().as_deref())
+}
+
+/// The parameterized core: the user-level file is an explicit input so
+/// callers with their own machine-state seam (the GUI's mcp_path_override)
+/// can keep tests hermetic — otherwise every spec load merges whatever the
+/// host machine happens to have in ~/.opaline/mcp.json, and a test would
+/// spawn the user's real servers.
+pub fn load_mcp_specs_in(workspace: &std::path::Path, user_path: Option<&std::path::Path>) -> Vec<(String, McpServerSpec)> {
     let mut merged: HashMap<String, McpServerSpec> = HashMap::new();
-    for path in [user_mcp_path(), Some(workspace.join(".opaline").join("mcp.json"))].into_iter().flatten() {
+    for path in [user_path.map(|p| p.to_path_buf()), Some(workspace.join(".opaline").join("mcp.json"))].into_iter().flatten() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -1625,6 +1634,49 @@ impl McpPool {
         self.mount_in(specs, None).await
     }
 
+    /// The synchronous warm-check (O6-02 bullet 5): Some only when a
+    /// cached mount exists for this exact key AND every stdio server in
+    /// it is observably alive RIGHT NOW. The UI thread's driver build
+    /// calls this instead of block_on(mount_in): a hit costs a mutex
+    /// acquisition, a miss means the caller must defer rather than
+    /// freeze. Liveness uses try_lock — a contended child lock means a
+    /// call is in flight, which is itself proof of life; a dead-or-
+    /// undeterminable process answers None (cold), never a corpse.
+    pub fn peek_in(&self, specs: &[(String, McpServerSpec)], workspace: Option<&std::path::Path>) -> Option<Arc<McpMount>> {
+        let key = pool_key(specs, workspace);
+        let mount = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()?;
+        for conn in &mount.0 {
+            if let Some(child) = &conn.child {
+                match child.try_lock() {
+                    Ok(mut guard) => {
+                        // Dead or undeterminable — either way NOT warm.
+                        // try_wait errors mean we cannot prove life, and
+                        // a maybe-corpse is never worth a frozen driver.
+                        match guard.try_wait() {
+                            Ok(None) => {}
+                            _ => return None,
+                        }
+                    }
+                    Err(_) => {} // in flight = alive
+                }
+            }
+        }
+        // A failure whose backoff has matured means mount_in would pay a
+        // retry handshake synchronously — for a caller deciding whether
+        // the pool is CHEAP to mount, that is cold, not warm. The GUI's
+        // deferral machinery relies on this to move the retry into its
+        // background warm task instead of the UI thread.
+        if mount.2.iter().any(|f| f.due()) {
+            return None;
+        }
+        Some(mount)
+    }
+
     /// The workspace-scoped form (O6-01): the pool key binds the
     /// canonicalized workspace, because the processes it holds are
     /// workspace-rooted — two projects sharing one mcp.json must never
@@ -1888,6 +1940,41 @@ for line in sys.stdin:
             "a dead mount is never served again — this is the eviction"
         );
         assert!(!remounted.0[0].process_exited().await, "the remount is a live process");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peek_in_reflects_warmth_and_death_synchronously() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(spec) = python_mcp_server(dir.path()) else {
+            eprintln!("OPALINE-SKIP: no python for the lifecycle server");
+            return;
+        };
+        let pool = McpPool::default();
+        let specs = vec![("mini".to_string(), spec)];
+
+        // Cold: no entry at all — the UI thread's cue to defer.
+        assert!(pool.peek_in(&specs, None).is_none(), "cold pool peeks empty");
+
+        // Warm: after a real mount the peek hits — the driver build's
+        // zero-cost path.
+        let mount = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(mount.0.len(), 1);
+        assert!(pool.peek_in(&specs, None).is_some(), "warm pool peeks hit");
+
+        // Dead: kill the child, wait for observable death — the peek
+        // must go cold again, because serving a corpse into a fresh
+        // driver is exactly what the deferral exists to prevent.
+        {
+            let child = mount.0[0].child.as_ref().expect("stdio child");
+            let _ = child.lock().await.kill().await;
+        }
+        for _ in 0..50 {
+            if mount.0[0].process_exited().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(pool.peek_in(&specs, None).is_none(), "a dead mount peeks cold — never a corpse");
     }
 
     #[tokio::test(flavor = "multi_thread")]

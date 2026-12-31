@@ -896,7 +896,21 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
     let t = ui.theme();
     let no_driver = app.active_control().is_none() && !app.force_ready;
     if no_driver {
-        onboarding(ui, it);
+        // O6-02: a host whose driver is deferred behind a cold MCP mount is
+        // NOT onboarding — the provider is configured, the tools are simply
+        // connecting. The onboarding copy ("plug in a model") would be an
+        // active lie during those seconds, so the pending state gets its
+        // own honest panel.
+        let pending_tools = app
+            .hosts
+            .get(&app.active_workspace)
+            .and_then(|h| h.mcp_pending.as_ref())
+            .is_some();
+        if pending_tools {
+            connecting_tools(ui);
+        } else {
+            onboarding(ui, it);
+        }
         return;
     }
     let providers: Vec<(String, String)> = app
@@ -1304,6 +1318,31 @@ fn onboarding(ui: &mut Ui<'_>, it: &mut Intents) {
                     it.open_settings = true;
                 }
             });
+        });
+}
+
+fn connecting_tools(ui: &mut Ui<'_>) {
+    let tk = tokens(ui);
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(18)
+        .gap(10)
+        .rounded(16)
+        .bg(t.surface)
+        .border(1, t.border_strong)
+        .shadow_md()
+        .children(|ui| {
+            ui.row().gap(10).items_center().children(|ui| {
+                ui.row().p(7).rounded(9).bg(tk.accent_soft).children(|ui| {
+                    ui.icon(IconName::Plug).size(16).text_color(tk.accent);
+                });
+                ui.text("Подключаю инструменты…").font_semibold();
+            });
+            ui.text("Первый запуск MCP-серверов занимает несколько секунд — рукопожатия идут в фоне, интерфейс не блокируется.")
+                .text_sm()
+                .text_color(t.muted_foreground)
+                .line_height(20);
         });
 }
 

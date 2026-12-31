@@ -2492,6 +2492,13 @@ fn studio_hub_snapshot() {
 #[test]
 fn review_page_snapshot() {
     let mut app = fixture_app();
+    // Snapshot determinism: is_git is a LIVE filesystem probe at render
+    // time, and the fixture's relative "fixture" path resolves INTO THE
+    // PARENT REPO whenever any sibling test has created the directory
+    // (Store::open mkdirs .opaline inside it) — the warning line then
+    // vanishes and the snapshot differs by test-ordering luck. Pin an
+    // absolute path that can never be a git repo.
+    app.workspace_path = std::env::temp_dir().join("opaline-uitest-review-nogit");
     app.studio = Some(crate::studio_view::StudioPage::Review);
     let f = |sev, title: &str, path: &str, line, quote: &str, spec: &str| opaline_core::Finding {
         severity: sev,
@@ -3341,3 +3348,267 @@ fn permission_card_shows_long_commands_whole() {
     let detail = crate::shell::permission_detail(&args);
     assert!(detail.contains(&"c".repeat(500)), "json content survives whole");
 }
+
+// ---------- O6-02 bullet 5: cold-MCP deferral ----------
+
+/// The full circuit, end to end with real machinery: a workspace whose
+/// mcp.json points at a REAL python mini-server, hand-built wiring (the
+/// struct fields are pub precisely so tests can do this), a real tokio
+/// runtime running the warm task. What must hold:
+/// 1. The cold build defers — no driver, honest status, retry marker.
+/// 2. The warm task completes and its ToolsReady event re-enters the
+///    build — the driver arrives without the UI thread ever paying the
+///    handshake synchronously.
+/// 3. The once-guard: a session that already spent its retry never
+///    defers again — it builds MCP-less instead of looping.
+#[test]
+fn cold_mcp_mount_defers_then_builds_when_warm() {
+    let python = ["python3", "python"].iter().find(|c| {
+        std::process::Command::new(c)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    });
+    let Some(python) = python else {
+        eprintln!("OPALINE-SKIP: no python for the MCP deferral test");
+        return;
+    };
+
+    // The workspace: real directory, real mcp.json, real mini-server script.
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    std::fs::create_dir_all(ws_root.join(".opaline")).unwrap();
+    let script = ws_root.join("mini_mcp.py");
+    std::fs::write(&script, r#"
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if mid is None:
+        continue
+    if method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
+            "capabilities": {}, "serverInfo": {"name": "mini", "version": "0"}}}
+    elif method == "tools/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": []}}
+    else:
+        out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#).unwrap();
+    std::fs::write(
+        ws_root.join(".opaline").join("mcp.json"),
+        format!(r#"{{"mini": {{"command": "{}", "args": [{}]}}}}"#,
+            python,
+            format!("{:?}", script.display().to_string())),
+    ).unwrap();
+
+    let mut app = fixture_app();
+    // Cleartext base_url — deliberate and load-bearing: building a driver
+    // whose provider URL is https trips an access violation AT PROCESS
+    // EXIT inside the TLS teardown on Windows (0xc0000005, bisected:
+    // cleartext clean, https crashes, no inference ever happens either
+    // way). The deferral machinery under test has nothing to do with TLS,
+    // so the tests scope it out; the exit-crash itself is documented in
+    // AGENTS.md as its own finding.
+    for p in app.config.providers.iter_mut() {
+        p.base_url = "http://127.0.0.1:1/v1".into();
+    }
+    // Hand-built wiring — the fields are pub so tests construct it
+    // without a cpui::Ui. The fleet store rides the tempdir.
+    let fleet_dir = dir.path().join("fleet");
+    std::fs::create_dir_all(&fleet_dir).unwrap();
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+
+    // Register the workspace the way production does: a fleet row, an
+    // open host, the active pointer.
+    let ws_id = "ws-real";
+    app.fleet_workspaces.push(opaline_fleet::Workspace {
+        id: ws_id.into(),
+        repo_id: "r".into(),
+        name: "real".into(),
+        kind: opaline_fleet::WorkspaceKind::Worktree,
+        status: opaline_fleet::WorkspaceStatus::Ready,
+        path: ws_root.display().to_string(),
+        branch: "b".into(),
+        auto_branch: true,
+        archived_commit: String::new(),
+        lane: opaline_fleet::Lane::InProgress,
+        pinned: false,
+        unread: false,
+        parent_id: String::new(),
+        port: 4100,
+        created_at: 0,
+        archived_at: 0,
+    });
+    let ws_row = app.fleet_workspaces.iter().find(|w| w.id == ws_id).cloned().unwrap();
+    app.host_open(&ws_row).unwrap();
+    // Wiring injection AFTER host_open is the determinism the whole test
+    // stands on: host_open's prewarm fires only when wiring exists, and a
+    // warm python machine completes that handshake in tens of milliseconds
+    // — measured: the pool can be warm 20ms after spawn — which makes the
+    // deferral a race by construction. The deferral path itself is what is
+    // under test, so the pool must be deterministically cold: no wiring at
+    // host_open, no prewarm, cold guaranteed. Production's overlap case is
+    // the prewarm's own test.
+    app.wiring = Some(crate::wiring::Wiring {
+        tokio: tokio::runtime::Runtime::new().unwrap(),
+        fleet: opaline_fleet::FleetStore::open(&fleet_dir).unwrap(),
+        engine: opaline_core::PermissionEngine::new(opaline_core::PermissionMode::Auto),
+        events: events_rx,
+        events_tx,
+        wake: std::sync::Arc::new(|| {}),
+        workspaces_root: fleet_dir.join("workspaces"),
+        mcp_pool: std::sync::Arc::new(opaline_tools::mcp_client::McpPool::default()),
+    });
+    app.startup_failed = false;
+    app.active_workspace = ws_id.to_string();
+    // switch_session reads the path from app.workspace_path — production
+    // sets it in switch_workspace; the manual setup mirrors that exactly.
+    app.workspace_path = ws_root.clone();
+
+    // THE ACT: cold build. Everything about it must defer honestly.
+    app.switch_session("sess-1".into());
+    let host = app.hosts.get(ws_id).unwrap();
+    assert!(host.control.is_none(), "cold mount: no driver built — the freeze was not paid either");
+    assert_eq!(host.mcp_pending.as_deref(), Some("sess-1"), "the retry marker is set");
+    assert!(
+        app.status_line.contains("инструмент"),
+        "the status line explains the wait: {}", app.status_line
+    );
+
+    // The warm task runs on the real runtime — real handshake against
+    // the real python server. Wait for the pool to heat, then drain:
+    // the ToolsReady event re-enters the build.
+    let pool = app.wiring.as_ref().unwrap().mcp_pool.clone();
+    // The specs must come through the same seam the production path uses —
+    // the raw loader merges the host machine's REAL user-level mcp.json,
+    // producing a different pool key the warm task never mounts under:
+    // the loop then waits for a mount that exists under another key,
+    // forever. (Measured in pain: keys differed, entries=1 hit=false.)
+    let specs = app.mcp_specs_for(&ws_root);
+    let mut warm = false;
+    for _ in 0..100 {
+        if pool.peek_in(&specs, Some(std::path::Path::new(&ws_root))).is_some() {
+            warm = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(warm, "the background warm completed — real handshake, real server");
+
+    app.drain_events();
+    let host = app.hosts.get(ws_id).unwrap();
+    assert!(
+        host.control.is_some(),
+        "the retry built the driver once the pool was warm — without the UI thread freezing"
+    );
+    assert!(host.mcp_pending.is_none(), "the pending marker clears on a successful build");
+    // The wiring is leaked, not dropped — same discipline as the tempdir
+    // guards in this harness. Dropping a multi-threaded runtime whose
+    // tasks hold Arcs to live MCP children tears down in an order the
+    // children cannot survive (kill_on_drop needs the reactor that is
+    // already dying): measured here as multi-minute hangs and an
+    // 0xc0000005 at process exit. Production never faces this — the
+    // runtime lives exactly as long as the process does.
+    std::mem::forget(app.wiring.take());
+}
+
+/// The once-guard half: a session whose retry is spent builds MCP-less
+/// rather than deferring again — the loop cannot exist.
+#[test]
+fn exhausted_retry_builds_mcp_less_instead_of_looping() {
+    let mut app = fixture_app();
+    for p in app.config.providers.iter_mut() {
+        p.base_url = "http://127.0.0.1:1/v1".into(); // cleartext — see the cold test for why
+    }
+    let fleet_dir = tempfile::tempdir().unwrap();
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+
+    // Workspace with a DEAD server spec — the mount can never warm.
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    std::fs::create_dir_all(ws_root.join(".opaline")).unwrap();
+    std::fs::write(
+        ws_root.join(".opaline").join("mcp.json"),
+        r#"{"dead": {"command": "definitely-not-a-real-binary-xyz"}}"#,
+    ).unwrap();
+    let ws_id = "ws-dead";
+    app.fleet_workspaces.push(opaline_fleet::Workspace {
+        id: ws_id.into(),
+        repo_id: "r".into(),
+        name: "dead".into(),
+        kind: opaline_fleet::WorkspaceKind::Worktree,
+        status: opaline_fleet::WorkspaceStatus::Ready,
+        path: ws_root.display().to_string(),
+        branch: "b".into(),
+        auto_branch: true,
+        archived_commit: String::new(),
+        lane: opaline_fleet::Lane::InProgress,
+        pinned: false,
+        unread: false,
+        parent_id: String::new(),
+        port: 4100,
+        created_at: 0,
+        archived_at: 0,
+    });
+    let ws_row = app.fleet_workspaces.iter().find(|w| w.id == ws_id).cloned().unwrap();
+    app.host_open(&ws_row).unwrap();
+    app.active_workspace = ws_id.to_string();
+    app.workspace_path = ws_root.clone();
+    // Wiring after host_open — same cold-pool determinism as the cold test.
+    app.wiring = Some(crate::wiring::Wiring {
+        tokio: tokio::runtime::Runtime::new().unwrap(),
+        fleet: opaline_fleet::FleetStore::open(fleet_dir.path()).unwrap(),
+        engine: opaline_core::PermissionEngine::new(opaline_core::PermissionMode::Auto),
+        events: events_rx,
+        events_tx,
+        wake: std::sync::Arc::new(|| {}),
+        workspaces_root: fleet_dir.path().join("workspaces"),
+        mcp_pool: std::sync::Arc::new(opaline_tools::mcp_client::McpPool::default()),
+    });
+    app.startup_failed = false;
+
+    // First build: defers (the retry is unspent).
+    app.switch_session("sess-x".into());
+    assert!(app.hosts.get(ws_id).unwrap().control.is_none(), "first build defers");
+
+    // The retry arrives but the pool never warms — dead is dead. The
+    // re-entered build MUST NOT defer again: MCP-less driver, system
+    // message doing the explaining, no second pending marker.
+    app.drain_events(); // consumes nothing yet — the warm task is slow
+    // Simulate the warm task completing (it posts ToolsReady regardless
+    // of outcome — zero-connection mounts are not cached, so the peek
+    // misses forever, which is exactly the loop vector under test).
+    app.wiring.as_ref().unwrap().events_tx.send(crate::bridge::GuiEvent::ToolsReady {
+        workspace: ws_id.into(),
+        session: "sess-x".into(),
+    }).unwrap();
+    // Let the real warm task finish first so its own event ordering
+    // cannot interleave confusingly — dead-binary spawns fail fast.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    app.drain_events();
+    let host = app.hosts.get(ws_id).unwrap();
+    assert!(
+        host.control.is_some(),
+        "the spent retry builds MCP-less — the deferral loop cannot exist"
+    );
+    assert!(
+        host.mcp_pending.is_none(),
+        "no second deferral — the once-guard held"
+    );
+    std::mem::forget(app.wiring.take()); // teardown-order discipline — see the cold test
+}
+
+

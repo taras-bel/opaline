@@ -81,6 +81,15 @@ pub enum GuiEvent {
         workspace: String,
         outcome: Result<(), String>,
     },
+    /// The MCP mount for this pair finished warming in the background
+    /// (O6-02 bullet 5): the driver build that deferred rather than
+    /// freeze the UI thread on a cold handshake may retry now. Stale
+    /// by design the moment the user navigates — the drain validates
+    /// currency before re-entering the build.
+    ToolsReady {
+        workspace: String,
+        session: String,
+    },
 }
 
 pub struct GuiPermissionHandler {
