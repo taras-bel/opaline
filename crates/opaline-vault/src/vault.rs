@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct Vault {
     root: PathBuf,
+    canonical_root: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -34,8 +35,10 @@ impl Vault {
         std::fs::create_dir_all(root)?;
         let conn = Connection::open(root.join(INDEX_FILE))?;
         migrate(&conn)?;
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let vault = Vault {
             root: root.to_path_buf(),
+            canonical_root,
             conn: Arc::new(Mutex::new(conn)),
         };
         vault.rescan()?;
@@ -50,8 +53,15 @@ impl Vault {
     pub(crate) fn open_memory_at(root: &Path) -> anyhow::Result<Vault> {
         let conn = Connection::open_in_memory()?;
         migrate(&conn)?;
+        // create_dir_all first: canonicalize of a not-yet-existing root
+        // falls back to the lexical path, which still bounds the symlink
+        // check correctly because the root itself can never be a symlink
+        // escape — only vault-INTERNAL links can.
+        std::fs::create_dir_all(root).ok();
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Ok(Vault {
             root: root.to_path_buf(),
+            canonical_root,
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -64,8 +74,9 @@ impl Vault {
     /// the durability contract. `path` is vault-relative without the .md
     /// extension; nested paths create their folders.
     pub fn write(&self, path: &str, note: &Note) -> anyhow::Result<()> {
-        let rel = format!("{}.md", sanitize_path(path)?);
+        let rel = format!("{}.md", validate_note_path(path)?);
         let file = self.root.join(&rel);
+        ensure_within_root(&self.canonical_root, &file)?;
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -74,23 +85,38 @@ impl Vault {
         Ok(())
     }
 
+
+    /// Vault-relative `.md` path for any caller-facing note path — the
+    /// extension tolerance lives here exactly once, validation ahead of
+    /// EVERYTHING, because read/exists/remove used to join raw input
+    /// straight onto the root (O7-01: `../../secret.md` read and deleted
+    /// outside the vault).
+    fn resolved_file(&self, path: &str) -> anyhow::Result<(String, std::path::PathBuf)> {
+        let validated = validate_note_path(path)?;
+        let rel = if validated.ends_with(".md") { validated } else { format!("{validated}.md") };
+        let file = self.root.join(&rel);
+        ensure_within_root(&self.canonical_root, &file)?;
+        Ok((rel, file))
+    }
+
     /// Read a note by vault-relative path (with or without extension).
     pub fn read(&self, path: &str) -> anyhow::Result<Note> {
-        let rel = if path.ends_with(".md") { path.to_string() } else { format!("{path}.md") };
-        let text = std::fs::read_to_string(self.root.join(&rel))
+        let (rel, file) = self.resolved_file(path)?;
+        let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("note {rel}: {e}"))?;
         Note::parse(&text)
     }
 
     pub fn exists(&self, path: &str) -> bool {
-        let rel = if path.ends_with(".md") { path.to_string() } else { format!("{path}.md") };
-        self.root.join(rel).exists()
+        // A hostile path is not "false" — it is nothing at all. The bool
+        // signature cannot carry the error, so invalid input collapses
+        // to false here while every fallible sibling rejects it loudly.
+        self.resolved_file(path).map(|(_, file)| file.exists()).unwrap_or(false)
     }
 
     /// Delete a note — file first, index second, same contract as write.
     pub fn remove(&self, path: &str) -> anyhow::Result<()> {
-        let rel = if path.ends_with(".md") { path.to_string() } else { format!("{path}.md") };
-        let file = self.root.join(&rel);
+        let (rel, file) = self.resolved_file(path)?;
         if file.exists() {
             std::fs::remove_file(&file)?;
         }
@@ -277,7 +303,8 @@ impl Vault {
 
     /// Notes this one links to — outgoing references.
     pub fn outgoing(&self, path: &str) -> anyhow::Result<Vec<String>> {
-        let rel = if path.ends_with(".md") { path.to_string() } else { format!("{path}.md") };
+        let validated = validate_note_path(path)?;
+        let rel = if validated.ends_with(".md") { validated } else { format!("{validated}.md") };
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare("SELECT target FROM links WHERE source = ?1 ORDER BY target")?;
         let rows = stmt.query_map([rel.as_str()], |row| row.get::<_, String>(0))?;
@@ -491,16 +518,69 @@ impl Vault {
     }
 }
 
-fn sanitize_path(path: &str) -> anyhow::Result<String> {
-    let clean = path.trim().trim_matches(['/', '\\']);
-    if clean.is_empty() {
+/// The single strict validator every public path operation funnels
+/// through (O7-01). The vault root is the whole world: absolute paths
+/// of EVERY dialect are rejected lexically — Unix leading `/`, Windows
+/// drive letters (`C:` in either case), UNC prefixes — on every OS,
+/// because a vault written on one OS is read on another and validation
+/// must not depend on the dialect of the machine doing the reading.
+/// `..` segments are rejected outright — no legitimate note path needs
+/// them; empty segments are malformed, never silently healed; `.` is
+/// dropped as harmless noise. Backslash is a separator here on every
+/// OS: same vault, same rules.
+fn validate_note_path(path: &str) -> anyhow::Result<String> {
+    let raw = path.trim();
+    if raw.is_empty() {
         anyhow::bail!("note path is empty");
     }
-    // No escaping the vault root — the directory is the whole world.
-    if clean.split(['/', '\\']).any(|part| part == "..") {
-        anyhow::bail!("note path may not escape the vault");
+    // Absolute-path rejection comes FIRST and lexically — before any
+    // normalization can launder a hostile shape into a benign-looking
+    // relative one. The leading-slash test covers `//` UNC-style too.
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        anyhow::bail!("note path must be vault-relative, not absolute");
     }
-    Ok(clean.replace('\\', "/"))
+    {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            anyhow::bail!("note path must be vault-relative, not a drive path");
+        }
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            ".." => anyhow::bail!("note path may not escape the vault"),
+            "" => anyhow::bail!("note path contains an empty segment"),
+            "." => {}
+            _ => segments.push(part),
+        }
+    }
+    if segments.is_empty() {
+        anyhow::bail!("note path is empty");
+    }
+    Ok(segments.join("/"))
+}
+
+/// The symlink half of the boundary: lexical validation cannot see a
+/// vault-internal symlink whose TARGET lives outside. Canonicalize the
+/// deepest existing ancestor of the would-be file and require it inside
+/// the canonical root. Best-effort by necessity — a file deep under
+/// not-yet-existing directories carries no symlink — but the check
+/// bites exactly where symlinks can already exist.
+fn ensure_within_root(canonical_root: &Path, file: &Path) -> anyhow::Result<()> {
+    let mut probe = file;
+    loop {
+        if probe.exists() {
+            let canonical = probe.canonicalize()?;
+            if !canonical.starts_with(canonical_root) {
+                anyhow::bail!("note path escapes the vault through a symlink");
+            }
+            return Ok(());
+        }
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent,
+            _ => return Ok(()),
+        }
+    }
 }
 
 fn collect_markdown(root: &Path, dir: &Path, out: &mut Vec<String>) {

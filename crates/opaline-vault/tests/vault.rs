@@ -304,3 +304,136 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
         }
     }
 }
+
+// ── O7-01: path traversal is closed at every public operation ──
+// The vault root is the whole world. These pins use REAL sentinels on
+// a REAL filesystem because the filesystem is the product here — a
+// validator that passes strings but leaks bytes is worse than none.
+
+fn escape_vault(tmp: &tempfile::TempDir) -> opaline_vault::Vault {
+    let root = tmp.path().join("vault");
+    opaline_vault::Vault::open(&root).unwrap()
+}
+
+#[test]
+fn dotdot_read_write_remove_never_touch_the_outside_sentinel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = escape_vault(&tmp);
+    // The sentinel lives one level above the vault root — exactly where
+    // a "../" escape lands.
+    let sentinel = tmp.path().join("outside.md");
+    std::fs::write(&sentinel, "outside secret").unwrap();
+
+    // read must error, never return the sentinel's content.
+    let err = vault.read("../outside").expect_err("dotdot read must be rejected");
+    assert!(err.to_string().contains("escape") || err.to_string().contains("relative"),
+        "the error names the policy: {err}");
+
+    // write must error and create nothing outside.
+    vault.write("../outside_evil", &lesson_note(&[], "injected")).expect_err("dotdot write rejected");
+    assert!(!tmp.path().join("outside_evil.md").exists(), "nothing written outside the vault");
+
+    // remove must error and the sentinel survives untouched.
+    vault.remove("../outside").expect_err("dotdot remove rejected");
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "outside secret", "sentinel intact");
+
+    // Deep traversal chains collapse to the same rejection.
+    for hostile in ["../../outside", "../../../etc/passwd", "a/../../b", "..\\..\\outside"] {
+        assert!(vault.read(hostile).is_err(), "read rejects {hostile}");
+        assert!(vault.remove(hostile).is_err(), "remove rejects {hostile}");
+        assert!(!vault.exists(hostile), "exists is false for {hostile}");
+    }
+}
+
+#[test]
+fn absolute_paths_of_every_dialect_are_rejected_on_every_os() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = escape_vault(&tmp);
+    // Validation is lexical and OS-independent — a vault written on
+    // Windows is read on Linux, so BOTH dialects die on BOTH.
+    for hostile in [
+        "/etc/passwd",
+        "/\\server\\share\\secret",
+        "C:\\Windows\\win.ini",
+        "c:/windows/win.ini",
+        "D:\\x",
+        "\\\\server\\share",
+    ] {
+        assert!(vault.read(hostile).is_err(), "read rejects {hostile}");
+        assert!(vault.write(hostile, &lesson_note(&[], "x")).is_err(), "write rejects {hostile}");
+        assert!(vault.remove(hostile).is_err(), "remove rejects {hostile}");
+        assert!(!vault.exists(hostile), "exists false for {hostile}");
+        assert!(vault.outgoing(hostile).is_err(), "outgoing rejects {hostile}");
+    }
+}
+
+#[test]
+fn malformed_empty_segments_are_rejected_not_healed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = escape_vault(&tmp);
+    for hostile in ["a//b", "/leading", "trailing/", " "] {
+        assert!(vault.read(hostile).is_err(), "read rejects malformed {hostile:?}");
+    }
+    // Dot segments are the one harmless noise — dropped, not rejected.
+    vault.write("lessons/./dotted", &lesson_note(&[], "body")).unwrap();
+    assert!(vault.exists("lessons/dotted"));
+}
+
+#[test]
+fn vault_internal_symlink_escape_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = escape_vault(&tmp);
+    // Outside target with a secret; inside the vault a symlinked
+    // directory pointing at it. Lexical validation is blind to this —
+    // only the canonicalization half can see it.
+    let outside = tmp.path().join("outside_dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.md"), "symlinked secret").unwrap();
+    let link = tmp.path().join("vault").join("linked");
+    std::fs::create_dir_all(tmp.path().join("vault")).unwrap();
+
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    #[cfg(windows)]
+    let linked = {
+        // Directory symlinks need privilege on Windows; junctions do
+        // not. Try the symlink first, fall back to mklink /J — if both
+        // fail the test skips honestly rather than proving nothing.
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_ok() {
+            true
+        } else {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            matches!(status, Ok(s) if s.success()) && link.exists()
+        }
+    };
+    if !linked {
+        eprintln!("OPALINE-SKIP: cannot create symlinks/junctions on this host");
+        return;
+    }
+
+    let err = vault.read("linked/secret").expect_err("symlink escape must be rejected");
+    assert!(err.to_string().contains("symlink") || err.to_string().contains("escape"),
+        "the error names the mechanism: {err}");
+    vault.write("linked/evil", &lesson_note(&[], "x")).expect_err("write through symlink rejected");
+    assert!(!outside.join("evil.md").exists(), "nothing written through the symlink");
+}
+
+#[test]
+fn legitimate_nested_paths_still_work_after_hardening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = escape_vault(&tmp);
+    // The compat half of the pin: hardening must not eat the product.
+    vault.write("procedures/deploy/checklist", &lesson_note(&["ops"], "Ship it.")).unwrap();
+    assert!(vault.exists("procedures/deploy/checklist"));
+    assert!(vault.exists("procedures/deploy/checklist.md"));
+    let note = vault.read("procedures/deploy/checklist").unwrap();
+    assert!(note.body.contains("Ship it"));
+    vault.remove("procedures/deploy/checklist").unwrap();
+    assert!(!vault.exists("procedures/deploy/checklist"));
+}
