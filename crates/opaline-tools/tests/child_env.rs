@@ -33,23 +33,29 @@ async fn env_dump_contains_no_credential_material() {
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = ctx(&tmp);
     let tool = opaline_tools::shell::Shell::default();
+    // The dump goes to a FILE, not stdout: the shell tool's output cap
+    // exists precisely because child output is unbounded, and a CI
+    // runner's environment is enormous — alphabetically late variables
+    // (OPALINE_*) never make it into the capped head. Redirect semantics
+    // are the one shape cmd and sh share exactly.
     let out = tool
-        .execute(json!({"command": "env", "timeout_ms": 10000}), &mut ctx)
+        .execute(json!({"command": "env > envdump.txt", "timeout_ms": 10000}), &mut ctx)
         .await
         .unwrap();
-    assert!(!out.is_error, "env command runs: {}", out.content);
+    assert!(!out.is_error, "env redirect runs: {}", out.content);
+    let content = std::fs::read_to_string(tmp.path().join("envdump.txt")).expect("the dump file exists");
 
     assert!(
-        !out.content.contains("sk-test-REAL-987654321"),
+        !content.contains("sk-test-REAL-987654321"),
         "the child's env dump carries NO credential material — pre-scrub this exact test fails: {}",
-        out.content
+        content
     );
     assert!(
-        !out.content.contains("OPALINE_TESTSCRUB_API_KEY"),
+        !content.contains("OPALINE_TESTSCRUB_API_KEY"),
         "even the NAME is absent — the variable does not exist for the child at all"
     );
     assert!(
-        out.content.contains("harmless-value"),
+        content.contains("harmless-value"),
         "non-secret variables survive: scrubbing is credential-shaped, not blanket destruction"
     );
 

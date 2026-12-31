@@ -14,6 +14,18 @@ fn action(name: &str, command: &str, mode: &str) -> RunAction {
     }
 }
 
+/// A process that stays alive for about a minute on EVERY platform.
+/// `ping -n` is the count flag only on Windows; on unix `-n` means
+/// numeric-only output and the extra argument becomes a bogus host —
+/// the process exits instantly and every liveness assertion races.
+fn long_runner() -> &'static str {
+    if cfg!(windows) { "ping -n 60 127.0.0.1" } else { "ping -c 60 127.0.0.1" }
+}
+
+fn medium_runner() -> &'static str {
+    if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "ping -c 30 127.0.0.1" }
+}
+
 #[test]
 fn script_output_streams_and_env_arrives() {
     let tmp = tempfile::tempdir().unwrap();
@@ -53,7 +65,7 @@ fn non_concurrent_refuses_second_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let env = script_env(tmp.path(), "ws1", tmp.path(), "main", 4104);
     // A process that stays alive: ping is on both platforms.
-    let a = action("dev", "ping -n 30 127.0.0.1", "non-concurrent");
+    let a = action("dev", medium_runner(), "non-concurrent");
     let mut table = RunTable::default();
     table.start(&a, tmp.path(), env.clone()).unwrap();
     assert_eq!(table.active_names(), vec!["dev".to_string()]);
@@ -68,7 +80,7 @@ fn non_concurrent_refuses_second_copy() {
 fn stop_kills_long_runner() {
     let tmp = tempfile::tempdir().unwrap();
     let env = script_env(tmp.path(), "ws1", tmp.path(), "main", 4105);
-    let a = action("dev", "ping -n 60 127.0.0.1", "");
+    let a = action("dev", long_runner(), "");
     let mut table = RunTable::default();
     let key = table.start(&a, tmp.path(), env).unwrap();
     assert_eq!(table.active_names().len(), 1);
@@ -87,7 +99,7 @@ fn stop_kills_long_runner() {
 fn parallel_instances_coexist_and_stop_independently() {
     let tmp = tempfile::tempdir().unwrap();
     let env = script_env(tmp.path(), "ws1", tmp.path(), "main", 4106);
-    let a = action("dev", "ping -n 60 127.0.0.1", "");
+    let a = action("dev", long_runner(), "");
     let mut table = RunTable::default();
 
     let first = table.start(&a, tmp.path(), env.clone()).unwrap();
