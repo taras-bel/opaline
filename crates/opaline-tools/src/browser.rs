@@ -450,7 +450,7 @@ mod drain_tests {
                 bin,
                 vec![
                     "-c".into(),
-                    "head -c 200000 /dev/zero | tr '\0' 'x'".into(),
+                    "head -c 200000 /dev/zero | tr '\\0' 'x'".into(),
                 ],
             ))
         }
@@ -488,7 +488,7 @@ mod drain_tests {
         // block the writer, and memory stays bounded by the cap.
         #[cfg(not(windows))]
         {
-            args[1] = "head -c 6000000 /dev/zero | tr '\0' 'y'".into();
+            args[1] = "head -c 6000000 /dev/zero | tr '\\0' 'y'".into();
         }
         #[cfg(windows)]
         {
