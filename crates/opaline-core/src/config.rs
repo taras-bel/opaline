@@ -110,6 +110,33 @@ pub fn trusted_output_servers_from_user_config() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Hosts the user cleared as trusted outbound destinations
+/// (`security.egress_trusted_destinations` — exact host strings,
+/// lowercase, no scheme/port). Secret carriage to these hosts is the
+/// user's own infrastructure's business; everything not on this list
+/// gets the full exfiltration verdict. Same mirror-read discipline as
+/// the other security keys.
+pub fn egress_trusted_destinations_from_user_config() -> Vec<String> {
+    let text = match std::fs::read_to_string(config_dir().join("config.json")) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    root.get("security")
+        .and_then(|s| s.get("egress_trusted_destinations"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str())
+                .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn deserialize_sandbox_policy<'de, D>(deserializer: D) -> Result<opaline_tools::SandboxPolicy, D::Error>
 where
     D: serde::Deserializer<'de>,

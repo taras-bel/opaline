@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod agent_profiles;
+pub mod exfil;
 pub mod config;
 pub mod hooks;
 pub mod delegate;

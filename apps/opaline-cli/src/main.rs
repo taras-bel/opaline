@@ -1648,6 +1648,14 @@ async fn run(
     // counter. Everything else (engine, handler, hooks, vault-armed
     // prompt) is shared verbatim: delegation must not weaken the control
     // plane nor disarm the memory.
+    // The outbound exfiltration guard (O6-07): declared credentials from
+    // the environment + a per-session canary embedded in the prompt — the
+    // honeytoken needs no model cooperation: leaks carry it regardless.
+    // Must precede prompt composition: the canary rides inside prompt_extra.
+    let exfil_ctx = opaline_core::exfil::exfil_context_from_environment();
+    if let Some(canary) = exfil_ctx.canary.clone() {
+        prompt_extra = format!("{}\n{}", opaline_core::exfil::canary_prompt_line(&canary), prompt_extra);
+    }
     let mut system_prompt = if freehand { opaline_core::prompt::freehand_prompt().to_string() } else { format!("{}{}", opaline_core::prompt::system_prompt(*mode), prompt_extra) };
     let engine = PermissionEngine::new(*mode);
     // Plan mode's mechanical distinction: exactly one writable file — the
@@ -1662,6 +1670,7 @@ async fn run(
     // explicit user config means everything attacker-influenceable
     // rides framed, which is the correct strict default.
     let trusted_out = opaline_core::config::trusted_output_servers_from_user_config();
+    let egress_trusted = opaline_core::config::egress_trusted_destinations_from_user_config();
     if let Some((driver_ref, ward_ref)) = &mentor_refs {
         if freehand {
             anyhow::bail!("mentor arrangement contradicts the freehand profile — one shell tool is the measurement");
@@ -1758,7 +1767,9 @@ async fn run(
             .with_auto_compact(false)
             .with_hooks(hooks.clone())
             .with_context_window_opt(context_bytes)
-            .with_trusted_output_servers(trusted_out.clone());
+            .with_trusted_output_servers(trusted_out.clone())
+            .with_exfil_context(exfil_ctx.clone())
+            .with_egress_trusted_destinations(egress_trusted.clone());
             opaline_core::duo::DuoSide { runtime: Arc::new(runtime), author, label: model.to_string() }
         };
         let side_a = mk_side(provider_a, &model_a, "a", ctx_a);
@@ -1778,6 +1789,8 @@ async fn run(
         )
         .with_hooks(hooks)
         .with_trusted_output_servers(trusted_out.clone())
+        .with_exfil_context(exfil_ctx.clone())
+        .with_egress_trusted_destinations(egress_trusted.clone())
         .with_transcript_editing(freehand)
         // Editable history INSTEAD of forced compaction is the thesis —
         // enabling one while keeping the other is two gardeners, one plot.

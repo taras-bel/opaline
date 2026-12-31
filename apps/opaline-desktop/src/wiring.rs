@@ -579,6 +579,14 @@ impl OpalineApp {
                     let studio = crate::studio_view::studio_prompt_for(std::path::Path::new(&workspace_path))
                         .map(|p| format!("{p}\n\n---\n\n"))
                         .unwrap_or_default();
+                    // Outbound exfiltration guard (O6-07) — same discipline as the CLI:
+                    // environment-declared credentials, per-session canary in the prompt.
+                    let exfil_ctx = opaline_core::exfil::exfil_context_from_environment();
+                    if let Some(canary) = exfil_ctx.canary.clone() {
+                        prompt_extra = format!("{}
+{}", opaline_core::exfil::canary_prompt_line(&canary), prompt_extra);
+                    }
+                    let egress_trusted = opaline_core::config::egress_trusted_destinations_from_user_config();
                     let mut full_prompt = format!("{studio}{}{}", opaline_core::prompt::system_prompt(self.mode), prompt_extra);
                     if let Some(m) = mentor {
                         tools.push(Arc::new(opaline_core::mentor::ConsultMentorTool::new(m)));
@@ -697,6 +705,8 @@ impl OpalineApp {
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
                             .with_hooks(hooks.clone())
                             .with_trusted_output_servers(trusted_out.clone())
+                            .with_exfil_context(exfil_ctx.clone())
+                            .with_egress_trusted_destinations(egress_trusted.clone())
                             .with_context_window_opt(context_bytes);
                             opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
                         };
@@ -721,6 +731,8 @@ impl OpalineApp {
                             .with_effort(if effort.is_empty() { None } else { Some(effort.clone()) })
                             .with_hooks(hooks)
                             .with_trusted_output_servers(trusted_out.clone())
+                            .with_exfil_context(exfil_ctx.clone())
+                            .with_egress_trusted_destinations(egress_trusted.clone())
                             .with_context_window_opt(driver_ctx),
                         );
                         wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })
