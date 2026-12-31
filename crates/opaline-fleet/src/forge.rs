@@ -124,23 +124,34 @@ impl GitHubForge {
     /// CI rollup for a SHA: check-runs when the repo uses actions, the
     /// legacy combined status otherwise. "success" only means everything
     /// green — a single failure dominates, pending dominates neutrality.
+    /// Empty means UNKNOWN, and unknown must never read as green: the
+    /// ship lane treats it as wait — O8-30 exists because the first
+    /// version merged red legacy CI as if it were success.
     async fn checks_rollup(&self, sha: &str) -> anyhow::Result<String> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/commits/{sha}/check-runs")))
-            .bearer_auth(&self.token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Ok(String::new());
-        }
-        let body: serde_json::Value = resp.json().await?;
-        let runs = body["check_runs"].as_array();
+        // Check-runs paginate at 30 by default — a repo with more checks
+        // than the first page carried used to evaluate a PARTIAL rollup
+        // where the failure simply never appeared. 100 per page, walk to
+        // the short page.
+        let mut any = false;
         let mut any_pending = false;
         let mut any_failure = false;
-        let mut any = false;
-        if let Some(runs) = runs {
+        let mut page = 1u32;
+        let mut runs_api_failed = false;
+        loop {
+            let resp = self
+                .client
+                .get(self.url(&format!("/commits/{sha}/check-runs?per_page=100&page={page}")))
+                .bearer_auth(&self.token)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                runs_api_failed = true;
+                break;
+            }
+            let body: serde_json::Value = resp.json().await?;
+            let empty_page = Vec::new();
+            let runs = body["check_runs"].as_array().unwrap_or(&empty_page);
             for run in runs {
                 any = true;
                 let status = run["status"].as_str().unwrap_or("");
@@ -149,6 +160,41 @@ impl GitHubForge {
                     any_pending = true;
                 } else if !matches!(conclusion, "success" | "neutral" | "skipped") {
                     any_failure = true;
+                }
+            }
+            if runs.len() < 100 {
+                break;
+            }
+            page += 1;
+            // Paranoia bound: 5000 checks on one commit is not a real
+            // repository, it is a misbehaving server — and a rollup that
+            // paginates forever never answers at all.
+            if page > 50 {
+                break;
+            }
+        }
+        if !any && !runs_api_failed {
+            // Legacy commit-status CI is invisible to the check-runs API —
+            // falling back is not optional, or every legacy repo reads as
+            // "no CI" and "no CI" must never merge as green either way.
+            let resp = self
+                .client
+                .get(self.url(&format!("/commits/{sha}/status")))
+                .bearer_auth(&self.token)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?;
+            if resp.status().is_success() {
+                let body: serde_json::Value = resp.json().await?;
+                let total = body["total_count"].as_u64().unwrap_or(0);
+                if total > 0 {
+                    any = true;
+                    match body["state"].as_str().unwrap_or("") {
+                        "success" => {}
+                        "pending" => any_pending = true,
+                        // "error" | "failure" both dominate.
+                        _ => any_failure = true,
+                    }
                 }
             }
         }
@@ -301,5 +347,115 @@ mod tests {
     fn github_urls_compose() {
         let forge = GitHubForge::new("https://api.github.com/", "octo/hello", "t");
         assert_eq!(forge.url("/pulls"), "https://api.github.com/repos/octo/hello/pulls");
+    }
+
+    // ── O8-30 regression locks, against a mock HTTP server answering
+    // GitHub-shaped JSON. Mocking OUR half of a spec-defined wire is the
+    // sanctioned shape; the caprices live in production verification.
+
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// Serve GitHub-flavored responses: the handler receives the request
+    /// path+query and answers the canned JSON for it. One thread per
+    /// connection; the listener dies with the test process.
+    fn mock_github(respond: impl Fn(&str) -> (u16, String) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                // Drain headers; body length is irrelevant for GETs.
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = respond(&path);
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    fn forge_at(base: &str) -> GitHubForge {
+        GitHubForge::new(base, "octo/hello", "t")
+    }
+
+    #[tokio::test]
+    async fn legacy_status_failure_surfaces_when_check_runs_are_empty() {
+        let base = mock_github(|path| {
+            if path.contains("/check-runs") {
+                (200, r#"{"total_count":0,"check_runs":[]}"#.to_string())
+            } else if path.contains("/status") {
+                (200, r#"{"state":"failure","total_count":2,"statuses":[{},{}]}"#.to_string())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let rollup = forge_at(&base).checks_rollup("deadbeef").await.unwrap();
+        assert_eq!(rollup, "failure", "red legacy CI is failure — the pre-fallback code merged it as green");
+    }
+
+    #[tokio::test]
+    async fn check_runs_paginate_past_the_first_page() {
+        let base = mock_github(|path| {
+            if path.contains("&page=1") {
+                // Exactly 100 success runs — a full page, so the rollup
+                // must ask for page 2, where the failure lives.
+                let runs: Vec<String> = (0..100)
+                    .map(|_| r#"{"status":"completed","conclusion":"success"}"#.to_string())
+                    .collect();
+                (200, r#"{"total_count":101,"check_runs":["#.to_string() + &runs.join(",") + "]}")
+            } else if path.contains("&page=2") {
+                (200, r#"{"total_count":101,"check_runs":[{"status":"completed","conclusion":"failure"}]}"#.to_string())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let rollup = forge_at(&base).checks_rollup("deadbeef").await.unwrap();
+        assert_eq!(rollup, "failure", "a failure on page 2 dominates — the unpaginated code never saw it");
+    }
+
+    #[tokio::test]
+    async fn no_ci_anywhere_is_unknown_not_success() {
+        let base = mock_github(|path| {
+            if path.contains("/check-runs") {
+                (200, r#"{"total_count":0,"check_runs":[]}"#.to_string())
+            } else if path.contains("/status") {
+                (200, r#"{"state":"pending","total_count":0,"statuses":[]}"#.to_string())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let rollup = forge_at(&base).checks_rollup("deadbeef").await.unwrap();
+        assert_eq!(rollup, "", "a sha with literally no CI is unknown — and ship treats unknown as wait");
+    }
+
+    #[tokio::test]
+    async fn green_check_runs_still_rollup_success() {
+        let base = mock_github(|path| {
+            if path.contains("/check-runs") {
+                (200, r#"{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}"#.to_string())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let rollup = forge_at(&base).checks_rollup("deadbeef").await.unwrap();
+        assert_eq!(rollup, "success", "the honest green path did not regress");
     }
 }

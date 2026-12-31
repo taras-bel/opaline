@@ -110,7 +110,13 @@ pub fn next_action(state: &ShipState) -> Option<ShipAction> {
             }
             match pr.checks.as_str() {
                 "failure" => Some(ShipAction::FixCi),
-                "success" | "" => {
+                // Empty is UNKNOWN — no CI configured, an API that would
+                // not answer, a legacy system the rollup could not see.
+                // Unknown is not green: the honest answer is the same
+                // "wait" pending already carries, and the merge lane is
+                // reserved for proven success — O8-30 exists because red
+                // legacy CI used to merge through this exact arm.
+                "success" => {
                     if state.ahead > 0 || state.never_pushed {
                         // Newer commits than the PR knows — push first.
                         Some(ShipAction::CommitPush)
@@ -338,6 +344,15 @@ mod tests {
     fn pending_ci_offers_nothing() {
         let s = state(|s| s.pr = pr("pending"));
         assert_eq!(next_action(&s), None, "the honest answer is wait");
+    }
+
+    #[test]
+    fn unknown_ci_offers_nothing_either() {
+        // O8-30 regression lock: empty checks mean UNKNOWN — no CI
+        // configured, or a legacy system the rollup cannot see — and
+        // unknown merged as green through this exact arm before the fix.
+        let s = state(|s| s.pr = pr(""));
+        assert_eq!(next_action(&s), None, "unknown is never green — it is the same wait pending carries");
     }
 
     #[test]
