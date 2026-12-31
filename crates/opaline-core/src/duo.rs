@@ -232,11 +232,23 @@ impl DuoOrchestrator {
         // closes — input mid-cycle lands in the blackboard directly
         // (both sides read it in their next projections), input at the
         // boundary opens new work.
+        // A steer-close carries its own continuation: the redirecting
+        // words are already persisted in the blackboard, so the next
+        // cycle must NOT wait for input — waiting would strand the
+        // steering the interruption was performed FOR.
+        let mut resume_without_input = false;
         loop {
-            let first = match inbox.recv().await {
-                Some(input) => input,
-                None => return Ok(()), // channel closed — the app is done with us
-            };
+            if !resume_without_input {
+                let first = match inbox.recv().await {
+                    Some(input) => input,
+                    None => return Ok(()), // channel closed — the app is done with us
+                };
+                self.persist_user(&sessions, &session_id, first)?;
+                while let Ok(extra) = inbox.try_recv() {
+                    self.persist_user(&sessions, &session_id, extra)?;
+                }
+            }
+            resume_without_input = false;
             // A set flag at the input boundary is a STALE Stop — pressed
             // while the driver was parked, when there was no work in
             // flight to interrupt. Dying here used to drop the user's
@@ -244,13 +256,18 @@ impl DuoOrchestrator {
             // failing silently after. The solo driver's answer is the
             // mirror this copies: clear the flag at the start of new work.
             interrupt.store(false, Ordering::SeqCst);
-            self.persist_user(&sessions, &session_id, first)?;
-            while let Ok(extra) = inbox.try_recv() {
-                self.persist_user(&sessions, &session_id, extra)?;
-            }
 
-            self.work_cycle(&sessions, &session_id, &prompt_a, &prompt_b, &mut inbox, &interrupt, &events)
+            let end = self
+                .work_cycle(&sessions, &session_id, &prompt_a, &prompt_b, &mut inbox, &interrupt, &events)
                 .await?;
+            if end == CycleEnd::Steered {
+                // The interruption consumed no input: the steering text
+                // reached the blackboard through the forwarder while the
+                // turns were closing. Re-enter work immediately — the
+                // sides re-project with the user's words inside.
+                resume_without_input = true;
+                interrupt.store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -265,6 +282,22 @@ impl DuoOrchestrator {
         Ok(())
     }
 
+}
+
+/// How a work cycle closed — drive needs the distinction because two of
+/// the causes re-enter work differently: Steered re-opens immediately
+/// (the redirecting words are already in the blackboard, waiting for
+/// input would strand them), everything else returns to waiting for the
+/// human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CycleEnd {
+    Consensus,
+    Budget,
+    Interrupted,
+    Steered,
+}
+
+impl DuoOrchestrator {
     /// One work cycle: both sides run CONCURRENTLY until consensus, the
     /// move budget, or interruption. The orchestrator supervises — it
     /// owns the inbox (user speech lands in the blackboard the moment it
@@ -278,7 +311,7 @@ impl DuoOrchestrator {
         inbox: &mut mpsc::UnboundedReceiver<UserInput>,
         interrupt: &Arc<AtomicBool>,
         events: &mpsc::UnboundedSender<RuntimeEvent>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<CycleEnd> {
         let state = Arc::new(PairState {
             proposals: Mutex::new((None, None)),
             moves: AtomicUsize::new(0),
@@ -333,6 +366,14 @@ impl DuoOrchestrator {
         // turn ends first) — here we only watch the flags they set.
         let cycle_close: Option<String>;
         let mut inbox_open = true;
+        // Steering is interruption in duo: there is no single active turn
+        // to inject into (two run concurrently), so the honest mechanism
+        // is the shared one — the user's words land in the blackboard AND
+        // the in-flight turns close interrupted at their next iteration
+        // boundary, tool pairs honest. The cycle then re-opens with the
+        // steering already projected. Queue-mode input does NOT interrupt:
+        // it waits in the blackboard for the next natural boundary.
+        let mut steered = false;
         loop {
             // Consensus is checked BEFORE the interrupt flag on purpose:
             // the consensus path sets both (the interrupt is how the
@@ -361,7 +402,30 @@ impl DuoOrchestrator {
             if inbox_open {
                 match tokio::time::timeout(std::time::Duration::from_millis(250), inbox.recv()).await {
                     Ok(Some(input)) => {
-                        let _ = forwarder_tx.send(input);
+                        // Synchronous persistence BEFORE anything else:
+                        // the forwarder task used to carry this write and
+                        // died on the interrupt flag with the steering
+                        // text unwritten — a race between the channel
+                        // roundtrip and the very flag the steer sets.
+                        // SQLite insert cost here is noise against an
+                        // inference turn, and correctness is the point:
+                        // the words must exist on the board BEFORE the
+                        // interruption they cause, or the re-opened cycle
+                        // finds nothing fresh and the steering is lost.
+                        let steer = matches!(input.mode, crate::agent::InputMode::Steer);
+                        let msg = if input.images.is_empty() {
+                            opaline_providers::Message::user(input.text)
+                        } else {
+                            opaline_providers::Message::user_with_images(input.text, input.images)
+                        };
+                        let seq = sessions.next_turn_seq(session_id).unwrap_or(0);
+                        if sessions.append_message_authored(session_id, seq, &msg, "user").is_ok() {
+                            activity.notify_waiters();
+                        }
+                        if steer {
+                            steered = true;
+                            interrupt.store(true, Ordering::SeqCst);
+                        }
                     }
                     Ok(None) => {
                         inbox_open = false;
@@ -391,6 +455,7 @@ impl DuoOrchestrator {
         match cycle_close.as_deref() {
             Some("consensus") => {
                 let _ = events.send(RuntimeEvent::SystemNote("консенсус — работа завершена обеими".into()));
+                Ok(CycleEnd::Consensus)
             }
             Some("budget") => {
                 let note = opaline_providers::Message::user(format!(
@@ -398,14 +463,21 @@ impl DuoOrchestrator {
                     self.max_moves
                 ));
                 let seq = sessions.next_turn_seq(session_id).unwrap_or(0);
-                let _ = sessions.append_message_authored(session_id, seq, &note, "");
+                let _ = sessions.append_message_authored(session_id, seq, &note, "harness");
                 let _ = events.send(RuntimeEvent::SystemNote("лимит ходов — работа остановлена оркестратором".into()));
+                Ok(CycleEnd::Budget)
+            }
+            _ if steered => {
+                // Not RuntimeEvent::Interrupted — work is not stopping,
+                // it is redirecting. The next cycle opens immediately.
+                let _ = events.send(RuntimeEvent::SystemNote("перенаправление — ходы прерваны, работа продолжается с учётом ваших слов".into()));
+                Ok(CycleEnd::Steered)
             }
             _ => {
                 let _ = events.send(RuntimeEvent::Interrupted);
+                Ok(CycleEnd::Interrupted)
             }
         }
-        Ok(())
     }
 
     /// Launch one side's working loop as a tokio task. The loop is the
@@ -585,22 +657,7 @@ impl DuoOrchestrator {
                     // it is not a reason to spend inference.
                     let fresh: bool = {
                         let lock = sessions.store().lock();
-                        lock.query_row(
-                            "SELECT EXISTS(
-                                SELECT 1 FROM messages m
-                                WHERE m.session_id = ?1 AND m.id > ?2 AND (
-                                    m.author = 'user'
-                                    OR (m.author != ?3 AND m.author != '' AND m.author != 'user'
-                                        AND EXISTS (
-                                            SELECT 1 FROM turns t
-                                            WHERE t.session_id = m.session_id AND t.seq = m.turn_seq AND t.status != 'running'
-                                        ))
-                                )
-                            )",
-                            rusqlite::params![session_id, watermark_id, author],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false)
+                        blackboard_has_freshness(&lock, &session_id, watermark_id, &author)
                     };
                     if fresh {
                         break;
@@ -617,7 +674,12 @@ impl DuoOrchestrator {
                             "[opaline] обе напарницы молчат. Если работа не закончена — продолжи её; если закончена и проверена — вызови propose_done. Не жди напарницу: она ждёт тебя.".to_string(),
                         );
                         let seq = sessions.next_turn_seq(&session_id).unwrap_or(0);
-                        let _ = sessions.append_message_authored(&session_id, seq, &note, "");
+                        // Harness-authored, not "": the empty author was
+                        // invisible to the freshness SQL on both branches,
+                        // so the partner — the side this note exists to
+                        // wake — never counted it and slept on to her own
+                        // timeout, acting on stale input as a noise move.
+                        let _ = sessions.append_message_authored(&session_id, seq, &note, "harness");
                         // The note is freshness for the partner too —
                         // a parked mutual wait breaks for BOTH sides,
                         // not just the one whose timeout fired first.
@@ -628,6 +690,38 @@ impl DuoOrchestrator {
             }
         })
     }
+}
+
+/// The one freshness rule, extracted so the regression test pins THE
+/// query the park loop runs — never a drifting copy. `watermark` is the
+/// high-water message id the side has already projected; `author` is the
+/// side itself (its own output never counts). Counts: user speech always,
+/// harness machinery notes always (the deadlock-breaker exists to wake
+/// BOTH sides — an empty author made it invisible on both branches), and
+/// partner speech only from a turn that has CLOSED (half a move is not a
+/// basis for action — waking on one raced the consensus scan).
+fn blackboard_has_freshness(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    watermark_id: i64,
+    author: &str,
+) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM messages m
+            WHERE m.session_id = ?1 AND m.id > ?2 AND (
+                m.author = 'user' OR m.author = 'harness'
+                OR (m.author != ?3 AND m.author != '' AND m.author != 'user' AND m.author != 'harness'
+                    AND EXISTS (
+                        SELECT 1 FROM turns t
+                        WHERE t.session_id = m.session_id AND t.seq = m.turn_seq AND t.status != 'running'
+                    ))
+            )
+        )",
+        rusqlite::params![session_id, watermark_id, author],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
 }
 
 /// Inspect what a move added: was `propose_done` the FINAL tool call of
@@ -682,6 +776,78 @@ mod tests {
             role: Role::Assistant,
             parts: vec![Part::ToolCall { id: "x".into(), name: name.into(), arguments: args }],
         }
+    }
+
+    /// O5-03 regression pin: the deadlock-breaker note must be freshness
+    /// for BOTH parked sides. Before the fix it was written with an empty
+    /// author — invisible on every branch of the freshness SQL — so the
+    /// partner it existed to wake slept on to her own timeout and then
+    /// acted on stale input as a noise move. Pins the exact query the
+    /// park loop runs, not a copy.
+    #[test]
+    fn harness_notes_are_freshness_for_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opaline_storage::Store::open(dir.path()).unwrap();
+        let sessions = crate::session::SessionStore::new(store);
+        sessions.create_session("duo-t", "w", "m", "full-auto").unwrap();
+
+        let user_msg = Message::user("build the frame".to_string());
+        sessions.append_message_authored("duo-t", 1, &user_msg, "user").unwrap();
+        let watermark: i64 = sessions
+            .store()
+            .lock()
+            .query_row("SELECT COALESCE(MAX(id),0) FROM messages", [], |r| r.get(0))
+            .unwrap();
+
+        // The deadlock-breaker shape: harness-authored machinery note.
+        let note = Message::user("[opaline] обе напарницы молчат".to_string());
+        sessions.append_message_authored("duo-t", 2, &note, "harness").unwrap();
+
+        let lock = sessions.store().lock();
+        assert!(
+            blackboard_has_freshness(&lock, "duo-t", watermark, "a"),
+            "the note must wake side a — the side whose timeout did NOT fire"
+        );
+        assert!(
+            blackboard_has_freshness(&lock, "duo-t", watermark, "b"),
+            "the note must wake side b — freshness is for both, per the design comment"
+        );
+        drop(lock);
+
+        // The pre-fix shape stays dead: an empty-author note is invisible
+        // to both branches, by construction. Watermark past the harness
+        // row first so ONLY the empty-author row can count.
+        let after_harness: i64 = sessions
+            .store()
+            .lock()
+            .query_row("SELECT COALESCE(MAX(id),0) FROM messages WHERE author = 'harness'", [], |r| r.get(0))
+            .unwrap();
+        assert!(after_harness > watermark, "test wiring: the harness row exists above the first watermark");
+        let note2 = Message::user("[opaline] legacy empty-author note".to_string());
+        sessions.append_message_authored("duo-t", 3, &note2, "").unwrap();
+        {
+            let lock = sessions.store().lock();
+            assert!(
+                !blackboard_has_freshness(&lock, "duo-t", after_harness, "a"),
+                "an empty-author note is NOT freshness — the bug shape stays impossible"
+            );
+        }
+
+        // The negative pins that make the rule honest: partner speech
+        // mid-turn (no CLOSED turn row exists for seq 4) never counts,
+        // for either side's perspective.
+        let own = Message::user("alpha speaking".to_string());
+        sessions.append_message_authored("duo-t", 4, &own, "a").unwrap();
+        let lock = sessions.store().lock();
+        assert!(
+            !blackboard_has_freshness(&lock, "duo-t", after_harness, "a"),
+            "own output never counts for the side itself"
+        );
+        assert!(
+            !blackboard_has_freshness(&lock, "duo-t", after_harness, "b"),
+            "partner speech without a closed turn row is half a move — never a basis for action"
+        );
+        drop(lock);
     }
 
     /// The flare counts when it stands alone as the final action.

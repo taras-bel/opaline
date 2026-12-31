@@ -324,6 +324,55 @@ mod tests {
         assert!(text.contains("the file looks right"), "her words: {text}");
     }
 
+    /// O5-03 wire-legality pin: the concurrent blackboard interleaves
+    /// partner speech BETWEEN one side's assistant(ToolCall) and its
+    /// tool_result — the rows are independent inserts in one SQLite, so
+    /// this ordering is not exotic but Tuesday. The projection folds the
+    /// partner's move into a user block, which lands mid-batch; strict
+    /// wire families (OpenAI: tool results must immediately follow the
+    /// call) answer 400. The pin: after normalize_for_wire the transcript
+    /// is grammatical — no violations, content preserved.
+    #[test]
+    fn partner_speech_mid_tool_round_normalizes_to_a_legal_wire() {
+        let transcript = vec![
+            authored(Message::user("fix it"), "user"),
+            authored(assistant_call("write_file", serde_json::json!({"path": "x.rs"})), "a"),
+            // The partner's move lands here — mid-round, before the result.
+            authored(assistant_text("I checked the wiring meanwhile"), "b"),
+            authored(tool_result("written ok"), "a"),
+        ];
+        let projected = project_for(&transcript, "a", "glm", 1_000_000);
+
+        // Sanity on the shape under test: the partner block really did
+        // land between the call and its result — otherwise the pin tests
+        // nothing.
+        let roles: Vec<Role> = projected.iter().map(|m| m.role).collect();
+        let call_pos = roles.iter().position(|r| matches!(r, Role::Assistant)).expect("own call present");
+        let result_pos = roles.iter().position(|r| matches!(r, Role::Tool)).expect("own result present");
+        assert!(
+            roles[call_pos + 1..result_pos].iter().any(|r| matches!(r, Role::User)),
+            "the interleave exists in the projection: user-role partner speech between call and result — {roles:?}"
+        );
+
+        let normalized = opaline_providers::normalize_for_wire(&projected);
+        let violations = opaline_providers::validate_wire_grammar(&normalized);
+        assert!(
+            violations.is_empty(),
+            "strict providers would 400 this transcript — normalization must repair the interleave: {violations:?}"
+        );
+        // Content honesty: the partner's words survived the reorder —
+        // normalization moves messages, never rewrites them.
+        let all_text: String = normalized
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(all_text.contains("I checked the wiring meanwhile"), "partner speech preserved: {all_text}");
+    }
+
     /// The human's voice is distinct from the partner's — both ride the
     /// user role, and without the prefix the model cannot tell who pays.
     #[test]

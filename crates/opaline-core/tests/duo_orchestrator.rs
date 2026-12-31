@@ -72,6 +72,12 @@ struct ScriptedSide {
     /// barrier releases and the machine proceeds.
     first_barrier: Option<Arc<tokio::sync::Barrier>>,
     barrier_used: Mutex<bool>,
+    /// When set, the FIRST completion waits for this notify before
+    /// answering — the test holds a turn genuinely in flight while it
+    /// steers, then releases. The interruption must land at the next
+    /// iteration boundary, never mid-byte.
+    first_gate: Option<Arc<tokio::sync::Notify>>,
+    gate_used: Mutex<bool>,
 }
 
 impl ScriptedSide {
@@ -112,6 +118,20 @@ impl opaline_providers::Provider for ScriptedSide {
             if should_wait {
                 // Hold the completion until the partner arrives at hers.
                 barrier.wait().await;
+            }
+        }
+        if let Some(gate) = &self.first_gate {
+            let should_wait = {
+                let mut used = self.gate_used.lock().unwrap();
+                if !*used {
+                    *used = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_wait {
+                gate.notified().await;
             }
         }
         let mut log = self.log.lock().unwrap();
@@ -155,6 +175,8 @@ fn scripted(script: Vec<Vec<ProviderEvent>>) -> Arc<ScriptedSide> {
         log: Mutex::new(SideLog::default()),
         first_barrier: None,
         barrier_used: Mutex::new(false),
+        first_gate: None,
+        gate_used: Mutex::new(false),
     })
 }
 
@@ -211,6 +233,8 @@ async fn both_sides_work_simultaneously_then_reach_consensus() {
         log: Mutex::new(SideLog::default()),
         first_barrier: Some(barrier.clone()),
         barrier_used: Mutex::new(false),
+        first_gate: None,
+        gate_used: Mutex::new(false),
     });
     // Both sides: barrier-gated work move, then a proposal move (flare +
     // closing words — the flare is a tool, the turn continues after it).
@@ -529,6 +553,159 @@ async fn stop_during_park_does_not_eat_the_next_message() {
     // first cycle's work — the driver is alive, not a corpse.
     let calls = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
     assert!(calls >= 3, "the driver never processed the post-Stop message: {calls} completions");
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+fn echo_call(id: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ToolCallStart { index: 0, id: id.into(), name: "echo".into() },
+        ProviderEvent::ToolCallArgsDelta { index: 0, delta: serde_json::json!({"text": "x"}).to_string() },
+        ProviderEvent::ToolCallEnd { index: 0 },
+        ProviderEvent::Done { stop_reason: "tool_use".into() },
+    ]
+}
+
+/// O5-03: steering in duo is interruption, not injection. There is no
+/// single active turn to inject into — two run concurrently — so the
+/// user's words land in the blackboard AND the in-flight turns close
+/// interrupted at the iteration boundary; the cycle then re-opens with
+/// the steering already inside the projection. Before the fix the words
+/// waited out the whole turn (up to 100 iterations) — the human paid
+/// for a direction the machine never took. Pin: the in-flight turn
+/// closes interrupted, the machine does NOT die, and the very next
+/// projection carries the steering text.
+#[tokio::test]
+async fn steer_mid_turn_interrupts_and_redirects_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-s", "w", "m", "full-auto").unwrap();
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    // Script shape is load-bearing: EVERY move of both sides ends in a
+    // standing proposal (propose completion, then closing words — the
+    // final tool-calling message is the sole propose_done). The dry-
+    // script alternative livelocks: noise moves are legitimate freshness
+    // for the partner, whose noise answer is freshness back — an infinite
+    // ping-pong the consensus never closes, and any fixed-position
+    // proposal entries are consumed in the first cycle's death throes
+    // (the steer text IS freshness and wakes the parked side before the
+    // cycle finishes closing). All-proposal scripts make withdrawal
+    // structurally impossible, so consensus is a pure function of both
+    // sides having moved once after the steer.
+    let propose_pair = || {
+        let mut entries = Vec::new();
+        for _ in 0..20 {
+            entries.push(propose_done("aligned with the redirect"));
+            entries.push(text_end("aligned, nothing remains"));
+        }
+        entries
+    };
+    let b_provider = Arc::new(ScriptedSide {
+        script: Mutex::new({
+            let mut v = vec![echo_call("e1")];
+            v.extend(propose_pair());
+            v
+        }),
+        log: Mutex::new(SideLog::default()),
+        first_barrier: None,
+        barrier_used: Mutex::new(false),
+        first_gate: Some(gate.clone()),
+        gate_used: Mutex::new(false),
+    });
+    let a = scripted(propose_pair());
+
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b_provider.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 30).with_park_timeout(2);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-s".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("build the frame together");
+
+    // The controlled race, made deterministic: beta's first completion
+    // is held at the gate, so she can neither propose nor finish before
+    // the steer lands — consensus in cycle 1 is impossible. Steer FIRST,
+    // then watch the blackboard: the supervisor writes user input
+    // synchronously BEFORE setting the interrupt flag, so observed
+    // persistence plus a grace pause guarantees the flag is set before
+    // the gate releases. No ordering the test depends on is left to
+    // scheduling.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    control.send("stop building the frame — paint it blue instead");
+    let steer_seen_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let persisted: bool = store.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 'duo-s' AND author = 'user' AND parts LIKE '%paint it blue%')",
+            [],
+            |r| r.get(0),
+        ).unwrap_or(false);
+        if persisted {
+            break;
+        }
+        assert!(std::time::Instant::now() < steer_seen_deadline, "the steering text never reached the blackboard");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Persistence is program-ordered before the interrupt store; a short
+    // grace covers the gap between them with orders of magnitude to spare.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    gate.notify_waiters();
+
+    // The redirect note proves the steer path closed the cycle as
+    // Steered rather than Interrupted.
+    let redirected = wait_for(&mut events_rx, 15, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("перенаправление"))
+    })
+    .await;
+    assert!(redirected, "the steer never closed the cycle as a redirect");
+
+    // The machine lives on: consensus arrives with both proposals standing.
+    let mut trace: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut consensus = false;
+    while std::time::Instant::now() < deadline && !consensus {
+        match events_rx.try_recv() {
+            Ok(ev) => {
+                let desc = format!("{ev:?}");
+                trace.push(desc.chars().take(160).collect());
+                if matches!(ev, opaline_core::RuntimeEvent::SystemNote(ref t) if t.contains("консенсус")) {
+                    consensus = true;
+                }
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    let a_calls = a.log.lock().unwrap().calls;
+    let b_calls = b_provider.log.lock().unwrap().calls;
+    assert!(consensus, "the machine died or stalled after the steer — consensus never arrived. a_completions={a_calls} b_completions={b_calls} events: {trace:#?}");
+
+    // The steering text rode the blackboard into the projections. The
+    // role sketch truncates each message to 24 chars, so the probe is the
+    // message PREFIX — a second `[пользователь]:` entry distinct from the
+    // opening instruction — plus the byte-exact persistence check in the
+    // blackboard itself.
+    let roles = b_provider.log.lock().unwrap().last_roles.clone();
+    let sketch = roles.join(" | ");
+    assert!(
+        sketch.contains("[пользователь]: stop bu"),
+        "the steering message projected to the in-flight side: {sketch}"
+    );
+    let persisted: bool = store.lock().query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = 'duo-s' AND author = 'user' AND parts LIKE '%paint it blue%')",
+        [],
+        |r| r.get(0),
+    ).unwrap_or(false);
+    assert!(persisted, "the steering text persisted to the blackboard byte-exact");
+
+    // Honest interruption, not silent abandonment: at least one turn in
+    // the session closed with the interrupted status — tool pairs closed.
+    let interrupted_turns: i64 = store.lock().query_row(
+        "SELECT COUNT(*) FROM turns WHERE session_id = 'duo-s' AND status = 'interrupted'",
+        [],
+        |r| r.get(0),
+    ).unwrap_or(0);
+    assert!(interrupted_turns >= 1, "the steered turn must close honestly interrupted, not vanish");
 
     drop(control);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
