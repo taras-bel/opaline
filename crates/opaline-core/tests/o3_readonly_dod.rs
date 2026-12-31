@@ -59,10 +59,10 @@ fn skill_activation_record_is_bookkeeping_not_a_write_vector() {
     // file outside `.opaline/` changed and the record is slug-list shaped.
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
-    opaline_skills::record_activation(ws, "some-existing-skill");
+    opaline_skills::record_activation(ws, "test-session", "some-existing-skill");
 
     // the record lives inside .opaline/ runtime territory
-    let record = ws.join(".opaline").join("active-skills.json");
+    let record = ws.join(".opaline").join("active-skills-test-session.json");
     assert!(record.exists(), "the bookkeeping record exists inside .opaline/");
     let content: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();

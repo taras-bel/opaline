@@ -8,25 +8,32 @@ use std::path::{Path, PathBuf};
 /// The activation record lives in the workspace's own `.opaline/` — a
 /// worktree-local fact, not project knowledge — because activation is a
 /// property of THIS conversation, not of the project.
-pub fn activation_file(workspace: &Path) -> PathBuf {
-    workspace.join(".opaline").join("active-skills.json")
+///
+/// O7-05: keyed BY SESSION. The single shared `active-skills.json` meant
+/// every skill ever activated in the workspace punished every future
+/// session with its unmet requires forever, and parallel sessions raced
+/// one read-modify-write file. Per-session files make both impossible:
+/// the contract checks exactly what THIS session promised, and concurrent
+/// sessions never share a write target. The legacy shared file is
+/// deliberately NOT read — its contents were precisely the pollution.
+pub fn activation_file(workspace: &Path, session_id: &str) -> PathBuf {
+    // session ids are filename-shaped in practice; sanitize defensively
+    // anyway because the id is about to become a path component.
+    let safe: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    workspace.join(".opaline").join(format!("active-skills-{safe}.json"))
 }
 
-pub fn record_activation(workspace: &Path, slug: &str) {
-    // O7-05: the read-modify-write used to race unlocked — two parallel
-    // sessions in one workspace interleaved into lost updates, and the
-    // contract record then lied about what fired. The process-wide mutex
-    // covers in-process parallelism (the case that actually happens:
-    // sessions share one runtime), and tmp+rename makes the file itself
-    // atomic — a reader never sees a half-written slug list even if a
-    // crash lands mid-write. Cross-PROCESS writers can still race the
-    // read-modify-write window; the honest per-session redesign (record
-    // in runtime state, file derived) is documented remaining work in
-    // the execution plan, and the atomic write is its prerequisite
-    // either way.
+pub fn record_activation(workspace: &Path, session_id: &str, slug: &str) {
+    // The mutex+atomic discipline stands even though per-session files
+    // removed the cross-session race: two runtimes in ONE process could
+    // still drive the same resumed session.
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let file = activation_file(workspace);
+    prune_stale_activation_files(workspace);
+    let file = activation_file(workspace, session_id);
     let mut slugs: Vec<String> = fs::read_to_string(&file)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -47,11 +54,39 @@ pub fn record_activation(workspace: &Path, slug: &str) {
     }
 }
 
-pub fn activated_slugs(workspace: &Path) -> Vec<String> {
-    fs::read_to_string(activation_file(workspace))
+pub fn activated_slugs(workspace: &Path, session_id: &str) -> Vec<String> {
+    fs::read_to_string(activation_file(workspace, session_id))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
+}
+
+/// Session-keyed records are tiny but accumulate forever without care.
+/// Lazy bounded hygiene: every write prunes siblings older than 7 days.
+/// A session resumed after that long loses its activation memory — an
+/// accepted, documented edge: the alternative is an unbounded directory.
+fn prune_stale_activation_files(workspace: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    prune_activation_files_older_than(workspace, MAX_AGE)
+}
+
+/// Inner, age-parameterized so tests can exercise the scan/name/delete
+/// machinery with a zero threshold instead of backdating mtimes.
+fn prune_activation_files_older_than(workspace: &Path, max_age: std::time::Duration) {
+    let dir = workspace.join(".opaline");
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("active-skills-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Contract check: which mandatory outputs are MISSING in the workspace.
@@ -208,5 +243,61 @@ mod tests {
         let ws = ws_with(&["src/a.rs"]);
         let missing = missing_requires(ws.path(), &["src/[.rs".into()]);
         assert_eq!(missing, vec!["src/[.rs"], "a broken pattern surfaces instead of silently passing");
+    }
+}
+
+#[cfg(test)]
+mod per_session_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_do_not_pollute_each_others_contracts() {
+        // the core O7-05 semantic: what one session promised is never
+        // enforced against another session in the same workspace
+        let ws = tempfile::tempdir().unwrap();
+        record_activation(ws.path(), "session-a", "alpha");
+        record_activation(ws.path(), "session-b", "beta");
+        assert_eq!(activated_slugs(ws.path(), "session-a"), vec!["alpha"]);
+        assert_eq!(activated_slugs(ws.path(), "session-b"), vec!["beta"]);
+        assert!(activated_slugs(ws.path(), "session-never-ran").is_empty());
+    }
+
+    #[test]
+    fn same_session_accumulates_across_activations() {
+        let ws = tempfile::tempdir().unwrap();
+        record_activation(ws.path(), "s", "alpha");
+        record_activation(ws.path(), "s", "beta");
+        record_activation(ws.path(), "s", "alpha"); // dedup
+        assert_eq!(activated_slugs(ws.path(), "s"), vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn session_id_is_sanitized_into_the_filename() {
+        let ws = tempfile::tempdir().unwrap();
+        record_activation(ws.path(), "evil/../session", "alpha");
+        // no traversal: the file is inside .opaline with a sanitized name
+        let names: Vec<String> = std::fs::read_dir(ws.path().join(".opaline"))
+            .unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].starts_with("active-skills-") && !names[0].contains(".."),
+            "sanitized: {names:?}");
+        // and it reads back through the same key
+        assert_eq!(activated_slugs(ws.path(), "evil/../session"), vec!["alpha"]);
+    }
+
+    #[test]
+    fn stale_records_are_pruned_on_write() {
+        // zero threshold: every sibling is stale — exercises the scan,
+        // the active-skills-* name gate and the deletion honestly,
+        // without backdating mtimes through an extra dependency
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(".opaline");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("active-skills-ancient.json"), "[\"old\"]").unwrap();
+        std::fs::write(dir.join("unrelated-state.json"), "{}").unwrap();
+        prune_activation_files_older_than(ws.path(), std::time::Duration::ZERO);
+        assert!(!dir.join("active-skills-ancient.json").exists(), "stale activation record pruned");
+        assert!(dir.join("unrelated-state.json").exists(), "non-activation files untouched");
     }
 }

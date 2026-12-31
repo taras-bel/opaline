@@ -2666,7 +2666,7 @@ async fn run_headless_impl(
     // reported as-is, because enforcement that loops forever is a nag,
     // not a contract.
     if enforce_contracts {
-        let activated = opaline_skills::activated_slugs(&path);
+        let activated = opaline_skills::activated_slugs(&path, &session_id);
         if !activated.is_empty() {
             let skills_dir = opaline_tools::skill::skills_dir_for_workspace(&path, repo_path.as_deref());
             // A scan failure skips enforcement rather than killing the

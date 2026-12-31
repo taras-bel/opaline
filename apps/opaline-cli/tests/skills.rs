@@ -338,9 +338,19 @@ output tail:
     );
     // Mechanical honesty: the activation record is how enforcement knew —
     // verify the chain of facts, not just the outcome.
-    let record = ws_path.join(".opaline").join("active-skills.json");
-    assert!(record.exists(), "the activation record materialized");
-    let slugs = std::fs::read_to_string(&record).unwrap();
+    // O7-05: the record is session-keyed now — glob the one file this
+    // scenario's session produced rather than guessing the session id.
+    let opaline_dir = ws_path.join(".opaline");
+    let records: Vec<_> = std::fs::read_dir(&opaline_dir)
+        .expect("the .opaline dir materialized")
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("active-skills-") && n.ends_with(".json")
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "exactly one session-keyed activation record materialized");
+    let slugs = std::fs::read_to_string(records[0].path()).unwrap();
     assert!(slugs.contains("deps-audit"), "the activation record names the skill: {slugs}");
     println!("== CONTRACT SCENARIO COMPLETE: mandatory output enforced (confrontation: {confronted})");
 }

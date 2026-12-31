@@ -59,10 +59,8 @@ impl Tool for SkillUse {
     }
 
     fn parallel_safe(&self, _args: &Value) -> bool {
-        // record_activation rewrites .opaline/active-skills.json — shared
-        // mutable bookkeeping state. Two concurrent activations racing on
-        // that file can interleave a read-modify-write into a lost update,
-        // so the skill contract record itself would lie about what fired.
+        // record_activation rewrites the session-keyed activation record —
+        // mutable bookkeeping state, not a pure read.
         false
     }
 
@@ -113,7 +111,7 @@ impl Tool for SkillUse {
         // to guess which skills fired from the transcript — the record
         // is what makes the contract machine-checkable instead of
         // prompt-impressionistic.
-        opaline_skills::record_activation(&_ctx.cwd, &skill.slug);
+        opaline_skills::record_activation(&_ctx.cwd, &_ctx.session_id, &skill.slug);
         let contract_note = if skill.requires.is_empty() {
             String::new()
         } else {
@@ -235,7 +233,7 @@ Body of {slug}.
             .map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         assert!(!entries.iter().any(|e| e.ends_with(".tmp")),
             "no torn-write residue: {entries:?}");
-        let slugs = opaline_skills::activated_slugs(ws.path());
+        let slugs = opaline_skills::activated_slugs(ws.path(), "test");
         assert_eq!(slugs, vec!["solid"]);
     }
 }
