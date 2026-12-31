@@ -55,6 +55,9 @@ pub struct Intents {
     pub studio_page: Option<crate::studio_view::StudioPage>,
     pub view_mode: Option<crate::app::ViewMode>,
     pub update_ask: bool,
+    /// The mcp-setup offer was answered — either the chip click (which
+    /// also opens settings) or the dismiss x. One offer, one decision.
+    pub mcp_setup_answered: bool,
     /// The design view's actions: scaffold the project on the picked
     /// stack, take a preview shot, fire a quick action into the chat,
     /// switch the design system.
@@ -480,6 +483,49 @@ pub fn topbar(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents, inspector
                         it.update_ask = true;
                     } else {
                         crate::markdown::open_url(url);
+                    }
+                }
+            }
+            // The mcp-setup first-launch offer: one chip, shown only
+            // while the offer is unanswered AND the scan found at least
+            // one installable server. Click opens the settings section
+            // (scan rows already filled); the x dismisses. Both write
+            // the prompted flag — nothing nags twice.
+            if !app.config.mcp_setup_prompted.unwrap_or(false) {
+                let ready = app
+                    .settings
+                    .mcp_scan
+                    .as_ref()
+                    .map(|offers| {
+                        offers
+                            .iter()
+                            .filter(|(_, s)| *s == opaline_tools::mcp_setup::OfferState::Ready)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if ready > 0 {
+                    let label = format!("mcp · {ready} для этой машины");
+                    if ui
+                        .button(&label)
+                        .icon(IconName::Plug)
+                        .small()
+                        .outline()
+                        .tooltip("На машине есть всё для MCP-серверов из каталога — посмотреть и включить выборочно в настройках")
+                        .clicked()
+                    {
+                        it.mcp_setup_answered = true;
+                        it.open_settings = true;
+                    }
+                    if ui
+                        .button("скрыть mcp")
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("Скрыть — раздел остаётся в настройках навсегда")
+                        .clicked()
+                    {
+                        it.mcp_setup_answered = true;
                     }
                 }
             }

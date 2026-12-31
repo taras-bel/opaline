@@ -32,6 +32,14 @@ pub struct OpalineConfig {
     /// call at startup must be a choice the user can revoke.
     #[serde(default)]
     pub update_check: Option<bool>,
+    /// Whether the mcp-setup offer has been presented (and answered —
+    /// either by opening the scan or by dismissing it). `None`/false
+    /// means never offered: the first-launch scan runs once, and the
+    /// chip appears only when the machine actually has installable
+    /// servers. One offer, one decision — after that the settings
+    /// section is the permanent home and nothing nags.
+    #[serde(default)]
+    pub mcp_setup_prompted: Option<bool>,
     /// The orchestration arrangement new sessions start in — the mode
     /// switcher's memory across restarts. `None` is solo; sessions
     /// already created keep whatever their own row carries.
@@ -62,7 +70,7 @@ pub struct OpalineConfig {
 
 impl Default for OpalineConfig {
     fn default() -> Self {
-        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, arrangement: None, sandbox: opaline_tools::SandboxPolicy::default(), config_path: None, extra: std::collections::BTreeMap::new() }
+        OpalineConfig { providers: Vec::new(), default_provider: None, default_model: None, appearance: String::new(), mentor: MentorSelection::default(), update_check: None, mcp_setup_prompted: None, arrangement: None, sandbox: opaline_tools::SandboxPolicy::default(), config_path: None, extra: std::collections::BTreeMap::new() }
     }
 }
 

@@ -180,6 +180,9 @@ pub struct OpalineApp {
     pub(crate) update_spawned: bool,
     pub(crate) status_line: String,
     pub(crate) startup_failed: bool,
+    /// Once-gate for the first-launch mcp-setup scan — same discipline
+    /// as update_spawned: drain_events runs per frame, spawning must not.
+    pub(crate) mcp_setup_scan_spawned: bool,
     pub(crate) scroll_needed: bool,
     /// Fixture-only: render the real input card without a driver.
     pub force_ready: bool,
@@ -282,6 +285,7 @@ impl OpalineApp {
             update_spawned: false,
             status_line: "готов".into(),
             startup_failed: false,
+            mcp_setup_scan_spawned: false,
             force_ready: false,
             attachments: Vec::new(),
             deferred_send: None,
@@ -532,6 +536,7 @@ impl OpalineApp {
             self.update = state;
         }
         self.maybe_spawn_update_check();
+        self.maybe_spawn_mcp_setup_scan();
         for event in pending {
             match event {
                 GuiEvent::Runtime { workspace, session, event } => {
@@ -1142,6 +1147,26 @@ impl OpalineApp {
     /// blocking ureq GET must not sit on the wiring runtime's workers.
     /// Opt-out through config; builds without a git stamp never check.
     /// Failures resolve to nothing: the absence of a chip IS the answer.
+    /// The first-launch half of mcp-setup: scan the machine once,
+    /// silently — probing versions of the user's own tools is read-only
+    /// and consent-free; CONSENT governs installing, never looking.
+    /// The scan doubles as the settings dialog's data, so a user who
+    /// opens the section later sees it already filled. Runs only while
+    /// the offer was never answered — after that, scanning is the
+    /// dialog's explicit button.
+    fn maybe_spawn_mcp_setup_scan(&mut self) {
+        if self.mcp_setup_scan_spawned {
+            return;
+        }
+        self.mcp_setup_scan_spawned = true;
+        if self.config.mcp_setup_prompted.unwrap_or(false) {
+            return;
+        }
+        if self.wiring.is_some() {
+            self.spawn_mcp_scan();
+        }
+    }
+
     fn maybe_spawn_update_check(&mut self) {
         if self.update_spawned {
             return;
@@ -1723,6 +1748,10 @@ impl App for OpalineApp {
             // Enter and the primary button share semantics: queue while a
             // turn runs, plain send when idle.
             self.send_input(false);
+        }
+        if it.mcp_setup_answered {
+            self.config.mcp_setup_prompted = Some(true);
+            let _ = self.config.save();
         }
         if it.open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);

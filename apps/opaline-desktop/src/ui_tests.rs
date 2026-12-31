@@ -1526,6 +1526,82 @@ fn opencode_manual_form_writes_an_entry_without_url() {
 /// opaline-tools upsert tests because writing the user's real file from a
 /// test is out of the question.
 #[test]
+/// The first-launch chip: appears only while unanswered with ready
+/// entries on the scan, dismiss persists the flag forever, and the
+/// chip click both records the answer and opens the settings section.
+#[test]
+fn mcp_setup_chip_offers_once_then_never_again() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    let entries = opaline_tools::mcp_setup::catalog();
+    let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    app.settings.mcp_scan = Some(vec![
+        (find("sequential-thinking"), opaline_tools::mcp_setup::OfferState::Ready),
+        (find("chrome-devtools"), opaline_tools::mcp_setup::OfferState::Blocked("no chrome".into())),
+        (find("playwright"), opaline_tools::mcp_setup::OfferState::AlreadyConfigured),
+    ]);
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+
+    // One ready entry — the chip counts it.
+    assert!(
+        harness.find(Role::Button, "mcp · 1 для этой машины").is_some(),
+        "unanswered offer with a ready entry renders the chip"
+    );
+
+    // Dismiss writes the flag and the chip never renders again.
+    harness.click(Role::Button, "скрыть mcp");
+    harness.frame();
+    assert!(
+        harness.find(Role::Button, "mcp · 1 для этой машины").is_none(),
+        "a dismissed offer does not render again"
+    );
+    let saved = std::fs::read_to_string(cfg.path().join("config.json")).unwrap();
+    assert!(
+        saved.contains("mcp_setup_prompted"),
+        "the answer persisted to config: {saved}"
+    );
+}
+
+#[test]
+fn mcp_setup_chip_click_opens_the_settings_section() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    let entries = opaline_tools::mcp_setup::catalog();
+    let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    app.settings.mcp_scan = Some(vec![
+        (find("sequential-thinking"), opaline_tools::mcp_setup::OfferState::Ready),
+    ]);
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Button, "mcp · 1 для этой машины");
+    harness.frame();
+    harness.frame();
+    assert!(
+        harness.find(Role::Button, "Закрыть").is_some(),
+        "the chip click opened the settings dialog"
+    );
+    assert!(
+        harness.app.config.mcp_setup_prompted.unwrap_or(false),
+        "the click itself is the answer — recorded even if the user never installs"
+    );
+    // A scan with zero ready entries renders nothing — offering blocked
+    // servers is noise about runtimes the user does not have.
+    let mut app2 = fixture_app();
+    app2.settings.mcp_scan = Some(vec![
+        (find("chrome-devtools"), opaline_tools::mcp_setup::OfferState::Blocked("no chrome".into())),
+    ]);
+    let mut harness2 = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app2);
+    harness2.frame();
+    assert!(
+        harness2.find(Role::Button, "mcp · 0 для этой машины").is_none()
+            && harness2.all(Role::Button).iter().all(|b| !b.name().unwrap_or("").contains("для этой машины")),
+        "zero ready entries means zero chip"
+    );
+}
+
 /// The mcp-setup section is the per-server consent surface: rows render
 /// the honest capability/risk text, one click installs exactly one
 /// server through the enforcement path, and the row flips to installed.
