@@ -198,7 +198,7 @@ body
 "#;
         fs::write(skill_dir.join("SKILL.md"), content).unwrap();
         let skills = scan(dir.path()).unwrap();
-        let cat = catalog(&skills, 10);
+        let cat = catalog(&skills, 16_000);
         eprintln!("Catalog output: {}", cat);
         assert!(cat.contains("demo"));
         assert!(cat.contains("A demo skill"));
@@ -221,7 +221,7 @@ step 1
 "#;
         fs::write(skill_dir.join("SKILL.md"), content).unwrap();
         let skills = scan(dir.path()).unwrap();
-        let cat = catalog(&skills, 10);
+        let cat = catalog(&skills, 16_000);
         assert!(cat.contains("[v2.0]"));
         assert!(cat.contains("[high]"));
         assert!(cat.contains("(30m)"));
@@ -242,7 +242,7 @@ body
 "#;
         fs::write(skill_dir.join("SKILL.md"), content).unwrap();
         let skills = scan(dir.path()).unwrap();
-        let cat = catalog(&skills, 10);
+        let cat = catalog(&skills, 16_000);
         assert!(cat.contains("→ debug-skill, git-skill"));
     }
 
@@ -258,7 +258,7 @@ body
         fs::write(approved_dir.join("SKILL.md"), "---\nname: Approved\ndescription: approved\nstate: approved\n---\nbody").unwrap();
 
         let skills = scan(dir.path()).unwrap();
-        let cat = catalog(&skills, 10);
+        let cat = catalog(&skills, 16_000);
         assert!(!cat.contains("draft-skill"));
         assert!(cat.contains("approved-skill"));
     }
@@ -462,17 +462,61 @@ body
     }
 
     #[test]
-    fn test_catalog_stays_within_budget() {
+    fn test_catalog_stays_within_byte_budget() {
+        // O7-04: the budget is BYTES of prompt, not a count of skills —
+        // 1500 descriptions at count-semantics would have burned the
+        // whole window. The tail line names exactly what was omitted
+        // because silent truncation is indistinguishable from an empty
+        // catalog, and injection bugs are invisible from outside.
         let dir = tempdir().unwrap();
-        for i in 0..20 {
+        for i in 0..50 {
             let d = dir.path().join(format!("skill-{}", i));
             fs::create_dir(&d).unwrap();
-            fs::write(d.join("SKILL.md"), format!("---\nname: Skill {i}\ndescription: Skill {i}\n---\nbody")).unwrap();
+            fs::write(d.join("SKILL.md"), format!("---\nname: Skill {i}\ndescription: Skill number {i} does things\n---\nbody")).unwrap();
         }
         let skills = scan(dir.path()).unwrap();
-        let cat = catalog(&skills, 5);
-        let lines: Vec<&str> = cat.lines().filter(|l| l.starts_with("- skill-")).collect();
-        assert_eq!(lines.len(), 5);
-        assert!(cat.contains("budget exceeded"));
+        let cat = catalog(&skills, 1600);
+        // The skill lines fit; the header plus tail may overshoot by the
+        // tail's own length — the bound is on the skill lines.
+        assert!(cat.len() < 1800, "bounded: {} bytes", cat.len());
+        assert!(cat.contains("of 50 skills shown"), "tail names the total: {}", &cat[cat.len().saturating_sub(120)..]);
+        let shown: Vec<&str> = cat.lines().filter(|l| l.starts_with("- skill-")).collect();
+        assert!(shown.len() < 50, "truncated: {} of 50", shown.len());
+        assert!(shown.len() > 2, "but not vacuously: {}", shown.len());
+        // Deterministic across runs of the same input.
+        assert_eq!(cat, catalog(&skills, 1600));
+    }
+
+    #[test]
+    fn test_catalog_cyrillic_and_emoji_descriptions_do_not_panic() {
+        // The pre-O7-04 byte slice panicked mid-character at 77 bytes —
+        // 39+ cyrillic chars or any emoji straddling the boundary.
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("cyrillic");
+        fs::create_dir(&d).unwrap();
+        let desc = "проверка кириллического описания которое точно длиннее семидесяти семи символов чтобы срез сработал по-настоящему 🔥🔥🔥";
+        assert!(desc.len() > 80, "the fixture itself exercises the truncation path: {} bytes", desc.len());
+        fs::write(d.join("SKILL.md"), format!("---\nname: Cyrillic\ndescription: {desc}\n---\nbody")).unwrap();
+        let skills = scan(dir.path()).unwrap();
+        let cat = catalog(&skills, 16_000);
+        assert!(cat.contains('…'), "truncation marker present");
+        // 77 chars of content survive — multibyte whole, no panic, no
+        // replacement characters.
+        assert!(cat.contains("проверка"), "content survived: {cat}");
+        assert!(!cat.contains('\u{FFFD}'), "no replacement characters");
+    }
+
+    #[test]
+    fn test_catalog_zero_room_still_names_the_omission() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("only");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("SKILL.md"), "---\nname: Only\ndescription: x\n---\nbody").unwrap();
+        let skills = scan(dir.path()).unwrap();
+        // A budget smaller than the header: zero skill lines, but the
+        // tail still says so — never a silent empty catalog.
+        let cat = catalog(&skills, 10);
+        assert!(!cat.lines().any(|l| l.starts_with("- only")), "no skill line fits");
+        assert!(cat.contains("0 of 1 skills shown"), "honest tail: {cat}");
     }
 }

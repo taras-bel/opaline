@@ -207,21 +207,33 @@ pub fn scan(dir: &Path) -> Result<Vec<Skill>> {
 }
 
 /// Build a catalog string for the agent prompt. Includes all non-draft skills.
-pub fn catalog(skills: &[Skill], budget: usize) -> String {
+/// Render the prompt catalog within a hard BYTE budget (O7-04 — the
+/// parameter used to be miscounted as a NUMBER OF SKILLS: 1500
+/// descriptions would burn the whole window). When the budget runs out
+/// the tail line names exactly what was omitted — "K of N skills shown"
+/// — because a silent truncation is indistinguishable from an empty
+/// catalog, and injection bugs are invisible from outside (AGENTS).
+/// The tail may overshoot the budget by its own length; the bound is on
+/// the skill lines, deterministic across runs of the same input.
+pub fn catalog(skills: &[Skill], byte_budget: usize) -> String {
     let mut out = String::from("Skills — procedures this project crystallized into executable form. When the task matches a description, you MUST activate it with the skill_use tool before doing the work and follow what it says: these encode what went wrong before, and improvising rediscovers it the expensive way. (Reading the same-named vault note is NOT a substitute — the skill is the executable form.):");
-    let mut count = 0;
-    for skill in skills {
-        if skill.is_draft() {
-            continue;
-        }
-        if count >= budget {
-            out.push_str("\n… (more skills omitted, budget exceeded)");
+    let eligible: Vec<&Skill> = skills.iter().filter(|s| !s.is_draft()).collect();
+    let total = eligible.len();
+    let mut shown = 0usize;
+    let mut truncated = false;
+    for skill in &eligible {
+        // Budget check happens per-line below — this loop body builds
+        // the line first, then decides. Drafts never reach here.
+        if truncated {
             break;
         }
-        count += 1;
 
         let desc = if skill.description.len() > 80 {
-            format!("{}…", &skill.description[..77])
+            // chars(), never byte indices — a cyrillic description over
+            // 39 chars used to panic the whole prompt assembly mid-byte
+            // (O7-04). Byte len for the threshold is fine: it can only
+            // over-truncate ASCII-ish text, never panic.
+            format!("{}…", skill.description.chars().take(77).collect::<String>())
         } else {
             skill.description.clone()
         };
@@ -267,7 +279,18 @@ pub fn catalog(skills: &[Skill], budget: usize) -> String {
         } else {
             format!("- {} — {}", skill.slug, desc)
         };
-        out.push_str(&format!("\n{display}"));
+        let line = format!("\n{display}");
+        if out.len() + line.len() > byte_budget {
+            truncated = true;
+            break;
+        }
+        shown += 1;
+        out.push_str(&line);
+    }
+    if truncated || shown < total {
+        out.push_str(&format!(
+            "\n… ({shown} of {total} skills shown — the rest are available by slug via skill_use)"
+        ));
     }
     out
 }

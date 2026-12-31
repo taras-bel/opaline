@@ -118,7 +118,9 @@ pub fn skill_wiring(workspace_path: &Path, repo_path: Option<&Path>) -> (Vec<std
     // the session simply starts skill-less, and the first activation
     // attempt reports the scan error honestly.
     let skills = opaline_skills::scan(&dir).unwrap_or_default();
-    let catalog = opaline_skills::catalog(&skills, 1500);
+    // Bytes, not skills (O7-04): ~4000 tokens at the crude chars/4 rate —
+    // enough for dozens of one-line entries, never the whole window.
+    let catalog = opaline_skills::catalog(&skills, 16_000);
     (
         vec![std::sync::Arc::new(SkillUse { dir: Arc::new(dir) }) as std::sync::Arc<dyn Tool>],
         catalog,
