@@ -1080,7 +1080,7 @@ impl OpalineApp {
             .map(|w| std::path::PathBuf::from(&w.path));
         let Some(path) = path else { return };
         match host.run_table.start(&action, &path, env) {
-            Ok(()) => {
+            Ok(_instance_key) => {
                 host.terminal_focus = Some(action_name.to_string());
                 host.terminal_open = true;
             }
@@ -1097,7 +1097,9 @@ impl OpalineApp {
 
     pub(crate) fn run_action_stop(&mut self, workspace_id: &str, action_name: &str) {
         if let Some(host) = self.hosts.get_mut(workspace_id) {
-            host.run_table.stop(action_name);
+            // The UI row is name-keyed: Stop means the script, all of
+            // its parallel instances included.
+            host.run_table.stop_named(action_name);
         }
     }
 

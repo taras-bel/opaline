@@ -70,10 +70,35 @@ fn stop_kills_long_runner() {
     let env = script_env(tmp.path(), "ws1", tmp.path(), "main", 4105);
     let a = action("dev", "ping -n 60 127.0.0.1", "");
     let mut table = RunTable::default();
-    table.start(&a, tmp.path(), env).unwrap();
+    let key = table.start(&a, tmp.path(), env).unwrap();
     assert_eq!(table.active_names().len(), 1);
 
-    table.stop("dev");
+    table.stop(&key);
     assert!(table.active_names().is_empty(), "stopped process leaves no zombie");
     let _ = Path::new("unused");
+}
+
+/// O8-34 regression lock: parallel instances are the documented contract.
+/// The name-keyed map made every second start DROP the first RunProcess —
+/// and its Drop kills the whole process tree, so the second concurrent
+/// start silently murdered the first. Both copies must now coexist, and
+/// stopping one must leave the other untouched.
+#[test]
+fn parallel_instances_coexist_and_stop_independently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = script_env(tmp.path(), "ws1", tmp.path(), "main", 4106);
+    let a = action("dev", "ping -n 60 127.0.0.1", "");
+    let mut table = RunTable::default();
+
+    let first = table.start(&a, tmp.path(), env.clone()).unwrap();
+    let second = table.start(&a, tmp.path(), env).unwrap();
+    assert_ne!(first, second, "instances must be distinct handles");
+    assert_eq!(table.active_count(), 2, "both parallel instances alive — the old map killed the first");
+
+    table.stop(&first);
+    assert_eq!(table.active_count(), 1, "stopping one instance must not touch the other");
+    assert!(table.active_instances().contains(&second), "the surviving instance is the second one");
+
+    table.stop(&second);
+    assert_eq!(table.active_count(), 0);
 }

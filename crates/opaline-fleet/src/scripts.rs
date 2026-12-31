@@ -341,29 +341,63 @@ impl Drop for RunProcess {
 
 /// The per-workspace registry of running scripts — what the control
 /// tower's "glow" reads and what `non-concurrent` consults.
+///
+/// Keys are INSTANCE keys (`"name#N"` with a monotonic counter), never
+/// bare script names: the documented contract allows parallel instances
+/// of one script, and a name-keyed map made every second start drop the
+/// first RunProcess — whose Drop kills the process tree. The silent
+/// kill was the exact opposite of the documented semantics.
 #[derive(Default)]
 pub struct RunTable {
     running: HashMap<String, RunProcess>,
+    next_instance: u64,
 }
 
 impl RunTable {
+    /// Start one instance; returns its instance key — the only honest
+    /// handle for stopping or reading exactly this copy.
     pub fn start(
         &mut self,
         action: &RunAction,
         workspace_path: &Path,
         env: HashMap<String, String>,
-    ) -> anyhow::Result<()> {
-        if action.non_concurrent() && self.running.get_mut(&action.name).map(|p| p.is_alive()).unwrap_or(false) {
+    ) -> anyhow::Result<String> {
+        if action.non_concurrent()
+            && self
+                .running
+                .values_mut()
+                .any(|p| p.name == action.name && p.is_alive())
+        {
             anyhow::bail!("'{}' is already running (non-concurrent)", action.name);
         }
         let process = RunProcess::spawn(action, workspace_path, env)?;
-        self.running.insert(action.name.clone(), process);
-        Ok(())
+        self.next_instance += 1;
+        let key = format!("{}#{}", action.name, self.next_instance);
+        self.running.insert(key.clone(), process);
+        Ok(key)
     }
 
-    pub fn stop(&mut self, name: &str) {
-        if let Some(mut p) = self.running.remove(name) {
+    /// Stop exactly one instance by the key `start` returned — other
+    /// instances of the same script keep running, untouched.
+    pub fn stop(&mut self, instance_key: &str) {
+        if let Some(mut p) = self.running.remove(instance_key) {
             p.stop();
+        }
+    }
+
+    /// Stop every live instance of a script name — the shape a UI
+    /// stop button wants when it does not track instances.
+    pub fn stop_named(&mut self, name: &str) {
+        let keys: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, p)| p.name == name)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(mut p) = self.running.remove(&key) {
+                p.stop();
+            }
         }
     }
 
@@ -373,21 +407,53 @@ impl RunTable {
         }
     }
 
-    /// Per-script snapshot for rendering: (name, alive, output-tail).
+    /// Per-instance detail: (script name, instance key, alive, output).
     /// Finished processes keep their rows — their output is exactly what
     /// the user wants to read after a crash; they leave only when stopped
-    /// explicitly or replaced by a new run of the same name.
-    pub fn snapshot(&mut self) -> Vec<(String, bool, String)> {
+    /// explicitly.
+    pub fn snapshot_instances(&mut self) -> Vec<(String, String, bool, String)> {
         self.running
             .iter_mut()
-            .map(|(name, p)| {
+            .map(|(key, p)| {
                 let alive = p.is_alive();
-                (name.clone(), alive, p.output())
+                (p.name.clone(), key.clone(), alive, p.output())
             })
             .collect()
     }
 
-    /// Count of scripts actually alive — the sidebar glow's truth.
+    /// The control-tower snapshot, aggregated per script NAME because the
+    /// UI's run/stop rows are name-keyed: (name, any-instance-alive,
+    /// output). Parallel instances collapse into one row here by design —
+    /// the glow answers "is this script running", and the instance detail
+    /// stays available through snapshot_instances. Output prefers a live
+    /// instance, falling back to the most recently finished one — the
+    /// crash output is exactly what the user wants to read.
+    pub fn snapshot(&mut self) -> Vec<(String, bool, String)> {
+        let mut order: Vec<String> = Vec::new();
+        for p in self.running.values() {
+            if !order.contains(&p.name) {
+                order.push(p.name.clone());
+            }
+        }
+        order.into_iter()
+            .map(|name| {
+                let mut any_alive = false;
+                let mut live_output = None;
+                let mut dead_output = None;
+                for p in self.running.values_mut().filter(|p| p.name == name) {
+                    if p.is_alive() {
+                        any_alive = true;
+                        live_output = Some(p.output());
+                    } else {
+                        dead_output = Some(p.output());
+                    }
+                }
+                (name, any_alive, live_output.or(dead_output).unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// Count of script instances actually alive — the sidebar glow's truth.
     pub fn active_count(&mut self) -> usize {
         let mut count = 0;
         for p in self.running.values_mut() {
@@ -398,19 +464,39 @@ impl RunTable {
         count
     }
 
-    /// Names of scripts actually alive right now.
+    /// Names of scripts with at least one live instance, deduplicated.
     pub fn active_names(&mut self) -> Vec<String> {
         let mut names = Vec::new();
-        for (name, p) in self.running.iter_mut() {
-            if p.is_alive() {
-                names.push(name.clone());
+        for p in self.running.values_mut() {
+            if p.is_alive() && !names.contains(&p.name) {
+                names.push(p.name.clone());
             }
         }
         names
     }
 
-    pub fn output(&mut self, name: &str) -> Option<String> {
-        self.running.get(name).map(|p| p.output())
+    /// Instance keys actually alive right now — the stop handles.
+    pub fn active_instances(&mut self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (key, p) in self.running.iter_mut() {
+            if p.is_alive() {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    /// Output of one instance by exact key, or — given a bare script
+    /// name — of its first matching instance. Ambiguity across parallel
+    /// instances is the caller's sign to use keys.
+    pub fn output(&mut self, key_or_name: &str) -> Option<String> {
+        if let Some(p) = self.running.get(key_or_name) {
+            return Some(p.output());
+        }
+        self.running
+            .values_mut()
+            .find(|p| p.name == key_or_name)
+            .map(|p| p.output())
     }
 }
 
