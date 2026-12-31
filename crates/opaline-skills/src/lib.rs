@@ -281,16 +281,32 @@ body
             &["other-skill".to_string()],
         ).unwrap();
 
-        let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("name: New Skill"));
-        assert!(content.contains("version: 1.5"));
-        assert!(content.contains("complexity: low"));
-        assert!(content.contains("estimated_time: 5m"));
-        assert!(content.contains("state: experimental"));
-        assert!(content.contains("tag1"));
-        assert!(content.contains("tag2"));
-        assert!(content.contains("output.txt"));
-        assert!(content.contains("other-skill"));
+        // Round-trip, not textual shape (O7-03): serde_yaml escapes
+        // honestly — version "1.5" is quoted because bare 1.5 is a float
+        // in yaml — and the parser is the only consumer whose opinion
+        // matters.
+        let back = scan(dir.path()).unwrap();
+        let skill = back.iter().find(|s| s.slug == "new-skill").expect("written skill parses back");
+        assert_eq!(skill.name, "New Skill");
+        assert_eq!(skill.version, "1.5", "the string survived as a string, not a float");
+        assert_eq!(skill.complexity, "low");
+        assert_eq!(skill.estimated_time, "5m");
+        assert_eq!(skill.state, "experimental");
+        assert_eq!(skill.tags, vec!["tag1".to_string(), "tag2".to_string()]);
+        assert_eq!(skill.requires, vec!["output.txt".to_string()]);
+        assert_eq!(skill.depends_on, vec!["other-skill".to_string()]);
+    }
+
+    #[test]
+    fn test_write_skill_survives_colons_and_quotes_in_description() {
+        // The manual frontmatter formatting used to corrupt on exactly
+        // this input — the yaml serializer must not (O7-03).
+        let dir = tempdir().unwrap();
+        let hostile = "run: the \"deploy\" dance — then check it's green: yes";
+        write_skill(dir.path(), "hostile", "Hostile", hostile, "body").unwrap();
+        let back = scan(dir.path()).unwrap();
+        let skill = back.iter().find(|s| s.slug == "hostile").expect("hostile description parses back");
+        assert_eq!(skill.description, hostile, "byte-exact through the yaml round-trip");
     }
 
     #[test]

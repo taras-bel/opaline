@@ -319,32 +319,41 @@ pub fn write_skill_full(
     let skill_dir = dir.join(slug);
     fs::create_dir_all(&skill_dir)?;
 
-    let mut fm = String::from("---\n");
-    fm.push_str(&format!("name: {}\n", name));
-    fm.push_str(&format!("description: {}\n", description));
-    if !tags.is_empty() {
-        fm.push_str("tags:\n");
-        for t in tags {
-            fm.push_str(&format!("  - {}\n", t));
-        }
+    // serde_yaml, never manual string formatting (O7-03): a colon or a
+    // quote inside the description used to corrupt the frontmatter the
+    // parser then choked on. The serializer escapes honestly every time.
+    fn empty_slice(s: &&[String]) -> bool {
+        s.is_empty()
     }
-    fm.push_str(&format!("version: {}\n", version));
-    fm.push_str(&format!("complexity: {}\n", complexity));
-    fm.push_str(&format!("estimated_time: {}\n", estimated_time));
-    fm.push_str(&format!("state: {}\n", state));
-    if !requires.is_empty() {
-        fm.push_str("requires:\n");
-        for r in requires {
-            fm.push_str(&format!("  - {}\n", r));
-        }
+    #[derive(serde::Serialize)]
+    struct Fm<'a> {
+        name: &'a str,
+        description: &'a str,
+        #[serde(skip_serializing_if = "empty_slice")]
+        tags: &'a [String],
+        version: &'a str,
+        complexity: &'a str,
+        estimated_time: &'a str,
+        state: &'a str,
+        #[serde(skip_serializing_if = "empty_slice")]
+        requires: &'a [String],
+        #[serde(skip_serializing_if = "empty_slice")]
+        depends_on: &'a [String],
     }
-    if !depends_on.is_empty() {
-        fm.push_str("depends_on:\n");
-        for d in depends_on {
-            fm.push_str(&format!("  - {}\n", d));
-        }
-    }
-    fm.push_str("---\n\n");
+    let mut fm = format!(
+        "---\n{}---\n\n",
+        serde_yaml::to_string(&Fm {
+            name,
+            description,
+            tags,
+            version,
+            complexity,
+            estimated_time,
+            state,
+            requires,
+            depends_on,
+        })?
+    );
     fm.push_str(body);
     fm.push('\n');
 

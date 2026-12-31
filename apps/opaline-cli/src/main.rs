@@ -322,6 +322,11 @@ enum Commands {
         /// tasks against. Defaults to the note's first non-empty line.
         #[arg(long)]
         description: Option<String>,
+        /// Permit promoting an EPISODE note — episodes are what happened,
+        /// not how to work; the type gate exists so a story does not
+        /// silently become procedure (O7-03).
+        #[arg(long)]
+        allow_episode: bool,
         #[arg(long)]
         json: bool,
     },
@@ -641,8 +646,8 @@ async fn main() -> anyhow::Result<()> {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
         Commands::Undo { workspace, session, turn } => undo(&workspace, session, turn),
-        Commands::Promote { workspace, note, slug, description, json } => {
-            promote(&workspace, &note, slug, description, json)
+        Commands::Promote { workspace, note, slug, description, allow_episode, json } => {
+            promote(&workspace, &note, slug, description, allow_episode, json)
         }
         Commands::Repo { command } => match command {
             RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
@@ -2327,6 +2332,7 @@ fn promote(
     note_path: &str,
     slug: Option<String>,
     description: Option<String>,
+    allow_episode: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let (fleet, _) = fleet_cli::open_fleet()?;
@@ -2336,6 +2342,17 @@ fn promote(
     let vault = opaline_vault::Vault::open(&vault_dir)
         .context("opening the repo vault — does this project have one yet?")?;
     let note = vault.read(note_path).with_context(|| format!("reading {note_path}"))?;
+    // The type gate (O7-03): an episode is a STORY of what happened —
+    // promoting it says "do exactly this again", which the evidence of
+    // one occurrence rarely justifies. Procedures are written as
+    // procedures; episodes need the explicit override.
+    if note.frontmatter.note_type == "episode" && !allow_episode {
+        anyhow::bail!(
+            "{note_path} is an episode — a record of what happened, not a procedure. \
+             If it genuinely crystallized into repeatable practice, distill it into a \
+             procedures/ note first, or override deliberately with --allow-episode."
+        );
+    }
 
     let slug = slug.unwrap_or_else(|| {
         note_path.rsplit('/').next().unwrap_or(note_path).trim_end_matches(".md").to_string()
@@ -2357,18 +2374,40 @@ fn promote(
     });
     let title = slug.replace('-', " ");
     let skills_dir = PathBuf::from(&repo.path).join(".opaline").join("skills");
-    let file = opaline_skills::write_skill(&skills_dir, &slug, &title, &description, &note.body)?;
+    // experimental, never straight-approved (O7-03): promotion is the
+    // machine's proposal, approval is the user's step — the skill is
+    // visible in the catalog marked experimental until someone decides
+    // it earned the badge. Approval is editing one word in SKILL.md.
+    let file = opaline_skills::write_skill_full(
+        &skills_dir, &slug, &title, &description, &note.body,
+        &[], "1.0", "medium", "10m", "experimental", &[], &[],
+    )?;
     // The note stays in the vault as the memory record — but redirect it:
     // an agent that retrieves the procedure through memory instead of the
     // skill catalog learns at read-time which form is the executable one.
     // Memory is the archive; the skill is the instrument.
-    let mut redirected = note.clone();
-    redirected.body = format!(
-        "> PROMOTED to skill `{slug}` — activate with the skill_use tool, do not follow this note directly.\n\n{}",
-        note.body
-    );
-    if let Err(e) = vault.write(note_path, &redirected) {
+    // Idempotency (O7-03): a second promote of the same note must not
+    // stack a second PROMOTED banner — the redirect either exists or
+    // gets written once.
+    // The body opens with a blank line after the frontmatter fence —
+    // starts_with on the raw body never sees the marker. The first
+    // NON-EMPTY line is the honest test.
+    let already_redirected = note
+        .body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.starts_with("> PROMOTED to skill"))
+        .unwrap_or(false);
+    if !already_redirected {
+        let mut redirected = note.clone();
+        redirected.body = format!(
+            "> PROMOTED to skill `{slug}` — activate with the skill_use tool, do not follow this note directly.\n\n{}",
+            note.body
+        );
+        if let Err(e) = vault.write(note_path, &redirected) {
         eprintln!("[promote] redirect notice not written (skill already promoted fine): {e:#}");
+        }
     }
     if json {
         println!("{}", serde_json::json!({"promoted": note_path, "skill": slug, "file": file.display().to_string()}));

@@ -52,6 +52,93 @@ fn send(fleet_dir: &Path, address: &str, session: &str, message: &str, budget: D
     }
 }
 
+/// O7-03 mechanics, no inference needed — promote is the mechanical
+/// half of the milestone and its invariants pin offline: idempotency,
+/// the experimental-not-approved state, the episode type gate.
+fn offline_repo_with_note(note_type: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let fleet_dir = tmp.path().join("fleet");
+    std::fs::create_dir_all(&fleet_dir).unwrap();
+    let repo = tmp.path().join("skillproj");
+    let _ = std::fs::create_dir_all(&repo);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "sk@opaline"]);
+    git(&repo, &["config", "user.name", "Skills Scenario"]);
+    std::fs::write(repo.join("README.md"), "skills testbed\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    for args in [
+        vec!["repo", "add", &repo.display().to_string(), "--json"],
+        vec!["workspace", "new", "--repo", "skillproj", "--name", "one", "--json"],
+    ] {
+        let out = opaline(&fleet_dir, &args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // A note written straight into the vault — promote consumes files,
+    // not sessions, so seeding files IS the honest fixture.
+    let note_dir = repo.join(".opaline").join("vault").join(if note_type == "episode" { "episodes" } else { "procedures" });
+    std::fs::create_dir_all(&note_dir).unwrap();
+    std::fs::write(
+        note_dir.join("test-note.md"),
+        format!(
+            "---\ntype: {note_type}\ntags: []\nconfidence: high\ncreated: 2026-12-31\nupdated: 2026-12-31\n---\n\nCheck the thing first.\n\nThen do the other thing.\n"
+        ),
+    )
+    .unwrap();
+    (tmp, fleet_dir, repo)
+}
+
+#[test]
+fn promote_is_idempotent_and_lands_experimental() {
+    let (_tmp, fleet_dir, repo) = offline_repo_with_note("procedure");
+    let note = if repo.join(".opaline/vault/procedures/test-note.md").exists() {
+        "procedures/test-note"
+    } else {
+        "procedures/test-note"
+    };
+    for round in 1..=2 {
+        let out = opaline(&fleet_dir, &["promote", "--workspace", "skillproj/one", "--note", note]);
+        assert!(out.status.success(), "promote round {round}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // The redirect banner appears EXACTLY once after two promotions.
+    let note_text = std::fs::read_to_string(repo.join(".opaline").join("vault").join("procedures").join("test-note.md")).unwrap();
+    assert_eq!(
+        note_text.matches("PROMOTED to skill").count(),
+        1,
+        "no stacked banners after re-promotion:\n{note_text}"
+    );
+    // And the skill is experimental — the machine proposes, the user approves.
+    let skill_text = std::fs::read_to_string(
+        repo.join(".opaline").join("skills").join("test-note").join("SKILL.md"),
+    )
+    .unwrap();
+    assert!(skill_text.contains("state: experimental"), "not straight-approved:\n{skill_text}");
+    assert!(!skill_text.contains("state: approved"), "approval is a user step");
+}
+
+#[test]
+fn promote_refuses_episodes_without_the_override() {
+    let (_tmp, fleet_dir, repo) = offline_repo_with_note("episode");
+    let out = opaline(&fleet_dir, &["promote", "--workspace", "skillproj/one", "--note", "episodes/test-note"]);
+    assert!(!out.status.success(), "episode without --allow-episode must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("episode"),
+        "the refusal names the reason: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !repo.join(".opaline").join("skills").join("test-note").exists(),
+        "no skill materialized from the refused promotion"
+    );
+    // With the deliberate override it goes through — the gate is a
+    // decision point, not a wall.
+    let out = opaline(
+        &fleet_dir,
+        &["promote", "--workspace", "skillproj/one", "--note", "episodes/test-note", "--allow-episode"],
+    );
+    assert!(out.status.success(), "override promotes: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 #[ignore = "live skills verification: real inference"]
 fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
