@@ -61,8 +61,17 @@ impl Gemini {
                 .collect();
             body["tools"] = json!([{"functionDeclarations": decls}]);
         }
-        if let Some(temp) = req.temperature {
-            body["generationConfig"] = json!({"temperature": temp});
+        if req.temperature.is_some() || req.max_tokens.is_some() {
+            let mut config = json!({});
+            if let Some(temp) = req.temperature {
+                config["temperature"] = json!(temp);
+            }
+            if let Some(max) = req.max_tokens {
+                // Gemini names the completion budget maxOutputTokens —
+                // without it the request's max_tokens silently died here.
+                config["maxOutputTokens"] = json!(max);
+            }
+            body["generationConfig"] = config;
         }
         body
     }
@@ -96,6 +105,7 @@ impl Gemini {
         let stream = stream! {
             let mut buf: Vec<u8> = Vec::new();
             let mut call_index = 0usize;
+            let mut saw_done = false;
             while let Some(chunk) = byte_stream.next().await {
                 let chunk = match chunk {
                     Ok(c) => c,
@@ -105,8 +115,8 @@ impl Gemini {
                     }
                 };
                 buf.extend_from_slice(&chunk);
-                while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-                    let event_bytes: Vec<u8> = buf.drain(..pos + 2).collect();
+                while let Some(end) = crate::openai::find_event_end(&buf) {
+                    let event_bytes: Vec<u8> = buf.drain(..end).collect();
                     let event_text = String::from_utf8_lossy(&event_bytes);
                     for line in event_text.lines() {
                         let Some(data) = line.strip_prefix("data:") else { continue };
@@ -158,10 +168,23 @@ impl Gemini {
                             }
                         }
                         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                            saw_done = true;
                             yield ProviderEvent::Done { stop_reason: reason.to_string() };
                         }
                     }
                 }
+            }
+            // EOF without a finishReason is a TRUNCATED stream, not a
+            // successful stop: the wire ended mid-answer and nothing here
+            // can tell how much was lost. Persisting the partial text as
+            // a completed turn is the O1-04 failure class — surface the
+            // truncation as a retryable error instead, exactly like a
+            // read error above.
+            if !saw_done {
+                yield ProviderEvent::Error {
+                    message: "gemini stream ended without a finishReason — the response is truncated, not complete".into(),
+                    retryable: true,
+                };
             }
         };
         Ok(Box::pin(stream))

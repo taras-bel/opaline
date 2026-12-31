@@ -257,7 +257,7 @@ impl OpenAiCompatible {
 /// very end of the buffer is undecidable (it could start either shape or
 /// be ordinary content), so the scan waits for more bytes instead of
 /// guessing.
-fn find_event_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_event_end(buf: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < buf.len() {
         if buf[i] == b'\n' {
