@@ -4152,6 +4152,8 @@ name = "opaline-skills"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "globset",
+ "ignore",
  "regex",
  "reqwest",
  "serde",
