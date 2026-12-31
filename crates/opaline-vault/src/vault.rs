@@ -23,6 +23,16 @@ pub struct SearchHit {
     pub title: String,
     pub score: f64,
     pub snippet: String,
+    /// Non-empty when a successor note replaced this one (O7-02) — such
+    /// hits are excluded from default search entirely, and surface only
+    /// under the explicit `with:superseded` token, marked, because a
+    /// stale lesson applied unknowingly is worse than no lesson.
+    pub superseded_by: String,
+    /// True when the hit comes from the fuzzy fallback path (O7-02) —
+    /// OR-ed terms and substring matching, not the ranked retrieval.
+    /// Surfaced honestly because fallback precision is categorically
+    /// weaker and the reader deserves to know.
+    pub fuzzy: bool,
 }
 
 const INDEX_FILE: &str = ".vault-index.db";
@@ -139,8 +149,11 @@ impl Vault {
         let mut path_filter = String::new();
         let mut fts_terms = Vec::new();
         let mut free_text = Vec::new();
+        let mut include_superseded = false;
         for token in query.split_whitespace() {
-            if let Some(v) = token.strip_prefix("type:") {
+            if token == "with:superseded" {
+                include_superseded = true;
+            } else if let Some(v) = token.strip_prefix("type:") {
                 type_filter = v.to_string();
             } else if let Some(v) = token.strip_prefix("tag:") {
                 tag_filter = v.to_string();
@@ -152,12 +165,24 @@ impl Vault {
                 fts_terms.push(format!("\"{}\"", token.replace('"', "\"\"")));
             }
         }
+        // Superseded notes drop out of default retrieval (O7-02): the
+        // chain exists so readers never trust stale knowledge, and a
+        // search that keeps surfacing it anyway is the chain betrayed.
+        let superseded_sql = |alias: &str| {
+            if include_superseded {
+                String::new()
+            } else if alias.is_empty() {
+                " AND superseded_by = ''".to_string()
+            } else {
+                format!(" AND {alias}.superseded_by = ''")
+            }
+        };
         let fts_query = fts_terms.join(" ");
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Pure filters with no FTS text: a type/tag listing, not a search.
         if fts_query.is_empty() {
-            let mut sql = String::from("SELECT path, note_type, title, 0.0, '' FROM notes WHERE 1=1");
+            let mut sql = String::from("SELECT path, note_type, title, 0.0, '', superseded_by FROM notes WHERE 1=1");
             if !type_filter.is_empty() {
                 sql.push_str(&format!(" AND note_type = '{}'", type_filter.replace('\'', "''")));
             }
@@ -167,6 +192,7 @@ impl Vault {
             if !path_filter.is_empty() {
                 sql.push_str(&format!(" AND path LIKE '{}%'", path_filter.replace('\'', "''")));
             }
+            sql.push_str(&superseded_sql(""));
             sql.push_str(&format!(" ORDER BY updated DESC LIMIT {limit}"));
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |row| {
@@ -176,6 +202,8 @@ impl Vault {
                     title: row.get(2)?,
                     score: row.get(3)?,
                     snippet: row.get(4)?,
+                    superseded_by: row.get(5)?,
+                    fuzzy: false,
                 })
             })?;
             return Ok(rows.flatten().collect());
@@ -199,7 +227,7 @@ impl Vault {
         let deep = limit * 3;
         let mut sql = String::from(
             "SELECT n.path, n.note_type, n.title, bm25(notes_fts) AS score,
-                    snippet(notes_fts, 1, '', '', '…', 24) AS snip
+                    snippet(notes_fts, 1, '', '', '…', 24) AS snip, n.superseded_by
              FROM notes_fts f JOIN notes n ON n.rowid = f.rowid
              WHERE notes_fts MATCH ?1",
         );
@@ -207,6 +235,7 @@ impl Vault {
         // they never interpolate into the FTS MATCH itself, which is the
         // injection-sensitive part and stays parameterized.
         sql.push_str(&filter_sql("n"));
+        sql.push_str(&superseded_sql("n"));
         sql.push_str(&format!(" ORDER BY score LIMIT {deep}"));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([&fts_query], |row| {
@@ -216,6 +245,8 @@ impl Vault {
                 title: row.get(2)?,
                 score: row.get(3)?,
                 snippet: row.get(4)?,
+                superseded_by: row.get(5)?,
+                fuzzy: false,
             })
         })?;
         let fts_hits: Vec<SearchHit> = rows.flatten().collect();
@@ -225,10 +256,11 @@ impl Vault {
         let vec_hits: Vec<SearchHit> = match crate::embeddings::embed_query(&free_text.join(" ")) {
             Some(qv) => {
                 let mut vsql = String::from(
-                    "SELECT n.path, n.note_type, n.title, e.vector, substr(n.body, 1, 160)
+                    "SELECT n.path, n.note_type, n.title, e.vector, substr(n.body, 1, 160), n.superseded_by
                      FROM note_embeddings e JOIN notes n ON n.path = e.path WHERE 1=1",
                 );
                 vsql.push_str(&filter_sql("n"));
+                vsql.push_str(&superseded_sql("n"));
                 let mut vstmt = conn.prepare(&vsql)?;
                 let rows = vstmt.query_map([], |row| {
                     Ok((
@@ -237,12 +269,28 @@ impl Vault {
                         row.get::<_, String>(2)?,
                         row.get::<_, Vec<u8>>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 })?;
-                let mut scored: Vec<(f32, SearchHit)> = rows
-                    .flatten()
-                    .map(|(path, note_type, title, blob, preview)| {
-                        let sim = crate::embeddings::cosine(&qv, &crate::embeddings::blob_to_vector(&blob));
+                // Max-pool over chunks (O7-02): a note may carry several
+                // rows — one per chunk — and its score is the best
+                // chunk's similarity. Argmax-pooling is what "a lesson
+                // anywhere in the note is findable" means mechanically.
+                let mut best_by_path: std::collections::HashMap<String, (f32, String, String, String, String)> = std::collections::HashMap::new();
+                for (path, note_type, title, blob, preview, superseded_by) in rows.flatten() {
+                    let sim = crate::embeddings::cosine(&qv, &crate::embeddings::blob_to_vector(&blob));
+                    best_by_path
+                        .entry(path.clone())
+                        .and_modify(|(best, _, _, _, _)| {
+                            if sim > *best {
+                                *best = sim;
+                            }
+                        })
+                        .or_insert((sim, note_type, title, preview, superseded_by));
+                }
+                let mut scored: Vec<(f32, SearchHit)> = best_by_path
+                    .into_iter()
+                    .map(|(path, (sim, note_type, title, preview, superseded_by))| {
                         (
                             sim,
                             SearchHit {
@@ -251,6 +299,8 @@ impl Vault {
                                 title,
                                 score: f64::from(sim),
                                 snippet: preview,
+                                superseded_by,
+                                fuzzy: false,
                             },
                         )
                     })
@@ -283,13 +333,118 @@ impl Vault {
         let mut merged: Vec<(f64, SearchHit)> = fused.into_values().collect();
         merged.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         merged.truncate(limit);
-        Ok(merged
+        let ranked: Vec<SearchHit> = merged
             .into_iter()
             .map(|(score, mut hit)| {
                 hit.score = score;
                 hit
             })
-            .collect())
+            .collect();
+        // The lock must go BEFORE the fallback: fuzzy_fallback opens its
+        // own critical section, and std's mutex is not reentrant — a
+        // zero-result search would otherwise deadlock instead of rescue.
+        // The prepared statement borrows the guard; drop it first.
+        drop(stmt);
+        drop(conn);
+        if ranked.is_empty() && !free_text.is_empty() {
+            return self.fuzzy_fallback(&free_text, &type_filter, &tag_filter, &path_filter, include_superseded, limit);
+        }
+        Ok(ranked)
+    }
+
+    /// Zero-result rescue (O7-02): trigram FTS ANDs its terms and cannot
+    /// see words shorter than three characters at all — one missing or
+    /// short term used to sink the whole search into a silent empty.
+    /// The fallback ORs the FTS terms (a note matching ANY term beats
+    /// nothing) and substring-matches short terms over title and body
+    /// with LIKE. Every hit is marked fuzzy: the precision contract is
+    /// categorically weaker and the reader must know.
+    fn fuzzy_fallback(
+        &self,
+        free_text: &[String],
+        type_filter: &str,
+        tag_filter: &str,
+        path_filter: &str,
+        include_superseded: bool,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SearchHit>> {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sql = String::from(
+            "SELECT path, note_type, title, 0.0, substr(body, 1, 160), superseded_by FROM notes WHERE 1=1",
+        );
+        if !type_filter.is_empty() {
+            sql.push_str(&format!(" AND note_type = '{}'", type_filter.replace('\'', "''")));
+        }
+        if !tag_filter.is_empty() {
+            sql.push_str(&format!(" AND tags LIKE '%\"{}\"%'", tag_filter.replace('\'', "''")));
+        }
+        if !path_filter.is_empty() {
+            sql.push_str(&format!(" AND path LIKE '{}%'", path_filter.replace('\'', "''")));
+        }
+        if !include_superseded {
+            sql.push_str(" AND superseded_by = ''");
+        }
+        // Row-level prefilter: any term appearing in title or body. Short
+        // terms go straight to LIKE (the trigram index cannot see them);
+        // long terms ride LIKE too here — this is the fallback, scanning
+        // hundreds of notes costs microseconds and exactness of the
+        // substring test matters more than index use.
+        let mut term_clauses = Vec::new();
+        for term in free_text {
+            let escaped = term.replace('\'', "''").replace('%', "").replace('_', "");
+            if escaped.is_empty() {
+                continue;
+            }
+            term_clauses.push(format!("(title LIKE '%{escaped}%' OR body LIKE '%{escaped}%')"));
+        }
+        if term_clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        sql.push_str(&format!(" AND ({})", term_clauses.join(" OR ")));
+        sql.push_str(" ORDER BY updated DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        // Rank by how many DISTINCT terms each note matches — the
+        // rescuable signal the AND-semantics threw away.
+        let mut scored: Vec<(usize, SearchHit)> = rows
+            .flatten()
+            .map(|(path, note_type, title, preview, superseded_by)| {
+                let hay = {
+                    // The body column stores only the 8000-char preview —
+                    // enough for a fallback scan, and honest because the
+                    // scan runs on exactly what the index knows.
+                    format!("{} {}", title.to_lowercase(), preview.to_lowercase())
+                };
+                let matched = free_text
+                    .iter()
+                    .filter(|t| hay.contains(&t.to_lowercase()))
+                    .count();
+                (
+                    matched,
+                    SearchHit {
+                        path,
+                        note_type,
+                        title,
+                        score: matched as f64,
+                        snippet: preview,
+                        superseded_by,
+                        fuzzy: true,
+                    },
+                )
+            })
+            .filter(|(matched, _)| *matched > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.truncate(limit);
+        Ok(scored.into_iter().map(|(_, h)| h).collect())
     }
 
     /// Notes linking TO the target — the backlinks half of the Obsidian
@@ -315,7 +470,7 @@ impl Vault {
     pub fn list(&self) -> anyhow::Result<Vec<SearchHit>> {
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT path, note_type, title, 0.0, '' FROM notes ORDER BY updated DESC",
+            "SELECT path, note_type, title, 0.0, '', superseded_by FROM notes ORDER BY updated DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(SearchHit {
@@ -324,6 +479,8 @@ impl Vault {
                 title: row.get(2)?,
                 score: row.get(3)?,
                 snippet: row.get(4)?,
+                superseded_by: row.get(5)?,
+                fuzzy: false,
             })
         })?;
         Ok(rows.flatten().collect())
@@ -334,6 +491,13 @@ impl Vault {
     /// without seeing the chain. Both directions are written down —
     /// forward on the new note, backward on the old one.
     pub fn supersede(&self, old_path: &str, new_path: &str) -> anyhow::Result<()> {
+        // The successor must exist before the predecessor can point at
+        // it (O7-02): superseded notes drop out of default search, so a
+        // dangling marker is not a broken link — it is knowledge made
+        // invisible with nothing replacing it.
+        if !self.exists(new_path) {
+            anyhow::bail!("supersede target {new_path} does not exist — write the successor first");
+        }
         let mut old = self.read(old_path)?;
         let new_rel = if new_path.ends_with(".md") { new_path[..new_path.len() - 3].to_string() } else { new_path.to_string() };
         old.frontmatter.superseded_by = new_rel;
@@ -434,23 +598,42 @@ impl Vault {
         if needs.is_empty() {
             return Ok(0);
         }
-        let texts: Vec<String> = needs.iter().map(|(_, t)| t.chars().take(1500).collect()).collect();
+        // Chunking (O7-02): one vector per note used to mean the first
+        // 1500 chars — a lesson crystallized at the END of a long note
+        // was semantically invisible while its hash claimed currency.
+        // Paragraph-boundary chunks of ~2000 chars with overlap; short
+        // notes stay single-chunk, unchanged.
+        let mut jobs: Vec<(String, usize, String, u64)> = Vec::new(); // (path, chunk_idx, chunk_text, whole_hash)
+        for (path, text) in &needs {
+            let whole_hash = crate::embeddings::content_hash(text) as i64 as u64;
+            for (idx, chunk) in chunk_note_text(text).into_iter().enumerate() {
+                jobs.push((path.clone(), idx, chunk, whole_hash));
+            }
+        }
+        let texts: Vec<String> = jobs.iter().map(|(_, _, c, _)| c.clone()).collect();
         let Some(vectors) = crate::embeddings::embed_passages(&texts) else {
             return Ok(0);
         };
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for ((path, text), vector) in needs.iter().zip(vectors.iter()) {
+        // Stale chunks beyond the new count must die: a note that got
+        // SHORTER would otherwise keep vectors of content it no longer
+        // has. Delete-then-insert per note inside one pass.
+        let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for ((path, idx, _chunk, whole_hash), vector) in jobs.iter().zip(vectors.iter()) {
+            if done.insert(path.as_str()) {
+                conn.execute("DELETE FROM note_embeddings WHERE path = ?1", [path.as_str()])?;
+            }
             conn.execute(
-                "INSERT INTO note_embeddings (path, content_hash, vector) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, vector=excluded.vector",
+                "INSERT INTO note_embeddings (path, chunk_idx, content_hash, vector) VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![
                     path,
-                    crate::embeddings::content_hash(text) as i64,
+                    *idx as i64,
+                    *whole_hash as i64,
                     crate::embeddings::vector_to_blob(vector),
                 ],
             )?;
         }
-        Ok(vectors.len())
+                Ok(vectors.len())
     }
 
     fn index_note(&self, rel: &str, note: &Note) -> anyhow::Result<()> {
@@ -492,11 +675,12 @@ impl Vault {
         let body_preview: String = note.body.chars().take(8000).collect();
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute(
-            "INSERT INTO notes (path, note_type, title, tags, body, updated, mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO notes (path, note_type, title, tags, body, updated, mtime, superseded_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(path) DO UPDATE SET
                note_type=excluded.note_type, title=excluded.title, tags=excluded.tags,
-               body=excluded.body, updated=excluded.updated, mtime=excluded.mtime",
+               body=excluded.body, updated=excluded.updated, mtime=excluded.mtime,
+               superseded_by=excluded.superseded_by",
             rusqlite::params![
                 rel,
                 note.frontmatter.note_type,
@@ -505,6 +689,7 @@ impl Vault {
                 body_preview,
                 note.frontmatter.updated,
                 mtime,
+                note.frontmatter.superseded_by,
             ],
         )?;
         conn.execute("DELETE FROM links WHERE source = ?1", [rel])?;
@@ -516,6 +701,38 @@ impl Vault {
         }
         Ok(())
     }
+}
+
+/// Split note text into embedding chunks (O7-02): paragraph boundaries
+/// preferred, ~2000 chars target with a 200-char overlap so a lesson
+/// straddling a split survives in at least one chunk whole. Short notes
+/// yield exactly one chunk — the single-vector shape they always had.
+pub fn chunk_note_text(text: &str) -> Vec<String> {
+    const TARGET: usize = 2000;
+    const OVERLAP: usize = 200;
+    if text.chars().count() <= TARGET {
+        return vec![text.to_string()];
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for para in text.split("\n\n") {
+        let piece = if current.is_empty() { para.to_string() } else { format!("\n\n{para}") };
+        if current.chars().count() + piece.chars().count() > TARGET && !current.is_empty() {
+            chunks.push(current.clone());
+            // Overlap tail: the seam's context rides into the next chunk.
+            let tail: String = current.chars().rev().take(OVERLAP).collect::<String>().chars().rev().collect();
+            current = format!("{tail}\n\n{para}");
+        } else {
+            current.push_str(&piece);
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(text.to_string());
+    }
+    chunks
 }
 
 /// The single strict validator every public path operation funnels
@@ -636,10 +853,40 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         -- files. A cache like everything in this file — markdown is
         -- truth, the vectors are recomputed from it whenever missing.
         CREATE TABLE IF NOT EXISTS note_embeddings (
-            path TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
             content_hash INTEGER NOT NULL,
-            vector BLOB NOT NULL
+            vector BLOB NOT NULL,
+            PRIMARY KEY (path, chunk_idx)
         );",
     )?;
+    // O7-02 chunking migration: a single-vector-per-note table cannot
+    // hold chunks. Detect the legacy shape by its missing chunk_idx
+    // column and rebuild — the cache recomputes in the background, the
+    // markdown truth never needed migrating.
+    let has_chunk_idx: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('note_embeddings') WHERE name = 'chunk_idx'")?
+        .exists([])?;
+    if !has_chunk_idx {
+        conn.execute_batch(
+            "DROP TABLE note_embeddings;
+             CREATE TABLE note_embeddings (
+                path TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                content_hash INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                PRIMARY KEY (path, chunk_idx)
+             );",
+        )?;
+    }
+    // Column migrations for databases created before the column existed
+    // — CREATE TABLE IF NOT EXISTS never alters. Cheap pragma probe,
+    // idempotent by construction.
+    let has_superseded: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name = 'superseded_by'")?
+        .exists([])?;
+    if !has_superseded {
+        conn.execute_batch("ALTER TABLE notes ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''")?;
+    }
     Ok(())
 }

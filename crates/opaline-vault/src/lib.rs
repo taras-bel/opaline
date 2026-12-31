@@ -13,7 +13,7 @@ pub mod note;
 pub mod vault;
 
 pub use note::{Frontmatter, Note, NoteType, Provenance};
-pub use vault::{SearchHit, Vault};
+pub use vault::{SearchHit, Vault, chunk_note_text};
 
 /// Where opaline keeps its large managed artifacts (embedding models,
 /// tool binaries): `%APPDATA%\opaline` on Windows, `~/.opaline` elsewhere

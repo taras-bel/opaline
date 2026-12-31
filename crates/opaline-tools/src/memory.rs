@@ -38,7 +38,12 @@ impl Tool for MemorySearch {
             name: self.name().into(),
             description: "Search the project knowledge vault: lessons from past fixes, architecture notes, \
                  procedures. Free text plus optional filters type:lesson tag:x path:y. ALWAYS search memory \
-                 before starting non-trivial work — someone may have solved this already."
+                 before starting non-trivial work — someone may have solved this already. \
+                 Retrieval facts worth knowing: exact-term matching is AND-ed and cannot see words shorter \
+                 than 3 characters (id, fn, rs are invisible to it) — when nothing matches, a fuzzy fallback \
+                 (OR-ed terms + substring scan) fires automatically and its hits are marked [fuzzy]. \
+                 Notes superseded by newer knowledge are hidden by default; add with:superseded to the \
+                 query to see them marked with their successor."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -62,7 +67,13 @@ impl Tool for MemorySearch {
                 let mut out = format!("{} memor{}:\n", hits.len(), if hits.len() == 1 { "y" } else { "ies" });
                 for hit in hits {
                     let kind = if hit.note_type.is_empty() { "note" } else { hit.note_type.as_str() };
-                    out.push_str(&format!("\n[{}] {} — {}\n  {}\n", kind, hit.path.trim_end_matches(".md"), hit.title, hit.snippet.trim()));
+                    let fuzzy = if hit.fuzzy { " [fuzzy]" } else { "" };
+                    let chain = if hit.superseded_by.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [SUPERSEDED → {} — read that one instead]", hit.superseded_by.trim_end_matches(".md"))
+                    };
+                    out.push_str(&format!("\n[{}{}{}] {} — {}\n  {}\n", kind, fuzzy, chain, hit.path.trim_end_matches(".md"), hit.title, hit.snippet.trim()));
                 }
                 out.push_str("\nRead the full note with memory_read(path=...).");
                 Ok(ok(out))
@@ -299,14 +310,23 @@ impl Tool for MemoryList {
     async fn execute(&self, args: Value, _ctx: &mut ToolContext) -> anyhow::Result<ToolOutput> {
         let limit = args.get("max_results").and_then(Value::as_u64).unwrap_or(20) as usize;
         let type_filter = args.get("type").and_then(Value::as_str).unwrap_or("");
-        let query = if type_filter.is_empty() { "".to_string() } else { format!("type:{type_filter}") };
+        // Management surfaces SEE the chain (O7-02): retrieval hides
+        // superseded notes so agents stop applying stale lessons, but a
+        // listing that hides them too would make the chain invisible to
+        // the human auditing memory. Opt in, mark clearly.
+        let query = if type_filter.is_empty() { "with:superseded".to_string() } else { format!("type:{type_filter} with:superseded") };
         match self.vault.search(&query, limit) {
             Ok(hits) if hits.is_empty() => Ok(ok("the vault is empty — nothing remembered yet".into())),
             Ok(hits) => {
                 let mut out = String::new();
                 for hit in hits {
                     let kind = if hit.note_type.is_empty() { "note" } else { hit.note_type.as_str() };
-                    out.push_str(&format!("[{}] {}\n", kind, hit.path.trim_end_matches(".md")));
+                    let chain = if hit.superseded_by.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [superseded → {}]", hit.superseded_by.trim_end_matches(".md"))
+                    };
+                    out.push_str(&format!("[{}] {}{}\n", kind, hit.path.trim_end_matches(".md"), chain));
                 }
                 Ok(ok(out))
             }
@@ -452,14 +472,30 @@ pub fn vault_for_workspace(workspace_path: &std::path::Path, repo_path: Option<&
             // model, then catches up note vectors until the index is
             // semantically current. Failure is silent degradation to
             // FTS-only, by design.
-            let warmer = shared.clone();
+            // O7-02: the warmer must not DIE when the startup catch-up
+            // turns clean — notes written through memory_write mid-session
+            // used to stay invisible to semantic search until the next
+            // vault open. The tick is cheap (a hash compare over indexed
+            // rows), dedup is inherent in the content-hash check, and the
+            // pending query already orders freshest-first. The Weak is
+            // the lifetime discipline: when the session's vault drops,
+            // the thread exits instead of pinning the database open for
+            // the rest of the process.
+            let weak = Arc::downgrade(&shared);
             std::thread::Builder::new()
                 .name("vault-embed-warmup".into())
                 .spawn(move || {
                     opaline_vault::embeddings::warm();
                     loop {
+                        let Some(warmer) = weak.upgrade() else { break };
                         match warmer.embed_pending(32) {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                // Clean — sleep the tick and re-check:
+                                // freshness is a standing duty, not a
+                                // startup phase.
+                                drop(warmer);
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                            }
                             Ok(_) => {}
                             Err(_) => break,
                         }

@@ -437,3 +437,131 @@ fn legitimate_nested_paths_still_work_after_hardening() {
     vault.remove("procedures/deploy/checklist").unwrap();
     assert!(!vault.exists("procedures/deploy/checklist"));
 }
+
+// ── O7-02: supersede integrity + FTS fallback ──
+
+#[test]
+fn supersede_refuses_a_dangling_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.write("lessons/old-way", &lesson_note(&[], "The old way.")).unwrap();
+    // No successor written — the chain must refuse to point at nothing,
+    // because superseded notes drop out of search: a dangling marker is
+    // knowledge made invisible with no replacement.
+    let err = vault.supersede("lessons/old-way", "lessons/better-way").expect_err("dangling supersede refused");
+    assert!(err.to_string().contains("does not exist"), "the refusal names the reason: {err}");
+    // And the old note is unmarked — no half-applied chain.
+    assert!(vault.read("lessons/old-way").unwrap().frontmatter.superseded_by.is_empty());
+}
+
+#[test]
+fn superseded_notes_drop_out_of_default_search_and_surface_marked_on_demand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.write("lessons/old-way", &lesson_note(&["deploy"], "Deploy the frobnicate manually every time.")).unwrap();
+    vault.write("lessons/better-way", &lesson_note(&["deploy"], "Deploy the frobnicate with the script now.")).unwrap();
+    vault.supersede("lessons/old-way", "lessons/better-way").unwrap();
+
+    // Default retrieval: the stale lesson does not surface.
+    let hits = vault.search("frobnicate", 10).unwrap();
+    assert!(hits.iter().all(|h| !h.path.contains("old-way")), "superseded excluded by default: {:?}", hits.iter().map(|h| &h.path).collect::<Vec<_>>());
+    assert!(hits.iter().any(|h| h.path.contains("better-way")), "the successor does surface");
+
+    // Opted-in retrieval: the chain member surfaces, MARKED.
+    let hits = vault.search("frobnicate with:superseded", 10).unwrap();
+    let old = hits.iter().find(|h| h.path.contains("old-way")).expect("superseded visible when asked");
+    assert!(!old.superseded_by.is_empty(), "carries the chain marker: {old:?}");
+}
+
+#[test]
+fn fuzzy_fallback_rescues_and_sunk_searches_and_short_terms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.write("lessons/unfrozen", &lesson_note(&[], "The pipeline stays unfrozen when the id column indexes early.")).unwrap();
+
+    // AND-semantics sink: one absent term used to zero the whole search.
+    // The fallback ORs — the note matching ANY term beats silence.
+    let hits = vault.search("unfrozen nonexistenttermzzz", 10).unwrap();
+    let hit = hits.iter().find(|h| h.path.contains("unfrozen")).expect("OR rescue finds the partially-matching note");
+    assert!(hit.fuzzy, "honestly marked as fallback precision");
+
+    // Short terms: "id" is two characters — no trigram token exists for
+    // it, the ranked path is blind by construction. LIKE is not.
+    let hits = vault.search("id", 10).unwrap();
+    assert!(hits.iter().any(|h| h.path.contains("unfrozen") && h.fuzzy), "short-term rescue: {:?}", hits.iter().map(|h| &h.path).collect::<Vec<_>>());
+}
+
+#[test]
+fn ranked_retrieval_still_beats_the_fallback_when_anything_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.write("lessons/exact", &lesson_note(&[], "Exactness matters for retrieval quality.")).unwrap();
+    // A clean single-term match takes the ranked path — no fuzzy marks.
+    let hits = vault.search("exactness", 10).unwrap();
+    assert!(!hits.is_empty(), "ranked hit present");
+    assert!(hits.iter().all(|h| !h.fuzzy), "no fallback marks on the ranked path");
+}
+
+// ── O7-02: chunking — a lesson at the END of a long note is semantically alive ──
+
+#[test]
+fn chunker_keeps_short_notes_whole_and_splits_long_at_paragraphs_with_overlap() {
+    // Short: exactly one chunk, byte-identical — the shape notes always had.
+    let short = "a small note";
+    assert_eq!(opaline_vault::chunk_note_text(short), vec![short.to_string()]);
+
+    // Long: paragraphs of ~600 chars each, five of them — past the 2000 target.
+    let para = |n: usize, fill: usize| format!("Paragraph {n}: {}", "x".repeat(fill));
+    let paras: Vec<String> = (0..5).map(|i| para(i, 600)).collect();
+    let long = paras.join("\n\n");
+    let chunks = opaline_vault::chunk_note_text(&long);
+    assert!(chunks.len() >= 2, "split happened: {} chunks", chunks.len());
+    // Every paragraph survives whole in at least one chunk.
+    for p in &paras {
+        assert!(
+            chunks.iter().any(|c| c.contains(p.as_str())),
+            "paragraph survives whole somewhere: {} chars", p.len()
+        );
+    }
+    // Overlap exists: consecutive chunks share seam content.
+    for pair in chunks.windows(2) {
+        let tail: String = pair[0].chars().rev().take(100).collect::<String>().chars().rev().collect();
+        assert!(pair[1].contains(&tail[..50]), "seam overlap present");
+    }
+}
+
+#[test]
+fn long_note_end_lesson_is_semantically_findable() {
+    if !opaline_vault::embeddings::is_ready() {
+        // Try warming once — the model may already be downloaded.
+        opaline_vault::embeddings::warm();
+    }
+    if !opaline_vault::embeddings::is_ready() {
+        eprintln!("OPALINE-SKIP: embedding model unavailable — semantic chunk pin");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    // The lesson lives at the END, past the old 1500-char cutoff —
+    // pre-chunking this note's vector never saw it.
+    let filler = " procedural filler text about deployments and releases.".repeat(80);
+    let body = format!("{filler}\n\nThe zebra-cache must be purged before the equinox migration or lookups silently duplicate.");
+    let mut note = lesson_note(&[], &body);
+    note.frontmatter.note_type = "lesson".into();
+    vault.write("lessons/long-note", &note).unwrap();
+    // Embed synchronously — the warmer is a session-wiring concern, the
+    // pass itself is the vault's.
+    loop {
+        match vault.embed_pending(32) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) => panic!("embed pass: {e}"),
+        }
+    }
+    let hits = vault.search("zebra-cache purge equinox", 5).unwrap();
+    assert!(
+        hits.iter().any(|h| h.path.contains("long-note")),
+        "the end-of-note lesson is semantically findable — pre-chunking it was invisible past 1500 chars: {:?}",
+        hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+}
