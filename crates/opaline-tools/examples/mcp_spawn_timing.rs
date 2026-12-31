@@ -15,7 +15,7 @@ async fn main() {
     println!("--- raw spawn_all (the pre-pool cost every switch paid):");
     for round in 1..=2 {
         let t = Instant::now();
-        let (_conns, tools) = opaline_tools::mcp_client::spawn_all(specs.clone()).await;
+        let (_conns, tools, _failures) = opaline_tools::mcp_client::spawn_all(specs.clone()).await;
         println!("round {round}: spawn_all took {:?} ({} tools)", t.elapsed(), tools.len());
     }
     println!("--- pooled mount (the fix): first pays once, repeats are Arc clones:");

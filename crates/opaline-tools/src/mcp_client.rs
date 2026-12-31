@@ -1418,34 +1418,46 @@ pub fn user_server_spec_at(path: &std::path::Path, name: &str) -> Option<McpServ
 /// and one rotten entry must not take down the toolset.
 pub async fn spawn_all(
     specs: Vec<(String, McpServerSpec)>,
-) -> (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>) {
+) -> McpMount {
     spawn_all_in(specs, None).await
 }
 
 /// The workspace-rooted form (O6-01): every stdio server in the set
 /// spawns with the workspace as its working directory.
+/// The model-visible proxies of one connection — extracted because both
+/// the initial mount and the partial-mount retry (O6-02 bullet 4) build
+/// them, and diverging copies of visibility policy are how app-only
+/// tools leak into the model's schema list.
+fn proxies_for(conn: &Arc<McpConnection>) -> Vec<Arc<dyn crate::framework::Tool>> {
+    conn.tools
+        .iter()
+        .filter(|info| info.model_visible)
+        .map(|info| McpToolProxy::new(conn.clone(), info) as Arc<dyn crate::framework::Tool>)
+        .collect()
+}
+
 pub async fn spawn_all_in(
     specs: Vec<(String, McpServerSpec)>,
     cwd: Option<&std::path::Path>,
-) -> (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>) {
+) -> McpMount {
     let mut connections = Vec::new();
     let mut tools: Vec<Arc<dyn crate::framework::Tool>> = Vec::new();
+    let mut failures = Vec::new();
     for (name, spec) in specs {
         match McpConnection::spawn_with_cwd(&name, &spec, cwd).await {
             Ok(conn) => {
                 eprintln!("[mcp] {name}: {} tools", conn.tools.len());
-                for info in &conn.tools {
-                    // Application-only tools (`_meta.ui.visibility`
-                    // without "model") stay callable through the
-                    // connection but never enter the model's schema
-                    // list — no proxy, no context tax.
-                    if info.model_visible {
-                        tools.push(McpToolProxy::new(conn.clone(), info));
-                    }
-                }
+                tools.extend(proxies_for(&conn));
                 connections.push(conn);
             }
-            Err(e) => eprintln!("[mcp] {name} unavailable: {e:#}"),
+            Err(e) => {
+                eprintln!("[mcp] {name} unavailable: {e:#}");
+                // Structural, not just a stderr line (O6-02): the pool
+                // retries failures with backoff, and the UI surfaces
+                // "2 of 3 connected" — both impossible when the failure
+                // evaporates into a print.
+                failures.push(MountFailure::fresh(name, spec, format!("{e:#}")));
+            }
         }
     }
     // Cross-server lint (O6-07): shadowing and steering are properties
@@ -1463,14 +1475,60 @@ pub async fn spawn_all_in(
     for flag in crate::mcp_integrity::lint_cross_server_tools(&catalog) {
         eprintln!("[mcp] cross-server lint: {}", flag.describe());
     }
-    (connections, tools)
+    (connections, tools, failures)
 }
 
 
 /// What a successful mount yields — the live connections plus their tool
 /// proxies. The proxies hold Arcs into the connections, so the toolset
 /// alone keeps the servers alive.
-pub type McpMount = (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>);
+/// One server that did not connect — carried structurally so the pool
+/// can retry it with backoff and the UI can say which third of the
+/// tooling is missing instead of letting it vanish. `next_retry_after`
+/// IS the backoff state: it rides inside the pool entry, so a remount
+/// generation inherits the escalating delay of the previous one.
+#[derive(Clone)]
+pub struct MountFailure {
+    pub server_name: String,
+    pub spec: McpServerSpec,
+    pub error: String,
+    pub attempts: u32,
+    pub next_retry_after: std::time::Instant,
+}
+
+impl MountFailure {
+    fn fresh(server_name: String, spec: McpServerSpec, error: String) -> Self {
+        MountFailure {
+            server_name,
+            spec,
+            error,
+            attempts: 0,
+            next_retry_after: std::time::Instant::now(),
+        }
+    }
+
+    /// The next generation after a failed retry: exponential backoff,
+    /// 5s doubling to a 300s cap — a dead server must not be re-handshaken
+    /// on every workspace switch forever, and a recovering one must not
+    /// wait minutes for its first retry either.
+    fn retried(&self, error: String) -> Self {
+        let attempts = self.attempts + 1;
+        let secs = 5u64.saturating_mul(1u64 << attempts.min(6)).min(300);
+        MountFailure {
+            server_name: self.server_name.clone(),
+            spec: self.spec.clone(),
+            error,
+            attempts,
+            next_retry_after: std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        }
+    }
+
+    fn due(&self) -> bool {
+        std::time::Instant::now() >= self.next_retry_after
+    }
+}
+
+pub type McpMount = (Vec<Arc<McpConnection>>, Vec<Arc<dyn crate::framework::Tool>>, Vec<MountFailure>);
 
 /// Stable fingerprint of a resolved spec set — the pool key. HashMap
 /// iteration order is unstable, so env/headers are sorted first, and the
@@ -1578,28 +1636,31 @@ impl McpPool {
         // holding even one dead process is stale whole, because partial
         // remount is a different task's problem and a half-dead toolset
         // is worse than a respawn.
-        let cached = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key).cloned();
-        if let Some(mount) = cached {
-            let mut any_dead = false;
+        // A cached mount serves the fast path only when it is WHOLE:
+        // every stdio server alive AND no failed server due for its
+        // backoff retry. Either deficit drops into the singleflight —
+        // dead processes for eviction, due failures for the retry pass
+        // (O6-02 bullet 4).
+        async fn mount_needs_work(mount: &McpMount) -> bool {
             for conn in &mount.0 {
                 if conn.process_exited().await {
-                    any_dead = true;
-                    break;
+                    return true;
                 }
             }
-            if !any_dead {
-                return mount;
+            mount.2.iter().any(|f| f.due())
+        }
+        let cached = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key).cloned();
+        if let Some(mount) = &cached {
+            if !mount_needs_work(mount).await {
+                return mount.clone();
             }
-            // Fall through into the serialized respawn — the eviction
-            // proper happens inside the singleflight, where a concurrent
-            // winner may already have done the work.
         }
         // The singleflight: re-check inside the critical section — the
         // standard double-check, because the winner of a concurrent race
         // has already paid the handshake the loser would duplicate.
         let _flight = self.remount.lock().await;
         let cached = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key).cloned();
-        if let Some(mount) = cached {
+        if let Some(mount) = &cached {
             let mut any_dead = false;
             for conn in &mount.0 {
                 if conn.process_exited().await {
@@ -1608,7 +1669,36 @@ impl McpPool {
                 }
             }
             if !any_dead {
-                return mount;
+                // Alive but possibly incomplete: retry the due failures.
+                // The retry merges INTO the entry rather than respawning
+                // the healthy servers — a workspace switch must not
+                // re-handshake what never broke.
+                if mount.2.iter().any(|f| f.due()) {
+                    let mut connections = mount.0.clone();
+                    let mut tools = mount.1.clone();
+                    let mut failures = Vec::new();
+                    for failure in &mount.2 {
+                        if !failure.due() {
+                            failures.push(failure.clone());
+                            continue;
+                        }
+                        match McpConnection::spawn_with_cwd(&failure.server_name, &failure.spec, workspace).await {
+                            Ok(conn) => {
+                                eprintln!("[mcp] {} recovered: {} tools", failure.server_name, conn.tools.len());
+                                tools.extend(proxies_for(&conn));
+                                connections.push(conn);
+                            }
+                            Err(e) => {
+                                failures.push(failure.retried(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    let merged: McpMount = (connections, tools, failures);
+                    let merged = Arc::new(merged);
+                    self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, merged.clone());
+                    return merged;
+                }
+                return mount.clone();
             }
         }
         let mount: McpMount = spawn_all_in(specs, workspace).await;
@@ -1798,6 +1888,103 @@ for line in sys.stdin:
             "a dead mount is never served again — this is the eviction"
         );
         assert!(!remounted.0[0].process_exited().await, "the remount is a live process");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_mount_retries_failures_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(good_spec) = python_mcp_server(dir.path()) else {
+            eprintln!("OPALINE-SKIP: no python for the lifecycle server");
+            return;
+        };
+        // The bad server: same python, same mini-server implementation —
+        // but its script does not exist YET. Creating it later is the
+        // recovery event, controlled by the test rather than by timing.
+        let bad_script = dir.path().join("late_server.py");
+        let python = good_spec.command.clone();
+        let bad_spec = McpServerSpec {
+            command: python,
+            args: vec![bad_script.display().to_string()],
+            ..Default::default()
+        };
+        let pool = McpPool::default();
+        let specs = vec![
+            ("good".to_string(), good_spec),
+            ("late".to_string(), bad_spec),
+        ];
+
+        // Mount 1: one connection, one structural failure — and the
+        // mount IS cached because it is partial, not empty.
+        let first = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(first.0.len(), 1, "the good server connected");
+        assert_eq!(first.2.len(), 1, "the bad server's failure is structural, not a stderr line");
+        assert_eq!(first.2[0].server_name, "late");
+        assert!(
+            !pool.entries.lock().unwrap().is_empty(),
+            "a partial mount must enter the pool — its failures retry through it"
+        );
+        let good_conn = first.0[0].clone();
+
+        // Mount 2 immediately: the fresh failure is due exactly once —
+        // startup transients recover on the next switch. Still failing:
+        // the retry generation now carries real backoff.
+        let second = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(second.0.len(), 1, "still broken — the script is still missing");
+        let attempts = {
+            let entries = pool.entries.lock().unwrap();
+            let entry = entries.values().next().expect("cached");
+            entry.2.iter().find(|f| f.server_name == "late").map(|f| f.attempts)
+        };
+        assert_eq!(attempts, Some(1), "the retried failure escalated");
+        // And crucially: the good server was never re-handshaken — the
+        // retry merges into the entry, it does not respawn the healthy.
+        assert!(
+            Arc::ptr_eq(&second.0[0], &good_conn),
+            "healthy servers survive retries untouched — only failures are re-spawned"
+        );
+
+        // Mount 3 immediately: backoff now guards — no retry, same entry
+        // served, attempts unchanged.
+        let third = pool.mount_in(specs.clone(), None).await;
+        let attempts3 = {
+            let entries = pool.entries.lock().unwrap();
+            let entry = entries.values().next().expect("cached");
+            entry.2.iter().find(|f| f.server_name == "late").map(|f| f.attempts)
+        };
+        assert_eq!(attempts3, Some(1), "backoff suppresses the retry storm — attempts unchanged");
+        assert_eq!(third.0.len(), 1);
+
+        // The recovery event: the script materializes. Backoff still
+        // guards the fast path, so force the due state through the
+        // pool's own entry — time manipulation, never logic manipulation.
+        std::fs::write(&bad_script, std::fs::read_to_string(
+            dir.path().join("mini_mcp.py")
+        ).unwrap()).unwrap();
+        // Entries hold Arc mounts — reconstruct wholesale with forced-due
+        // failures (the pool's own data, manipulated in-crate).
+        {
+            let mut entries = pool.entries.lock().unwrap();
+            let keys: Vec<u64> = entries.keys().cloned().collect();
+            for key in keys {
+                if let Some(mount) = entries.get(&key).cloned() {
+                    let forced: Vec<MountFailure> = mount.2.iter().map(|f| {
+                        let mut f = f.clone();
+                        f.next_retry_after = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                        f
+                    }).collect();
+                    entries.insert(key, Arc::new((mount.0.clone(), mount.1.clone(), forced)));
+                }
+            }
+        }
+
+        // Mount 4: the retry fires, the late server recovers.
+        let fourth = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(fourth.0.len(), 2, "the late server recovered through the retry: both connected");
+        assert!(fourth.2.is_empty(), "no failures survive a successful retry");
+        assert!(
+            fourth.0.iter().any(|c| Arc::ptr_eq(c, &good_conn)),
+            "the original good server is STILL the same process — recovery merged, never rebuilt"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

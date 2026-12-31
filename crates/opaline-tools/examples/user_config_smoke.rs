@@ -11,7 +11,7 @@ async fn main() -> anyhow::Result<()> {
     // passing the home dir itself surfaces the user-level file either way.
     let specs = load_mcp_specs(&home);
     println!("specs loaded: {:?}", specs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-    let (conns, tools) = spawn_all(specs).await;
+    let (conns, tools, _failures) = spawn_all(specs).await;
     for c in &conns {
         println!("server '{}': {} tools mounted", c.server_name, c.tools.len());
     }

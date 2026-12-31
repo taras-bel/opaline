@@ -135,7 +135,7 @@ async fn spawn_all_swallows_one_rotten_server() {
     if let Some(good) = obscura_spec() {
         specs.push(("obscura".to_string(), good));
     }
-    let (conns, _tools) = spawn_all(specs).await;
+    let (conns, _tools, _fail) = spawn_all(specs).await;
     if obscura_bin().is_some() {
         assert_eq!(conns.len(), 1, "the rotten server costs its absence, not the good one");
     } else {

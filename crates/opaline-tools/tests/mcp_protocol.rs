@@ -911,7 +911,7 @@ async fn explicitly_allowlisted_quarantined_tool_mounts_as_override() {
 async fn visibility_app_only_stays_off_the_model_schema_list() {
     use opaline_tools::mcp_client::spawn_all;
     let spec = fixture_spec_env("visibility", &[], false, None, vec![]);
-    let (connections, proxies) = spawn_all(vec![("fixture".to_string(), spec)]).await;
+    let (connections, proxies, _fail) = spawn_all(vec![("fixture".to_string(), spec)]).await;
     let conn = connections.first().expect("mounted");
     let conn_names: Vec<&str> = conn.tools.iter().map(|t| t.name.as_str()).collect();
     assert!(

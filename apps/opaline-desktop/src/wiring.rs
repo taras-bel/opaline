@@ -590,6 +590,22 @@ impl OpalineApp {
                     };
                     if let Some(mount) = mcp_mount {
                         tools.extend(mount.1.iter().cloned());
+                        // Partial-mount honesty (O6-02): a server missing
+                        // from the toolset must be VISIBLE — silent absence
+                        // reads exactly like the tool never existing. The
+                        // pool retries with backoff on later mounts, so the
+                        // message names the mechanism instead of demanding
+                        // manual action.
+                        if !mount.2.is_empty() {
+                            let total = mount.0.len() + mount.2.len();
+                            let names: Vec<String> = mount.2.iter().map(|f| f.server_name.clone()).collect();
+                            self.items.push(DisplayItem::System {
+                                text: format!(
+                                    "MCP: {}/{} серверов подключено — недоступны: {} (повторные попытки с backoff при следующих переключениях)",
+                                    mount.0.len(), total, names.join(", ")
+                                ),
+                            });
+                        }
                     }
                     // Video-studio tools ride the editor's backend pool.
                     // This is the crucial process discipline: agent edits
