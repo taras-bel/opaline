@@ -40,6 +40,12 @@ pub struct SettingsState {
     /// Whether ~/.opaline/mcp.json carries the devin server — filesystem
     /// truth cached once per dialog opening, never read per frame.
     pub devin_mcp_mounted: Option<bool>,
+    /// The mcp-setup scan: catalog entries evaluated against this
+    /// machine, delivered once per scan over the wake channel. None
+    /// means the scan has not completed — in tests it never starts,
+    /// which keeps snapshots host-independent by construction.
+    pub mcp_scan: Option<Vec<(&'static opaline_tools::mcp_setup::CatalogEntry, opaline_tools::mcp_setup::OfferState)>>,
+    pub mcp_scanning: bool,
 }
 
 /// A local OpenAI-compatible server found alive on a well-known port:
@@ -70,6 +76,8 @@ impl SettingsState {
             scroll_form_pending: false,
             devin_key: String::new(),
             devin_mcp_mounted: None,
+            mcp_scan: None,
+            mcp_scanning: false,
         }
     }
 }
@@ -79,6 +87,9 @@ pub enum SettingsEvent {
     PingResult { provider_id: String, outcome: Result<usize, String> },
     Models { provider_id: String, outcome: Result<Vec<String>, String> },
     Probe { outcome: Vec<LocalCandidate> },
+    McpScan {
+        outcome: Vec<(&'static opaline_tools::mcp_setup::CatalogEntry, opaline_tools::mcp_setup::OfferState)>,
+    },
 }
 
 pub const DIALOG_KEY: &str = "settings";
@@ -103,6 +114,10 @@ pub struct Intents {
     /// The devin row's key save — writes both the windsurf provider entry
     /// and the mcp.json server in one action.
     pub save_devin_key: bool,
+    /// Install one mcp-setup catalog entry by id — the per-server
+    /// opt-in click that is the entire consent model of the feature.
+    pub install_mcp: Option<&'static str>,
+    pub rescan_mcp: bool,
 }
 
 impl Intents {
@@ -119,6 +134,8 @@ impl Intents {
             close: false,
             appearance: None,
             save_devin_key: false,
+            install_mcp: None,
+            rescan_mcp: false,
         }
     }
 }
@@ -213,6 +230,82 @@ pub fn render_dialog(
                     if let Some(status) = state.status.get("devin") {
                         ui.text(status).text_size(12).text_color(tk.warning);
                     }
+                }
+
+                // ── MCP servers for this machine ──
+                // The mcp-setup scan: curated offers evaluated against
+                // what the probes found. Consent is per-server by click
+                // — silent installation would contradict the trust
+                // model the mount layer enforces. Text stays honest
+                // about overlap and risk; that is the feature.
+                ui.row().w_fill().items_center().children(|ui| {
+                    crate::widgets::section_label(ui, "MCP-серверы");
+                    if ui.button("Сканировать").icon(cpui::IconName::Refresh).small().ghost().clicked() {
+                        intents.rescan_mcp = true;
+                    }
+                });
+                if state.mcp_scanning {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.spinner().size(13);
+                        ui.text("сканирую окружение…").text_size(12).text_color(tk.faint);
+                    });
+                } else if let Some(offers) = &state.mcp_scan {
+                    if offers.is_empty() {
+                        ui.text("Каталог пуст или всё уже установлено.")
+                            .text_size(12)
+                            .text_color(tk.faint);
+                    }
+                    for (entry, offer_state) in offers.iter() {
+                        ui.row()
+                            .w_fill()
+                            .p(10)
+                            .gap(10)
+                            .items_start()
+                            .rounded(10)
+                            .border(1, t.border)
+                            .children(|ui| {
+                                ui.icon(cpui::IconName::Plug).size(16).text_color(tk.accent);
+                                ui.column().w_fill().gap(3).children(|ui| {
+                                    ui.text(entry.title).text_sm().font_semibold();
+                                    ui.text(entry.capabilities)
+                                        .text_size(12)
+                                        .text_color(tk.faint)
+                                        .line_height(16);
+                                    ui.text(format!("Риски: {}", entry.consent_note))
+                                        .text_size(12)
+                                        .text_color(tk.warning)
+                                        .line_height(16);
+                                    match offer_state {
+                                        opaline_tools::mcp_setup::OfferState::Blocked(reason) => {
+                                            ui.text(format!("недоступно: {reason}"))
+                                                .text_size(12)
+                                                .text_color(tk.faint)
+                                                .line_height(16);
+                                        }
+                                        _ => {}
+                                    }
+                                    if let Some(status) = state.status.get(&format!("mcp:{}", entry.id)) {
+                                        ui.text(status).text_size(12).text_color(tk.warning);
+                                    }
+                                });
+                                match offer_state {
+                                    opaline_tools::mcp_setup::OfferState::Ready => {
+                                        if ui.button("установить").small().primary().clicked() {
+                                            intents.install_mcp = Some(entry.id);
+                                        }
+                                    }
+                                    opaline_tools::mcp_setup::OfferState::AlreadyConfigured => {
+                                        crate::widgets::icon_chip(ui, cpui::IconName::Check, "установлено", Some(tk.success));
+                                    }
+                                    opaline_tools::mcp_setup::OfferState::Blocked(_) => {}
+                                }
+                            });
+                    }
+                } else {
+                    ui.text("Сканирование ещё не запускалось — откроется автоматически или по кнопке.")
+                        .text_size(12)
+                        .text_color(tk.faint)
+                        .line_height(16);
                 }
 
                 // ── Providers ──

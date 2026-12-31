@@ -167,6 +167,11 @@ pub struct OpalineApp {
     /// instead of the user's real ~/.opaline/mcp.json. Production leaves
     /// it None; anything else means a test can clobber the user's keys.
     pub mcp_path_override: Option<std::path::PathBuf>,
+    /// Test seam for install enforcement: re-probing the machine on
+    /// every consent click is right in production, but tests cannot
+    /// depend on what the host has installed — they inject the probes
+    /// the enforcement evaluates instead.
+    pub mcp_probes_override: Option<opaline_tools::mcp_setup::RuntimeProbes>,
     pub(crate) settings_rx: std::sync::mpsc::Receiver<settings::SettingsEvent>,
     pub(crate) settings_tx: std::sync::mpsc::Sender<settings::SettingsEvent>,
     pub(crate) update: crate::update::UpdateState,
@@ -268,6 +273,7 @@ impl OpalineApp {
             selection: None,
             settings: SettingsState::new(),
             mcp_path_override: None,
+            mcp_probes_override: None,
             settings_rx,
             settings_tx,
             update: crate::update::UpdateState::Unknown,
@@ -769,6 +775,10 @@ impl OpalineApp {
                 self.settings.probe_done = true;
                 self.settings.local_candidates = outcome;
             }
+            settings::SettingsEvent::McpScan { outcome } => {
+                self.settings.mcp_scanning = false;
+                self.settings.mcp_scan = Some(outcome);
+            }
         }
     }
 
@@ -1186,6 +1196,77 @@ impl OpalineApp {
         crate::update::spawn_self_update(&repo)
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Scan the machine for the curated MCP catalog: runtime probes
+    /// (node/uvx/docker/git/chrome) plus the configured-name set, then
+    /// per-entry evaluation. The probes spawn `--version` processes —
+    /// blocking work, so the scan rides a blocking task off the UI
+    /// thread exactly like the local-inference probe rides async IO.
+    fn spawn_mcp_scan(&mut self) {
+        let Some(wiring) = &self.wiring else { return };
+        if self.settings.mcp_scanning {
+            return;
+        }
+        self.settings.mcp_scanning = true;
+        let tx = self.settings_tx.clone();
+        let wake = wiring.wake.clone();
+        let path_override = self.mcp_path_override.clone();
+        let probes_override = self.mcp_probes_override.clone();
+        wiring.tokio.spawn(async move {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let probes = probes_override.unwrap_or_else(opaline_tools::mcp_setup::probe_runtimes);
+                let configured = match &path_override {
+                    Some(p) => opaline_tools::mcp_setup::configured_server_names_at(p),
+                    None => opaline_tools::mcp_setup::configured_server_names(),
+                };
+                opaline_tools::mcp_setup::evaluate_offers(&probes, &configured)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(settings::SettingsEvent::McpScan { outcome });
+            wake();
+        });
+    }
+
+    /// Apply one catalog entry after its per-server consent click.
+    /// The click is rare and the probes are a handful of fast `--version`
+    /// spawns — synchronous is honest here, exactly like the devin
+    /// key save doing file IO inline. The enforcement re-evaluates
+    /// requirements inside apply_selection_at: a stale scan row cannot
+    /// install onto a machine that no longer qualifies.
+    fn install_mcp_entry(&mut self, id: &str) {
+        let key = format!("mcp:{id}");
+        let Some(entry) = opaline_tools::mcp_setup::catalog().iter().find(|e| e.id == id) else {
+            self.settings.status.insert(key, "неизвестная запись каталога".into());
+            return;
+        };
+        let probes = opaline_tools::mcp_setup::probe_runtimes();
+        let write = match &self.mcp_path_override {
+            Some(path) => opaline_tools::mcp_setup::apply_selection_at(&[entry], path, &probes),
+            None => opaline_tools::mcp_setup::apply_selection(&[entry]),
+        };
+        match write {
+            Ok(_) => {
+                self.settings.status.insert(
+                    key,
+                    "установлено — сервер подключится после перезапуска".into(),
+                );
+                // The row flips to installed immediately — the write
+                // already succeeded, so waiting for a rescan would be
+                // pretending uncertainty we do not have.
+                if let Some(offers) = &mut self.settings.mcp_scan {
+                    for (e, state) in offers.iter_mut() {
+                        if e.id == id {
+                            *state = opaline_tools::mcp_setup::OfferState::AlreadyConfigured;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.settings.status.insert(key, format!("не установился: {e:#}"));
+            }
+        }
     }
 
     /// Probe the well-known local inference servers. Dead ports on
@@ -1650,6 +1731,9 @@ impl App for OpalineApp {
             if !self.settings.probe_done {
                 self.spawn_local_probe();
             }
+            if self.settings.mcp_scan.is_none() && !self.settings.mcp_scanning {
+                self.spawn_mcp_scan();
+            }
         }
         if it.new_session {
             self.new_session();
@@ -1819,6 +1903,13 @@ impl App for OpalineApp {
         }
         if intents.save_devin_key {
             self.save_devin_key_everywhere();
+        }
+        if intents.rescan_mcp {
+            self.settings.mcp_scan = None;
+            self.spawn_mcp_scan();
+        }
+        if let Some(id) = intents.install_mcp {
+            self.install_mcp_entry(id);
         }
         if let Some(idx) = intents.add_local {
             if let Some(cand) = self.settings.local_candidates.get(idx).cloned() {

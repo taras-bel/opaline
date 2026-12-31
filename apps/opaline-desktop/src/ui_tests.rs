@@ -1526,6 +1526,81 @@ fn opencode_manual_form_writes_an_entry_without_url() {
 /// opaline-tools upsert tests because writing the user's real file from a
 /// test is out of the question.
 #[test]
+/// The mcp-setup section is the per-server consent surface: rows render
+/// the honest capability/risk text, one click installs exactly one
+/// server through the enforcement path, and the row flips to installed.
+#[test]
+fn mcp_setup_install_writes_exactly_one_server() {
+    let mut app = fixture_app();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config.config_path = Some(cfg.path().join("config.json"));
+    app.settings.probe_done = true;
+    // Scan rows injected — host machine state is not snapshot data.
+    let entries = opaline_tools::mcp_setup::catalog();
+    let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    app.settings.mcp_scan = Some(vec![
+        (find("sequential-thinking"), opaline_tools::mcp_setup::OfferState::Ready),
+        (find("chrome-devtools"), opaline_tools::mcp_setup::OfferState::Blocked("chrome not detected in test".into())),
+        (find("playwright"), opaline_tools::mcp_setup::OfferState::AlreadyConfigured),
+    ]);
+    // Enforcement probes injected — the test must not depend on whether
+    // the host happens to have node installed.
+    app.mcp_probes_override = Some(opaline_tools::mcp_setup::RuntimeProbes {
+        node_version: Some("v22.0.0".into()),
+        ..Default::default()
+    });
+    let mut harness = Harness::with(Setup::new().size(1100, 760).theme(crate::opaline_theme()), app);
+    harness.frame();
+    harness.click(Role::Link, "Настройки");
+    harness.frame();
+    harness.frame();
+    // The rows live below the fold of the settings scroll — the harness
+    // clicks what actually rendered, so scroll the dialog down first.
+    harness.scroll_at((550.0, 400.0), 0.0, 400.0);
+    harness.frame();
+    harness.frame();
+
+    assert!(harness.find(Role::Label, "MCP-СЕРВЕРЫ").is_some(), "the section renders");
+    assert!(
+        harness.find(Role::Label, "Sequential thinking scaffold (reference)").is_some(),
+        "ready row renders its title"
+    );
+    assert!(
+        harness.find(Role::Label, "недоступно: chrome not detected in test").is_some(),
+        "blocked row renders its reason"
+    );
+
+    harness.click(Role::Button, "установить");
+    harness.frame();
+
+    // Exactly one server landed at the override path — pinned, trusted:false.
+    let mcp_path = harness.app.mcp_path_override.clone().unwrap();
+    let written = std::fs::read_to_string(&mcp_path).expect("mcp.json written at the override");
+    assert!(
+        written.contains("@modelcontextprotocol/server-sequential-thinking@2.2.2"),
+        "the pinned package spec is what gets written: {written}"
+    );
+    assert!(!written.contains("playwright"), "one click installs exactly one server: {written}");
+    // The row flipped without a rescan — the write already succeeded.
+    let states: Vec<_> = harness
+        .app
+        .settings
+        .mcp_scan
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(e, s)| (e.id, s.clone()))
+        .collect();
+    assert!(
+        states.iter().any(|(id, s)| *id == "sequential-thinking" && *s == opaline_tools::mcp_setup::OfferState::AlreadyConfigured),
+        "installed row flips to AlreadyConfigured: {states:?}"
+    );
+    assert!(
+        harness.app.settings.status.get("mcp:sequential-thinking").is_some(),
+        "the status line confirms the install"
+    );
+}
+
 fn devin_row_writes_the_windsurf_provider_entry() {
     let mut app = fixture_app();
     let cfg = tempfile::tempdir().unwrap();

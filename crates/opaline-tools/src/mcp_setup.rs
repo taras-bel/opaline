@@ -329,26 +329,53 @@ pub fn configured_server_names_at(path: &std::path::Path) -> std::collections::H
     out
 }
 
-/// Apply the selected entries to the USER-level mcp.json, with a backup
-/// written BEFORE the first mutation. Returns the names actually
-/// installed. Entries whose requirements are unmet are refused with
-/// their block reason — applying over a missing runtime is how the user
-/// ends up with a server that errors on every session start.
+/// Apply the selected entries to the USER-level mcp.json. Probes the
+/// real machine — the convenience wrapper for the CLI and the GUI.
 pub fn apply_selection(entries: &[&CatalogEntry]) -> anyhow::Result<Vec<String>> {
     let Some(path) = crate::mcp_client::user_mcp_path() else {
         anyhow::bail!("no home directory for ~/.opaline/mcp.json");
     };
-    // Backup discipline: the file is user-owned truth being edited in
-    // bulk — one cheap copy before anything writes. Backup failure does
-    // not block: a missing file has nothing to lose.
+    let probes = probe_runtimes();
+    apply_selection_at(entries, &path, &probes)
+}
+
+/// The path-and-probes-explicit half — tests never touch the user's
+/// real file nor depend on what the host happens to have installed.
+///
+/// Backup is written BEFORE the first mutation. Entries whose
+/// requirements are unmet are REFUSED with their block reason — the
+/// evaluation gate in the UI is a convenience, this is the enforcement:
+/// applying over a missing runtime is how the user ends up with a
+/// server that errors on every session start, and a caller skipping
+/// evaluation must not bypass that.
+pub fn apply_selection_at(
+    entries: &[&CatalogEntry],
+    path: &std::path::Path,
+    probes: &RuntimeProbes,
+) -> anyhow::Result<Vec<String>> {
+    let configured = configured_server_names_at(path);
+    let evaluated = evaluate_offers(probes, &configured);
     if path.exists() {
         let backup = path.with_extension("json.mcp-setup-bak");
         let _ = std::fs::copy(&path, &backup);
     }
     let mut installed = Vec::new();
     for entry in entries {
+        if let Some((_, state)) = evaluated.iter().find(|(e, _)| e.id == entry.id) {
+            match state {
+                OfferState::Ready => {}
+                OfferState::Blocked(reason) => {
+                    anyhow::bail!("{} refused: {reason}", entry.id);
+                }
+                OfferState::AlreadyConfigured => {
+                    // Re-applying over oneself is a no-op write of the
+                    // same spec — harmless, and exactly what an
+                    // upgrade-the-pin flow needs. Not a refusal.
+                }
+            }
+        }
         let spec = spec_for(entry);
-        crate::mcp_client::upsert_mcp_server_at(&path, entry.server_name, &spec)?;
+        crate::mcp_client::upsert_mcp_server_at(path, entry.server_name, &spec)?;
         installed.push(entry.server_name.to_string());
     }
     Ok(installed)
@@ -380,6 +407,48 @@ mod tests {
             assert!(!entry.consent_note.is_empty(), "{} consent note", entry.id);
             assert!(!entry.server_name.is_empty());
         }
+    }
+
+    #[test]
+    fn apply_refuses_blocked_entries_with_the_reason() {
+        // No node in these probes — every stdio entry is blocked, and
+        // the write must refuse BEFORE touching the file.
+        let probes = RuntimeProbes {
+            node_version: None,
+            uvx_version: None,
+            docker_version: None,
+            git_version: None,
+            chrome_present: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let entry = &catalog()[0]; // chrome-devtools — requires node+chrome
+        let err = apply_selection_at(&[entry], &path, &probes).unwrap_err();
+        assert!(
+            err.to_string().contains("node"),
+            "refusal carries the actionable reason, got: {err}"
+        );
+        assert!(!path.exists(), "a refused apply writes nothing");
+    }
+
+    #[test]
+    fn apply_writes_ready_entries_and_backup() {
+        let probes = RuntimeProbes {
+            node_version: Some("v22.1.0".into()),
+            uvx_version: None,
+            docker_version: None,
+            git_version: None,
+            chrome_present: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, "{}").unwrap();
+        let entry = catalog().iter().find(|e| e.id == "chrome-devtools").unwrap();
+        let installed = apply_selection_at(&[entry], &path, &probes).unwrap();
+        assert_eq!(installed, vec!["chrome-devtools"]);
+        assert!(path.with_extension("json.mcp-setup-bak").exists(), "backup precedes mutation");
+        let names = configured_server_names_at(&path);
+        assert!(names.contains("chrome-devtools"));
     }
 
     #[test]
