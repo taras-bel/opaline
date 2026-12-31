@@ -80,6 +80,9 @@ pub enum WorkspaceStatus {
     Creating,
     Ready,
     Archived,
+    /// Provisioning failed — the row stays as visible evidence instead of
+    /// silently sticking in `creating` forever or vanishing without a trace.
+    Failed,
 }
 
 impl WorkspaceStatus {
@@ -88,6 +91,7 @@ impl WorkspaceStatus {
             WorkspaceStatus::Creating => "creating",
             WorkspaceStatus::Ready => "ready",
             WorkspaceStatus::Archived => "archived",
+            WorkspaceStatus::Failed => "failed",
         }
     }
 
@@ -96,6 +100,7 @@ impl WorkspaceStatus {
             "creating" => Some(WorkspaceStatus::Creating),
             "ready" => Some(WorkspaceStatus::Ready),
             "archived" => Some(WorkspaceStatus::Archived),
+            "failed" => Some(WorkspaceStatus::Failed),
             _ => None,
         }
     }

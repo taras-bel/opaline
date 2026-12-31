@@ -59,6 +59,20 @@ pub fn create_worktree_workspace(
     if store.workspace_by_name(repo_id, name)?.is_some() {
         anyhow::bail!("workspace {name} already exists in {}", repo.name);
     }
+    // The branch and the on-disk path key off the SLUG, not the exact
+    // name — "Feature A" and "feature-a" slugify identically, pass the
+    // exact-name check against each other, and collide in git at
+    // worktree_add. The failure used to surface one step later as a
+    // permanently stuck `creating` row. Reject at the boundary.
+    let new_slug = slugify(name);
+    for existing in store.workspaces_of(repo_id)? {
+        if slugify(&existing.name) == new_slug {
+            anyhow::bail!(
+                "workspace {name} collides with existing '{}' — both slugify to '{new_slug}' (branch and path are slug-keyed)",
+                existing.name
+            );
+        }
+    }
     // Stacked creation (§2.5): the child belongs to the same repo as its
     // parent — cross-repo stacks are nonsense by construction, since a
     // branch can only fork inside one object database.
@@ -86,11 +100,15 @@ pub fn create_worktree_workspace(
         pinned: false,
         unread: false,
         parent_id: parent.map(|p| p.id.clone()).unwrap_or_default(),
-        port: store.allocate_port()?,
+        // Placeholder — the real port is allocated inside the insertion
+        // lock (insert_workspace_with_port), so concurrent creations can
+        // never read the same MAX(port) into duplicate rows.
+        port: 0,
         created_at: now_millis(),
         archived_at: 0,
     };
-    store.insert_workspace(&ws)?;
+    let mut ws = ws;
+    store.insert_workspace_with_port(&mut ws)?;
     Ok(Created { workspace: ws })
 }
 
@@ -116,10 +134,25 @@ pub fn provision_blocking(store: &FleetStore, workspace_id: &str) -> anyhow::Res
     // parent's worktree has it checked out — uncommitted parent work is
     // the parent's problem, never silently inherited.
     let base = crate::stack::base_branch_for(store, &ws)?;
-    git::worktree_add(&repo_path, &ws_path, &ws.branch, &base)?;
-    exclude_tool_state(&repo_path);
-    run_setup_script(&ws, &repo);
-    store.set_status(workspace_id, WorkspaceStatus::Ready)?;
+    let outcome = (|| {
+        git::worktree_add(&repo_path, &ws_path, &ws.branch, &base)?;
+        exclude_tool_state(&repo_path);
+        run_setup_script(&ws, &repo);
+        store.set_status(workspace_id, WorkspaceStatus::Ready)?;
+        Ok(())
+    })();
+    if let Err(e) = outcome {
+        // A stuck `creating` row is a lie the UI shows forever — the user
+        // waits for a transition that already happened, in the failure
+        // direction. Mark the row failed as visible evidence and drop the
+        // partial worktree directory if one was left behind; the error
+        // still propagates so the caller reports it.
+        let _ = store.set_status(workspace_id, WorkspaceStatus::Failed);
+        if ws_path.exists() {
+            let _ = std::fs::remove_dir_all(&ws_path);
+        }
+        return Err(e);
+    }
     Ok(())
 }
 

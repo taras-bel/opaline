@@ -331,3 +331,83 @@ fn stacked_creation_rejects_cross_repo_parents() {
     let err = lifecycle::create_worktree_workspace(&store, "r1", "bad-child", &root, Some(&parent));
     assert!(err.is_err(), "cross-repo stacks are nonsense by construction");
 }
+// ── O8-35 regression locks ───────────────────────────────────────────
+
+/// Slug collisions are rejected at creation, not discovered by git later:
+/// "Feature A" and "feature-a" share a slug, so they share a branch and
+/// an on-disk path. Pre-fix the second creation passed the exact-name
+/// check, and worktree_add failed deep inside provisioning — the row
+/// stuck in `creating` forever.
+#[test]
+fn slug_collision_is_rejected_at_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let first = lifecycle::create_worktree_workspace(&store, "r1", "Feature A", &root, None).unwrap();
+    lifecycle::provision_blocking(&store, &first.workspace.id).unwrap();
+
+    let second = lifecycle::create_worktree_workspace(&store, "r1", "feature-a", &root, None);
+    assert!(second.is_err(), "a slug twin must be rejected");
+    let msg = format!("{:#}", second.err().unwrap());
+    assert!(msg.contains("collides"), "the error must name the collision honestly: {msg}");
+}
+
+/// A provisioning failure marks the row Failed — visible evidence — and
+/// never leaves it stuck in Creating, the state the UI would render as
+/// "still working" forever.
+#[test]
+fn provision_failure_marks_failed_never_stuck_creating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let created = lifecycle::create_worktree_workspace(&store, "r1", "doomed", &root, None).unwrap();
+    // Destroy the precondition: no repo, no worktree_add.
+    std::fs::remove_dir_all(&repo_path).unwrap();
+
+    let outcome = lifecycle::provision_blocking(&store, &created.workspace.id);
+    assert!(outcome.is_err(), "provisioning without a repo must fail");
+    let ws = store.workspace(&created.workspace.id).unwrap().unwrap();
+    assert_eq!(
+        ws.status,
+        WorkspaceStatus::Failed,
+        "the row must be marked failed — never the perpetual-creating lie"
+    );
+}
+
+/// Port allocation is atomic with insertion: concurrent creations can
+/// never observe the same MAX(port). Hammered threads either all get
+/// distinct ports or the race is back.
+#[test]
+fn concurrent_creations_get_unique_ports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_path = make_repo(tmp.path());
+    let root = tmp.path().join("workspaces");
+    let store = FleetStore::open_memory().unwrap();
+    store.add_repo("r1", "myrepo", &repo_path).unwrap();
+
+    let store = std::sync::Arc::new(store);
+    let root = std::sync::Arc::new(root);
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = store.clone();
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            lifecycle::create_worktree_workspace(&store, "r1", &format!("race-{i}"), &root, None)
+                .unwrap()
+                .workspace
+                .port
+        }));
+    }
+    let mut ports: Vec<i64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    ports.sort();
+    let unique = ports.clone();
+    ports.dedup();
+    assert_eq!(ports.len(), unique.len(), "duplicate ports across concurrent creations: {unique:?}");
+    assert_eq!(ports.len(), 8);
+}

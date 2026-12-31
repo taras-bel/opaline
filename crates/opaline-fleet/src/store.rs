@@ -310,8 +310,28 @@ impl FleetStore {
     /// restored siblings colliding.
     pub fn allocate_port(&self) -> anyhow::Result<i64> {
         let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let max: i64 = conn.query_row("SELECT COALESCE(MAX(port), 0) FROM workspaces", [], |r| r.get(0))?;
-        Ok(if max == 0 { 4100 } else { max + 1 })
+        allocate_port_locked(&conn)
+    }
+
+    /// Port allocation and row insertion under ONE lock acquisition. The
+    /// split shape — allocate here, insert later at the caller — let two
+    /// concurrent creations read the same MAX(port) and insert duplicate
+    /// ports; the comment at the call site promised one write lock the
+    /// code never actually held.
+    pub fn insert_workspace_with_port(&self, ws: &mut Workspace) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        ws.port = allocate_port_locked(&conn)?;
+        conn.execute(
+            "INSERT INTO workspaces (id, repo_id, name, kind, status, path, branch, auto_branch,
+                                    archived_commit, lane, pinned, unread, parent_id, port, created_at, archived_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            rusqlite::params![
+                ws.id, ws.repo_id, ws.name, ws.kind.name(), ws.status.name(), ws.path, ws.branch,
+                ws.auto_branch as i64, ws.archived_commit, ws.lane.name(), ws.pinned as i64,
+                ws.unread as i64, ws.parent_id, ws.port, ws.created_at, ws.archived_at
+            ],
+        )?;
+        Ok(())
     }
 
     /// Permanent deletion — the doc is explicit that delete is forever and
@@ -337,6 +357,11 @@ fn repo_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Repo> {
         created_at: row.get(7)?,
         archive_on_merge: row.get::<_, i64>(8).unwrap_or(1) != 0,
     })
+}
+
+fn allocate_port_locked(conn: &rusqlite::Connection) -> anyhow::Result<i64> {
+    let max: i64 = conn.query_row("SELECT COALESCE(MAX(port), 0) FROM workspaces", [], |r| r.get(0))?;
+    Ok(if max == 0 { 4100 } else { max + 1 })
 }
 
 fn workspace_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
