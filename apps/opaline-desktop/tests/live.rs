@@ -27,6 +27,7 @@ fn kimi_config() -> Option<OpalineConfig> {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -631,6 +632,7 @@ three
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -734,6 +736,7 @@ fn quick_switch_palette_jumps_between_workspaces() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -828,6 +831,7 @@ fn run_scripts_stream_into_the_terminal_panel() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());

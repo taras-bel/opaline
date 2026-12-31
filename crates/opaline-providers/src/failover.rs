@@ -88,8 +88,14 @@ impl Provider for Failover {
     async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
         let mut last_err: Option<anyhow::Error> = None;
         for (i, link) in self.chain.iter().enumerate() {
+            // An empty link model inherits the request's — the primary
+            // link's semantics, since the session's chosen model belongs
+            // to the primary provider. Fallback links carry their own
+            // explicit models: ids are provider-specific and guessing a
+            // translation would be a lie.
+            let model = if link.model.is_empty() { req.model.clone() } else { link.model.clone() };
             let link_req = CompletionRequest {
-                model: link.model.clone(),
+                model,
                 system: req.system.clone(),
                 messages: req.messages.clone(),
                 tools: req.tools.clone(),
@@ -141,6 +147,54 @@ pub async fn collect_text(stream: &mut EventStream) -> String {
         }
     }
     out
+}
+
+/// The inherit semantic, pinned: an empty link model passes the
+/// request's model through untouched.
+#[cfg(test)]
+mod inherit_tests {
+    use super::*;
+    use crate::types::Message;
+    use std::sync::{Arc, Mutex};
+
+    struct ModelProbe {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ModelProbe {
+        async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+            self.seen.lock().unwrap().push(req.model.clone());
+            // Fail retryably so the chain advances — both links get probed.
+            anyhow::bail!("completion failed with 503: overloaded")
+        }
+        fn name(&self) -> &str {
+            "probe"
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_link_model_inherits_the_request_model() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let probe = || Box::new(ModelProbe { seen: seen.clone() }) as Box<dyn Provider>;
+        let failover = Failover::new(vec![
+            Link { provider: probe(), model: String::new() },
+            Link { provider: probe(), model: "backup-model".into() },
+        ])
+        .unwrap();
+        let req = CompletionRequest {
+            model: "session-model".into(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+        };
+        let _ = failover.stream_completion(req).await;
+        let models = seen.lock().unwrap().clone();
+        assert_eq!(models, vec!["session-model".to_string(), "backup-model".to_string()]);
+    }
 }
 
 #[cfg(test)]

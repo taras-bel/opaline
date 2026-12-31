@@ -41,6 +41,7 @@ fn fixture_app() -> OpalineApp {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     config.default_provider = Some("moonshot".into());
     config.default_model = Some("kimi-k3".into());
@@ -2345,6 +2346,7 @@ fn model_cascade_filters_a_large_catalog() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     app.selection = Some(("windsurf".into(), "filler-model-000".into()));
     // apply_selection refuses to run without an active session — it writes
@@ -2416,6 +2418,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     };
     big.models.push("zz-special".into());
     let mut open_router = opaline_core::config::ProviderEntry {
@@ -2429,6 +2432,7 @@ fn cascade_picker_groups_and_picks_at_scale() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     };
     let _ = &mut open_router;
     let groups = vec![cascade_group(&big), cascade_group(&open_router)];
@@ -2503,6 +2507,7 @@ fn cascade_picker_big_submenu_renders_at_scale() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     };
     let groups = vec![cascade_group(&big)];
     let app = PickApp { groups, picked: None };
@@ -2570,6 +2575,7 @@ fn cascade_keyboard_navigation_scrolls() {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     };
     let app = PickApp { groups: vec![cascade_group(&big)], picked: None };
     let mut harness = Harness::with(Setup::new().size(1100, 700).theme(crate::opaline_theme()), app);
@@ -2632,6 +2638,7 @@ fn cascade_picker_filter_flattens_and_picks() {
             paid_models: Vec::new(),
             enabled: true,
             text_tools: false, context_window_tokens: None,
+            fallbacks: Vec::new(),
         };
         cascade_group(&entry)
     };

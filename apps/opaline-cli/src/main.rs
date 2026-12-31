@@ -2535,6 +2535,7 @@ fn seed_from_env(config: &mut opaline_core::config::OpalineConfig) {
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        fallbacks: Vec::new(),
     });
     if config.default_provider.is_none() {
         config.default_provider = Some("env-seed".into());

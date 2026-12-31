@@ -138,6 +138,9 @@ pub fn preset_entry(preset: &ProviderPreset, api_key: Option<String>) -> Option<
         paid_models: Vec::new(),
         enabled: true,
         text_tools: false, context_window_tokens: None,
+        // Preset entries are single-provider conveniences — failover is
+        // the user's explicit configuration, never a silent default.
+        fallbacks: Vec::new(),
     })
 }
 

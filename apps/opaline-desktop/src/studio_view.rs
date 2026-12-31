@@ -1148,7 +1148,7 @@ impl OpalineApp {
             return;
         };
         let Some(entry) = self.config.provider(&provider_id).cloned() else { return };
-        let Some(provider) = crate::wiring::build_provider(&entry) else {
+        let Some(provider) = crate::wiring::build_provider(&entry, &self.config) else {
             self.studio_state.review = Some(Err("провайдер не собран — проверьте ключ в настройках".into()));
             return;
         };

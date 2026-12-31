@@ -97,6 +97,18 @@ where
         .unwrap_or_default())
 }
 
+/// One failover hop: another provider entry plus the model to use on it.
+/// Model ids are provider-specific, so the chain must carry them
+/// together — the session's chosen model belongs to the PRIMARY provider
+/// alone; a fallback cannot guess what its closest equivalent is called.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FallbackLink {
+    /// Id of another ProviderEntry in the same config.
+    pub provider: String,
+    /// The exact model id to request on that provider.
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEntry {
     /// User-chosen slug, unique: "moonshot", "local-llama".
@@ -142,6 +154,15 @@ pub struct ProviderEntry {
     /// and compaction/meter/projection budgets follow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<usize>,
+    /// Ordered failover chain (O4-04): when establishment fails RETRYABLY
+    /// (transport, 429, 5xx), the completion advances to the next link —
+    /// with the link's own model, never the session's. Client errors
+    /// (400/401/403/404) abort immediately: no provider can fix a dead
+    /// key or a malformed request. Empty means no failover — behavior
+    /// exactly as before. Cycles and missing ids are rejected at build
+    /// time, never silently followed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<FallbackLink>,
 }
 
 /// Provenance is memory-only: two configs with identical user-facing
@@ -158,6 +179,7 @@ impl PartialEq for ProviderEntry {
             && self.enabled == other.enabled
             && self.text_tools == other.text_tools
             && self.context_window_tokens == other.context_window_tokens
+            && self.fallbacks == other.fallbacks
     }
 }
 
@@ -494,6 +516,7 @@ mod tests {
             enabled: true,
             text_tools: false,
             context_window_tokens: None,
+            fallbacks: Vec::new(),
         }
     }
 

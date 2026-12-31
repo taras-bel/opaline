@@ -459,7 +459,7 @@ impl OpalineApp {
         let solo_ctx = provider_entry.as_ref().and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
         let mut control = None;
         if let Some(entry) = provider_entry {
-            if let Some(provider) = build_provider(&entry) {
+            if let Some(provider) = build_provider(&entry, &self.config) {
                 if let Some(wiring) = &self.wiring {
                     let Some(host) = self.hosts.get(&ws_id) else { return };
                     let handler = Arc::new(GuiPermissionHandler {
@@ -600,8 +600,8 @@ impl OpalineApp {
                         // degrade the session to solo rather than bricking
                         // it: a provider removed from config must not make
                         // the session unopenable.
-                        let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e)))
-                            .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e).map(|p| (p, e))));
+                        let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e, &self.config).map(|p| (p, e)))
+                            .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e, &self.config).map(|p| (p, e))));
                         if let Some(((mentor_p, mentor_entry), (ward_p, ward_entry))) = pair {
                             let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
                                 &tools,
@@ -658,8 +658,8 @@ impl OpalineApp {
                     let duo_build = duo_arrangement.and_then(|(a_ref, b_ref)| {
                         let ea = self.config.provider(&a_ref.provider).cloned();
                         let eb = self.config.provider(&b_ref.provider).cloned();
-                        let pa = ea.as_ref().and_then(|e| build_provider(e));
-                        let pb = eb.as_ref().and_then(|e| build_provider(e));
+                        let pa = ea.as_ref().and_then(|e| build_provider(e, &self.config));
+                        let pb = eb.as_ref().and_then(|e| build_provider(e, &self.config));
                         let ctx_a = ea.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
                         let ctx_b = eb.and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
                         pa.zip(pb).map(|pair| (a_ref, b_ref, pair, ctx_a, ctx_b))
@@ -1387,7 +1387,8 @@ pub(crate) fn open_in_browser(url: &str) {
 
 /// Build the live provider for a config entry through the registry's wire
 /// names. Returns None when the entry lacks what its wire needs.
-pub(crate) fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
+/// Build one provider entry, applying its own text_tools fallback.
+fn build_one(entry: &ProviderEntry) -> Option<Arc<dyn opaline_providers::Provider>> {
     let p = opaline_providers::registry::build(
         crate::settings::kind_wire_name(entry.kind),
         &entry.base_url,
@@ -1398,4 +1399,80 @@ pub(crate) fn build_provider(entry: &ProviderEntry) -> Option<Arc<dyn opaline_pr
     } else {
         p
     })
+}
+
+/// Build the session provider: the entry itself, plus its failover chain
+/// when one is configured (O4-04). The primary link inherits the session's
+/// model — it belongs to this provider; every fallback link carries its
+/// own configured model because ids are provider-specific. Resolution is
+/// defensive by contract: a cycle or a dangling id degrades to fewer
+/// links with a visible warning, never bricks the primary.
+pub(crate) fn build_provider(entry: &ProviderEntry, config: &opaline_core::config::OpalineConfig) -> Option<Arc<dyn opaline_providers::Provider>> {
+    let primary = build_one(entry)?;
+    if entry.fallbacks.is_empty() {
+        return Some(primary);
+    }
+    let mut links = vec![opaline_providers::Link {
+        provider: Box::new(OpArc(primary)) as Box<dyn opaline_providers::Provider>,
+        model: String::new(), // inherit the session's model
+    }];
+    // Cycle guard: the visited set carries provider ids, and the primary
+    // itself is already visited — a fallback pointing back at it must not
+    // loop the chain.
+    let mut visited: Vec<&str> = vec![entry.id.as_str()];
+    for fb in &entry.fallbacks {
+        if visited.contains(&fb.provider.as_str()) {
+            eprintln!("[failover] cycle through '{}' skipped — chains never loop", fb.provider);
+            continue;
+        }
+        visited.push(fb.provider.as_str());
+        let Some(fb_entry) = config.provider(&fb.provider) else {
+            eprintln!("[failover] fallback provider '{}' not in config — link skipped", fb.provider);
+            continue;
+        };
+        let Some(p) = build_one(fb_entry) else {
+            eprintln!("[failover] fallback provider '{}' failed to build — link skipped", fb.provider);
+            continue;
+        };
+        links.push(opaline_providers::Link {
+            provider: Box::new(OpArc(p)) as Box<dyn opaline_providers::Provider>,
+            model: fb.model.clone(),
+        });
+    }
+    if links.len() == 1 {
+        // Every fallback degraded away — the honest remainder is the
+        // primary alone, not a one-link chain pretending to be more.
+        let only = links.pop().expect("one link").provider;
+        return Some(Arc::new(BoxOnly(only)));
+    }
+    let failover = opaline_providers::Failover::new(links).ok()?;
+    Some(Arc::new(failover))
+}
+
+/// Adapter: Failover links own Box<dyn Provider>, the factory produces
+/// Arc — the box delegates rather than rebuilding.
+struct OpArc(Arc<dyn opaline_providers::Provider>);
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for OpArc {
+    async fn stream_completion(&self, req: opaline_providers::CompletionRequest) -> anyhow::Result<opaline_providers::EventStream> {
+        self.0.stream_completion(req).await
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+/// Adapter back: a single remaining box rewrapped as Arc for the uniform
+/// return type.
+struct BoxOnly(Box<dyn opaline_providers::Provider>);
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for BoxOnly {
+    async fn stream_completion(&self, req: opaline_providers::CompletionRequest) -> anyhow::Result<opaline_providers::EventStream> {
+        self.0.stream_completion(req).await
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
 }

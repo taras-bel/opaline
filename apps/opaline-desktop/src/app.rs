@@ -1842,6 +1842,7 @@ impl App for OpalineApp {
                     paid_models: Vec::new(),
                     enabled: true,
                     text_tools: false, context_window_tokens: None,
+                    fallbacks: Vec::new(),
                 });
                 if self.config.default_provider.is_none() {
                     self.config.default_provider = Some(id.clone());
@@ -2112,6 +2113,7 @@ impl OpalineApp {
                 paid_models: Vec::new(),
                 enabled: true,
                 text_tools: false, context_window_tokens: None,
+                fallbacks: Vec::new(),
             });
         }
         let _ = self.config.save();
@@ -2188,6 +2190,7 @@ impl OpalineApp {
             paid_models: Vec::new(),
             enabled: true,
             text_tools: false, context_window_tokens: None,
+            fallbacks: Vec::new(),
         });
         if self.config.default_provider.is_none() {
             self.config.default_provider = Some(id.clone());
