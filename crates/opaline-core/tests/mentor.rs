@@ -214,6 +214,7 @@ async fn cli_consult_trailing_arg_and_placeholder() {
         stdin_prompt: false,
         model_mech: opaline_core::ModelMech::Fixed,
         models: vec![],
+        risk_note: None,
     };
     let mentor = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli), label: "t".into() };
     // a MULTILINE question on purpose: cmd.exe treats raw newlines as
@@ -241,6 +242,7 @@ async fn cli_consult_trailing_arg_and_placeholder() {
         stdin_prompt: false,
         model_mech: opaline_core::ModelMech::Fixed,
         models: vec![],
+        risk_note: None,
     };
     let mentor2 = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli2), label: "t2".into() };
     let out2 = mentor2.consult("placeholder-question", "").await.unwrap();
@@ -263,6 +265,7 @@ async fn cli_consult_stdin_shape() {
         stdin_prompt: true,
         model_mech: opaline_core::ModelMech::Fixed,
         models: vec![],
+        risk_note: None,
     };
     let mentor = opaline_core::Mentor { backend: opaline_core::MentorBackend::Cli(cli), label: "t3".into() };
     let out = mentor.consult("stdin-question", "").await.unwrap();

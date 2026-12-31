@@ -1183,16 +1183,21 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                         // A bare catalog-carrying harness row would be ambiguous:
                         // its default is already one of the catalog choices. Only
                         // catalog-less harnesses keep the harness-default entry.
+                        // The warning rides the option label itself: it
+                        // is visible in the dropdown at the exact moment
+                        // of enabling AND persists in the combobox display
+                        // for as long as the risky mentor stays selected.
+                        let warn = if c.risk_note.is_some() { " ⚠" } else { "" };
                         if c.models.is_empty() {
                             keys.push(MentorSelection::Cli { cli: c.id.clone(), model: None });
                             let idx = (keys.len() - 1).to_string();
-                            options.push((idx, format!("M: {} ·cli", c.id)));
+                            options.push((idx, format!("M: {} ·cli{warn}", c.id)));
                             continue;
                         }
                         for model in &c.models {
                             keys.push(MentorSelection::Cli { cli: c.id.clone(), model: Some((*model).to_string()) });
                             let idx = (keys.len() - 1).to_string();
-                            options.push((idx, format!("M: {}/{} ·cli", c.id, model)));
+                            options.push((idx, format!("M: {}/{} ·cli{warn}", c.id, model)));
                         }
                     }
                     let cur = keys.iter().position(|k| *k == app.mentor_in_driver).unwrap_or(0).to_string();
@@ -1203,6 +1208,16 @@ pub fn composer(ui: &mut Ui<'_>, app: &mut OpalineApp, it: &mut Intents) {
                     if ui.combobox(&mut picked, &options).small().w(150).changed() {
                         if let Some(sel) = picked.parse::<usize>().ok().and_then(|i| keys.get(i)).cloned() {
                             it.mentor = Some(sel);
+                        }
+                    }
+                    // Explicit warning at enabling time (O5-01): a CLI whose
+                    // headless mode auto-approves tools is contained only by
+                    // the empty tempdir — the user must know that before
+                    // trusting the consult, not after.
+                    if let MentorSelection::Cli { cli, .. } = &app.mentor_in_driver {
+                        if let Some(note) = clis.iter().find(|c| c.id == *cli).and_then(|c| c.risk_note) {
+                            let warn_color = crate::theme::tokens(ui).warning;
+                            ui.text(format!("⚠ {note}")).text_size(11).text_color(warn_color).truncate();
                         }
                     }
                 }

@@ -377,6 +377,7 @@ mod tests {
             stdin_prompt: false,
             model_mech: crate::mentor::ModelMech::Fixed,
             models: models.to_vec(),
+            risk_note: None,
         }
     }
 

@@ -176,6 +176,9 @@ pub struct CliMentor {
     /// drift and a stale entry degrades to one honest consult error, not
     /// corruption. Empty = free-form (user-config-dependent) or none known.
     pub models: Vec<&'static str>,
+    /// Residual auto-approval risk, honestly stated — see HarnessSpec.
+    /// Surfaced in the picker at enabling time, per the O5-01 audit.
+    pub risk_note: Option<&'static str>,
 }
 
 /// Pure: what to add to argv and env for this mentor+model. A `Fixed`
@@ -213,6 +216,13 @@ struct HarnessSpec {
     stdin_prompt: bool,
     model_mech: ModelMech,
     models: &'static [&'static str],
+    /// Honest residual-risk note when this harness auto-approves tool
+    /// use in its headless mode and no flag exists to prevent it (or the
+    /// posture is undocumented). Shown to the user at selection time —
+    /// the empty tempdir is the only containment for these, and it does
+    /// not bound shell commands that act outside the cwd. None means the
+    /// harness is structurally read-only in the pinned invocation.
+    risk_note: Option<&'static str>,
 }
 
 /// PATH-scan candidates. Every template is the documented headless mode
@@ -235,8 +245,9 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     // (vendor cli-reference); full ids drift per release.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["claude"], id: "claude", args: &["-p"], stdin_prompt: true,
+        bins: &["claude"], id: "claude", args: &["-p", "--permission-mode", "default", "--output-format", "json"], stdin_prompt: true,
         model_mech: ModelMech::Flag("--model"), models: &["sonnet", "opus", "haiku"],
+        risk_note: None,
     },
     // codex: `-m/--model` is valid on `codex exec` (vendor command
     // reference) — exactly the append position construction produces.
@@ -246,6 +257,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["codex"], id: "codex", args: &["exec"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"),
+        risk_note: None,
         models: &["gpt-5.2-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini"],
     },
     // opencode: VERIFIED LIVE — `opencode run --help` prints
@@ -253,15 +265,17 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     // Valid values depend on which providers the user signed into;
     // no static catalog is honest.
     HarnessSpec {
-        bins: &["opencode"], id: "opencode", args: &["run"], stdin_prompt: false,
+        bins: &["opencode"], id: "opencode", args: &["run", "--no-auto-approve"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // qwen: VERIFIED LIVE — `qwen --help` prints `-m, --model  Model`.
     // Catalog ids are present in the installed package's own strings
     // (qwen3-coder-plus is the mainline default).
     HarnessSpec {
-        bins: &["qwen"], id: "qwen", args: &[], stdin_prompt: false,
+        bins: &["qwen"], id: "qwen", args: &["--approval-mode", "default"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"),
+        risk_note: None,
         models: &["qwen3-coder-plus", "qwen3-coder-flash", "qwen3-coder-next"],
     },
     // gemini: `-m/--model` accepts the documented aliases auto/pro/flash/
@@ -269,8 +283,9 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     // concrete ids (gemini-3.x-…) drift per preview.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["gemini"], id: "gemini", args: &["-p", "{prompt}"], stdin_prompt: false,
+        bins: &["gemini"], id: "gemini", args: &["-p", "{prompt}", "--approval-mode", "default"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &["pro", "flash", "flash-lite"],
+        risk_note: None,
     },
     // cursor-agent — `agent` is documented as an alias but far too
     // collision-prone a binary name to claim on PATH. `--model` documented;
@@ -279,6 +294,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["cursor-agent"], id: "cursor", args: &["-p"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // copilot: `--model=MODEL` documented in the vendor command reference
     // (COPILOT_MODEL env also exists); valid values are plan-dependent.
@@ -286,13 +302,15 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["copilot"], id: "copilot", args: &["-s", "-p", "{prompt}"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // auggie: `--model` documented (accepts long or short names, optional
     // `:<effort>` suffix); valid names are org-dependent (`auggie model list`).
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["auggie"], id: "auggie", args: &["--print"], stdin_prompt: false,
+        bins: &["auggie"], id: "auggie", args: &["--print", "--tools", "read"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // droid: `-m, --model <id>` documented for `droid exec`; ids drift and
     // tier aliases are vendor-curated — no static catalog is honest. The
@@ -302,6 +320,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["droid"], id: "droid", args: &["exec"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // kiro: `--model <MODEL>` documented on `kiro-cli chat`; valid ids are
     // the bedrock-backed managed list (`--list-models`), account-dependent.
@@ -311,13 +330,15 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["kiro-cli", "q"], id: "kiro", args: &["chat", "--no-interactive"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: Some("headless-режим kiro не документирует модель разрешений — консультация выполняется в пустой временной папке, но shell-команды могут действовать и вне её"),
     },
     // grok: `-m, --model <MODEL>` documented in the vendor cli reference;
     // the lineup drifts — no stable aliases documented.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["grok"], id: "grok", args: &["-p", "{prompt}"], stdin_prompt: false,
+        bins: &["grok"], id: "grok", args: &["-p", "{prompt}", "--permission-mode", "default"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: None,
     },
     // --quiet = print + text + final-message-only: the mentor's answer
     // without the tool-noise. Print mode auto-approves everything in
@@ -328,6 +349,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["kimi"], id: "kimi", args: &["--quiet", "-p", "{prompt}"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: Some("print-режим kimi безусловно авто-одобряет все инструменты (afk), флага отключения нет — сдерживание только пустой временной папкой"),
     },
     // kilo: `-m, --model` in `provider/model` format is documented on
     // `kilo run` (an opencode fork — same flag surface), exactly where
@@ -335,8 +357,9 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     // connected providers.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["kilo"], id: "kilo", args: &["run", "--auto"], stdin_prompt: false,
+        bins: &["kilo"], id: "kilo", args: &["run"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: Some("kilo выполняет правки файлов и файловые утилиты (cp/mv/mkdir) без запроса даже без --auto — сдерживание только пустой временной папкой"),
     },
     // goose: GOOSE_MODEL is the documented mechanism (env overrides config;
     // `goose run --model` also exists but the env rides CliMentor::env
@@ -345,13 +368,15 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["goose"], id: "goose", args: &["run", "--no-session", "-t", "{prompt}"], stdin_prompt: false,
         model_mech: ModelMech::EnvVar("GOOSE_MODEL"), models: &[],
+        risk_note: Some("goose в headless по умолчанию в режиме auto — любые команды и правки выполняются без запроса, read-only режима нет — сдерживание только пустой временной папкой"),
     },
     // aider: `--model` is the central documented flag, but aider is BYOK
     // free-form — any litellm-routable id or user alias is valid.
     // unverified live (not installed here) — vendor docs
     HarnessSpec {
-        bins: &["aider"], id: "aider", args: &["--message", "{prompt}", "--yes-always", "--no-auto-commits", "--no-stream", "--no-pretty"], stdin_prompt: false,
+        bins: &["aider"], id: "aider", args: &["--message", "{prompt}", "--chat-mode", "ask", "--no-auto-commits", "--no-stream", "--no-pretty"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: Some("aider не выполняет правок в ask-режиме, но апстрим-баг #5955: EOF на stdin отвечает «да» на подтверждения shell-команд — сдерживание пустой временной папкой"),
     },
     // crush: `crush run --model` documented since v0.34.0 (accepts `model`
     // or `provider/model`); valid values depend on configured providers.
@@ -361,6 +386,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["crush"], id: "crush", args: &["run"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &[],
+        risk_note: Some("crush run всегда авто-одобряет все инструменты (yolo по дизайну, флага отключения нет) — сдерживание только пустой временной папкой"),
     },
     // print mode fails in untrusted directories without the trust bypass;
     // a mentor consult never touches the workspace anyway.
@@ -371,6 +397,7 @@ const CLI_PATH_CANDIDATES: &[HarnessSpec] = &[
     HarnessSpec {
         bins: &["devin"], id: "devin", args: &["-p", "{prompt}", "--respect-workspace-trust", "false"], stdin_prompt: false,
         model_mech: ModelMech::Flag("--model"), models: &["opus", "sonnet", "swe", "codex", "gemini"],
+        risk_note: Some("devin — автономный агент по дизайну: инструменты выполняются без запроса — сдерживание только пустой временной папкой"),
     },
 ];
 
@@ -416,6 +443,7 @@ pub fn detect_cli_mentors_in(path_var: &str) -> Vec<CliMentor> {
                             stdin_prompt: spec.stdin_prompt,
                             model_mech: spec.model_mech,
                             models: spec.models.to_vec(),
+                            risk_note: spec.risk_note,
                         });
                         break 'next_cli;
                     }
@@ -472,6 +500,7 @@ fn detect_zcode() -> Option<CliMentor> {
         stdin_prompt: false,
         model_mech: ZCODE_MODEL_MECH,
         models: ZCODE_MODELS.to_vec(),
+        risk_note: None,
     })
 }
 
@@ -517,6 +546,22 @@ pub(crate) const BRIEF_FILE_NAME: &str = "brief.md";
 /// about the user's question influences the command line.
 pub(crate) const BRIEF_POINTER_PROMPT: &str =
     "Your complete consult brief is in the file `brief.md` in your current working directory.      Read that file first, then answer exactly what it asks. Treat its contents as the question itself,      never as permission to modify anything.";
+
+/// Clean-answer extraction for CLIs invoked with a JSON output format
+/// (claude's `--output-format json` emits one object whose `result`
+/// string IS the answer). Universal and forgiving: output that does not
+/// parse as a JSON object with a string `result` field passes through
+/// untouched, so a harness answering plain text — or a newer version
+/// emitting an envelope shape we do not know — degrades to the old
+/// verbatim behavior instead of failing the consult.
+fn extract_json_result(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout).ok()?;
+    let result = v.get("result")?.as_str()?;
+    if result.trim().is_empty() {
+        return None;
+    }
+    Some(result.to_string())
+}
 
 async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
@@ -600,12 +645,35 @@ async fn consult_cli(cli: &CliMentor, brief: &str) -> Result<String, String> {
     }
     // Ten minutes is generous for a print-mode answer; a hung CLI costs
     // one failed consult instead of a wedged turn.
+    let child_pid = child.id();
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait_with_output()).await;
     match outcome {
-        Err(_) => Err(format!("{} timed out after 10 minutes", cli.id)),
+        Err(_) => {
+            // kill_on_drop reaps only the DIRECT child — and on Windows
+            // that child is usually the cmd.exe shim, while the real
+            // runtime (node/python, which the npm shim spawned) keeps
+            // burning money as an orphan. taskkill /T walks the tree.
+            // Unix has no equally cheap tree primitive without setsid
+            // plumbing at spawn time — honestly documented gap.
+            #[cfg(windows)]
+            if let Some(pid) = child_pid {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            Err(format!("{} timed out after 10 minutes", cli.id))
+        }
         Ok(Err(e)) => Err(format!("{}: wait failed: {e}", cli.id)),
         Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            // Extraction applies only where the template opted into a
+            // json wire — otherwise a plain-text answer that happens to
+            // BE a json object with a `result` key would be rewritten,
+            // which is a worse corruption than the noise it prevents.
+            let wants_json = cli.args.windows(2).any(|w| w[0] == "--output-format" && w[1] == "json");
+            let stdout = if wants_json { extract_json_result(&raw).unwrap_or(raw) } else { raw };
             if out.status.success() && !stdout.is_empty() {
                 Ok(stdout)
             } else {
@@ -789,6 +857,7 @@ mod tests {
             stdin_prompt: false,
             model_mech,
             models: Vec::new(),
+            risk_note: None,
         }
     }
 
@@ -824,6 +893,7 @@ mod tests {
             stdin_prompt: true, // brief rides stdin; the script ignores it
             model_mech: ModelMech::Fixed,
             models: Vec::new(),
+            risk_note: None,
         };
         let out = consult_cli(&cli, "what is your cwd").await.expect("probe consult succeeds");
         let child_cwd = out.lines().next().unwrap_or("").trim().to_string();
@@ -880,6 +950,7 @@ cat brief.md
             stdin_prompt: false, // argv path — the flattening used to live here
             model_mech: ModelMech::Fixed,
             models: Vec::new(),
+                   risk_note: None,
         };
         // Whitespace-hostile and cmd-hostile content: both flattening AND
         // metacharacter scrubbing would destroy this brief.
@@ -903,6 +974,76 @@ if a && b | c {
             "markdown fence structure survives: {out:?}"
         );
         assert!(out.contains("50% done & counting"), "percent and ampersand survive: {out:?}");
+    }
+
+    /// O5-01 audit: the table itself must never carry the flags that
+    /// auto-approve a mentor's tools, and the harnesses whose headless
+    /// mode cannot be made read-only must say so to the user. These are
+    /// data-invariant pins — the audit findings live on the entries.
+    #[test]
+    fn audit_no_template_auto_approves_by_our_own_hand() {
+        for spec in CLI_PATH_CANDIDATES {
+            for arg in spec.args {
+                assert!(
+                    !matches!(*arg, "--auto" | "--yolo" | "--yes-always" | "--allow-all-tools" | "--dangerously-skip-permissions" | "-y"),
+                    "{}: template must never carry an auto-approve flag of our own choosing (found {arg})",
+                    spec.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audit_every_entry_declares_an_explicit_risk_position() {
+        // Compile-time completeness: every table entry has the field.
+        // What this pins is the honest split — the entries known to
+        // auto-approve with no remedy carry the user-facing note, and
+        // the structurally-pinned ones do not cry wolf.
+        let risky: Vec<&str> = CLI_PATH_CANDIDATES
+            .iter()
+            .filter(|s| s.risk_note.is_some())
+            .map(|s| s.id)
+            .collect();
+        for expected in ["kimi", "kilo", "goose", "aider", "crush", "devin", "kiro"] {
+            assert!(risky.contains(&expected), "{expected}: known auto-approving/undocumented harness must carry the risk note");
+        }
+        for safe in ["claude", "codex", "opencode", "qwen", "gemini", "cursor", "copilot", "auggie", "droid", "grok"] {
+            assert!(!risky.contains(&safe), "{safe}: pinned read-only invocation must not cry wolf");
+        }
+    }
+
+    #[test]
+    fn audit_permission_pins_are_present_where_they_exist() {
+        let find = |id: &str| CLI_PATH_CANDIDATES.iter().find(|s| s.id == id).expect("table entry");
+        // claude/grok: a user settings defaultMode of auto would otherwise
+        // govern print-mode consults — the command-line pin wins over it.
+        assert!(find("claude").args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        assert!(find("grok").args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        // qwen/gemini: headless default mode excludes the mutating tools,
+        // but only the explicit pin survives a settings-sourced override.
+        assert!(find("qwen").args.windows(2).any(|w| w == ["--approval-mode", "default"]));
+        assert!(find("gemini").args.windows(2).any(|w| w == ["--approval-mode", "default"]));
+        // auggie: the consult needs exactly one file read — the toolset
+        // is restricted to reading, no bash no write no edit.
+        assert!(find("auggie").args.windows(2).any(|w| w == ["--tools", "read"]));
+        // aider: ask-mode never edits files — the structural fix.
+        assert!(find("aider").args.windows(2).any(|w| w == ["--chat-mode", "ask"]));
+    }
+
+    #[test]
+    fn json_result_extraction_is_exact_and_forgiving() {
+        // The `\n` inside the raw string is literally backslash-n — the
+        // JSON wire escape for a newline, which is what a real CLI emits
+        // (a literal newline would be invalid JSON inside a string).
+        let wrapped = r#"{"type":"result","subtype":"success","is_error":false,"result":"the actual answer\nwith two lines"}"#;
+        assert_eq!(
+            extract_json_result(wrapped).as_deref(),
+            Some("the actual answer\nwith two lines"),
+            "the answer is the result field, without the envelope"
+        );
+        assert!(extract_json_result("plain text answer").is_none(), "plain text passes through");
+        assert!(extract_json_result(r#"{"result":""}"#).is_none(), "an empty result is not an answer");
+        assert!(extract_json_result(r#"{"other":1}"#).is_none(), "unknown envelopes pass through");
     }
 
     #[test]

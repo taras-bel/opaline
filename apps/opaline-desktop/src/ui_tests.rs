@@ -153,6 +153,7 @@ fn cli_fixture(id: &str, model_mech: ModelMech, models: Vec<&'static str>) -> Cl
         stdin_prompt: true,
         model_mech,
         models,
+        risk_note: None,
     }
 }
 
