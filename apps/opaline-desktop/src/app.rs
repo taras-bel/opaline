@@ -1035,12 +1035,18 @@ impl OpalineApp {
                 status: AttachmentStatus::Processing,
                 thumb: None,
             });
+            // One worker per distinct path: a duplicate attachment's chip
+            // resolves through the job already in flight — its outcome
+            // applies to every chip of the path (see apply_preview_outcome).
+            let already_running = self.preview_jobs.iter().any(|j| j.path() == path);
             if let Some(exe) = &exe {
-                match PreviewJob::spawn(exe, path.clone()) {
-                    Ok(job) => self.preview_jobs.push(job),
-                    Err(e) => {
-                        if let Some(last) = self.attachments.last_mut() {
-                            last.status = AttachmentStatus::Failed(format!("воркер не запустился: {e}"));
+                if !already_running {
+                    match PreviewJob::spawn(exe, path.clone()) {
+                        Ok(job) => self.preview_jobs.push(job),
+                        Err(e) => {
+                            if let Some(last) = self.attachments.last_mut() {
+                                last.status = AttachmentStatus::Failed(format!("воркер не запустился: {e}"));
+                            }
                         }
                     }
                 }
@@ -1062,23 +1068,33 @@ impl OpalineApp {
         }
         self.preview_jobs.retain(|j| outcomes.iter().all(|(p, _)| p != j.path()));
         for (path, result) in outcomes {
-            if let Some(att) = self.attachments.iter_mut().find(|a| a.path == path) {
-                match result {
-                    Ok(preview) => {
-                        att.thumb = preview.image_base64.as_ref().and_then(|b64| {
-                            use base64::Engine;
-                            base64::engine::general_purpose::STANDARD
-                                .decode(b64)
-                                .ok()
-                                .and_then(|jpeg| crate::preview::bitmap_from_jpeg(&jpeg))
-                        });
-                        att.status = AttachmentStatus::Ready(Box::new(preview));
-                    }
-                    Err(e) => att.status = AttachmentStatus::Failed(e),
-                }
-            }
+            self.apply_preview_outcome(&path, result);
         }
         any_pending
+    }
+
+    /// Apply one worker outcome to the chips. EVERY chip carrying this
+    /// path resolves — attaching the same file twice is odd but legal,
+    /// and resolving only the first was how the second chip stayed
+    /// Processing forever, which zалипало every later send behind the
+    /// not-ready gate (O9-17). The outcome is identical for identical
+    /// paths by construction, so cloning per chip is the honest cost.
+    pub(crate) fn apply_preview_outcome(&mut self, path: &std::path::Path, result: Result<crate::preview::Preview, String>) {
+        for att in self.attachments.iter_mut().filter(|a| a.path == path) {
+            match &result {
+                Ok(preview) => {
+                    att.thumb = preview.image_base64.as_ref().and_then(|b64| {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .ok()
+                            .and_then(|jpeg| crate::preview::bitmap_from_jpeg(&jpeg))
+                    });
+                    att.status = AttachmentStatus::Ready(Box::new(preview.clone()));
+                }
+                Err(e) => att.status = AttachmentStatus::Failed(e.clone()),
+            }
+        }
     }
 
     pub(crate) fn send_input(&mut self, steer: bool) {

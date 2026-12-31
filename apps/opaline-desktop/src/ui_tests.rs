@@ -1009,6 +1009,48 @@ fn update_chip_opens_dialog_and_cancel_closes() {
     );
 }
 
+/// O9-17: two chips for the same file must BOTH resolve — the old
+/// first-match resolution left the second chip Processing forever,
+/// and every later send залипало behind the not-ready gate.
+#[test]
+fn duplicate_attachments_both_resolve_and_send_is_not_stuck() {
+    let mut app = fixture_app();
+    let path = std::path::PathBuf::from("same-file.png");
+    app.input = "посмотри на это".into();
+    for _ in 0..2 {
+        app.attachments.push(crate::app::PendingAttachment {
+            path: path.clone(),
+            file_name: "same-file.png".into(),
+            status: crate::app::AttachmentStatus::Processing,
+            thumb: None,
+        });
+    }
+    let preview = crate::preview::Preview {
+        kind: "image".into(),
+        size_bytes: 42,
+        image_base64: None,
+        image_mime: None,
+        width: Some(4),
+        height: Some(4),
+        excerpt: None,
+        note: "4x4".into(),
+    };
+    // One outcome — both chips must resolve through it.
+    app.apply_preview_outcome(&path, Ok(preview));
+    assert!(
+        app.attachments.iter().all(|a| matches!(a.status, crate::app::AttachmentStatus::Ready(_))),
+        "every chip of the path resolves, not just the first: {:?}",
+        app.attachments.iter().map(|a| matches!(&a.status, crate::app::AttachmentStatus::Ready(_))).collect::<Vec<_>>()
+    );
+    // The send gate passes — no залипание note.
+    let notes_before = app.items.len();
+    app.send_input(false);
+    let stuck = app.items[notes_before..]
+        .iter()
+        .any(|it| matches!(it, crate::transcript::DisplayItem::System { text } if text.contains("обрабатываются")));
+    assert!(!stuck, "send is not stuck behind a phantom Processing chip");
+}
+
 /// The busy-input state: attachments mid-flight and ready, a queue waiting,
 /// Steer/Queue buttons instead of Send — pinned visually because these
 /// states are the easiest to break silently in layout work.
