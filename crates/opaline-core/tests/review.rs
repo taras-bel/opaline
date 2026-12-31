@@ -278,3 +278,188 @@ fn dedup_preserves_distinct_defects_at_nearby_lines() {
     let merged = dedup(vec![sqli, validation]);
     assert_eq!(merged.len(), 2, "distinct defects at nearby lines must both survive");
 }
+
+// ---------- O5-04: evidence-gate bypass pins ----------
+
+fn finding_at(path: &str, line: u32, quote: &str) -> Finding {
+    Finding {
+        severity: Severity::Major,
+        specialist: "t".into(),
+        path: path.into(),
+        line,
+        quote: quote.into(),
+        title: "t".into(),
+        detail: "t".into(),
+    }
+}
+
+/// Two files sharing one boilerplate line: the quote exists in the diff
+/// — inside the WRONG file. Before the fix the gate searched the whole
+/// normalized diff and passed it; confinement to the claimed file's
+/// hunks is the entire point of evidence.
+#[test]
+fn gate_rejects_quote_borrowed_from_another_file() {
+    let diff = "\
+diff --git a/src/alpha.rs b/src/alpha.rs
+index 1111111..2222222 100644
+--- a/src/alpha.rs
++++ b/src/alpha.rs
+@@ -1,2 +1,3 @@
+ fn alpha() {
++    let unique_to_alpha = 1;
+ }
+diff --git a/src/beta.rs b/src/beta.rs
+index 1111111..2222222 100644
+--- a/src/beta.rs
++++ b/src/beta.rs
+@@ -1,2 +1,3 @@
+ fn beta() {
++    let shared_line = compute();
+ }
+";
+    // The quote lives only in beta.rs — a finding claiming alpha.rs must fail.
+    assert!(!passes_evidence_gate(&finding_at("src/alpha.rs", 2, "let shared_line = compute();"), diff));
+    // Control: the honest finding against beta.rs passes.
+    assert!(passes_evidence_gate(&finding_at("src/beta.rs", 2, "let shared_line = compute();"), diff));
+    assert!(passes_evidence_gate(&finding_at("src/alpha.rs", 2, "let unique_to_alpha = 1;"), diff));
+}
+
+/// `foo.rs` is not `my_foo.rs`: the substring path test used to borrow
+/// evidence across similarly-named files.
+#[test]
+fn gate_path_is_exact_not_substring() {
+    let diff = "\
+diff --git a/src/my_foo.rs b/src/my_foo.rs
+index 1111111..2222222 100644
+--- a/src/my_foo.rs
++++ b/src/my_foo.rs
+@@ -1,2 +1,3 @@
+ fn f() {
++    let x = 1;
+ }
+";
+    assert!(!passes_evidence_gate(&finding_at("foo.rs", 2, "let x = 1;"), diff),
+        "foo.rs must not borrow my_foo.rs evidence");
+    // Prefix forms normalize honestly: a/ and b/ strip away.
+    assert!(passes_evidence_gate(&finding_at("b/src/my_foo.rs", 2, "let x = 1;"), diff),
+        "the b/ prefix is a diff artifact, not part of the path");
+    assert!(passes_evidence_gate(&finding_at("src/my_foo.rs", 2, "let x = 1;"), diff));
+}
+
+/// Deleted-code findings anchor on the LEFT side — removed lines have no
+/// new-file coordinate, and the old drift meant falling back to the
+/// model's counting.
+#[test]
+fn derive_true_line_anchors_removals_on_the_left_side() {
+    let diff = "\
+diff --git a/src/x.rs b/src/x.rs
+index 1111111..2222222 100644
+--- a/src/x.rs
++++ b/src/x.rs
+@@ -10,3 +10,3 @@
+ context line
+-    let removed_call = dangerous();
+ more context
++    let replacement = 1;
+";
+    let line = opaline_core::review::derive_true_line(diff, "src/x.rs", "let removed_call = dangerous();")
+        .expect("the removal is placed");
+    assert_eq!(line, 11, "the deleted line was old-file line 11 (context at 10, removal next)");
+    // Control: the addition anchors on the right side as before.
+    let added = opaline_core::review::derive_true_line(diff, "src/x.rs", "let replacement = 1;").unwrap();
+    assert_eq!(added, 12, "the replacement is new-file line 12: context 10, removal advances only old, more-context 11, replacement next");
+}
+
+// ---------- O5-04: cancellation ----------
+
+/// A provider whose completions wait on a shared gate — the panel's
+/// specialists hang genuinely in flight while the test drops the panel
+/// future. Releasing the gate afterwards is the whole probe: detached
+/// specialists (the pre-fix shape) would complete and write their
+/// sessions full of messages nobody will ever read; cancelled ones
+/// cannot — the JoinSet abort ended them with the panel.
+struct GatedPanelProvider {
+    gate: Arc<tokio::sync::Notify>,
+    started: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for GatedPanelProvider {
+    async fn stream_completion(&self, _req: CompletionRequest) -> anyhow::Result<EventStream> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.gate.notified().await;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter(vec![
+            ProviderEvent::TextDelta("[]".into()),
+            ProviderEvent::Done { stop_reason: "end_turn".into() },
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "gated-panel"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_panel_stops_specialists_mid_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(GatedPanelProvider {
+        gate: gate.clone(),
+        started: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
+    });
+    let store_path = dir.path().to_path_buf();
+    let runtime = Arc::new(AgentRuntime::new(
+        provider.clone(),
+        Vec::new(),
+        opaline_storage::Store::open(&store_path).unwrap(),
+        PermissionEngine::new(PermissionMode::Auto),
+        Arc::new(DenyAll),
+        "panel-cancel-test",
+        store_path.clone(),
+    ));
+
+    // The production cancellation shape exactly: the panel future rides
+    // a select arm BY VALUE, the timeout wins, and select drops the loser
+    // inside itself. (A tokio::pin! + drop(panel) shape was tried first
+    // and is a trap: pin! moves the future into a hidden owner and the
+    // drop kills only the Pin wrapper — the real future outlives the
+    // assertion. Verified against tokio source: JoinSet::drop aborts,
+    // and abort cancels idle tasks before their next poll.)
+    let panel = run_panel(runtime.clone(), None, DIFF, false);
+    tokio::select! {
+        _ = panel => panic!("the panel cannot complete while the gate holds every completion"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+    }
+    let started_at_drop = provider.started.load(Ordering::SeqCst);
+    assert!(started_at_drop >= 1, "specialists were in flight when the panel dropped: {started_at_drop}");
+
+    // Snapshot BEFORE the release — the probe only means something
+    // measured across it.
+    let probe = |path: &std::path::Path| -> i64 {
+        opaline_storage::Store::open(path)
+            .unwrap()
+            .lock()
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap_or(-1)
+    };
+    let at_drop = probe(&store_path);
+
+    // The probe: release everything. Detached specialists would finish
+    // their completions now and keep writing; cancelled ones are dead
+    // already — nothing may move.
+    gate.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let completed_after = provider.completed.load(Ordering::SeqCst);
+    assert_eq!(completed_after, 0, "no specialist completion may finish after the panel died — tokens kept burning otherwise");
+
+    // And the deeper evidence: no review session may gain messages after
+    // the drop. Snapshot at drop time — rows the delegations wrote while
+    // legitimately in flight — then prove nothing is added once the gate
+    // releases. The panel is the only writer in this test.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let later = probe(&store_path);
+    assert_eq!(at_drop, later, "messages kept appearing after the panel died — specialists still alive");
+}

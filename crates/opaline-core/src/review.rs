@@ -233,18 +233,79 @@ pub fn parse_findings_with_reason(specialist: &str, text: &str) -> Result<Vec<Fi
 /// diff bytes and the path must appear in a diff header. Whitespace-normalized
 /// comparison — specialists copy loosely around indentation, and a gate that
 /// rejects correct findings trains the panel to be ignored.
+/// Strip the diff-marker prefixes reviewers and models both carry
+/// inconsistently: `a/src/x` and `src/x` are the same file.
+fn strip_diff_prefix(p: &str) -> &str {
+    p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p)
+}
+
+/// The b-side path of one `diff --git a/x b/y` header line — exact
+/// extraction, never a substring test. Paths with spaces ride git's
+/// quoting and are honestly out of scope for this parser: the gate
+/// failing closed on them costs one finding, not one vulnerability.
+fn diff_git_b_path(line: &str) -> Option<&str> {
+    line.strip_prefix("diff --git ")?.split(" b/").nth(1)
+}
+
+/// Walk the diff file-by-file and call `f` with (b_path, hunk_content)
+/// for each file section — hunk content being the concatenated `+`/`-`/
+/// context lines WITHOUT their one-char prefixes and WITHOUT the `+++`/
+/// `---` headers. One parse for the gate and the line derivation, so the
+/// two can never disagree about what "this file's evidence" means.
+fn for_each_diff_file<'a>(diff: &'a str, mut f: impl FnMut(&'a str, String)) {
+    let mut current: Option<&str> = None;
+    let mut content = String::new();
+    let mut flush = |current: &mut Option<&'a str>, content: &mut String, f: &mut dyn FnMut(&'a str, String)| {
+        if let Some(path) = current.take() {
+            f(path, std::mem::take(content));
+        }
+    };
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            flush(&mut current, &mut content, &mut f);
+            current = diff_git_b_path(line).map(|s| s as &'a str);
+            continue;
+        }
+        if current.is_none() {
+            continue;
+        }
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') | Some(b'-') | Some(b' ') => {
+                content.push_str(&line[1..]);
+                content.push('\n');
+            }
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut content, &mut f);
+}
+
 pub fn passes_evidence_gate(finding: &Finding, diff: &str) -> bool {
     fn normalize(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
-    let norm_diff = normalize(diff);
     let norm_quote = normalize(&finding.quote);
-    let quote_ok = !norm_quote.is_empty() && norm_diff.contains(&norm_quote);
-    let path_ok = diff.lines().any(|l| {
-        (l.starts_with("+++") || l.starts_with("diff --git") || l.starts_with("---"))
-            && l.contains(&finding.path)
+    if norm_quote.is_empty() {
+        return false;
+    }
+    let target = strip_diff_prefix(finding.path.trim());
+    let mut file_found = false;
+    let mut quote_in_file = false;
+    for_each_diff_file(diff, |path, content| {
+        // Exact equality after prefix-stripping — the substring test used
+        // to let `foo.rs` borrow the evidence of `my_foo.rs`, and a quote
+        // from file A pass against file B's identical boilerplate.
+        if strip_diff_prefix(path) == target {
+            file_found = true;
+            if normalize(&content).contains(&norm_quote) {
+                quote_in_file = true;
+            }
+        }
     });
-    quote_ok && path_ok
+    file_found && quote_in_file
 }
 
 
@@ -260,32 +321,50 @@ pub fn derive_true_line(diff: &str, path: &str, quote: &str) -> Option<u32> {
     if needle.is_empty() {
         return None;
     }
+    let target = strip_diff_prefix(path.trim());
     let mut in_file = false;
     let mut new_line: u32 = 0;
+    let mut old_line: u32 = 0;
     for line in diff.lines() {
         if line.starts_with("diff --git") {
-            in_file = line.contains(path);
+            // Exact b-path equality — the substring test let a quote be
+            // placed inside the wrong file whenever one path was a
+            // prefix of another (`foo.rs` inside `my_foo.rs`).
+            in_file = diff_git_b_path(line).map(strip_diff_prefix) == Some(target);
             continue;
         }
         if !in_file {
             continue;
         }
         if line.starts_with("@@") {
-            // @@ -a,b +c,d @@ — the new-file line of the first hunk line is c.
-            if let Some(plus) = line.split('+').nth(1) {
-                let num: String = plus.chars().take_while(|c| c.is_ascii_digit()).collect();
-                new_line = num.parse().unwrap_or(0);
+            // @@ -a,b +c,d @@ — the first hunk line is old-file a, new-file c.
+            let mut old_n = 0u32;
+            let mut new_n = 0u32;
+            for part in line.split_whitespace() {
+                if let Some(rest) = part.strip_prefix('-') {
+                    old_n = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                } else if let Some(rest) = part.strip_prefix('+') {
+                    new_n = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                }
             }
+            old_line = old_n;
+            new_line = new_n;
             continue;
         }
-        if new_line == 0 {
+        if new_line == 0 && old_line == 0 {
             continue;
         }
-        let (is_candidate, advances) = match line.as_bytes().first() {
-            Some(b'+') => (true, true),
-            Some(b' ') => (true, true),
-            Some(b'-') => (false, false),
-            _ => (false, false),
+        let byte = line.as_bytes().first().copied();
+        // A finding about REMOVED code is real evidence — deleted lines
+        // are exactly where smells get cut. `-` lines are candidates too,
+        // anchored on the LEFT side: the deleted code has no new-file
+        // line, and pretending otherwise is how findings about removals
+        // used to fall back to the model's drifted counting.
+        let (is_candidate, advances_new, advances_old, anchor_new) = match byte {
+            Some(b'+') => (true, true, false, true),
+            Some(b' ') => (true, true, true, true),
+            Some(b'-') => (true, false, true, false),
+            _ => (false, false, false, true),
         };
         if is_candidate {
             let content = line[1..].split_whitespace().collect::<Vec<_>>().join(" ");
@@ -293,11 +372,14 @@ pub fn derive_true_line(diff: &str, path: &str, quote: &str) -> Option<u32> {
             // windows loosely; the gate already guaranteed presence, so a
             // hit here is placement, not invention.
             if !content.is_empty() && (needle.contains(&content) || content.contains(&needle)) {
-                return Some(new_line);
+                return Some(if anchor_new { new_line } else { old_line });
             }
         }
-        if advances {
+        if advances_new {
             new_line += 1;
+        }
+        if advances_old {
+            old_line += 1;
         }
     }
     None
@@ -334,7 +416,15 @@ pub fn dedup(findings: Vec<Finding>) -> Vec<Finding> {
     let mut kept: Vec<Finding> = Vec::new();
     for f in findings {
         if let Some(existing) = kept.iter_mut().find(|k| {
-            k.path == f.path && quotes_overlap(&k.quote, &f.quote)
+            // Proximity is load-bearing, not decorative: the seeded-bug
+            // measurement caught an SQL injection devoured by an inverted-
+            // validation finding three lines away on quote overlap alone.
+            // The threshold is the measured small-model drift (±10) — wide
+            // enough for one root cause counted twice, narrow enough that
+            // the ten-thousand-repetition boilerplate pattern at distant
+            // lines stays two findings as it should.
+            let near = k.line.abs_diff(f.line) <= 10;
+            k.path == f.path && near && quotes_overlap(&k.quote, &f.quote)
         }) {
             if f.severity > existing.severity {
                 existing.severity = f.severity;
@@ -459,8 +549,12 @@ async fn run_validated(
     name: &str,
     prompt: &str,
     body: &str,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> SpecialistRun {
-    let first = match rt.run_delegated(&format!("review-{name}-{}", now_id()), prompt, body).await {
+    let first = match rt
+        .run_delegated_interruptible(&format!("review-{name}-{}", now_id()), prompt, body, cancel.clone())
+        .await
+    {
         Ok(r) => r,
         Err(e) => return SpecialistRun::Failed(format!("{e}")),
     };
@@ -477,7 +571,7 @@ async fn run_validated(
 VALIDATION FAILURE: {reason}.                  Respond again, and respond with ONLY the JSON array."
             );
             let second = match rt
-                .run_delegated(&format!("review-{name}-retry-{}", now_id()), prompt, &retry_body)
+                .run_delegated_interruptible(&format!("review-{name}-retry-{}", now_id()), prompt, &retry_body, cancel.clone())
                 .await
             {
                 Ok(r) => r,
@@ -503,7 +597,23 @@ pub async fn run_panel(
     let files_changed = diff.lines().filter(|l| l.starts_with("diff --git")).count();
     let diff_bytes = diff.len();
 
-    let mut handles = Vec::new();
+    // Cancellation architecture (O5-04): specialists used to be spawned
+    // detached — dropping the panel future left them burning tokens and
+    // writing sessions nobody would ever read. Two layers now, because
+    // they answer different failures: the shared flag ends every child
+    // turn GRACEFULLY at its next iteration boundary (tool pairs closed,
+    // turn rows honest), and the JoinSet is the backstop — its drop
+    // aborts anything still running, covering a genuinely stuck
+    // completion the flag cannot reach. Declaration order IS the
+    // mechanism: the guard fires first on drop, the abort second.
+    let mut set: tokio::task::JoinSet<(&'static str, SpecialistRun)> = tokio::task::JoinSet::new();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     for &(name, checklist) in SPECIALISTS {
         let rt = runtime.clone();
         let prompt = specialist_prompt(name, checklist);
@@ -511,13 +621,15 @@ pub async fn run_panel(
             "Review this diff as the {} specialist.\n\n```diff\n{}\n```",
             name, diff
         );
-        handles.push(tokio::spawn(async move {
-            let result = run_validated(rt, name, &prompt, &body).await;
+        let flag = cancel.clone();
+        set.spawn(async move {
+            let result = run_validated(rt, name, &prompt, &body, flag).await;
             (name, result)
-        }));
+        });
     }
+    let _cancel_guard = CancelOnDrop(cancel.clone());
     let outside_configured = outside.is_some();
-    let outside_handle = outside.map(|rt| {
+    if let Some(rt) = outside {
         let prompt = "You are the outside voice on a code review panel — a second model \
             whose entire value is that your blind spots differ from the builders'. \
             Review the diff with fresh eyes: what is actually broken, what will hurt \
@@ -526,8 +638,12 @@ pub async fn run_panel(
             detail carrying the concrete trigger trace. Empty array if nothing."
             .to_string();
         let body = format!("Review this diff.\n\n```diff\n{}\n```", diff);
-        tokio::spawn(async move { run_validated(rt, "outside-voice", &prompt, &body).await })
-    });
+        let flag = cancel.clone();
+        set.spawn(async move {
+            let result = run_validated(rt, "outside-voice", &prompt, &body, flag).await;
+            ("outside-voice", result)
+        });
+    }
 
     let mut raw_findings = Vec::new();
     let mut unstructured: Vec<(String, String)> = Vec::new();
@@ -535,8 +651,8 @@ pub async fn run_panel(
     let mut total_usage = opaline_providers::Usage::default();
 
     let mut retried: Vec<String> = Vec::new();
-    for handle in handles {
-        match handle.await {
+    while let Some(joined) = set.join_next().await {
+        match joined {
             Ok((name, SpecialistRun::Parsed { findings, usage, retried: did })) => {
                 total_usage.input += usage.input;
                 total_usage.output += usage.output;
@@ -554,30 +670,14 @@ pub async fn run_panel(
                 unstructured.push((name.to_string(), text));
             }
             Ok((name, SpecialistRun::Failed(e))) => failed.push(format!("{name} ({e})")),
-            Err(e) => failed.push(format!("join error ({e})")),
-        }
-    }
-
-    if let Some(handle) = outside_handle {
-        match handle.await {
-            Ok(SpecialistRun::Parsed { findings, usage, retried: did }) => {
-                total_usage.input += usage.input;
-                total_usage.output += usage.output;
-                if did {
-                    retried.push("outside-voice".to_string());
+            Err(e) => {
+                // An abort in flight is not a specialist failure — it is
+                // the cancellation machinery working. Only genuine panics
+                // belong in the report.
+                if !e.is_cancelled() {
+                    failed.push(format!("join error ({e})"));
                 }
-                raw_findings.extend(findings);
             }
-            Ok(SpecialistRun::Unstructured { text, usage, retried: did }) => {
-                total_usage.input += usage.input;
-                total_usage.output += usage.output;
-                if did {
-                    retried.push("outside-voice (still unparseable)".to_string());
-                }
-                unstructured.push(("outside-voice".to_string(), text));
-            }
-            Ok(SpecialistRun::Failed(e)) => failed.push(format!("outside-voice ({e})")),
-            Err(e) => failed.push(format!("outside-voice join ({e})")),
         }
     }
 

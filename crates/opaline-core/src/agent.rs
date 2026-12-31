@@ -744,6 +744,23 @@ impl AgentRuntime {
         system_prompt: &str,
         prompt: &str,
     ) -> anyhow::Result<DelegatedOutcome> {
+        self.run_delegated_interruptible(session_id, system_prompt, prompt, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    /// The interruptible form: the flag is observed at every iteration
+    /// boundary of every turn of the delegation, so a parent machine
+    /// (review panel, orchestrator) can end its children gracefully —
+    /// tool pairs closed, turn rows honest — instead of abandoning them
+    /// mid-flight. Aborts remain the caller's backstop for a genuinely
+    /// stuck completion; the flag is for everything short of that.
+    pub async fn run_delegated_interruptible(
+        &self,
+        session_id: &str,
+        system_prompt: &str,
+        prompt: &str,
+        interrupt: Arc<AtomicBool>,
+    ) -> anyhow::Result<DelegatedOutcome> {
         let sessions = SessionStore::new(self.store.clone());
         // Session record is created HERE, not by callers: the subagent path
         // used to own it, the review panel duplicated it, and any future
@@ -764,7 +781,6 @@ impl AgentRuntime {
         // topology pointless.
         let (_void_tx, mut void_inbox) = mpsc::unbounded_channel();
         drop(_void_tx);
-        let interrupt = Arc::new(AtomicBool::new(false));
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let mut held = Vec::new();
 

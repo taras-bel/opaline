@@ -204,6 +204,12 @@ pub struct StudioState {
     pub review_base: String,
     pub review_busy: Option<Instant>,
     pub review: Option<Result<opaline_core::review::ReviewOutcome, String>>,
+    /// The running panel's task — kept so a workspace switch or a
+    /// replacement review can actually CANCEL it: aborting this handle
+    /// drops the run_panel future, whose JoinSet aborts every specialist
+    /// (O5-04). Before the handle existed the spawn was detached and a
+    /// switched-away review burned tokens to completion invisibly.
+    pub review_task: Option<tokio::task::JoinHandle<()>>,
     pub tx: mpsc::Sender<StudioEvent>,
     pub rx: mpsc::Receiver<StudioEvent>,
 }
@@ -256,6 +262,7 @@ impl Default for StudioState {
             review_base: String::new(),
             review_busy: None,
             review: None,
+            review_task: None,
             tx,
             rx,
         }
@@ -1163,9 +1170,15 @@ impl OpalineApp {
         let store = host.store.clone();
         self.studio_state.review_busy = Some(Instant::now());
         self.studio_state.review = None;
+        // A replacement review aborts its predecessor — the old panel's
+        // verdict would be about the same diff superseded, and its tokens
+        // are pure burn from here.
+        if let Some(task) = self.studio_state.review_task.take() {
+            task.abort();
+        }
         let tx = self.studio_state.tx.clone();
         let wake = wiring.wake.clone();
-        wiring.tokio.spawn(async move {
+        let task = wiring.tokio.spawn(async move {
             let r = async {
                 let (diff, truncated) = opaline_core::compute_diff(&workspace, &base, 120_000)?;
                 if diff.trim().is_empty() {
@@ -1198,6 +1211,7 @@ impl OpalineApp {
             let _ = tx.send(StudioEvent::Review(r));
             wake();
         });
+        self.studio_state.review_task = Some(task);
     }
 
     /// Drain background results; called once per frame.

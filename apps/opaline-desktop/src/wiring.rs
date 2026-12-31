@@ -332,6 +332,13 @@ impl OpalineApp {
         self.studio_state.live = None;
         self.studio_state.live_url = String::new();
         self.studio_state.browse_down = false;
+        // The review panel dies at the border hardest of all: its
+        // verdict is one workspace's diff, and its specialists burn
+        // inference the user will never read. Aborting the task drops
+        // the panel future; its JoinSet ends every specialist (O5-04).
+        if let Some(task) = self.studio_state.review_task.take() {
+            task.abort();
+        }
 
         // Sessions: resume the host's active session when it has one —
         // the driver and its transcript are exactly where the user left
