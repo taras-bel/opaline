@@ -237,9 +237,13 @@ impl DuoOrchestrator {
                 Some(input) => input,
                 None => return Ok(()), // channel closed — the app is done with us
             };
-            if interrupt.load(Ordering::SeqCst) {
-                return Ok(());
-            }
+            // A set flag at the input boundary is a STALE Stop — pressed
+            // while the driver was parked, when there was no work in
+            // flight to interrupt. Dying here used to drop the user's
+            // message unpersisted and kill the driver, with control.send
+            // failing silently after. The solo driver's answer is the
+            // mirror this copies: clear the flag at the start of new work.
+            interrupt.store(false, Ordering::SeqCst);
             self.persist_user(&sessions, &session_id, first)?;
             while let Ok(extra) = inbox.try_recv() {
                 self.persist_user(&sessions, &session_id, extra)?;
@@ -472,7 +476,32 @@ impl DuoOrchestrator {
                 // session's ordered message list for the consensus scan,
                 // the ROWID feeds the freshness SQL (ids are table-wide,
                 // positions session-local — neither can do the other's job).
-                let before = sessions.load_messages_authored(&session_id).unwrap_or_default();
+                // Resilient loading is the difference between partial
+                // memory and total amnesia: the strict form's error met
+                // unwrap_or_default and consensus accounting ran on an
+                // EMPTY board — watermarks reset, proposals zeroed, the
+                // consensus never closed. Corruption is never invisible:
+                // every skipped row is announced.
+                let load_board = |label: &str| -> (Vec<(opaline_providers::Message, String)>, bool) {
+                    match sessions.load_messages_resilient(&session_id) {
+                        Ok((msgs, problems)) => {
+                            if !problems.is_empty() {
+                                let _ = events_outer.send(RuntimeEvent::SystemNote(format!(
+                                    "{label}: {} corrupt transcript row(s) skipped — partial memory, not amnesia",
+                                    problems.len()
+                                )));
+                            }
+                            (msgs, true)
+                        }
+                        Err(e) => {
+                            let _ = events_outer.send(RuntimeEvent::SystemNote(format!(
+                                "{label}: transcript load failed ({e:#}) — consensus accounting skipped, the last valid proposal stands"
+                            )));
+                            (Vec::new(), false)
+                        }
+                    }
+                };
+                let (before, _before_sound) = load_board(&own_label);
                 let watermark_pos = before.len();
                 let watermark_id: i64 = {
                     let lock = sessions.store().lock();
@@ -500,15 +529,21 @@ impl DuoOrchestrator {
                 activity.notify_waiters();
 
                 // Consensus accounting: scan what this move added.
-                let after = sessions.load_messages_authored(&session_id).unwrap_or_default();
+                let (after, after_sound) = load_board(&own_label);
                 let new_msgs = &after[watermark_pos.min(after.len())..];
                 let my_proposal = last_propose_done(new_msgs, author);
                 {
                     let mut lock = state.proposals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if author == "a" {
-                        lock.0 = my_proposal.clone();
-                    } else {
-                        lock.1 = my_proposal.clone();
+                    // A failed load must NEVER overwrite a standing
+                    // proposal with None: the proposal was real speech,
+                    // the silence is our corruption, and zeroing it is how
+                    // the consensus used to hang forever after one bad row.
+                    if after_sound {
+                        if author == "a" {
+                            lock.0 = my_proposal.clone();
+                        } else {
+                            lock.1 = my_proposal.clone();
+                        }
                     }
                     if lock.0.is_some() && lock.1.is_some() {
                         // Both chairs hold standing proposals — consensus.

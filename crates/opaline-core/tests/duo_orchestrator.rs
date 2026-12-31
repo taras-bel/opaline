@@ -423,3 +423,113 @@ async fn parked_sides_never_answer_themselves() {
     drop(control);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
 }
+// ── O5-11 regression locks ───────────────────────────────────────────
+
+/// Corrupt transcript rows are partial memory, never total amnesia: the
+/// strict load's error used to meet unwrap_or_default, watermarking
+/// reset to zero and every proposal computed over an EMPTY board — the
+/// consensus never closed. With corruption present from the start, the
+/// machine must still reach consensus and must SAY what it skipped.
+#[tokio::test]
+async fn corrupt_rows_do_not_zero_the_consensus() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-corrupt", "w", "m", "full-auto").unwrap();
+    // Plant a row whose parts JSON no longer deserializes — the torn
+    // write / part-shape drift the resilient loader exists for.
+    store.lock().execute(
+        "INSERT INTO messages (session_id, turn_seq, role, parts, created_at, author) VALUES ('duo-corrupt', 0, 'user', 'this is not json', 0, '')",
+        [],
+    ).unwrap();
+
+    let a = scripted(vec![
+        text_end("alpha working despite the rot"),
+        propose_done("frame complete"),
+        text_end("proposing done"),
+    ]);
+    let b = scripted(vec![
+        text_end("beta working despite the rot"),
+        propose_done("verified complete"),
+        text_end("proposing done"),
+    ]);
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 30).with_park_timeout(2);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-corrupt".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("build it together");
+
+    // The corruption must be NAMED — resilience is not silence.
+    let corruption_announced = wait_for(&mut events_rx, 10, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("corrupt transcript row"))
+    })
+    .await;
+    assert!(corruption_announced, "the skipped row was never announced — resilience must not be silent");
+
+    // And the machine still closes: proposals survive intact rows.
+    let consensus = wait_for(&mut events_rx, 15, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::SystemNote(t) if t.contains("консенсус"))
+    })
+    .await;
+    assert!(consensus, "consensus never closed — the corrupt row zeroed the board (the pre-fix failure)");
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
+
+/// Stop pressed while PARKED must not kill the driver or eat the next
+/// message. The pre-fix boundary check read the stale flag and returned
+/// Ok(()) — the message dropped unpersisted, the driver died, and
+/// control.send failed silently ever after.
+#[tokio::test]
+async fn stop_during_park_does_not_eat_the_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    SessionStore::new(store.clone()).create_session("duo-stop", "w", "m", "full-auto").unwrap();
+
+    // Both sides: quick work, NO proposals — the cycle ends, the driver
+    // parks waiting for input. Scripts run dry into harmless end-turns.
+    let a = scripted(vec![text_end("alpha did a little work")]);
+    let b = scripted(vec![text_end("beta did a little work")]);
+    let side_a = build_side(a.clone(), "a", "alpha", store.clone(), dir.path().to_path_buf());
+    let side_b = build_side(b.clone(), "b", "beta", store.clone(), dir.path().to_path_buf());
+    let orchestrator = DuoOrchestrator::new(side_a, side_b, store.clone(), 30).with_park_timeout(1);
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, handle) = orchestrator.run("duo-stop".into(), "prompt a".into(), "prompt b".into(), events_tx);
+    control.send("first task");
+
+    // Let the first cycle complete: both sides served their work turn.
+    // Duo events arrive voice-wrapped — the peel is the test's job.
+    let first_done = wait_for(&mut events_rx, 10, |ev| {
+        matches!(ev, opaline_core::RuntimeEvent::Authored(_, inner) if matches!(inner.as_ref(), opaline_core::RuntimeEvent::TurnFinished { .. }))
+    })
+    .await;
+    assert!(first_done, "the first cycle never ran");
+    // The park is real only after the quiet settles — give the cycle end
+    // a beat, then press Stop while nothing is in flight.
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    control.interrupt();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // The user speaks again. Pre-fix this message vanished into the dead
+    // driver; post-fix it is persisted and processed.
+    control.send("second task — are you still alive");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    let persisted: i64 = store.lock().query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = 'duo-stop' AND role = 'user' AND parts LIKE '%still alive%'",
+        [],
+        |r| r.get(0),
+    ).unwrap_or(0);
+    assert_eq!(persisted, 1, "the post-Stop message was never persisted — the driver ate it");
+
+    // And the machine processed it: a completion happened after the
+    // first cycle's work — the driver is alive, not a corpse.
+    let calls = a.log.lock().unwrap().calls + b.log.lock().unwrap().calls;
+    assert!(calls >= 3, "the driver never processed the post-Stop message: {calls} completions");
+
+    drop(control);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+}
