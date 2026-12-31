@@ -726,10 +726,10 @@ pub struct McpConnection {
     /// attack surface.
     pub remote: bool,
     plumbing: Plumbing,
-    #[allow(dead_code)]
     child: Option<Mutex<Child>>,
     pub tools: Vec<McpToolInfo>,
 }
+
 
 impl McpConnection {
     /// Spawn the server, handshake, discover tools. A server that cannot
@@ -1549,6 +1549,12 @@ pub fn pool_key(specs: &[(String, McpServerSpec)], workspace: Option<&std::path:
 #[derive(Default)]
 pub struct McpPool {
     entries: std::sync::Mutex<HashMap<u64, Arc<McpMount>>>,
+    /// The singleflight: check-and-respawn must be atomic per pool, or
+    /// ten concurrent callers discovering one dead server respawn it ten
+    /// times. The GUI's builds are serialized so this never contends in
+    /// practice — the mutex is correctness, not performance. tokio's
+    /// because the critical section spans the respawn handshake.
+    remount: tokio::sync::Mutex<()>,
 }
 
 impl McpPool {
@@ -1567,13 +1573,51 @@ impl McpPool {
     /// inherit each other's browser/git server state through the pool.
     pub async fn mount_in(&self, specs: Vec<(String, McpServerSpec)>, workspace: Option<&std::path::Path>) -> Arc<McpMount> {
         let key = pool_key(&specs, workspace);
-        if let Some(mount) = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
-            return mount.clone();
+        // Fast path: a cached mount whose every stdio server still LIVES.
+        // The liveness check is the eviction mechanism (O6-02) — a mount
+        // holding even one dead process is stale whole, because partial
+        // remount is a different task's problem and a half-dead toolset
+        // is worse than a respawn.
+        let cached = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key).cloned();
+        if let Some(mount) = cached {
+            let mut any_dead = false;
+            for conn in &mount.0 {
+                if conn.process_exited().await {
+                    any_dead = true;
+                    break;
+                }
+            }
+            if !any_dead {
+                return mount;
+            }
+            // Fall through into the serialized respawn — the eviction
+            // proper happens inside the singleflight, where a concurrent
+            // winner may already have done the work.
+        }
+        // The singleflight: re-check inside the critical section — the
+        // standard double-check, because the winner of a concurrent race
+        // has already paid the handshake the loser would duplicate.
+        let _flight = self.remount.lock().await;
+        let cached = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key).cloned();
+        if let Some(mount) = cached {
+            let mut any_dead = false;
+            for conn in &mount.0 {
+                if conn.process_exited().await {
+                    any_dead = true;
+                    break;
+                }
+            }
+            if !any_dead {
+                return mount;
+            }
         }
         let mount: McpMount = spawn_all_in(specs, workspace).await;
         if mount.0.is_empty() {
             // Nothing connected — do not cache failure. Retry semantics
-            // stay exactly what they were before pooling existed.
+            // stay exactly what they were before pooling existed. The
+            // evicted corpse is gone either way: serving it would be
+            // worse than the honest retry next time.
+            self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&key);
             return Arc::new(mount);
         }
         let mount = Arc::new(mount);
@@ -1651,6 +1695,158 @@ mod pool_tests {
         assert!(
             pool.entries.lock().unwrap().is_empty(),
             "a failed mount must never enter the pool — retry semantics stay pre-pool"
+        );
+    }
+
+    /// A minimal but REAL MCP server in python: completes the handshake
+    /// and tools/list, then idles on stdin forever. Not a mock of the
+    /// protocol — an independent implementation of exactly the frames
+    /// the lifecycle tests need, run as a genuine child process so
+    /// process death is an OS fact, not a flag.
+    fn python_mcp_server(dir: &std::path::Path) -> Option<McpServerSpec> {
+        let python = ["python3", "python"].iter().find(|c| {
+            std::process::Command::new(c)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })?;
+        let script = dir.join("mini_mcp.py");
+        std::fs::write(&script, r#"
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if mid is None:
+        continue
+    if method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
+            "capabilities": {}, "serverInfo": {"name": "mini", "version": "0"}}}
+    elif method == "tools/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": []}}
+    else:
+        out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#).unwrap();
+        Some(McpServerSpec {
+            command: python.to_string(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            url: None,
+            headers: Default::default(),
+            timeout_secs: Some(10),
+            trusted: false,
+            on_injection_lint: None,
+            tools: vec![],
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dead_server_is_evicted_and_remounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(spec) = python_mcp_server(dir.path()) else {
+            eprintln!("OPALINE-SKIP: no python for the lifecycle server");
+            return;
+        };
+        let pool = McpPool::default();
+        let specs = vec![("mini".to_string(), spec)];
+        let first = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(first.0.len(), 1, "the mini server mounts: real handshake against a real process");
+        assert!(!first.0[0].process_exited().await, "freshly mounted means alive");
+        let first_conn = first.0[0].clone();
+
+        // Same key while alive: the SAME connection object comes back —
+        // pooling is reuse, not respawn.
+        let again = pool.mount_in(specs.clone(), None).await;
+        assert!(Arc::ptr_eq(&again.0[0], &first_conn), "a live mount is reused verbatim");
+
+        // Kill the child externally — the OS fact of death, the way a
+        // crashed server dies in production.
+        {
+            let child = first_conn.child.as_ref().expect("stdio server has a child");
+            let _ = child.lock().await.kill().await;
+        }
+        // Reap visibility is asynchronous on some platforms — wait for
+        // the exit to become observable instead of racing it.
+        let mut dead = false;
+        for _ in 0..50 {
+            if first_conn.process_exited().await {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(dead, "the killed child is observably dead");
+
+        // The next mount must NOT serve the corpse — a fresh connection,
+        // alive, different object.
+        let remounted = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(remounted.0.len(), 1, "the remount connected");
+        assert!(
+            !Arc::ptr_eq(&remounted.0[0], &first_conn),
+            "a dead mount is never served again — this is the eviction"
+        );
+        assert!(!remounted.0[0].process_exited().await, "the remount is a live process");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_remount_yields_one_server_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(spec) = python_mcp_server(dir.path()) else {
+            eprintln!("OPALINE-SKIP: no python for the lifecycle server");
+            return;
+        };
+        let pool = Arc::new(McpPool::default());
+        let specs = vec![("mini".to_string(), spec)];
+        let first = pool.mount_in(specs.clone(), None).await;
+        assert_eq!(first.0.len(), 1);
+        {
+            let child = first.0[0].child.as_ref().expect("stdio server has a child");
+            let _ = child.lock().await.kill().await;
+        }
+        // Wait for observable death BEFORE the race — otherwise a racer's
+        // fast-path check can legitimately see a not-yet-reaped process
+        // and the test measures OS timing instead of the singleflight.
+        for _ in 0..50 {
+            if first.0[0].process_exited().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(first.0[0].process_exited().await, "corpse observably dead before the race");
+        // Ten concurrent mounts racing over one corpse: the singleflight
+        // means the losers re-check inside the critical section and reuse
+        // the winner's fresh mount. Count spawn generations by counting
+        // DISTINCT connection objects across all ten results.
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let pool = pool.clone();
+            let specs = specs.clone();
+            handles.push(tokio::spawn(async move { pool.mount_in(specs, None).await }));
+        }
+        let mut conns = Vec::new();
+        for h in handles {
+            let mount = h.await.unwrap();
+            if let Some(conn) = mount.0.first() {
+                conns.push(conn.clone());
+            }
+        }
+        assert_eq!(conns.len(), 10, "every caller got a connection");
+        let reference = conns[0].clone();
+        assert!(
+            conns.iter().all(|c| Arc::ptr_eq(c, &reference)),
+            "singleflight: one respawn generation serves every racer —              ten concurrent remounts must not raise ten copies of the server"
         );
     }
 }
