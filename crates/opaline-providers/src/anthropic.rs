@@ -491,4 +491,37 @@ mod tests {
         assert!(plain.get("thinking").is_none(), "no bogus thinking default");
     }
 
+
+    /// O4-02 regression lock: consecutive user-role canonical messages —
+    /// a tool_result followed by harness text notes — must glue into ONE
+    /// wire user message with tool_result blocks first. Anthropic demands
+    /// alternating roles; unglued consecutive user messages are a 400.
+    #[test]
+    fn consecutive_user_messages_merge_with_results_first() {
+        let req = CompletionRequest {
+            model: "claude-test".into(),
+            system: None,
+            messages: vec![
+                Message::user("do it"),
+                Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::ToolCall { id: "t1".into(), name: "read_file".into(), arguments: json!({}) }],
+                },
+                Message::tool_result("t1", "file body", false),
+                Message::user("[produced by read_file] image follows"),
+            ],
+            ..Default::default()
+        };
+        let body = Anthropic::body(&req);
+        let wire = body["messages"].as_array().unwrap();
+        // user, assistant, ONE merged user — never two consecutive users.
+        assert_eq!(wire.len(), 3, "consecutive user messages must merge: {wire:?}");
+        for pair in wire.windows(2) {
+            assert_ne!(pair[0]["role"], pair[1]["role"], "strict alternation: {wire:?}");
+        }
+        let merged = &wire[2]["content"].as_array().unwrap();
+        assert_eq!(merged[0]["type"], "tool_result", "tool results lead the merged block");
+        assert_eq!(merged[1]["type"], "text", "the trailing note follows the results");
+    }
+
 }
