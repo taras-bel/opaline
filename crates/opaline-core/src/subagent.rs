@@ -64,6 +64,8 @@ pub struct SubagentTool {
     /// The parent provider entry's declared context budget — the child
     /// runs on the same provider/model, so it inherits the same window.
     context_window_bytes: Option<usize>,
+    /// O5-02 delegation budget applied to every child this tool spawns.
+    budget: crate::agent::DelegationBudget,
     /// Monotonic child counter — with turn_seq and the instance salt it
     /// makes child session ids unique by construction, not by clock luck.
     sub_counter: std::sync::atomic::AtomicUsize,
@@ -103,6 +105,7 @@ impl SubagentTool {
             system_prompt: format!("{system_prompt}{ADDENDUM}"),
             hooks,
             context_window_bytes: None,
+            budget: crate::agent::DelegationBudget::default(),
             sub_counter: std::sync::atomic::AtomicUsize::new(0),
             instance_salt: fastrand::u64(..),
         }
@@ -112,6 +115,12 @@ impl SubagentTool {
     /// child runtime this tool constructs.
     pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
         self.context_window_bytes = bytes;
+        self
+    }
+
+    /// O5-02: the parent's wiring attaches real token/wall budgets here.
+    pub fn with_delegation_budget(mut self, budget: crate::agent::DelegationBudget) -> Self {
+        self.budget = budget;
         self
     }
 }
@@ -289,7 +298,8 @@ impl Tool for SubagentTool {
             self.workspace.clone(),
         )
         .with_hooks(self.hooks.clone())
-        .with_context_window_opt(self.context_window_bytes);
+        .with_context_window_opt(self.context_window_bytes)
+        .with_delegation_budget(self.budget);
 
         // The whole design in one line: awaited directly on this future,
         // so dropping it (parent interrupted) kills the child with it.
@@ -298,13 +308,23 @@ impl Tool for SubagentTool {
             .await;
 
         match outcome {
-            Ok((report, usage)) => {
+            Ok(crate::agent::DelegatedOutcome { report, usage, stop_reason }) => {
+                // O5-02: a budget-truncated child is not a finished one.
+                // The warning rides FIRST — a parent that reads only the
+                // head of the report still cannot miss it. Passing the
+                // text off as a completed answer is exactly the failure
+                // this budget exists to prevent.
+                let header = if matches!(stop_reason.as_str(), "budget-limit" | "timeout") {
+                    format!("[subagent STOPPED: {stop_reason} — the report below is PARTIAL, treat every conclusion in it as unverified]\n\n")
+                } else {
+                    String::new()
+                };
                 let footer = format!(
-                    "\n\n---\n[subagent `{description}` finished — tokens in={} out={}; full transcript in session {child_id}]",
+                    "\n\n---\n[subagent `{description}` finished (stop: {stop_reason}) — tokens in={} out={}; full transcript in session {child_id}]",
                     usage.input, usage.output
                 );
                 Ok(opaline_tools::framework::cap_output(
-                    format!("{report}{footer}"),
+                    format!("{header}{report}{footer}"),
                     6 * 1024,
                     "task",
                     ctx,

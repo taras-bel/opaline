@@ -85,6 +85,44 @@ impl PermissionHandler for DenyAll {
     }
 }
 
+/// O5-02: hard resource budgets for delegated runs (subagent, ward,
+/// review fan-out). Two weak local models can otherwise burn hours —
+/// the iteration leash caps COUNT, not cost: a hundred iterations of a
+/// giant-context model is a real bill, and a wedged endpoint times out
+/// nothing. Both limits are optional; None means unbudgeted exactly as
+/// before, which remains the interactive default — budgets belong to
+/// delegation, where no human watches the meter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DelegationBudget {
+    /// Cumulative input+output tokens across the whole delegation, all
+    /// repair rounds included. Input dominates honestly: re-sent context
+    /// is the real cost of iteration.
+    pub max_tokens_total: Option<u64>,
+    /// Wall-clock seconds from the delegation's first turn. Deadline
+    /// checks ride the iteration loop — a budget never interrupts a
+    /// streaming completion mid-byte, it refuses the NEXT iteration.
+    pub max_wall_secs: Option<u64>,
+}
+
+/// What a delegated run produced. The stop reason is first-class because
+/// "budget-limit" and "timeout" must never masquerade as a finished
+/// report — the parent reads the reason before trusting the text.
+pub struct DelegatedOutcome {
+    pub report: String,
+    pub usage: Usage,
+    pub stop_reason: String,
+}
+
+/// Per-delegation clock state threaded into every turn of one
+/// delegation: when it started and how many tokens its earlier turns
+/// already consumed (repair rounds included). Lives only inside
+/// run_delegated — interactive driving never constructs one.
+pub struct DelegationClock {
+    pub start: std::time::Instant,
+    pub tokens_before: u64,
+    pub budget: DelegationBudget,
+}
+
 pub struct AgentRuntime {
     provider: Arc<dyn Provider>,
     tools: Vec<Arc<dyn Tool>>,
@@ -99,6 +137,9 @@ pub struct AgentRuntime {
     /// loop must burn at most this many iterations, never the budget — the
     /// gnhf lesson that autonomy without a leash is a liability.
     max_tool_iterations: usize,
+    /// O5-02 delegation budgets — zero-valued (unbudgeted) for interactive
+    /// runs; delegators set real limits through the builder.
+    delegation_budget: DelegationBudget,
     /// User-configured hooks — empty by default, loaded from disk by the
     /// app wiring so tests stay hermetic unless they opt in.
     hooks: HookSet,
@@ -239,6 +280,7 @@ impl AgentRuntime {
             workspace,
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
             max_tool_iterations: 100,
+            delegation_budget: DelegationBudget::default(),
             effort: None,
             transcript_editing: false,
             auto_compact: true,
@@ -273,6 +315,14 @@ impl AgentRuntime {
 
     pub fn with_max_tool_iterations(mut self, n: usize) -> Self {
         self.max_tool_iterations = n;
+        self
+    }
+
+    /// O5-02: delegators attach real budgets here — the interactive
+    /// driver never calls this, so interactive runs stay unbudgeted
+    /// exactly as before.
+    pub fn with_delegation_budget(mut self, budget: DelegationBudget) -> Self {
+        self.delegation_budget = budget;
         self
     }
 
@@ -571,7 +621,7 @@ impl AgentRuntime {
             // unwinding mid-turn leaves the in-memory Vec in no state
             // worth trusting, and the store is the truth anyway.
             let outcome = AssertUnwindSafe(self.run_turn(
-                &session_id, seq, &system_prompt, &mut history, inbox, &interrupt, &events, &mut held, projection.as_mut(),
+                &session_id, seq, &system_prompt, &mut history, inbox, &interrupt, &events, &mut held, projection.as_mut(), None,
             ))
             .catch_unwind()
             .await;
@@ -693,7 +743,7 @@ impl AgentRuntime {
         session_id: &str,
         system_prompt: &str,
         prompt: &str,
-    ) -> anyhow::Result<(String, Usage)> {
+    ) -> anyhow::Result<DelegatedOutcome> {
         let sessions = SessionStore::new(self.store.clone());
         // Session record is created HERE, not by callers: the subagent path
         // used to own it, the review panel duplicated it, and any future
@@ -730,8 +780,36 @@ impl AgentRuntime {
         let mut repair_rounds = 0usize;
         let mut pending_input = prompt.to_string();
         let mut turn_error: Option<anyhow::Error> = None;
+        // O5-02: one clock per delegation, shared across every repair
+        // round — the budget covers the whole delegation, not one turn.
+        // Boundary checks here cover the turn-start edge; the iteration
+        // loop inside run_turn covers everything in between.
+        let delegation_start = std::time::Instant::now();
+        let mut budget_stop: Option<String> = None;
+        let mut last_stop = String::from("end_turn");
 
         loop {
+            // The turn-boundary budget check: a repair round that would
+            // START already over budget never opens — paying for a turn
+            // whose first iteration would instantly refuse is pure burn.
+            if let Some(max_wall) = self.delegation_budget.max_wall_secs {
+                if delegation_start.elapsed().as_secs() >= max_wall {
+                    budget_stop = Some("timeout".into());
+                    break;
+                }
+            }
+            if let Some(max_tokens) = self.delegation_budget.max_tokens_total {
+                let spent = total_usage.input + total_usage.output;
+                if spent >= max_tokens {
+                    budget_stop = Some("budget-limit".into());
+                    break;
+                }
+            }
+            let clock = DelegationClock {
+                start: delegation_start,
+                tokens_before: total_usage.input + total_usage.output,
+                budget: self.delegation_budget,
+            };
             let seq = sessions.next_turn_seq(session_id)?;
             sessions.open_turn(session_id, seq)?;
             let user_msg = Message::user(&pending_input);
@@ -739,7 +817,7 @@ impl AgentRuntime {
             history.push(user_msg);
 
             let result = self
-                .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None)
+                .run_turn(session_id, seq, system_prompt, &mut history, &mut void_inbox, &interrupt, &events_tx, &mut held, None, Some(&clock))
                 .await;
 
             match result {
@@ -748,8 +826,9 @@ impl AgentRuntime {
                     total_usage.output += usage.output;
                     total_usage.cache_read += usage.cache_read;
                     total_usage.cache_write += usage.cache_write;
+                    last_stop = stop.clone();
                     sessions.close_turn(session_id, seq, honest_turn_status(&stop), usage)?;
-                    if self.hooks.is_empty() || matches!(stop.as_str(), "interrupted" | "leash-limit") {
+                    if self.hooks.is_empty() || matches!(stop.as_str(), "interrupted" | "leash-limit" | "budget-limit" | "timeout") {
                         break;
                     }
                     let payload = serde_json::json!({
@@ -810,7 +889,13 @@ impl AgentRuntime {
                 _ => None,
             })
             .unwrap_or_else(|| "[subagent finished without a final report — inspect its transcript]".into());
-        Ok((report, total_usage))
+        // The stop reason hierarchy: a budget refusal beats whatever the
+        // last turn reported, because it is the reason the delegation
+        // ENDED, not a detail of its final iteration. Everything else
+        // passes through untouched — honest_turn_status already owns the
+        // interruption vocabulary.
+        let stop_reason = budget_stop.unwrap_or(last_stop);
+        Ok(DelegatedOutcome { report, usage: total_usage, stop_reason })
     }
 
     /// Every message the runtime speaks in a turn persists through here —
@@ -857,7 +942,7 @@ impl AgentRuntime {
         let seq = sessions.open_turn_atomic(session_id)?;
         let mut history = projected_history;
         let result = self
-            .run_turn(session_id, seq, system_prompt, &mut history, inbox, interrupt, events, held, None)
+            .run_turn(session_id, seq, system_prompt, &mut history, inbox, interrupt, events, held, None, None)
             .await;
         // The projected path owns its own pairing: the multi-turn driver
         // emits TurnFinished in its outer loop, but that loop is not what
@@ -891,6 +976,7 @@ impl AgentRuntime {
         events: &mpsc::UnboundedSender<RuntimeEvent>,
         held: &mut Vec<UserInput>,
         mut projection: Option<&mut crate::transcript_edit::TranscriptProjection>,
+        delegation_clock: Option<&DelegationClock>,
     ) -> anyhow::Result<(Usage, String)> {
         let sessions = SessionStore::new(self.store.clone());
         let _ = events.send(RuntimeEvent::TurnStarted { seq });
@@ -925,6 +1011,23 @@ impl AgentRuntime {
 
         loop {
             iterations += 1;
+            // O5-02: delegation budgets fire at iteration granularity —
+            // never mid-byte inside a stream, always before the next
+            // completion is paid for. Interactive turns carry no clock
+            // and skip this entirely.
+            if let Some(clock) = delegation_clock {
+                if let Some(max_wall) = clock.budget.max_wall_secs {
+                    if clock.start.elapsed().as_secs() >= max_wall {
+                        return Ok((total_usage, "timeout".into()));
+                    }
+                }
+                if let Some(max_tokens) = clock.budget.max_tokens_total {
+                    let spent = clock.tokens_before + total_usage.input + total_usage.output;
+                    if spent >= max_tokens {
+                        return Ok((total_usage, "budget-limit".into()));
+                    }
+                }
+            }
             if iterations > self.max_tool_iterations {
                 let _ = events.send(RuntimeEvent::Error(format!(
                     "leash hit: {} tool iterations in one turn — stopping; re-examine the task approach",

@@ -464,7 +464,7 @@ async fn run_validated(
         Ok(r) => r,
         Err(e) => return SpecialistRun::Failed(format!("{e}")),
     };
-    let (report, mut usage) = first;
+    let crate::agent::DelegatedOutcome { report, usage: mut usage, .. } = first;
     match parse_findings_with_reason(name, &report) {
         // Note: an empty array parses fine — an honest "nothing found"
         // is not a validation failure and earns no retry.
@@ -483,7 +483,7 @@ VALIDATION FAILURE: {reason}.                  Respond again, and respond with O
                 Ok(r) => r,
                 Err(e) => return SpecialistRun::Failed(format!("retry: {e}")),
             };
-            let (report2, usage2) = second;
+            let crate::agent::DelegatedOutcome { report: report2, usage: usage2, .. } = second;
             usage.input += usage2.input;
             usage.output += usage2.output;
             match parse_findings_with_reason(name, &report2) {

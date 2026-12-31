@@ -46,6 +46,10 @@ pub struct SettingsState {
     /// which keeps snapshots host-independent by construction.
     pub mcp_scan: Option<Vec<(&'static opaline_tools::mcp_setup::CatalogEntry, opaline_tools::mcp_setup::OfferState)>>,
     pub mcp_scanning: bool,
+    /// O5-02 budget inputs — raw text because empty means "unbudgeted"
+    /// and a numeric widget cannot say that. Prefilled on dialog open.
+    pub budget_tokens_input: String,
+    pub budget_wall_input: String,
 }
 
 /// A local OpenAI-compatible server found alive on a well-known port:
@@ -78,6 +82,8 @@ impl SettingsState {
             devin_mcp_mounted: None,
             mcp_scan: None,
             mcp_scanning: false,
+            budget_tokens_input: String::new(),
+            budget_wall_input: String::new(),
         }
     }
 }
@@ -118,6 +124,8 @@ pub struct Intents {
     /// opt-in click that is the entire consent model of the feature.
     pub install_mcp: Option<&'static str>,
     pub rescan_mcp: bool,
+    /// O5-02: write the subagent/ward budget inputs into the user config.
+    pub save_subagent_budget: bool,
 }
 
 impl Intents {
@@ -136,6 +144,7 @@ impl Intents {
             save_devin_key: false,
             install_mcp: None,
             rescan_mcp: false,
+            save_subagent_budget: false,
         }
     }
 }
@@ -307,6 +316,37 @@ pub fn render_dialog(
                         .text_color(tk.faint)
                         .line_height(16);
                 }
+
+                // ── Subagent budgets (O5-02) ──
+                crate::widgets::section_label(ui, "Субагенты и ward — бюджеты");
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .rounded(10)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.text("Жёсткий потолок на одно делегирование (task/ward): суммарные токены и секунды. Пусто — без лимита. Сработавший бюджет честно помечает отчёт как PARTIAL, а не выдаёт урезанный прогон за успех.")
+                            .text_size(12)
+                            .text_color(tk.faint)
+                            .line_height(17);
+                        ui.field("максимум токенов суммарно — например 250000").children(|ui| {
+                            ui.text_input(&mut state.budget_tokens_input).w_fill().placeholder("пусто — без лимита…");
+                        });
+                        ui.field("максимум секунд — например 1800").children(|ui| {
+                            ui.text_input(&mut state.budget_wall_input).w_fill().placeholder("пусто — без лимита…");
+                        });
+                        if let Some(status) = state.status.get("subagent_budget") {
+                            ui.text(status).text_size(12).text_color(tk.warning);
+                        }
+                        ui.row().w_fill().children(|ui| {
+                            ui.spacer();
+                            if ui.button("Сохранить").small().primary().clicked() {
+                                intents.save_subagent_budget = true;
+                            }
+                        });
+                    });
 
                 // ── Providers ──
                 crate::widgets::section_label(ui, "Провайдеры");

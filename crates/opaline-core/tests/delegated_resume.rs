@@ -64,13 +64,14 @@ async fn second_delegation_remembers_the_first() {
         dir.path().to_path_buf(),
     );
 
-    let (report1, _) = rt
+    let report1 = rt
         .run_delegated("ward-session", "sys", "first instruction: build the frame")
         .await
-        .expect("first delegation completes");
+        .expect("first delegation completes")
+        .report;
     assert!(report1.contains("REPORT-1"), "the first report is the echo: {report1}");
 
-    let (_report2, _) = rt
+    let _outcome2 = rt
         .run_delegated("ward-session", "sys", "second instruction: paint it")
         .await
         .expect("second delegation completes");

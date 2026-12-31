@@ -56,7 +56,7 @@ impl VerifierFanout {
             self.workspace.clone(),
         );
         let system = "You are an adversarial security verifier with read-only access. Disprove or confirm with evidence.";
-        let (report, _usage) = runtime.run_delegated(&session_id, system, prompt).await?;
+        let crate::agent::DelegatedOutcome { report, .. } = runtime.run_delegated(&session_id, system, prompt).await?;
         Ok(report)
     }
 

@@ -933,7 +933,7 @@ async fn delegated_run_passes_quality_gates_with_the_two_round_leash() {
     )
     .with_hooks(hooks);
 
-    let (report, _usage) = rt
+    let outcome = rt
         .run_delegated("ward", "sys", "build the thing")
         .await
         .expect("the delegated run completes — the leash is not an error, the report is the honest record");
@@ -952,7 +952,7 @@ async fn delegated_run_passes_quality_gates_with_the_two_round_leash() {
     assert!(carries_gate, "the repair round carries the gate output verbatim");
     // The report extraction reads the transcript, not the stream — the
     // last assistant text is what the parent receives.
-    assert_eq!(report, "work report");
+    assert_eq!(outcome.report, "work report");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -985,7 +985,7 @@ async fn delegated_run_with_passing_gate_completes_in_one_turn() {
     )
     .with_hooks(hooks);
 
-    let (report, _) = rt.run_delegated("ward2", "sys", "work").await.expect("completes");
+    let report = rt.run_delegated("ward2", "sys", "work").await.expect("completes").report;
     assert_eq!(provider.call_count(), 1, "passing gate — no repair rounds");
     assert_eq!(report, "clean report");
 }

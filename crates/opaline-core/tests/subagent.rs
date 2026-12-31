@@ -619,3 +619,168 @@ async fn explore_profile_child_structurally_lacks_write_file() {
         "role-listed tools pass the intersection: {offered:?}"
     );
 }
+
+// ---------- O5-02: delegation budgets ----------
+
+/// A child that loops tool calls forever, paying 1100 tokens per
+/// completion — the deterministic furnace the budget exists to smother.
+struct LoopyChildProvider {
+    parent_calls: AtomicUsize,
+    child_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl opaline_providers::Provider for LoopyChildProvider {
+    async fn stream_completion(&self, req: CompletionRequest) -> anyhow::Result<EventStream> {
+        let is_child = req.system.as_deref().map(|s| s.contains("SUBAGENT")).unwrap_or(false);
+        if is_child {
+            self.child_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(Box::pin(futures::stream::iter(vec![
+                ProviderEvent::Usage(opaline_providers::Usage { input: 1000, output: 100, cache_read: 0, cache_write: 0 }),
+                ProviderEvent::ToolCallStart { index: 0, id: "lc".into(), name: "probe".into() },
+                ProviderEvent::ToolCallArgsDelta { index: 0, delta: "{}".into() },
+                ProviderEvent::ToolCallEnd { index: 0 },
+                ProviderEvent::Done { stop_reason: "tool_use".into() },
+            ])));
+        }
+        let call = self.parent_calls.fetch_add(1, Ordering::SeqCst);
+        let events = if call == 0 {
+            vec![
+                ProviderEvent::ToolCallStart { index: 0, id: "t1".into(), name: "task".into() },
+                ProviderEvent::ToolCallArgsDelta {
+                    index: 0,
+                    delta: r#"{"prompt":"loop forever","description":"furnace"}"#.into(),
+                },
+                ProviderEvent::ToolCallEnd { index: 0 },
+                ProviderEvent::Done { stop_reason: "tool_use".into() },
+            ]
+        } else {
+            vec![
+                ProviderEvent::TextDelta("parent done".into()),
+                ProviderEvent::Done { stop_reason: "end_turn".into() },
+            ]
+        };
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    fn name(&self) -> &str {
+        "loopy-child-scripted"
+    }
+}
+
+/// Drive a parent turn whose task call delegates to the loopy child
+/// under the given budget; returns the task tool result text and the
+/// child completion count.
+async fn run_budgeted_delegation(
+    budget: opaline_core::agent::DelegationBudget,
+) -> (String, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = opaline_storage::Store::open(dir.path()).unwrap();
+    let provider = Arc::new(LoopyChildProvider {
+        parent_calls: AtomicUsize::new(0),
+        child_calls: AtomicUsize::new(0),
+    });
+    let base_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Probe)];
+    let mut tools = base_tools.clone();
+    let engine = PermissionEngine::new(PermissionMode::FullAuto);
+    let handler: Arc<dyn opaline_core::PermissionHandler> = Arc::new(opaline_core::ApproveAll);
+    tools.push(Arc::new(
+        SubagentTool::new(
+            provider.clone(),
+            base_tools,
+            store.clone(),
+            engine.clone(),
+            handler.clone(),
+            "test-model".into(),
+            dir.path().to_path_buf(),
+            "parent system prompt".into(),
+            opaline_core::HookSet::default(),
+        )
+        .with_delegation_budget(budget),
+    ));
+    let rt = Arc::new(AgentRuntime::new(
+        provider.clone(),
+        tools,
+        store.clone(),
+        engine,
+        handler,
+        "test-model",
+        dir.path().to_path_buf(),
+    ));
+    SessionStore::new(store.clone()).create_session("parent", "w", "m", "full-auto").unwrap();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control, _handle) = rt.run("parent".into(), "sys".into(), events_tx).await;
+    control.send("burn the budget");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut done = false;
+    while !done && std::time::Instant::now() < deadline {
+        if let Ok(Some(opaline_core::RuntimeEvent::TurnFinished { .. })) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), events_rx.recv()).await
+        {
+            done = true;
+        }
+    }
+    assert!(done, "the parent turn completes even when the child dies of budget");
+    drop(control);
+    let messages = SessionStore::new(store).load_messages("parent").unwrap();
+    let report = messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|p| match p {
+            opaline_providers::Part::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the task tool produced a result");
+    (report, provider.child_calls.load(Ordering::SeqCst))
+}
+
+/// O5-02 token budget: the loopy child pays 1100/completion; the 2500
+/// ceiling must kill it deterministically after exactly 3 completions —
+/// the check fires at the iteration head BEFORE the fourth is paid for.
+#[tokio::test]
+async fn token_budget_kills_the_furnace_before_the_next_completion() {
+    let (report, child_calls) = run_budgeted_delegation(opaline_core::agent::DelegationBudget {
+        max_tokens_total: Some(2500),
+        max_wall_secs: None,
+    })
+    .await;
+    assert_eq!(child_calls, 3, "exactly the completions the budget pays for happen — no more");
+    assert!(
+        report.contains("subagent STOPPED: budget-limit"),
+        "the honest stop reason leads the report — got: {}",
+        &report[..report.len().min(200)]
+    );
+    assert!(report.contains("PARTIAL"), "truncation never masquerades as success: {report}");
+    assert!(report.contains("stop: budget-limit"), "the footer carries the reason too: {report}");
+}
+
+/// O5-02 wall timeout: a zero-second budget fires at the first iteration
+/// head — before even one completion is paid for. Programmatic-only
+/// semantics (the config reader rejects zero as malformed); the point is
+/// proving the enforcement path exists and fires exactly where designed.
+#[tokio::test]
+async fn wall_timeout_fires_at_the_iteration_head() {
+    let (report, child_calls) = run_budgeted_delegation(opaline_core::agent::DelegationBudget {
+        max_tokens_total: None,
+        max_wall_secs: Some(0),
+    })
+    .await;
+    assert_eq!(child_calls, 0, "not one completion is paid for");
+    assert!(report.contains("subagent STOPPED: timeout"), "the timeout reason is honest: {report}");
+}
+
+/// Positive control: generous budgets change nothing — the child loops
+/// until the iteration leash, and no STOPPED header appears. Without
+/// this the negative assertions above are vacuous.
+#[tokio::test]
+async fn generous_budgets_never_fire() {
+    let (report, child_calls) = run_budgeted_delegation(opaline_core::agent::DelegationBudget {
+        max_tokens_total: Some(10_000_000),
+        max_wall_secs: Some(3600),
+    })
+    .await;
+    assert!(child_calls > 3, "the furnace burns on under generous budgets: {child_calls}");
+    assert!(!report.contains("STOPPED"), "no budget header when nothing fired: {report}");
+    assert!(report.contains("stop: leash-limit"), "the leash is what stops an unbudgeted furnace: {report}");
+}
+

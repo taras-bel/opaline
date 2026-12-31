@@ -1832,17 +1832,20 @@ async fn run(
         eprintln!("[arrangement] mentor — driver {driver_ref}, ward {ward_ref}");
     } else if !freehand {
         let child_tools = tools.clone();
-        tools.push(Arc::new(opaline_core::SubagentTool::new(
-            driver_provider.clone(),
-            child_tools,
-            store.clone(),
-            engine.clone(),
-            handler.clone(),
-            model.into(),
-            workspace.clone(),
-            system_prompt.clone(),
-            hooks.clone(),
-        )));
+        tools.push(Arc::new(
+            opaline_core::SubagentTool::new(
+                driver_provider.clone(),
+                child_tools,
+                store.clone(),
+                engine.clone(),
+                handler.clone(),
+                model.into(),
+                workspace.clone(),
+                system_prompt.clone(),
+                hooks.clone(),
+            )
+            .with_delegation_budget(opaline_core::config::subagent_budget_from_user_config()),
+        ));
     }
     if std::env::var("OPALINE_DEBUG_PROMPT").is_ok() {
         eprintln!("=== SYSTEM PROMPT ===\n{system_prompt}\n=== END PROMPT ===");
@@ -3951,7 +3954,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
 {}", prompt, f),
                 None => prompt,
             };
-            let (report, _) = author_rt.run_delegated(&author_session, system, &prompt).await?;
+            let opaline_core::agent::DelegatedOutcome { report, .. } = author_rt.run_delegated(&author_session, system, &prompt).await?;
             Ok(report)
             }
         }
@@ -3979,7 +3982,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
                     "Round {}. Security defect:\n{}\n\nThe reproduction test now exists and fails. Write the minimal root-cause patch — the defect centers on `{}` but fix the root, not the example. Do not touch the security test file.{}\n\nWhen finished, end with a compact rationale in exactly this shape:\nROOT_CAUSE: <one line>\nDIFF_LINES:\n- <path>:<approximate line> <+|->: <why this changed line is necessary>\nKeep DIFF_LINES to the meaningful changed lines; do not invent changes you did not make.",
                     round, desc, file, feedback
                 );
-                let (report, _) = rt.run_delegated(&writer_session, system, &prompt).await?;
+                let opaline_core::agent::DelegatedOutcome { report, .. } = rt.run_delegated(&writer_session, system, &prompt).await?;
                 patch_notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!("round {round}: {report}"));
                 // The child finishing means it believes the patch is written —
                 // belief is not evidence; the ladder now measures the tree.
@@ -4012,7 +4015,7 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
                     "Original defect:\n{}\n\nProposed patch diff:\n```diff\n{}\n```\n\nCurrent patched contents of the central file `{}` (read-only evidence, exactly as the machine sees it):\n```text\n{}\n```\n\nAttack this code. You may use read_file/grep to inspect sibling constructions of the same bug class in the module, but the central patched file is already above — a verdict that ignores it is invalid.\n\nAnswer ONLY with a JSON object (prose around it is fine but the object must be present):\n{{\"patch_complete\": bool, \"bypass_found\": string|null, \"over_broad_or_fragile\": bool, \"minimal\": bool, \"variant_locations\": [string]}}",
                     desc, diff, review_file, patched_source
                 );
-                let (report, _) = rt.run_delegated(&session, system, &prompt).await?;
+                let opaline_core::agent::DelegatedOutcome { report, .. } = rt.run_delegated(&session, system, &prompt).await?;
                 Ok(report)
             }
         }

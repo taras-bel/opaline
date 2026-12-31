@@ -62,6 +62,8 @@ pub struct DelegateTool {
     /// ProviderEntry::context_window_tokens) — the ward runtime is built
     /// per delegation inside execute(), so the budget rides the tool.
     context_window_bytes: Option<usize>,
+    /// O5-02 delegation budget applied to the ward on every delegation.
+    budget: crate::agent::DelegationBudget,
 }
 
 impl DelegateTool {
@@ -90,6 +92,7 @@ impl DelegateTool {
             system_prompt: format!("{system_prompt}{WARD_ADDENDUM}"),
             hooks,
             context_window_bytes: None,
+            budget: crate::agent::DelegationBudget::default(),
         }
     }
 
@@ -97,6 +100,14 @@ impl DelegateTool {
     /// ward runtime this tool constructs.
     pub fn with_context_window_opt(mut self, bytes: Option<usize>) -> Self {
         self.context_window_bytes = bytes;
+        self
+    }
+
+    /// O5-02: the assembly attaches real token/wall budgets here — the
+    /// ward is exactly the "two weak local models burn hours" case the
+    /// budget exists for.
+    pub fn with_delegation_budget(mut self, budget: crate::agent::DelegationBudget) -> Self {
+        self.budget = budget;
         self
     }
 }
@@ -170,20 +181,29 @@ impl Tool for DelegateTool {
             self.workspace.clone(),
         )
         .with_hooks(self.hooks.clone())
-        .with_context_window_opt(self.context_window_bytes);
+        .with_context_window_opt(self.context_window_bytes)
+        .with_delegation_budget(self.budget);
 
         // The oracle, again: awaited directly on this future — dropping
         // it (mentor interrupted) kills the ward mid-tool with it.
         let outcome = runtime.run_delegated(&ward_id, &self.system_prompt, instruction).await;
 
         match outcome {
-            Ok((report, usage)) => {
+            Ok(crate::agent::DelegatedOutcome { report, usage, stop_reason }) => {
+                // O5-02 honesty: a truncated delegation is not a finished
+                // one — the reason rides FIRST, where the mentor cannot
+                // read past it, not buried in the footer.
+                let header = if matches!(stop_reason.as_str(), "budget-limit" | "timeout") {
+                    format!("[delegation STOPPED: {stop_reason} — the report below is PARTIAL, treat every conclusion in it as unverified]\n\n")
+                } else {
+                    String::new()
+                };
                 let footer = format!(
-                    "\n\n---\n[delegation `{description}` finished — tokens in={} out={}; ward transcript in session {ward_id}]",
+                    "\n\n---\n[delegation `{description}` finished (stop: {stop_reason}) — tokens in={} out={}; ward transcript in session {ward_id}]",
                     usage.input, usage.output
                 );
                 Ok(opaline_tools::framework::cap_output(
-                    format!("{report}{footer}"),
+                    format!("{header}{report}{footer}"),
                     6 * 1024,
                     "delegate",
                     ctx,
@@ -198,15 +218,18 @@ impl Tool for DelegateTool {
     }
 }
 
-/// The mentor's read-only inspection set, by tool name. The design
-/// constraint: the mentor never writes the workspace — hands belong to
-/// the ward alone, or responsibility blurs. What the mentor KEEPS is the
-/// verification surface: reading files, searching, code intelligence,
-/// evidence, and its own memory/planning state (memory and todos are the
-/// mentor's own knowledge, not execution). Everything not listed —
-/// write_file, edit_file, shell, browser_eval, MCP proxies, anything
-/// future — is excluded by default: the safe reading of an unknown tool
-/// is that it can act.
+/// The mentor's inspection-and-own-knowledge set, by tool name —
+/// deliberately NOT called "read-only": memory_write and todo_write are
+/// writes, and naming them otherwise is how a future reader concludes
+/// the filter is broken. The design constraint: the mentor never writes
+/// the WORKSPACE — hands belong to the ward alone, or responsibility
+/// blurs — while its own knowledge state (the vault, the plan) is the
+/// mentor's private memory, not execution, and writing it endangers no
+/// workspace byte. What the mentor KEEPS is the verification surface:
+/// reading files, searching, code intelligence, evidence. Everything
+/// not listed — write_file, edit_file, shell, browser_eval, MCP
+/// proxies, anything future — is excluded by default: the safe reading
+/// of an unknown tool is that it can act.
 pub fn is_mentor_inspection_tool(name: &str) -> bool {
     matches!(
         name,
@@ -321,7 +344,8 @@ pub fn assemble_mentor_driver(
         base_prompt.to_string(),
         hooks,
     )
-    .with_context_window_opt(ward_context_bytes)));
+    .with_context_window_opt(ward_context_bytes)
+    .with_delegation_budget(crate::config::subagent_budget_from_user_config())));
     let ward_label = format!("{ward_provider_id}/{ward_model}");
     let prompt = format!("{base_prompt}{}", mentor_driver_prompt_section(&ward_label));
     (mentor_tools, prompt)

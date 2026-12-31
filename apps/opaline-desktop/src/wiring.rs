@@ -711,7 +711,7 @@ impl OpalineApp {
                             workspace_path.clone(),
                             full_prompt.clone(),
                             hooks.clone(),
-                        ).with_context_window_opt(solo_ctx)));
+                        ).with_context_window_opt(solo_ctx).with_delegation_budget(opaline_core::config::subagent_budget_from_user_config())));
                     }
                     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
                     spawn_forwarder(

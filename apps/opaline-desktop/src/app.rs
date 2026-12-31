@@ -1799,6 +1799,11 @@ impl App for OpalineApp {
         }
         if it.open_settings && !ui.is_dialog_open(settings::DIALOG_KEY) {
             ui.open_dialog(settings::DIALOG_KEY);
+            // O5-02: prefill the budget inputs from the live config —
+            // empty fields mean unbudgeted, so absence must render empty.
+            let budget = opaline_core::config::subagent_budget_from_user_config();
+            self.settings.budget_tokens_input = budget.max_tokens_total.map(|n| n.to_string()).unwrap_or_default();
+            self.settings.budget_wall_input = budget.max_wall_secs.map(|n| n.to_string()).unwrap_or_default();
             // The probe runs on opening rather than on a timer: the scan
             // is cheap, but the user should never wait for it unprompted.
             if !self.settings.probe_done {
@@ -1983,6 +1988,42 @@ impl App for OpalineApp {
         }
         if let Some(id) = intents.install_mcp {
             self.install_mcp_entry(id);
+        }
+        if intents.save_subagent_budget {
+            // Parse honestly: garbage is a status message, not a silent
+            // zero and never a panic. Empty is the documented "unbudgeted".
+            let parse = |s: &str| -> Result<Option<u64>, String> {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                match trimmed.parse::<u64>() {
+                    Err(_) => Err(format!("«{trimmed}» — не число")),
+                    Ok(0) => Err("ноль не означает лимит — оставьте пустым".into()),
+                    Ok(n) => Ok(Some(n)),
+                }
+            };
+            match (parse(&self.settings.budget_tokens_input), parse(&self.settings.budget_wall_input)) {
+                (Ok(tokens), Ok(wall)) => {
+                    match opaline_core::config::write_subagent_budget_to_user_config(tokens, wall) {
+                        Ok(()) => {
+                            self.settings.status.insert(
+                                "subagent_budget".into(),
+                                match (tokens, wall) {
+                                    (None, None) => "лимиты сняты — делегирование без потолка".into(),
+                                    _ => "сохранено — действует на новые делегирования".into(),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            self.settings.status.insert("subagent_budget".into(), format!("не записалось: {e:#}"));
+                        }
+                    }
+                }
+                (Err(a), _) | (_, Err(a)) => {
+                    self.settings.status.insert("subagent_budget".into(), a);
+                }
+            }
         }
         if let Some(idx) = intents.add_local {
             if let Some(cand) = self.settings.local_candidates.get(idx).cloned() {

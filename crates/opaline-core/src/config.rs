@@ -103,6 +103,75 @@ pub enum MentorSelection {
 /// typed config, because the security subsection degrades as a unit and
 /// a typo must never silently widen trust. Malformed entries are
 /// dropped, never interpreted.
+/// (O5-02): `subagent.max_tokens_total` / `subagent.max_wall_secs` in
+/// `~/.opaline/config.json`. User-side by deliberate design: a malicious
+/// workspace that could weaken delegation budgets through a repo file
+/// would hold a resource-amplification lever against every subagent the
+/// user ever spawns there. Malformed values degrade to absence — an
+/// absent budget is the documented default, a typo must never become a
+/// silently weaker one (zero or negative would refuse everything).
+pub fn subagent_budget_from_user_config() -> crate::agent::DelegationBudget {
+    let read = || {
+        let text = std::fs::read_to_string(config_dir().join("config.json")).ok()?;
+        let root = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        let section = root.get("subagent")?;
+        let tokens = section
+            .get("max_tokens_total")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0);
+        let wall = section
+            .get("max_wall_secs")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0);
+        Some((tokens, wall))
+    };
+    let (tokens, wall) = read().unwrap_or((None, None));
+    crate::agent::DelegationBudget { max_tokens_total: tokens, max_wall_secs: wall }
+}
+
+/// The write half of the O5-02 budget setting. Rides the typed config's
+/// `extra` round-trip so every unknown key — security sections, future
+/// features — survives verbatim; empty inputs REMOVE the key, because
+/// absent means unbudgeted and a stored zero would mean something else
+/// entirely (the reader rejects zero as malformed).
+pub fn write_subagent_budget_to_user_config(max_tokens_total: Option<u64>, max_wall_secs: Option<u64>) -> anyhow::Result<()> {
+    let mut config = OpalineConfig::load();
+    merge_subagent_budget(&mut config, max_tokens_total, max_wall_secs);
+    config.save()
+}
+
+/// The merge half, pure and pathless so tests never touch the real user
+/// config: empty inputs REMOVE keys — absent means unbudgeted, and a
+/// stored zero would mean something else entirely (the reader rejects
+/// zero as malformed). A fully-emptied section disappears with them.
+pub fn merge_subagent_budget(config: &mut OpalineConfig, max_tokens_total: Option<u64>, max_wall_secs: Option<u64>) {
+    let mut section = match config.extra.get("subagent") {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    match max_tokens_total {
+        Some(n) if n > 0 => {
+            section.insert("max_tokens_total".into(), serde_json::Value::from(n));
+        }
+        _ => {
+            section.remove("max_tokens_total");
+        }
+    }
+    match max_wall_secs {
+        Some(n) if n > 0 => {
+            section.insert("max_wall_secs".into(), serde_json::Value::from(n));
+        }
+        _ => {
+            section.remove("max_wall_secs");
+        }
+    }
+    if section.is_empty() {
+        config.extra.remove("subagent");
+    } else {
+        config.extra.insert("subagent".into(), serde_json::Value::Object(section));
+    }
+}
+
 pub fn trusted_output_servers_from_user_config() -> Vec<String> {
     let text = match std::fs::read_to_string(config_dir().join("config.json")) {
         Ok(t) => t,
@@ -832,6 +901,27 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn subagent_budget_merge_roundtrips_and_cleans_up() {
+        let mut config = OpalineConfig::default();
+        merge_subagent_budget(&mut config, Some(250_000), Some(1800));
+        let section = config.extra.get("subagent").expect("section written");
+        assert_eq!(section["max_tokens_total"], 250_000);
+        assert_eq!(section["max_wall_secs"], 1800);
+        // Clearing one key keeps the other; zero never lands in the file.
+        merge_subagent_budget(&mut config, Some(0), Some(1800));
+        let section = config.extra.get("subagent").unwrap();
+        assert!(section.get("max_tokens_total").is_none(), "zero is malformed input, not a stored value");
+        assert_eq!(section["max_wall_secs"], 1800);
+        // Clearing both removes the section entirely — absent is unbudgeted.
+        merge_subagent_budget(&mut config, None, None);
+        assert!(config.extra.get("subagent").is_none(), "an empty section does not linger");
+        // Other unknown keys are nobody's business but their own.
+        config.extra.insert("security".into(), serde_json::json!({"trusted_output_servers": ["x"]}));
+        merge_subagent_budget(&mut config, Some(1), None);
+        assert_eq!(config.extra["security"]["trusted_output_servers"][0], "x", "neighbour sections untouched");
+    }
+
     fn unknown_keys_round_trip_through_a_save() {
         // O4-24 regression lock: settings written by a NEWER binary (or by
         // hand) must survive a save by this one — a downgrade used to eat
