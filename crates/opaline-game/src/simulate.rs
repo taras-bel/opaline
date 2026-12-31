@@ -87,8 +87,11 @@ pub fn run_scripted(logic_js: &str, seed: u64, actions: &[serde_json::Value], ma
     // in doubles, and identical on every platform the simulator runs on.
     let env = format!(
         "var __lcg_state = {}; function __seeded_random(){{ __lcg_state = (__lcg_state * 1664525 + 1013904223) % 4294967296; return __lcg_state / 4294967296; }} var __seeded_now = function(){{ return {}; }};",
-        (seed as u32) + 1,
-        seed * 1000
+        // Wrapping by design: any bit pattern is a valid LCG seed, and
+        // u32::MAX+1 must not panic debug builds over a meaningless
+        // arithmetic accident.
+        (seed as u32).wrapping_add(1),
+        seed.wrapping_mul(1000)
     );
     ctx.eval(Source::from_bytes(&env)).map_err(|e| anyhow::anyhow!("seeded env install failed: {e}"))?;
 

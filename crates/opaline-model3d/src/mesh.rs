@@ -212,6 +212,14 @@ pub fn write_glb_parts(parts: &[Part], path: &Path) -> Result<()> {
                 max[axis] = max[axis].max(p[axis]);
             }
         }
+        // An empty position list leaves min/max at ±infinity — and
+        // serde_json renders non-finite floats as null, producing a GLB
+        // strict loaders reject for a reason nobody can read. Degenerate
+        // input gets degenerate-but-valid zero bounds instead.
+        if part.mesh.positions.is_empty() {
+            min = [0.0; 3];
+            max = [0.0; 3];
+        }
         let pos_index = accessor_index(
             &mut bin, &mut buffer_views, &mut accessors,
             &flat(&part.mesh.positions.iter().map(|p| *p).collect::<Vec<_>>()[..]),
@@ -424,4 +432,41 @@ mod tests {
         let position_accessor = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize;
         assert_eq!(json["accessors"][position_accessor]["count"], 24);
     }
+
+    /// O8-37 regression lock: an empty position list must not emit ±inf
+    /// bounds — serde_json renders non-finite floats as null and strict
+    /// glTF loaders reject the file for an unreadable reason. Degenerate
+    /// input gets degenerate-but-valid zero bounds.
+    #[test]
+    fn empty_mesh_emits_zero_bounds_not_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.glb");
+        let empty = Mesh {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            name: "empty".into(),
+        };
+        let parts = vec![Part {
+            mesh: empty,
+            translation: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            material_slot: "body".into(),
+        }];
+        write_glb_parts(&parts, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // JSON chunk: magic(12) + chunk header(8) — parse the document
+        // and read the POSITION accessor bounds.
+        let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+        // Find the POSITION accessor by usage, not by index — accessor
+        // order is an implementation detail.
+        let pos_accessor = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize;
+        let min = &json["accessors"][pos_accessor]["min"];
+        assert!(min.is_array(), "min must be a real array, never null: {min}");
+        assert!(min.as_array().unwrap().iter().all(|v| v.as_f64() == Some(0.0)), "zero bounds expected, got {min}");
+    }
+
 }

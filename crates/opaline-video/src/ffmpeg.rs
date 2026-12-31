@@ -31,6 +31,17 @@ fn resolve(env_var: &str, exe: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    // The unix managed location mirrors the install contract — without it
+    // only PATH ever resolved on linux/macos, and an opaline-installed
+    // ffmpeg was invisible to its own resolution logic.
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        let bare = exe.trim_end_matches(".exe");
+        let candidate = PathBuf::from(home).join(".local").join("share").join("opaline").join("bin").join(bare);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
     // PATH fallback — spawn test rather than trust.
     let bare = exe.trim_end_matches(".exe");
     if which_exists(bare) {

@@ -65,3 +65,18 @@ fn reference_pilot_outlives_idling_decisively() {
         idle.ticks
     );
 }
+
+/// O8-37 regression lock: the LCG seed install arithmetic must wrap, not
+/// panic. `(seed as u32) + 1` with seed = u64::MAX overflows u32 in debug
+/// builds — a meaningless arithmetic accident killing the simulation.
+#[test]
+fn extreme_seeds_do_not_panic_the_environment_install() {
+    let logic = logic_js();
+    // Must return (any outcome), never panic.
+    let sim = run_scripted(&logic, u64::MAX, &[], 50).unwrap();
+    assert!(sim.ticks > 0);
+    // And wrapping arithmetic stays deterministic — same extreme seed,
+    // same outcome.
+    let again = run_scripted(&logic, u64::MAX, &[], 50).unwrap();
+    assert_eq!(sim.final_state_json, again.final_state_json);
+}

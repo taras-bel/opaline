@@ -45,13 +45,17 @@ pub struct LabReport {
     pub final_height: f32,
     /// Fastest center speed observed, m/s.
     pub max_speed: f32,
+    /// Knocked off its own footprint — the impact probe's answer to
+    /// "does it fall over". Without this field a topple was invisible:
+    /// the loop just broke and the report read like a short success.
+    pub toppled: bool,
 }
 
 impl LabReport {
     /// The lab's verdict: an object that neither falls through, explodes,
     /// nor sits below the floor is standing.
     pub fn standing(&self) -> bool {
-        !self.fell_through && !self.exploded && self.final_height > 0.0
+        !self.fell_through && !self.exploded && !self.toppled && self.final_height > 0.0
     }
 }
 
@@ -173,8 +177,12 @@ pub fn impact_probe(object: &LabObject, impact_speed: f32, steps: u32) -> LabRep
             report.exploded = true;
             break;
         }
-        if (position.z - 0.0).abs() > object.size[0] / 2.0 + 0.5 {
-            // Knocked off its footprint — toppled.
+        // The footprint half-extent along Z is size[2], not size[0] —
+        // the X extent used to judge a Z displacement, so non-cubic
+        // objects got a verdict measured against the wrong axis. And the
+        // break without recording made the topple undetectable entirely.
+        if (position.z - 0.0).abs() > object.size[2] / 2.0 + 0.5 {
+            report.toppled = true;
             break;
         }
     }
@@ -186,7 +194,7 @@ pub fn impact_probe(object: &LabObject, impact_speed: f32, steps: u32) -> LabRep
 
 #[cfg(feature = "rapier")]
 fn empty_report() -> LabReport {
-    LabReport { fell_through: false, exploded: false, settled: false, final_height: 0.0, max_speed: 0.0 }
+    LabReport { fell_through: false, exploded: false, settled: false, final_height: 0.0, max_speed: 0.0, toppled: false }
 }
 
 #[cfg(test)]
@@ -256,5 +264,27 @@ mod tests {
         assert!(hit.max_speed > 0.5, "the strike moved the crate: {hit:?}");
         let gentle = impact_probe(&crate_object(), 0.5, 120);
         assert!(gentle.standing(), "{gentle:?}");
+    }
+}
+
+/// Report-semantics tests — no physics needed: the verdict logic is the
+/// contract, and it is not feature-gated.
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    fn base() -> LabReport {
+        LabReport { fell_through: false, exploded: false, settled: true, final_height: 0.3, max_speed: 1.0, toppled: false }
+    }
+
+    /// O8-37 regression lock: a toppled object is not standing. Pre-fix
+    /// the report had no toppled field at all — the loop broke silently
+    /// and the verdict read like success.
+    #[test]
+    fn toppled_objects_are_not_standing() {
+        let mut report = base();
+        assert!(report.standing(), "a clean report stands");
+        report.toppled = true;
+        assert!(!report.standing(), "knocked off its footprint is not standing");
     }
 }
