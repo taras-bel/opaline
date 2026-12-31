@@ -59,8 +59,13 @@ pub fn resolve_ast_grep() -> Option<PathBuf> {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 candidates.push(PathBuf::from(appdata).join("opaline").join("bin").join(binary_name));
             }
-            if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-                candidates.push(PathBuf::from(&home).join(".opaline/bin").join(binary_name));
+            // The canonical managed-bin contract (AGENTS.md): %APPDATA%/opaline/bin
+            // on Windows, ~/.local/share/opaline/bin elsewhere. The resolver used
+            // to look at ~/.opaline/bin on unix — a path nothing writes to, so a
+            // managed install was invisible there by construction.
+            #[cfg(not(windows))]
+            if let Ok(home) = std::env::var("HOME") {
+                candidates.push(PathBuf::from(&home).join(".local/share/opaline/bin").join(binary_name));
             }
             for managed in candidates {
                 if managed.exists() && probe(&managed) {

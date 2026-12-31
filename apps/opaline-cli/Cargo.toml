@@ -29,6 +29,7 @@ serde_yaml = "0.9"
 reqwest.workspace = true
 axum = "0.8"
 sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 globset = "0.4"
 regex = "1"
 ignore = "0.4"

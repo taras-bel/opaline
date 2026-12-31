@@ -146,6 +146,17 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Install or upgrade ast-grep (ast-grep/ast-grep, MIT) — the
+    /// structural search/replace binary the ast_* tools drive. ast-grep
+    /// publishes no checksums file, so the pinned tag's sha256 is
+    /// hardcoded below — an unpinned --tag is refused rather than
+    /// placed unverified.
+    AstGrepInstall {
+        /// Pin a release tag instead of the tested one — accepted only
+        /// when the hash table knows it.
+        #[arg(long)]
+        tag: Option<String>,
+    },
     /// Install ffmpeg+ffprobe into the managed bin dir — the legacy video
     /// studio's render backend, same external-binary discipline.
     FfmpegInstall,
@@ -611,6 +622,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::EditorInstall { extensions_dir } => editor_install(extensions_dir),
         Commands::BrowserInstall { tag } => browser_install(tag).await,
         Commands::CqsInstall { tag } => cqs_install(tag).await,
+        Commands::AstGrepInstall { tag } => ast_grep_install(tag).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
         Commands::OnyxineInstall { tag } => onyxine_install(tag).await,
@@ -1138,6 +1150,102 @@ async fn browser_install(tag: Option<String>) -> anyhow::Result<()> {
 /// redirects to the same). `--tag` overrides; the release's own
 /// checksums file is the integrity contract either way.
 const CQS_PINNED_TAG: &str = "v1.54.0";
+
+/// ast-grep ships only zips and publishes NO checksums file — so the
+/// discipline inverts cqs's: the sha256 of each pinned asset is
+/// hardcoded here, measured once against the real release. A tag the
+/// table does not know is refused outright; placing an unverified
+/// 57MB binary is not a convenience, it is a supply-chain hole.
+const AST_GREP_PINNED_TAG: &str = "0.51.4";
+
+fn ast_grep_asset_matrix(tag: &str) -> Option<(&'static str, &'static str)> {
+    // (asset name, sha256) per platform — only the pinned tag entries.
+    if tag != AST_GREP_PINNED_TAG {
+        return None;
+    }
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some(("app-x86_64-pc-windows-msvc.zip", "815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(("app-x86_64-unknown-linux-gnu.zip", "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"))
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(("app-aarch64-apple-darwin.zip", "84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c"))
+    } else {
+        None
+    }
+}
+
+async fn ast_grep_install(tag: Option<String>) -> anyhow::Result<()> {
+    let tag = tag.unwrap_or_else(|| AST_GREP_PINNED_TAG.to_string());
+    let Some((asset, expected_sha)) = ast_grep_asset_matrix(&tag) else {
+        if tag == AST_GREP_PINNED_TAG {
+            anyhow::bail!("no ast-grep asset mapping for this platform — install manually from https://github.com/ast-grep/ast-grep/releases and point OPALINE_AST_GREP at it");
+        }
+        anyhow::bail!(
+            "ast-grep publishes no checksums file and the hash table only knows {AST_GREP_PINNED_TAG} —              refusing to place an unverified binary. Verify the asset yourself and install manually,              or extend the table after measuring sha256 of the real release."
+        );
+    };
+    let url = format!("https://github.com/ast-grep/ast-grep/releases/download/{tag}/{asset}");
+    let client = reqwest::Client::builder().user_agent("opaline-ast-grep-install").build()?;
+    println!("[ast-grep-install] downloading {asset} ({tag})");
+    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+    {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != expected_sha {
+            anyhow::bail!("sha256 mismatch for {asset}: expected {expected_sha}, got {actual} — refusing to place it");
+        }
+    }
+    println!("[ast-grep-install] sha256 verified");
+
+    // Extraction through the zip crate — already in the workspace tree
+    // for opaline-game3d. The system-bsdtar discipline does not reach
+    // here: ast-grep ships ONLY zips, and GNU tar (the linux default)
+    // cannot read them, so a subprocess approach is the portability
+    // bug, not the crate.
+    let bin_dir = managed_bin_dir();
+    std::fs::create_dir_all(&bin_dir)?;
+    let cursor = std::io::Cursor::new(&bytes[..]);
+    let mut zip = zip::ZipArchive::new(cursor)?;
+    let binary_name = if cfg!(windows) { "ast-grep.exe" } else { "ast-grep" };
+    let alias_name = if cfg!(windows) { "sg.exe" } else { "sg" };
+    let mut placed = 0usize;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name().rsplit('/').next().unwrap_or("").to_string();
+        if name != binary_name && name != alias_name {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        std::io::Read::read_to_end(&mut entry, &mut buf)?;
+        let target = bin_dir.join(&name);
+        std::fs::write(&target, &buf)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+        }
+        placed += 1;
+    }
+    if placed == 0 {
+        anyhow::bail!("no ast-grep binary inside {asset} — the archive layout changed in {tag}");
+    }
+
+    // The license always accompanies the binary: the zip carries no
+    // LICENSE, so fetch it from the same tag and place it alongside.
+    let license_url = format!("https://raw.githubusercontent.com/ast-grep/ast-grep/{tag}/LICENSE");
+    if let Ok(resp) = client.get(&license_url).send().await {
+        if let Ok(text) = resp.text().await {
+            if text.contains("MIT License") {
+                let _ = std::fs::write(bin_dir.join("LICENSE.ast-grep"), text);
+            }
+        }
+    }
+
+    let exe = bin_dir.join(binary_name);
+    let probe = verify_probe(&exe, "--version", "ast-grep")?;
+    println!("[ast-grep-install] {placed} binaries into {} — verified: {}", bin_dir.display(), probe);
+    Ok(())
+}
 
 async fn cqs_install(tag: Option<String>) -> anyhow::Result<()> {
     let tag = tag.unwrap_or_else(|| CQS_PINNED_TAG.to_string());
