@@ -568,34 +568,62 @@ impl OpalineApp {
                     self.maybe_refresh_ship(&workspace, true);
                 }
                 GuiEvent::RuntimeEnded { workspace, session, error } => {
-                    let visible = workspace == self.active_workspace && session == self.session_id;
-                    if visible {
-                        self.items.push(DisplayItem::System {
-                            text: format!("runtime ended{}", error.map(|e| format!(": {e}")).unwrap_or_default()),
-                        });
-                    }
-                    if let Some(host) = self.hosts.get_mut(&workspace) {
-                        if host.active_session == session {
-                            host.turn_active = false;
-                            // The driver is DEAD — its control handle is a
-                            // letter box with nobody behind it. Keeping it
-                            // meant driver_ready() stayed true, the composer
-                            // stayed editable, and every message typed after
-                            // death went silently into a channel whose
-                            // receiver was gone. Drop the handle so the UI
-                            // re-enters the no-driver state honestly; a
-                            // fresh driver spawns on the next send intent.
-                            host.control = None;
-                        }
-                    }
-                    if visible {
-                        self.turn_active = false;
-                    }
+                    self.handle_runtime_ended(&workspace, &session, error);
                 }
             }
         }
         for event in settings_events {
             self.apply_settings_event(event);
+        }
+    }
+
+    /// The driver's death certificate. Rides the same FIFO channel as
+    /// the driver's own events, so every event the dying driver ever
+    /// emitted is necessarily drained before this — which is exactly
+    /// what makes it a safe spawn trigger for the O9-15 deferred
+    /// switch: nothing stale can arrive afterward.
+    pub(crate) fn handle_runtime_ended(&mut self, workspace: &str, session: &str, error: Option<String>) {
+        let visible = workspace == self.active_workspace && session == self.session_id;
+        if visible {
+            self.items.push(DisplayItem::System {
+                text: format!("runtime ended{}", error.map(|e| format!(": {e}")).unwrap_or_default()),
+            });
+        }
+        if let Some(host) = self.hosts.get_mut(workspace) {
+            if host.active_session == session {
+                host.turn_active = false;
+                // The driver is DEAD — its control handle is a
+                // letter box with nobody behind it. Keeping it
+                // meant driver_ready() stayed true, the composer
+                // stayed editable, and every message typed after
+                // death went silently into a channel whose
+                // receiver was gone. Drop the handle so the UI
+                // re-enters the no-driver state honestly; a
+                // fresh driver spawns on the next send intent.
+                host.control = None;
+            }
+        }
+        if visible {
+            self.turn_active = false;
+        }
+        // O9-15: the deferred spawn fires NOW — the workspace's old
+        // driver is certifiably dead, so the replacement cannot
+        // execute tools concurrently with it. Two cases by where the
+        // user is: still in the workspace means a plain re-entry of
+        // switch_session; elsewhere means the spawn parks for return
+        // — building the driver through the active-workspace lens
+        // would construct it in the WRONG workspace, which is worse
+        // than the old bug, not better.
+        let deferred = self
+            .hosts
+            .get_mut(workspace)
+            .and_then(|h| h.deferred_session.take());
+        if let Some(target) = deferred {
+            if self.active_workspace == workspace {
+                self.switch_session(target);
+            } else if let Some(host) = self.hosts.get_mut(workspace) {
+                host.spawn_on_return = Some(target);
+            }
         }
     }
 

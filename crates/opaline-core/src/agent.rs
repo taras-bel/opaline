@@ -202,6 +202,21 @@ impl ConversationControl {
     pub fn interrupt(&self) {
         self.interrupt.store(true, Ordering::SeqCst);
     }
+
+    /// Test seam: a control wired to a real channel and flag, so the
+    /// desktop's teardown state machine can observe interrupt() landing
+    /// without a live driver behind it. Hidden because production code
+    /// gets controls exclusively from run().
+    #[doc(hidden)]
+    pub fn for_test() -> (
+        Self,
+        mpsc::UnboundedReceiver<UserInput>,
+        Arc<AtomicBool>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        (ConversationControl { inbox: tx, interrupt: flag.clone() }, rx, flag)
+    }
 }
 
 impl AgentRuntime {

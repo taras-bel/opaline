@@ -1109,6 +1109,132 @@ fn vault_rows_are_visible() {
     assert!(harness.find(Role::Label, "УРОКИ").is_some(), "type group header");
 }
 
+/// O9-15 state machine: switching sessions inside a workspace while a
+/// driver is live must retire the old driver — interrupt fired, inbox
+/// dropped, workspace permissions denied — and DEFER the new spawn until
+/// the death certificate (RuntimeEnded) arrives. Before the fix the old
+/// driver kept executing tools in the same workspace concurrently with
+/// its replacement: the file-corruption machine.
+fn teardown_fixture(app: &mut OpalineApp) {
+    let dir_a = tempfile::tempdir().unwrap();
+    for row in app.fleet_workspaces.iter_mut() {
+        if row.id == "ws-a" {
+            row.path = dir_a.path().display().to_string();
+        }
+    }
+    let ws_a = app.fleet_workspaces.iter().find(|w| w.id == "ws-a").cloned().unwrap();
+    app.host_open(&ws_a).unwrap();
+    app.active_workspace = "ws-a".into();
+    app.session_id = "gui-1".into();
+    app.hosts.get_mut("ws-a").unwrap().active_session = "gui-1".into();
+    // leak the tempdir guard — the store inside the host must keep its
+    // directory alive for the test's duration; the process cleans up.
+    std::mem::forget(dir_a);
+}
+
+#[test]
+fn switch_mid_turn_retires_driver_and_defers_spawn_until_death() {
+    let mut app = fixture_app();
+    teardown_fixture(&mut app);
+    // A live driver in the workspace: control injected through the seam.
+    let (control, _rx, interrupt_flag) = opaline_core::ConversationControl::for_test();
+    app.hosts.get_mut("ws-a").unwrap().control = Some(control);
+
+    app.switch_session("gui-2".into());
+
+    let host = app.hosts.get("ws-a").unwrap();
+    assert!(interrupt_flag.load(std::sync::atomic::Ordering::SeqCst), "retirement interrupts the old turn");
+    assert!(host.control.is_none(), "the inbox handle is dropped, not replaced-in-place");
+    assert_eq!(
+        host.deferred_session.as_deref(),
+        Some("gui-2"),
+        "the spawn is deferred until the death certificate"
+    );
+
+    // The death certificate arrives — the deferred switch executes.
+    app.handle_runtime_ended("ws-a", "gui-1", None);
+    let host = app.hosts.get("ws-a").unwrap();
+    assert!(host.deferred_session.is_none(), "death clears the deferral");
+    assert_eq!(host.active_session, "gui-2", "the workspace serves the target session");
+}
+
+#[test]
+fn retirement_denies_workspace_permissions_of_the_dying_driver() {
+    let mut app = fixture_app();
+    teardown_fixture(&mut app);
+    let (control, _rx, _flag) = opaline_core::ConversationControl::for_test();
+    app.hosts.get_mut("ws-a").unwrap().control = Some(control);
+    // A question parked from an earlier navigation plus one visible —
+    // both belong to the driver being retired, and a dead driver's
+    // question can never be meaningfully answered again.
+    let (req1, mut rx1) = crate::bridge::PermissionRequest::for_test("shell");
+    app.hosts
+        .get_mut("ws-a")
+        .unwrap()
+        .parked_permissions
+        .insert("gui-1".into(), vec![req1]);
+
+    app.switch_session("gui-2".into());
+
+    assert!(
+        matches!(rx1.try_recv(), Ok(false)),
+        "retirement answers denial — the driver unwinds instead of hanging on the oneshot"
+    );
+    assert!(
+        app.hosts.get("ws-a").unwrap().parked_permissions.is_empty(),
+        "the workspace question map is clear — zombie questions of dead drivers included"
+    );
+}
+
+#[test]
+fn repeated_switch_mid_teardown_retargets_the_deferral() {
+    let mut app = fixture_app();
+    teardown_fixture(&mut app);
+    let (control, _rx, _flag) = opaline_core::ConversationControl::for_test();
+    app.hosts.get_mut("ws-a").unwrap().control = Some(control);
+
+    app.switch_session("gui-2".into());
+    app.switch_session("gui-3".into());
+    assert_eq!(
+        app.hosts.get("ws-a").unwrap().deferred_session.as_deref(),
+        Some("gui-3"),
+        "the latest click wins — no queue of stale rebuilds"
+    );
+    app.handle_runtime_ended("ws-a", "gui-1", None);
+    assert_eq!(app.hosts.get("ws-a").unwrap().active_session, "gui-3");
+}
+
+#[test]
+fn idle_switch_is_not_deferred() {
+    let mut app = fixture_app();
+    teardown_fixture(&mut app);
+    // No control at all — nothing to retire, nothing to wait for.
+    app.switch_session("gui-2".into());
+    assert!(
+        app.hosts.get("ws-a").unwrap().deferred_session.is_none(),
+        "an idle workspace switches immediately — teardown latency is not invented"
+    );
+}
+
+#[test]
+fn death_while_away_spawns_on_return_not_in_the_wrong_workspace() {
+    let mut app = fixture_app();
+    teardown_fixture(&mut app);
+    let (control, _rx, _flag) = opaline_core::ConversationControl::for_test();
+    app.hosts.get_mut("ws-a").unwrap().control = Some(control);
+
+    app.switch_session("gui-2".into());
+    // The user leaves before the death certificate arrives.
+    app.active_workspace = "ws-c".into();
+    app.handle_runtime_ended("ws-a", "gui-1", None);
+
+    let host = app.hosts.get("ws-a").unwrap();
+    assert!(
+        host.deferred_session.is_none() && host.spawn_on_return.as_deref() == Some("gui-2"),
+        "background death parks the spawn for return — building in the wrong workspace is worse than waiting"
+    );
+}
+
 /// The permission-queue navigation cycle, end to end through the real
 /// state machine: an unanswered card must NEVER die on navigation — it
 /// re-parks, needs-input lights, resurfacing works on return, and the

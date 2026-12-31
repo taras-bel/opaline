@@ -67,6 +67,20 @@ pub struct WorkspaceHost {
     pub run_table: RunTable,
     /// Permission questions parked for sessions of this workspace.
     pub parked_permissions: HashMap<String, Vec<Arc<crate::bridge::PermissionRequest>>>,
+    /// O9-15: the session whose driver spawn waits for the retiring
+    /// driver's death certificate. Sessions share a filesystem, so a
+    /// replacement driver built while the old one is still executing
+    /// tools is a file-corruption machine — the spawn is deferred, the
+    /// interrupt+drop retires the old driver, and RuntimeEnded (which
+    /// rides the same FIFO channel as the events, so every stale event
+    /// is necessarily drained before it) is the only spawn trigger.
+    pub deferred_session: Option<String>,
+    /// The death certificate arrived while the user was in another
+    /// workspace: correctness kept (nothing spawned concurrently) but
+    /// the driver builds on RETURN, not in whatever workspace happens
+    /// to be active then. Awaiting-adoption, distinct from
+    /// awaiting-teardown above — conflating them deadlocks.
+    pub spawn_on_return: Option<String>,
     /// The workspace's opaline.json — run actions and scripts. Loaded at
     /// host open; edits mid-session are reread on workspace re-entry,
     /// which is the honest cadence for a file the agent itself may write.
@@ -112,6 +126,8 @@ impl WorkspaceHost {
             queued: Vec::new(),
             run_table: RunTable::default(),
             parked_permissions: HashMap::new(),
+            deferred_session: None,
+            spawn_on_return: None,
             project_config,
             run_snapshot: Vec::new(),
             terminal_focus: None,
@@ -343,8 +359,20 @@ impl OpalineApp {
     }
 
     /// The host already has a live session — adopt its view without
-    /// rebuilding anything.
+    /// rebuilding anything. One exception: a teardown completed while
+    /// the user was away leaves spawn_on_return parked — the driver
+    /// was never built, and adoption is exactly the return it waits
+    /// for. Escalating to switch_session then is correct because the
+    /// death certificate already processed: no concurrency is possible.
     fn adopt_host_session(&mut self, session_id: &str) {
+        let spawn_target = self
+            .hosts
+            .get_mut(&self.active_workspace)
+            .and_then(|h| h.spawn_on_return.take());
+        if let Some(target) = spawn_target {
+            self.switch_session(target);
+            return;
+        }
         self.session_id = session_id.to_string();
         let host = self.hosts.get(&self.active_workspace);
         self.turn_active = host.map(|h| h.turn_active).unwrap_or(false);
@@ -395,6 +423,45 @@ impl OpalineApp {
         self.repark_unanswered();
         let ws_id = self.active_workspace.clone();
         let workspace_path = self.workspace_path.clone();
+
+        // O9-15: retire the workspace's live driver BEFORE anything is
+        // built. The old design dropped the control at assignment time
+        // and let the driver "wind down on its own" — mid-turn tool
+        // execution continued concurrently with the replacement driver
+        // in the same filesystem. Now: interrupt the turn, drop the
+        // inbox (closure is noticed at the park point), deny every
+        // parked permission (a dead driver's question can never be
+        // meaningfully answered — and the denial is what unblocks a
+        // driver waiting on the oneshot, so teardown cannot hang), and
+        // defer the spawn until the death certificate. The certificate
+        // rides the same FIFO channel as the events themselves, so by
+        // the time it arrives every stale event has already been
+        // drained — no generation tagging needed, the invariant is
+        // structural: no TurnFinished of the old driver can reset the
+        // new turn's state, and usage can never double-count.
+        let mut deferred = false;
+        if let Some(host) = self.hosts.get_mut(&ws_id) {
+            let retiring = host.control.take();
+            if let Some(old) = retiring {
+                old.interrupt();
+                drop(old);
+                for (_, questions) in host.parked_permissions.drain() {
+                    for q in questions {
+                        q.answer(false);
+                    }
+                }
+                host.deferred_session = Some(session_id.clone());
+                deferred = true;
+            } else if host.deferred_session.is_some() {
+                // Teardown already in flight and the user clicked again —
+                // the latest target wins, nothing queues.
+                host.deferred_session = Some(session_id.clone());
+                deferred = true;
+            }
+        }
+        if deferred {
+            self.status_line = "останавливаю предыдущего агента…".into();
+        }
 
         // Session's own selection wins over the app default.
         let persisted = self
@@ -458,6 +525,7 @@ impl OpalineApp {
         let provider_entry = self.config.provider(&provider_id).cloned();
         let solo_ctx = provider_entry.as_ref().and_then(|e| window_bytes_for(e.context_window_bytes(), &e.base_url));
         let mut control = None;
+        if !deferred {
         if let Some(entry) = provider_entry {
             if let Some(provider) = build_provider(&entry, &self.config) {
                 if let Some(wiring) = &self.wiring {
@@ -756,6 +824,8 @@ impl OpalineApp {
                     control = Some(ctrl);
                 }
             }
+        }
+
         }
 
         if let Some(host) = self.hosts.get_mut(&ws_id) {
