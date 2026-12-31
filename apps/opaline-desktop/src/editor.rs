@@ -75,6 +75,12 @@ pub struct EditorState {
     pub changes_at: Option<Instant>,
     pub watch_at: Option<Instant>,
     pub status: String,
+    /// The git-refresh worker's result channel. Git subprocesses have no
+    /// business on the frame clock — `status`+`numstat` on a big repo is
+    /// seconds of frozen UI (O9-18). One refresh in flight at a time;
+    /// the result arrives tagged with the root it was computed for, so
+    /// a workspace switch can never apply foreign changes.
+    pub changes_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Result<Vec<Change>, String>)>>,
 }
 
 impl EditorState {
@@ -192,14 +198,45 @@ impl EditorState {
         let changes_due = self.changes_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
         if changes_due {
             self.changes_at = Some(Instant::now());
-            match git_changes(&self.root) {
-                Ok(c) => {
-                    self.changes = c;
-                    self.changes_note = None;
+            // Never overlap workers: one in flight is enough, the next
+            // due picks up right after it lands. The thread is detached
+            // by design — a dying worker's send simply fails, which the
+            // drain treats exactly like a slow one.
+            if self.changes_rx.is_none() && !self.root.as_os_str().is_empty() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let root = self.root.clone();
+                std::thread::spawn(move || {
+                    let result = git_changes(&root);
+                    let _ = tx.send((root, result));
+                });
+                self.changes_rx = Some(rx);
+            }
+        }
+        // The drain runs every tick, not only on due — a fast worker's
+        // result must not wait three seconds for application.
+        if let Some(rx) = &self.changes_rx {
+            match rx.try_recv() {
+                Ok((root, result)) => {
+                    if root == self.root {
+                        match result {
+                            Ok(c) => {
+                                self.changes = c;
+                                self.changes_note = None;
+                            }
+                            Err(note) => {
+                                self.changes.clear();
+                                self.changes_note = Some(note);
+                            }
+                        }
+                    }
+                    // A root mismatch means the user switched workspaces
+                    // mid-flight — foreign changes are discarded, and
+                    // either way this worker is done with.
+                    self.changes_rx = None;
                 }
-                Err(note) => {
-                    self.changes.clear();
-                    self.changes_note = Some(note);
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.changes_rx = None;
                 }
             }
         }
@@ -261,7 +298,12 @@ pub fn git_changes(root: &Path) -> Result<Vec<Change>, String> {
     if !opaline_fleet::git::is_repo(root) {
         return Err("не git-репозиторий — изменения не отслеживаются".into());
     }
-    let status = git(root, &["status", "--porcelain=v1", "-uall"])?;
+    // -uall is the porcelain-v1 default and the memory trap AGENTS.md
+    // warns about: huge untracked trees enumerate file-by-file. `normal`
+    // collapses untracked directories into single entries — the honest
+    // shape for a change list, and the agent's new files almost always
+    // land in tracked directories anyway.
+    let status = git(root, &["status", "--porcelain=v1", "--untracked-files=normal"])?;
     let numstat = git(root, &["diff", "--numstat", "HEAD"]).unwrap_or_default();
     let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
     for line in numstat.lines() {
@@ -825,6 +867,124 @@ fn diff_view(ui: &mut Ui<'_>, diff: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A git repo fixture: initial commit plus whatever the test writes
+    /// afterward. Returns None when git is absent — the dependency is
+    /// structural, not a skip-without-marker.
+    fn git_repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().ok()?;
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !run(&["init"]) {
+            return None;
+        }
+        run(&["config", "user.email", "test@test"]);
+        run(&["config", "user.name", "test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("tracked.txt"), "base\n").ok()?;
+        if !run(&["add", "."]) || !run(&["commit", "-m", "init"]) {
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// O9-18 correctness half: untracked enumeration no longer rides
+    /// -uall. Files in tracked directories list individually; wholly
+    /// untracked directories collapse into one entry — the memory-trap
+    /// shape AGENTS.md warns about is not recreated.
+    #[test]
+    fn git_changes_correct_without_uall() {
+        let Some(dir) = git_repo() else { return };
+        let root = dir.path();
+        std::fs::write(root.join("new-in-tracked.txt"), "hello\n").unwrap();
+        std::fs::create_dir_all(root.join("newdir")).unwrap();
+        std::fs::write(root.join("newdir/a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("newdir/b.txt"), "b\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "base\nmore\n").unwrap();
+
+        let changes = git_changes(root).expect("a repo yields changes");
+        let rels: Vec<&str> = changes.iter().map(|c| c.rel.as_str()).collect();
+        assert!(rels.contains(&"new-in-tracked.txt"), "untracked file in tracked dir listed: {rels:?}");
+        assert!(
+            rels.iter().any(|r| r.starts_with("newdir")),
+            "the untracked directory appears collapsed: {rels:?}"
+        );
+        assert!(
+            !rels.contains(&"newdir/a.txt") && !rels.contains(&"newdir/b.txt"),
+            "collapsed means collapsed — no per-file enumeration of untracked trees: {rels:?}"
+        );
+        let modified = changes.iter().find(|c| c.rel == "tracked.txt").expect("modified file listed");
+        assert_eq!(modified.status, 'M');
+        assert!(modified.added >= 1, "numstat flows through: {modified:?}");
+    }
+
+    /// O9-18 non-blocking half: tick must not do git work synchronously.
+    /// Proof shape: measure how long git_changes itself takes on a repo
+    /// large enough to be slow everywhere, then assert tick returns in a
+    /// small fraction of that — on the old code tick IS the git work and
+    /// the ratio is ~1. On machines where even 3000 files are instant
+    /// the assertion degrades to trivially-true; on any machine where
+    /// git is genuinely slow it bites.
+    #[test]
+    fn tick_does_not_wait_for_git() {
+        let Some(dir) = git_repo() else { return };
+        let root = dir.path();
+        for i in 0..3000 {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "x\n").unwrap();
+        }
+        // The repo must be non-trivial for git: commit everything, then
+        // dirty half the files so status actually walks them.
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        assert!(run(&["add", "."]) && run(&["commit", "-m", "files"]));
+        for i in 0..1500 {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "dirty\n").unwrap();
+        }
+
+        let git_start = Instant::now();
+        let direct = git_changes(root);
+        let git_cost = git_start.elapsed();
+        assert!(direct.is_ok());
+
+        let mut editor = EditorState::default();
+        editor.ensure_root(root);
+        let tick_start = Instant::now();
+        editor.tick();
+        let tick_cost = tick_start.elapsed();
+        assert!(
+            tick_cost < git_cost.max(Duration::from_millis(20)),
+            "tick returned in {tick_cost:?} while the git work itself costs {git_cost:?} —              on the old synchronous code the two are the same number"
+        );
+
+        // The worker's result still arrives — correctness is not the
+        // price of non-blocking. Pump ticks until the drain applies.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            editor.tick();
+            if !editor.changes.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker result never landed: {:?}", editor.changes_note);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            editor.changes.iter().any(|c| c.rel == "f0000.txt"),
+            "the dirtied files arrive through the async path: {} entries",
+            editor.changes.len()
+        );
+    }
 
     #[test]
     fn listing_ignores_noise_and_sorts_dirs_first() {

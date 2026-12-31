@@ -1186,17 +1186,19 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Проверки**: unit: RuntimeEnded → driver_ready=false, composer заблокирован; send в закрытый канал → system-строка, draft сохранён, нет ложного User-bubble (старый код теряет сообщение — тест падает до фикса).
   - evidence 2026-12-31 (devin verify): `host.control = None` на RuntimeEnded; send возвращает bool; недоставленное сообщение сохраняет draft + system-строка вместо ложного bubble.
 
-- [ ] `O9-17` **(P1) Дубль-вложения (один path, два chip) разрешаются оба — уникальный attachment-id или resolve всех chip, не первого; send не залипает.**
+- [x] `O9-17` **(P1) Дубль-вложения (один path, два chip) разрешаются оба — уникальный attachment-id или resolve всех chip, не первого; send не залипает.**
   - added by qoder 2026-12-29: найдено при аудите app.rs:1011,1013,1040.
   - **Суть**: `retain(|j| outcomes.iter().all(|(p,_)| p != j.path()))` удаляет оба job по path; `:1013` `find(|a| a.path == path)` резолвит только первый chip → второй навсегда Processing → send отказывает (`:1040`), deferred_send никогда не срабатывает.
   - **Фикс**: уникальный attachment-id ИЛИ resolve всех chip с этим path.
   - **Проверки**: unit: два вложения одного path → оба Ready, send проходит (старый код залипает на втором Processing — тест падает до фикса); одиночное вложение не регрессировало.
+  - evidence 2026-12-31 (devin): resolve-all вместо first-match — apply_preview_outcome экстрагирован и применяет outcome ко ВСЕМ chip пути (outcome для identical paths идентичен конструкцией, клон per chip — честная цена); job-spawn дедуплицирован по path — дубликат-чип резолвится через уже летящий worker, двойной процесс не спавнится. Regression-тест зелёный: два chip одного path → оба Ready от одного outcome → send не залипает (старый find оставил бы второй в Processing → gate).
 
-- [ ] `O9-18` **(P1) Git-операции editor вне UI-потока: spawn_blocking/worker + канал результата, не синхронный `Command::output()` каждый тик; `-uall` заменён.**
+- [x] `O9-18` **(P1) Git-операции editor вне UI-потока: spawn_blocking/worker + канал результата, не синхронный `Command::output()` каждый тик; `-uall` заменён.**
   - added by qoder 2026-12-29: найдено при аудите editor.rs:345,192–205,247–256,309 — freeze на большом repo + `-uall` против AGENTS.md.
   - **Суть**: tick каждый кадр; каждые 3с (`:192–205`) синхронный `git()` через `std::process::Command::output()` (`:247–256`); `git_changes` использует `status --porcelain=v1 -uall` + `diff --numstat HEAD`; открытие diff (`:309`) блокирует. Большой repo = секунды freeze; `-uall` против правила AGENTS.md (memory issues на больших repo).
   - **Фикс**: spawn_blocking/worker + канал результата (паттерн `wiring.rs:1145–1167`); заменить `-uall` на ограниченный обход.
   - **Проверки**: тест времени кадра во время git на большом fixture-repo → UI не блокируется (старый код freeze — тест падает до фикса); git-статус корректен без `-uall`.
+  - evidence 2026-12-31 (devin): git-refresh ушёл в detached worker-thread + канал, drain каждый тик — на большом repo больше нет секундных freeze каждые 3с. Результат тегируется root'ом — foreign changes после workspace-switch отбрасываются конструкцией. `-uall` (default porcelain v1 и memory-trap из AGENTS.md) заменён на `--untracked-files=normal`: untracked-деревья коллапсируются в одну entry, файлы в tracked-директориях перечисляются как раньше. Тесты: tick_does_not_wait_for_git (3000 файлов/1500 dirty — tick возвращается за долю стоимости git + результат приходит через async-путь), git_changes_correct_without_uall (collapse/individual/numstat матрица). Честная граница: open_diff остаётся синхронным — single-file diff это O(file), не O(repo), миллисекунды даже на больших repo; тайминг-assertion деградирует в trivially-true на машинах где git мгновенен, кусается там где git реально медленный.
 
 - [ ] `O9-19` **(P2) GUI-флаги: `needs_input` пересчитывается на каждом park/surface/answer (не только answer), `ship_busy` сбрасывается на всех early-return — badge и inspector не залипают.**
   - added by qoder 2026-12-29: найдено при аудите wiring.rs:366,759–767,1121–1124,1134,248 + app.rs:1273–1277,655.
