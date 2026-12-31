@@ -1030,19 +1030,19 @@ grep -n '<ID>' EXECUTION_PLAN.md
   - **Фикс**: world-space min/max через полный TRS (translation+rotation+scale) для каждой вершины.
   - **Проверки**: unit: часть с translation x=−2.5 → extent охватывает world-bounds (старый код не охватывает — тест падает до фикса); rotation не регрессировал; центрированная часть без TRS даёт тот же результат.
 
-- [ ] `O8-34` **(P1) Scripts: параллельные запуски одного скрипта не убивают друг друга — ключ по instance-id или явный отказ, не перезапись по имени.**
+- [x] `O8-34` **(P1) Scripts: параллельные запуски одного скрипта не убивают друг друга — ключ по instance-id или явный отказ, не перезапись по имени.** — CLOSED b3f2b6c 2026-12-31: ключ по instance-key name#N, stop(key)/stop_named, snapshot агрегирует per-name для UI + snapshot_instances. Regression: parallel_instances_coexist_and_stop_independently, fleet 50/0.
   - added by qoder 2026-12-29: найдено при аудите scripts.rs:34–37,356–360,333–335 — документация обещает parallel instances, реализация убивает первый.
   - **Суть**: doc `:34–37` «allows parallel instances»; `RunTable` `HashMap<String,RunProcess>` keyed by name; `:356–360` `insert` дропает старый `RunProcess` → Drop (`:333–335`) `kill_child_tree`. Второй конкурентный старт убивает первый.
   - **Фикс**: ключ по instance-id (несколько живых процессов одного скрипта) ИЛИ явный отказ второго старта с честной ошибкой.
   - **Проверки**: интеграционный тест: два конкурентных старта одного скрипта → оба живы (старый код убивает первый — тест падает до фикса) ИЛИ второй получает честный отказ; остановка одного instance не трогает другой.
 
-- [ ] `O8-35` **(P1) Fleet lifecycle: уникальность slug (не только имени), cleanup строки при ошибке provision, allocate_port+insert под одним локом — нет залипших `Creating` и дубль-портов.**
+- [x] `O8-35` **(P1) Fleet lifecycle: уникальность slug (не только имени), cleanup строки при ошибке provision, allocate_port+insert под одним локом — нет залипших `Creating` и дубль-портов.** — CLOSED ab96180 2026-12-31: slug-коллизия отклоняется при создании; новый статус Failed + best-effort cleanup partial worktree; insert_workspace_with_port атомарен. Regression: 3 теста в lifecycle.rs, fleet 50/0.
   - added by qoder 2026-12-29: найдено при аудите lifecycle.rs:59,73–74,119 + store.rs:296–304,89→93.
   - **Суть**: (1) `workspace_by_name` проверяет точное имя, но `slugify(name)` → ветка `opaline/{slug}`: «Feature A»/«feature-a» коллидируют → `worktree_add` (`:119`) фейлится → строка залипает `Creating` без cleanup. (2) `allocate_port` берёт свой лок, возвращает, вызывающий вставляет (`:89→:93`) — комментарий обещает «same write lock as insertion», но две аквизиции → конкурентные дубль-порты.
   - **Фикс**: проверка уникальности slug; delete/fail строки при ошибке provision; allocate+insert под одним write-локом.
   - **Проверки**: unit: два имени с одинаковым slug → второй честно отклонён/разведён, нет залипшей Creating (старый код залипает — тест падает до фикса); ошибка worktree_add → строка удалена/помечена failed; конкурентный allocate_port → уникальные порты (старый код дублирует — тест падает до фикса).
 
-- [ ] `O8-36` **(P1) effect_render: один абсолютный PathBuf для parent-dir/check/return — относительный `sub/out.png` не bail'ит «claims success but absent» после корректного рендера.**
+- [x] `O8-36` **(P1) effect_render: один абсолютный PathBuf для parent-dir/check/return — относительный `sub/out.png` не bail'ит «claims success but absent» после корректного рендера.** — CLOSED eb6045f 2026-12-31: resolve_render_path чистый хелпер, все три использования едины; unit-регрессии в render_path_tests. Остаток: engine end-to-end ждёт live effectcraft.
   - added by qoder 2026-12-29: найдено при аудите execute.rs:498–521 — sound-вариант корректен, effect_render нет.
   - **Суть**: `execute_effect_render_session`: absolute = `workspace.join(out_png)` для движка; `:510–511` `out_png.parent()` (raw relative→CWD) `create_dir_all`; `:517` `out_png.is_file()` (CWD) → корректный рендер → bail «claims success but absent» (`:518`); workspace-поддиректория никогда не создаётся (os error 3).
   - **Фикс**: один абсолютный PathBuf для parent-dir, is_file-check и return.
