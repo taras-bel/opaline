@@ -13,7 +13,7 @@ pub struct ReadFile;
 
 #[async_trait::async_trait]
 impl Tool for ReadFile {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "read_file"
     }
 
@@ -166,7 +166,7 @@ pub struct WriteFile;
 
 #[async_trait::async_trait]
 impl Tool for WriteFile {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "write_file"
     }
 
@@ -235,7 +235,7 @@ pub struct EditFile;
 
 #[async_trait::async_trait]
 impl Tool for EditFile {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "edit_file"
     }
 
@@ -569,7 +569,7 @@ pub struct ListDir;
 
 #[async_trait::async_trait]
 impl Tool for ListDir {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "list_dir"
     }
 

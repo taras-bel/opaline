@@ -127,7 +127,7 @@ impl SubagentTool {
 
 #[async_trait::async_trait]
 impl Tool for SubagentTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         TASK_TOOL_NAME
     }
 

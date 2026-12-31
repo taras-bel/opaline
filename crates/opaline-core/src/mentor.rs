@@ -788,7 +788,7 @@ impl ConsultMentorTool {
 
 #[async_trait::async_trait]
 impl Tool for ConsultMentorTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         CONSULT_TOOL_NAME
     }
 

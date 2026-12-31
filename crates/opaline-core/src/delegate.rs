@@ -114,7 +114,7 @@ impl DelegateTool {
 
 #[async_trait::async_trait]
 impl Tool for DelegateTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         DELEGATE_TOOL_NAME
     }
 

@@ -37,7 +37,7 @@ impl Default for Shell {
 
 #[async_trait::async_trait]
 impl Tool for Shell {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "shell"
     }
 

@@ -328,7 +328,7 @@ pub struct CodeSearch;
 
 #[async_trait::async_trait]
 impl Tool for CodeSearch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "code_search"
     }
 
@@ -405,7 +405,7 @@ pub struct CodeGather;
 
 #[async_trait::async_trait]
 impl Tool for CodeGather {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "code_gather"
     }
 
@@ -466,7 +466,7 @@ pub struct CodeImpact;
 
 #[async_trait::async_trait]
 impl Tool for CodeImpact {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "code_impact"
     }
 

@@ -30,7 +30,7 @@ struct EchoTool;
 
 #[async_trait::async_trait]
 impl Tool for EchoTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "echo_probe"
     }
     fn spec(&self) -> ToolSpec {

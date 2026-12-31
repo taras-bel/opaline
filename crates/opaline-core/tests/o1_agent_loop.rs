@@ -51,7 +51,7 @@ impl Probe {
 
 #[async_trait::async_trait]
 impl Tool for Probe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "probe"
     }
     fn spec(&self) -> ToolSpec {
@@ -403,7 +403,7 @@ async fn mixed_batch_write_calls_stay_sequential() {
     struct Writer;
     #[async_trait::async_trait]
     impl Tool for Writer {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "writer"
         }
         fn spec(&self) -> ToolSpec {
@@ -564,7 +564,7 @@ async fn wire_strict_accepts_vision_batch_transcripts() {
     struct Camera;
     #[async_trait::async_trait]
     impl Tool for Camera {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "camera"
         }
         fn spec(&self) -> ToolSpec {

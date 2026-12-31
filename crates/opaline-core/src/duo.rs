@@ -77,7 +77,7 @@ pub struct ProposeDoneTool;
 
 #[async_trait::async_trait]
 impl opaline_tools::Tool for ProposeDoneTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         PROPOSE_DONE_TOOL
     }
 

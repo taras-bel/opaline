@@ -274,7 +274,7 @@ impl ToolContext {
 
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn spec(&self) -> opaline_providers::ToolSpec;
     /// Classify a concrete call before it runs. Default: read-only.
     fn risk(&self, _args: &Value) -> RiskClass {

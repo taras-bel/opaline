@@ -73,7 +73,7 @@ struct FailTool;
 
 #[async_trait::async_trait]
 impl Tool for FailTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "probe_fail"
     }
     fn spec(&self) -> ToolSpec {

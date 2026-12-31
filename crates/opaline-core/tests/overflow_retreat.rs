@@ -21,7 +21,7 @@ struct FloodTool;
 
 #[async_trait::async_trait]
 impl Tool for FloodTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "flood"
     }
     fn spec(&self) -> ToolSpec {

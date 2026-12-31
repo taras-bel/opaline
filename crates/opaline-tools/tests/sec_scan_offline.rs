@@ -151,7 +151,8 @@ fn registration_gate_follows_the_installation() {
     assert!(scan_tool_available(), "explicit preload makes the tool appear");
 
     // The registration itself: the tool must be in the default catalog now.
-    let names: Vec<&str> = opaline_tools::default_tools().iter().map(|t| t.name()).collect();
+    let tools = opaline_tools::default_tools();
+    let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     assert!(names.contains(&"security_scan"), "registered when installation present: {names:?}");
 }
 
@@ -161,7 +162,8 @@ fn registration_gate_absent_by_default() {
     let config_tmp = tempfile::tempdir().unwrap();
     let env = EnvRestore::capture(&["OPALINE_CONFIG_DIR"]);
     env.set("OPALINE_CONFIG_DIR", &config_tmp.path().to_string_lossy());
-    let names: Vec<&str> = opaline_tools::default_tools().iter().map(|t| t.name()).collect();
+    let tools = opaline_tools::default_tools();
+    let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     assert!(!names.contains(&"security_scan"), "off by default — absent without the explicit preload");
 }
 

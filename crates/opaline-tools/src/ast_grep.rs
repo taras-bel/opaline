@@ -267,7 +267,7 @@ pub struct AstSearch;
 
 #[async_trait::async_trait]
 impl Tool for AstSearch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "ast_search"
     }
 
@@ -399,7 +399,7 @@ pub struct AstReplace;
 
 #[async_trait::async_trait]
 impl Tool for AstReplace {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "ast_replace"
     }
 

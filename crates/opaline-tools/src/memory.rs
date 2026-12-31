@@ -29,7 +29,7 @@ pub struct MemorySearch {
 
 #[async_trait::async_trait]
 impl Tool for MemorySearch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_search"
     }
 
@@ -80,7 +80,7 @@ pub struct MemoryRead {
 
 #[async_trait::async_trait]
 impl Tool for MemoryRead {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_read"
     }
 
@@ -136,7 +136,7 @@ pub struct MemoryWrite {
 
 #[async_trait::async_trait]
 impl Tool for MemoryWrite {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_write"
     }
 
@@ -217,7 +217,7 @@ pub struct MemoryLink {
 
 #[async_trait::async_trait]
 impl Tool for MemoryLink {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_link"
     }
 
@@ -276,7 +276,7 @@ pub struct MemoryList {
 
 #[async_trait::async_trait]
 impl Tool for MemoryList {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_list"
     }
 
@@ -321,7 +321,7 @@ pub struct MemoryRecent {
 
 #[async_trait::async_trait]
 impl Tool for MemoryRecent {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_recent"
     }
 
@@ -354,7 +354,7 @@ pub struct MemorySupersede {
 
 #[async_trait::async_trait]
 impl Tool for MemorySupersede {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_supersede"
     }
 

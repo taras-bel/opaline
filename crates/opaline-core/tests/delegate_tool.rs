@@ -56,7 +56,7 @@ struct WriteProbe;
 
 #[async_trait::async_trait]
 impl Tool for WriteProbe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "write_probe"
     }
     fn spec(&self) -> ToolSpec {

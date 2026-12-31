@@ -3487,7 +3487,7 @@ fn sec_patch_project_file_allowed(root: &Path, path: &Path) -> bool {
 
 #[async_trait::async_trait]
 impl opaline_tools::Tool for SecPatchWriteGuard {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         self.inner.name()
     }
 
@@ -3517,7 +3517,7 @@ struct SecPatchReadGuard {
 
 #[async_trait::async_trait]
 impl opaline_tools::Tool for SecPatchReadGuard {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         self.inner.name()
     }
 
@@ -3548,7 +3548,7 @@ struct SecPatchGrep;
 
 #[async_trait::async_trait]
 impl opaline_tools::Tool for SecPatchGrep {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "grep"
     }
 
@@ -3628,7 +3628,7 @@ struct SecPatchGlob;
 
 #[async_trait::async_trait]
 impl opaline_tools::Tool for SecPatchGlob {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "glob"
     }
 

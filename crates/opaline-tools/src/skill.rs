@@ -30,7 +30,7 @@ pub struct SkillUse {
 
 #[async_trait::async_trait]
 impl Tool for SkillUse {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "skill_use"
     }
 

@@ -36,7 +36,7 @@ impl TodoWrite {
 
 #[async_trait::async_trait]
 impl Tool for TodoWrite {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "todo_write"
     }
 

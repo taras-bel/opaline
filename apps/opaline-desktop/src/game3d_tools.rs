@@ -160,7 +160,7 @@ fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolOutput
 
 #[async_trait::async_trait]
 impl Tool for GameTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         match self.kind {
             GameToolKind::Inspect => "game_inspect",
             GameToolKind::Object => "game_object",

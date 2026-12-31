@@ -174,7 +174,7 @@ impl Drop for CancelExportOnDrop {
 
 #[async_trait::async_trait]
 impl Tool for VideoTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         match self.kind {
             VideoToolKind::Read => "video_read",
             VideoToolKind::ProbeMedia => "video_probe_media",

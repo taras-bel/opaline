@@ -67,7 +67,7 @@ struct Probe;
 
 #[async_trait::async_trait]
 impl Tool for Probe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "probe"
     }
     fn spec(&self) -> ToolSpec {
@@ -358,7 +358,7 @@ struct SlowProbe {
 
 #[async_trait::async_trait]
 impl Tool for SlowProbe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "slowprobe"
     }
     fn spec(&self) -> ToolSpec {
@@ -507,7 +507,7 @@ struct RealWrite;
 
 #[async_trait::async_trait]
 impl Tool for RealWrite {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "write_file"
     }
     fn spec(&self) -> ToolSpec {
@@ -532,7 +532,7 @@ struct ReadProbe;
 
 #[async_trait::async_trait]
 impl Tool for ReadProbe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "read_file"
     }
     fn spec(&self) -> ToolSpec {

@@ -51,7 +51,7 @@ struct Camera;
 
 #[async_trait::async_trait]
 impl Tool for Camera {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "camera"
     }
 
@@ -81,7 +81,7 @@ struct NoImage;
 
 #[async_trait::async_trait]
 impl Tool for NoImage {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "noimage"
     }
 

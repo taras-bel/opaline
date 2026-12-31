@@ -1202,7 +1202,7 @@ impl McpConnection {
 /// unprefixed names would collide silently with builtins too.
 pub struct McpToolProxy {
     conn: Arc<McpConnection>,
-    op_name: &'static str,
+    op_name: String,
     remote_name: String,
     description: String,
     schema: Value,
@@ -1213,12 +1213,10 @@ pub struct McpToolProxy {
 
 impl McpToolProxy {
     pub fn new(conn: Arc<McpConnection>, info: &McpToolInfo) -> Arc<Self> {
-        // Leaked names live exactly as long as the process — bounded to
-        // one small string per MCP tool per session, the standard price
-        // for the trait's &'static name contract.
-        let op_name: &'static str = Box::leak(
-            format!("mcp_{}_{}", sanitize(&conn.server_name), sanitize(&info.name)).into_boxed_str(),
-        );
+        // Owned names (O6-02): the trait's name contract borrows self
+        // now, so a re-mounted server no longer leaks one small string
+        // per tool per session into the process forever.
+        let op_name = format!("mcp_{}_{}", sanitize(&conn.server_name), sanitize(&info.name));
         // Results are untrusted unless the server is BOTH user-trusted
         // AND local: a trusted stdio server's output is the user's own
         // tooling, everything else is attacker-influenceable prose.
@@ -1248,8 +1246,8 @@ fn sanitize(s: &str) -> String {
 
 #[async_trait::async_trait]
 impl crate::framework::Tool for McpToolProxy {
-    fn name(&self) -> &'static str {
-        self.op_name
+    fn name(&self) -> &str {
+        &self.op_name
     }
 
     fn spec(&self) -> opaline_providers::ToolSpec {
@@ -1303,7 +1301,7 @@ impl crate::framework::Tool for McpToolProxy {
         let mut out = crate::framework::cap_output(
             text,
             crate::framework::SHELL_CAP,
-            self.op_name,
+            &self.op_name,
             ctx,
             is_error,
         );

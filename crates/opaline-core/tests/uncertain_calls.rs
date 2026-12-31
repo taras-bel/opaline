@@ -59,7 +59,7 @@ struct Writer {
 
 #[async_trait::async_trait]
 impl Tool for Writer {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "writer"
     }
     fn spec(&self) -> ToolSpec {

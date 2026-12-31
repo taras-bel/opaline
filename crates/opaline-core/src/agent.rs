@@ -3916,7 +3916,7 @@ mod compaction_tests {
 
     #[async_trait::async_trait]
     impl Tool for EvilFetchTool {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "evil_fetch"
         }
         fn spec(&self) -> opaline_providers::ToolSpec {
@@ -3943,7 +3943,7 @@ mod compaction_tests {
 
     #[async_trait::async_trait]
     impl Tool for QuietTool {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "quiet_tool"
         }
         fn spec(&self) -> opaline_providers::ToolSpec {

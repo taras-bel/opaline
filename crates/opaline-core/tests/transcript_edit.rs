@@ -261,7 +261,7 @@ struct Noop;
 
 #[async_trait::async_trait]
 impl Tool for Noop {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "noop"
     }
     fn spec(&self) -> ToolSpec {
@@ -290,7 +290,7 @@ struct Editor;
 
 #[async_trait::async_trait]
 impl Tool for Editor {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "editor"
     }
     fn spec(&self) -> ToolSpec {

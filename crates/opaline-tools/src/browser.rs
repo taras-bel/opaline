@@ -182,7 +182,7 @@ pub struct BrowserFetch;
 
 #[async_trait::async_trait]
 impl Tool for BrowserFetch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "browser_fetch"
     }
 
@@ -258,7 +258,7 @@ pub struct BrowserScreenshot;
 
 #[async_trait::async_trait]
 impl Tool for BrowserScreenshot {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "browser_screenshot"
     }
 
@@ -360,7 +360,7 @@ pub struct BrowserEval;
 
 #[async_trait::async_trait]
 impl Tool for BrowserEval {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "browser_eval"
     }
 

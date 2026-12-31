@@ -58,7 +58,7 @@ struct Panicker;
 
 #[async_trait::async_trait]
 impl Tool for Panicker {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "panicker"
     }
 

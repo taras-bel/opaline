@@ -69,7 +69,7 @@ fn render_scope_target(target: &EgressTarget) -> String {
 
 #[async_trait::async_trait]
 impl Tool for SecurityScan {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "security_scan"
     }
 

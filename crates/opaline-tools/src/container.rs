@@ -171,7 +171,7 @@ impl Container {
 
 #[async_trait::async_trait]
 impl Tool for Container {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "container"
     }
 

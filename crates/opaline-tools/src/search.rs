@@ -74,7 +74,7 @@ pub struct Grep;
 
 #[async_trait::async_trait]
 impl Tool for Grep {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "grep"
     }
 
@@ -172,7 +172,7 @@ pub struct Glob;
 
 #[async_trait::async_trait]
 impl Tool for Glob {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "glob"
     }
 

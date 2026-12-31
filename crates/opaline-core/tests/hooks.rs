@@ -55,7 +55,7 @@ struct Probe;
 
 #[async_trait::async_trait]
 impl Tool for Probe {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "probe"
     }
 

@@ -10,7 +10,7 @@ pub struct EvidenceFetch;
 
 #[async_trait::async_trait]
 impl Tool for EvidenceFetch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "evidence_fetch"
     }
 
@@ -76,7 +76,7 @@ pub struct EvidenceSearch;
 
 #[async_trait::async_trait]
 impl Tool for EvidenceSearch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "evidence_search"
     }
 

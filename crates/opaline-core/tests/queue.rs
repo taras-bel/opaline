@@ -55,7 +55,7 @@ struct Latch {
 
 #[async_trait::async_trait]
 impl Tool for Latch {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "latch"
     }
 

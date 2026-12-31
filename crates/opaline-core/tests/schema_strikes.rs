@@ -84,7 +84,7 @@ struct StrictTool {
 
 #[async_trait::async_trait]
 impl Tool for StrictTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "strict"
     }
     fn spec(&self) -> ToolSpec {
