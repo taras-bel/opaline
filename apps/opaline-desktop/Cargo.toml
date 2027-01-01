@@ -23,6 +23,7 @@ opaline-providers = { path = "../../crates/opaline-providers" }
 opaline-tools = { path = "../../crates/opaline-tools" }
 opaline-storage = { path = "../../crates/opaline-storage" }
 opaline-vault = { path = "../../crates/opaline-vault" }
+opaline-skills = { path = "../../crates/opaline-skills" }
 opaline-studio = { path = "../../crates/opaline-studio" }
 opaline-game3d = { path = "../../crates/opaline-game3d" }
 opaline-design = { path = "../../crates/opaline-design" }

@@ -3611,4 +3611,168 @@ fn exhausted_retry_builds_mcp_less_instead_of_looping() {
     std::mem::forget(app.wiring.take()); // teardown-order discipline — see the cold test
 }
 
+// ---------------------------------------------------------------------------
+// O7-05: GUI skill-contract enforcement — the contract exists in both
+// frontends or it is a convention, not a contract.
+// ---------------------------------------------------------------------------
 
+/// Shared fixture: a workspace whose skill 'ritual' demands docs/output.md,
+/// with the activation record already written for sess-c — as if a turn
+/// activated the skill and then ended without producing the output.
+/// No wiring: enforcement reads the fleet only for the repo binding, and
+/// an absent binding resolves to the workspace itself — the common case.
+fn contract_fixture(dir: &tempfile::TempDir) -> (OpalineApp, std::path::PathBuf) {
+    let ws_root = dir.path().join("ws");
+    let skill_dir = ws_root.join(".opaline").join("skills").join("ritual");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---
+name: ritual
+description: test ritual
+requires:
+  - docs/output.md
+---
+
+Do the ritual.
+",
+    ).unwrap();
+    std::fs::write(
+        ws_root.join(".opaline").join("active-skills-sess-c.json"),
+        "[\"ritual\"]",
+    ).unwrap();
+
+    let mut app = fixture_app();
+    let ws_id = "ws-contract";
+    app.fleet_workspaces.push(opaline_fleet::Workspace {
+        id: ws_id.into(),
+        repo_id: "r".into(),
+        name: "contract".into(),
+        kind: opaline_fleet::WorkspaceKind::Worktree,
+        status: opaline_fleet::WorkspaceStatus::Ready,
+        path: ws_root.display().to_string(),
+        branch: "b".into(),
+        auto_branch: true,
+        archived_commit: String::new(),
+        lane: opaline_fleet::Lane::InProgress,
+        pinned: false,
+        unread: false,
+        parent_id: String::new(),
+        port: 4100,
+        created_at: 0,
+        archived_at: 0,
+    });
+    let ws_row = app.fleet_workspaces.iter().find(|w| w.id == ws_id).cloned().unwrap();
+    app.host_open(&ws_row).unwrap();
+    app.active_workspace = ws_id.to_string();
+    app.workspace_path = ws_root.clone();
+    app.session_id = "sess-c".into();
+    (app, ws_root)
+}
+
+fn seat_test_control(app: &mut OpalineApp) -> tokio::sync::mpsc::UnboundedReceiver<opaline_core::UserInput> {
+    let (control, rx, _flag) = opaline_core::ConversationControl::for_test();
+    let host = app.hosts.get_mut("ws-contract").unwrap();
+    host.control = Some(control);
+    host.active_session = "sess-c".into();
+    rx
+}
+
+fn turn_finished() -> opaline_core::RuntimeEvent {
+    opaline_core::RuntimeEvent::TurnFinished {
+        seq: 1,
+        usage: opaline_providers::Usage::default(),
+        stop_reason: "end_turn".into(),
+    }
+}
+
+#[test]
+fn skill_contract_confronts_at_turn_end_with_the_missing_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ws_root) = contract_fixture(&dir);
+    let mut rx = seat_test_control(&mut app);
+
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+
+    let input = rx.try_recv().expect("the confrontation turn is dispatched at turn end");
+    assert!(input.text.contains("CONTRACT CHECK"), "machine enforcement says what it is: {}", input.text);
+    assert!(input.text.contains("docs/output.md"), "the missing output is named concretely: {}", input.text);
+    assert!(input.text.contains("ritual"), "the owing skill is named: {}", input.text);
+    // the visible transcript carries the honest machine-turn note — a turn
+    // the user never typed must never look like a possession
+    let note = app.items.iter().any(|it| matches!(it, DisplayItem::System { text }
+        if text.contains("confrontation") || text.contains("контракт")));
+    assert!(note, "the machine turn is visible for what it is");
+    // the loop guard persisted — durable across restarts
+    assert!(ws_root.join(".opaline").join("contract-confronted-sess-c.json").exists(),
+        "the confrontation is a durable fact, not memory");
+}
+
+#[test]
+fn skill_contract_never_confronts_the_same_report_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _ws_root) = contract_fixture(&dir);
+    let mut rx = seat_test_control(&mut app);
+
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    let _first = rx.try_recv().expect("the first confrontation fires");
+    // THE loop pin: the confrontation turn's own end re-enters the exact
+    // same hook with the exact same unmet state — and must go silent.
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    assert!(rx.try_recv().is_err(),
+        "an unmet contract cannot loop machine turns forever — one confrontation is the bound");
+}
+
+#[test]
+fn skill_contract_stays_silent_when_interrupted_or_satisfied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ws_root) = contract_fixture(&dir);
+    let mut rx = seat_test_control(&mut app);
+
+    // Interrupted: the user seized control — the machine does not fight
+    // its owner over a contract.
+    app.route_runtime_event("ws-contract", "sess-c", opaline_core::RuntimeEvent::Interrupted);
+    assert!(rx.try_recv().is_err(), "interruption is user's control, not a contract breach");
+
+    // Satisfied: the output exists — there is nothing to enforce.
+    std::fs::create_dir_all(ws_root.join("docs")).unwrap();
+    std::fs::write(ws_root.join("docs").join("output.md"), "done").unwrap();
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    assert!(rx.try_recv().is_err(), "a satisfied contract is silent");
+}
+
+#[test]
+fn skill_contract_rearms_when_the_report_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ws_root) = contract_fixture(&dir);
+    let mut rx = seat_test_control(&mut app);
+
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    let _ = rx.try_recv().expect("first confrontation");
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    assert!(rx.try_recv().is_err(), "same report: silent");
+
+    // The contract STATE changes — a second skill with its own unmet
+    // requirement activates. New information is not nagging.
+    let skill_dir = ws_root.join(".opaline").join("skills").join("second-rite");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---
+name: second-rite
+description: another
+requires:
+  - src/lib.rs
+---
+
+Rite two.
+",
+    ).unwrap();
+    std::fs::write(
+        ws_root.join(".opaline").join("active-skills-sess-c.json"),
+        "[\"ritual\", \"second-rite\"]",
+    ).unwrap();
+    app.route_runtime_event("ws-contract", "sess-c", turn_finished());
+    let input = rx.try_recv().expect("a changed report is new information — it re-arms");
+    assert!(input.text.contains("src/lib.rs"), "the NEW missing output rides: {}", input.text);
+}

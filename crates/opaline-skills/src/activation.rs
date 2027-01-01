@@ -78,13 +78,70 @@ fn prune_activation_files_older_than(workspace: &Path, max_age: std::time::Durat
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("active-skills-") || !name.ends_with(".json") {
+        let activation = name.starts_with("active-skills-");
+        let confronted = name.starts_with("contract-confronted-");
+        if !(activation || confronted) || !name.ends_with(".json") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
         let Ok(mtime) = meta.modified() else { continue };
         if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The confrontation record — the loop-guard half of contract enforcement.
+/// One confrontation per unique missing-report per session, durable across
+/// restarts: without this the turn that ENDS the confrontation would
+/// re-trigger enforcement of the same unmet state forever — a machine
+/// nagging, not enforcing. The report TEXT itself is stored, not a hash:
+/// reports are a handful of lines, and exact-string comparison is immune
+/// to the hasher-rotation edge where an app update would silently re-arm
+/// every confrontation.
+fn confrontation_file(workspace: &Path, session_id: &str) -> PathBuf {
+    let safe: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    workspace.join(".opaline").join(format!("contract-confronted-{safe}.json"))
+}
+
+pub fn confronted_reports(workspace: &Path, session_id: &str) -> Vec<String> {
+    fs::read_to_string(confrontation_file(workspace, session_id))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Returns true when this exact report was already confronted — the caller
+/// must NOT confront again. Recording happens ONLY after the confrontation
+/// is actually delivered: a confrontation that never reached the session
+/// (dead driver, failed send) is no confrontation at all, and pretending
+/// otherwise is how contracts die silently.
+pub fn confrontation_already_sent(workspace: &Path, session_id: &str, report: &str) -> bool {
+    confronted_reports(workspace, session_id).iter().any(|r| r == report)
+}
+
+pub fn record_confronted_report(workspace: &Path, session_id: &str, report: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_stale_activation_files(workspace);
+    let file = confrontation_file(workspace, session_id);
+    let mut reports: Vec<String> = fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if !reports.iter().any(|r| r == report) {
+        reports.push(report.to_string());
+    }
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&reports) {
+        let tmp = file.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &file);
         }
     }
 }
@@ -299,5 +356,69 @@ mod per_session_tests {
         prune_activation_files_older_than(ws.path(), std::time::Duration::ZERO);
         assert!(!dir.join("active-skills-ancient.json").exists(), "stale activation record pruned");
         assert!(dir.join("unrelated-state.json").exists(), "non-activation files untouched");
+    }
+}
+
+#[cfg(test)]
+mod confrontation_tests {
+    use super::*;
+
+    #[test]
+    fn a_confronted_report_is_not_confronted_twice() {
+        let ws = tempfile::tempdir().unwrap();
+        assert!(!confrontation_already_sent(ws.path(), "s", "report-a"));
+        record_confronted_report(ws.path(), "s", "report-a");
+        assert!(confrontation_already_sent(ws.path(), "s", "report-a"),
+            "THE loop guard: the confrontation turn's own end must not re-fire");
+        // a CHANGED report is new information, not nagging — it re-arms.
+        assert!(!confrontation_already_sent(ws.path(), "s", "report-a-plus-new-missing"));
+    }
+
+    #[test]
+    fn recording_is_idempotent_and_atomic() {
+        let ws = tempfile::tempdir().unwrap();
+        record_confronted_report(ws.path(), "s", "r1");
+        record_confronted_report(ws.path(), "s", "r1");
+        record_confronted_report(ws.path(), "s", "r2");
+        let reports = confronted_reports(ws.path(), "s");
+        assert_eq!(reports, vec!["r1".to_string(), "r2".to_string()], "no duplicates");
+        let entries: Vec<String> = fs::read_dir(ws.path().join(".opaline")).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        assert!(!entries.iter().any(|e| e.ends_with(".tmp")), "no torn-write residue: {entries:?}");
+    }
+
+    #[test]
+    fn confrontation_records_are_per_session() {
+        let ws = tempfile::tempdir().unwrap();
+        record_confronted_report(ws.path(), "session-a", "r1");
+        assert!(confrontation_already_sent(ws.path(), "session-a", "r1"));
+        assert!(!confrontation_already_sent(ws.path(), "session-b", "r1"),
+            "another session's enforcement is its own business");
+    }
+
+    #[test]
+    fn session_id_sanitization_cannot_escape_the_directory() {
+        let ws = tempfile::tempdir().unwrap();
+        record_confronted_report(ws.path(), "evil/../session", "r1");
+        assert!(confrontation_already_sent(ws.path(), "evil/../session", "r1"));
+        // traversal is impossible by construction: the separators became
+        // underscores, so exactly ONE file exists and it lives INSIDE
+        // .opaline — nothing materialized at the workspace root or beyond.
+        let inside: Vec<String> = fs::read_dir(ws.path().join(".opaline")).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        assert_eq!(inside.iter().filter(|n| n.starts_with("contract-confronted-")).count(), 1,
+            "one record, inside: {inside:?}");
+        assert!(!ws.path().join("contract-confronted-evil").exists(),
+            "nothing escaped toward the workspace root");
+    }
+
+    #[test]
+    fn stale_confrontation_records_prune_with_activation_records() {
+        let ws = tempfile::tempdir().unwrap();
+        record_confronted_report(ws.path(), "old-session", "r1");
+        let file = ws.path().join(".opaline").join("contract-confronted-old-session.json");
+        assert!(file.exists());
+        prune_activation_files_older_than(ws.path(), std::time::Duration::ZERO);
+        assert!(!file.exists(), "confrontation records share the bounded hygiene");
     }
 }

@@ -747,10 +747,15 @@ impl OpalineApp {
     /// (the sidebar's truth), the visible transcript ONLY when the user is
     /// looking at this exact session. A background turn finishing is an
     /// unread marker, not a leak.
-    fn route_runtime_event(&mut self, workspace: &str, session: &str, event: RuntimeEvent) {
+    pub(crate) fn route_runtime_event(&mut self, workspace: &str, session: &str, event: RuntimeEvent) {
         // Visibility first — the mutable host borrow below must not fight it.
         let visible = self.is_visible(workspace, session);
         // Host bookkeeping first.
+        // Contract enforcement is a TurnFinished-only obligation — an
+        // interrupted turn means the user seized control (enforcement then
+        // is a machine fighting its owner) and an errored turn never
+        // honestly completed.
+        let mut contract_due = false;
         if let Some(host) = self.hosts.get_mut(workspace) {
             if host.active_session == session {
                 match &event {
@@ -763,6 +768,9 @@ impl OpalineApp {
                         host.turn_active = false;
                         if matches!(&event, RuntimeEvent::Interrupted | RuntimeEvent::Error(_)) {
                             host.queued.clear();
+                        }
+                        if matches!(&event, RuntimeEvent::TurnFinished { .. }) {
+                            contract_due = true;
                         }
                         // Finished while unwatched — exactly the unread
                         // semantics the control tower promises.
@@ -781,6 +789,9 @@ impl OpalineApp {
                 }
             }
         }
+        if contract_due {
+            self.enforce_skill_contracts(workspace, session);
+        }
 
         if !visible {
             return;
@@ -791,6 +802,87 @@ impl OpalineApp {
             self.queued = host.queued.clone();
         }
         self.apply_runtime_event(event);
+    }
+
+    /// Skill-contract enforcement for the GUI (O7-05): whatever the session
+    /// activated declared machine-checkable outputs, and the machine checks
+    /// them at turn end — the same contract the CLI enforces, because a
+    /// contract that only exists in one frontend is a convention, not a
+    /// contract. Exactly one confrontation per unique missing-report per
+    /// session, durable across restarts: the turn that ENDS the
+    /// confrontation re-enters this very function, and without the durable
+    /// dedup an unmet contract would loop machine turns forever — a nag,
+    /// not enforcement.
+    fn enforce_skill_contracts(&mut self, workspace: &str, session: &str) {
+        // The driver is the only way in — a session without one cannot be
+        // confronted at all, and pretending otherwise is silent death.
+        let Some(host) = self.hosts.get(workspace) else { return };
+        if host.active_session != session {
+            return;
+        }
+        let Some(control) = host.control.clone() else { return };
+        let visible = self.is_visible(workspace, session);
+
+        let Some(ws_row) = self.fleet_workspaces.iter().find(|w| w.id == workspace).cloned() else { return };
+        let path = std::path::PathBuf::from(&ws_row.path);
+        let activated = opaline_skills::activated_slugs(&path, session);
+        if activated.is_empty() {
+            return;
+        }
+        let repo_path = self
+            .wiring
+            .as_ref()
+            .and_then(|wiring| wiring.fleet.repo(&ws_row.repo_id).ok().flatten())
+            .map(|r| std::path::PathBuf::from(r.path));
+        let skills_dir = opaline_tools::skill::skills_dir_for_workspace(&path, repo_path.as_deref());
+        // A scan failure skips enforcement rather than killing the turn's
+        // epilogue — same discipline as the CLI: the confrontation loop
+        // must never be why finished work reports failure.
+        let catalog = opaline_skills::scan(&skills_dir).unwrap_or_default();
+        let mut missing_report = Vec::new();
+        for slug in &activated {
+            if let Some(skill) = catalog.iter().find(|s| &s.slug == slug) {
+                let missing = opaline_skills::missing_requires(&path, &skill.requires);
+                if !missing.is_empty() {
+                    missing_report.push(format!("skill '{slug}' requires missing: {}", missing.join(", ")));
+                }
+            }
+        }
+        if missing_report.is_empty() {
+            return;
+        }
+        let report_text = missing_report.join("\n");
+        // THE loop guard, durable: this exact report already cost its one
+        // confrontation — re-firing would be the machine nagging.
+        if opaline_skills::confrontation_already_sent(&path, session, &report_text) {
+            return;
+        }
+        let confront = format!(
+            "CONTRACT CHECK — machine enforcement, not a request:\n{report_text}\n\n\
+             You activated these skills and their mandatory outputs do not exist in the workspace. \
+             Either produce them now (the usual case — finish the procedure), or state precisely \
+             why the requirement does not apply to this task. One of the two — the turn does not \
+             pass on silence."
+        );
+        // The record rides ONLY a delivered confrontation: a send into a
+        // dead channel is no confrontation, and recording it would kill
+        // the contract silently — the next real turn retries instead.
+        if !control.send(confront) {
+            return;
+        }
+        opaline_skills::record_confronted_report(&path, session, &report_text);
+        // Honesty in the visible transcript: a machine turn the user never
+        // typed is indistinguishable from a possession unless it says what
+        // it is. Background sessions need nothing here — the turn's own
+        // events already drive their unread bookkeeping.
+        if visible {
+            self.items.push(DisplayItem::System {
+                text: format!(
+                    "контракт скиллов: обязательные результаты не существуют — машинный confrontation-ход\n{report_text}"
+                ),
+            });
+            self.scroll_needed = true;
+        }
     }
 
     fn apply_settings_event(&mut self, event: settings::SettingsEvent) {
