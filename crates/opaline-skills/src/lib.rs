@@ -10,8 +10,7 @@
 //! - `skill` — the skill itself: parsing, scanning, catalog, writers
 //! - `activation` — per-workspace activation records (contract enforcement)
 //! - `graph` — dependency composition: load order, cycle detection
-//! - `registry` — remote sources and installation
-//! - `analytics` — invocation telemetry and success rates
+//! - `resolve` — activation-scoped dependency resolution (O7-05)
 //!
 //! The public surface is re-exported flat — consumers see `opaline_skills::scan`
 //! regardless of which module owns the implementation.
@@ -19,23 +18,18 @@
 #![allow(clippy::too_many_arguments)]
 
 mod activation;
-mod analytics;
 mod graph;
-mod registry;
 mod resolve;
 mod skill;
 
 pub use activation::{activated_slugs, activation_file, missing_requires, record_activation};
-pub use analytics::{InvocationRecord, SkillAnalytics, SkillStats};
 pub use graph::SkillGraph;
-pub use registry::{RegistrySource, SkillMetadata, SkillRegistry, SourceKind};
 pub use resolve::{resolve_activation, ResolveError, MAX_ACTIVATION_SKILLS};
 pub use skill::{catalog, scan, write_skill, write_skill_full, Skill};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::fs;
     use tempfile::tempdir;
 
@@ -369,89 +363,6 @@ body
         let deps = graph.transitive_deps("skill-a").unwrap();
         assert!(deps.contains(&"skill-b".to_string()));
         assert!(deps.contains(&"skill-c".to_string()));
-    }
-
-    #[test]
-    fn test_skill_registry_add_remove() {
-        let mut registry = SkillRegistry::new();
-        let source = RegistrySource {
-            name: "test-source".to_string(),
-            url: "https://github.com/test/skills".to_string(),
-            kind: SourceKind::GitHub,
-            auth_token: None,
-            last_synced: None,
-        };
-        registry.add_source(source.clone());
-        assert!(registry.sources.contains_key("test-source"));
-        assert!(registry.remove_source("test-source"));
-        assert!(!registry.sources.contains_key("test-source"));
-    }
-
-    #[test]
-    fn test_analytics_record_and_stats() {
-        let mut analytics = SkillAnalytics::new();
-        let record = InvocationRecord {
-            timestamp: 1000,
-            session_id: "sess-1".to_string(),
-            success: true,
-            duration_ms: 5000,
-            error: None,
-            context: HashMap::new(),
-        };
-        analytics.record("test-skill", record);
-        let stats = analytics.get_stats("test-skill").unwrap();
-        assert_eq!(stats.total_invocations, 1);
-        assert_eq!(stats.successful_invocations, 1);
-        assert_eq!(stats.success_rate, 1.0);
-        assert_eq!(stats.avg_duration_ms, 5000);
-    }
-
-    #[test]
-    fn test_analytics_problematic_skills() {
-        let mut analytics = SkillAnalytics::new();
-        // Skill with low success rate
-        for i in 0..10 {
-            let success = i < 3; // 30% success
-            analytics.record("bad-skill", InvocationRecord {
-                timestamp: 1000 + i,
-                session_id: format!("sess-{}", i),
-                success,
-                duration_ms: 1000,
-                error: if success { None } else { Some("failed".to_string()) },
-                context: HashMap::new(),
-            });
-        }
-        // Good skill
-        for i in 0..10 {
-            analytics.record("good-skill", InvocationRecord {
-                timestamp: 2000 + i,
-                session_id: format!("sess-{}", i),
-                success: true,
-                duration_ms: 1000,
-                error: None,
-                context: HashMap::new(),
-            });
-        }
-        let problematic = analytics.problematic_skills(0.5);
-        assert_eq!(problematic.len(), 1);
-        assert_eq!(problematic[0].0, "bad-skill");
-    }
-
-    #[test]
-    fn test_analytics_top_skills() {
-        let mut analytics = SkillAnalytics::new();
-        for _ in 0..5 {
-            analytics.record("skill-a", InvocationRecord { timestamp: 1, session_id: "s".into(), success: true, duration_ms: 100, error: None, context: HashMap::new() });
-        }
-        for _ in 0..3 {
-            analytics.record("skill-b", InvocationRecord { timestamp: 1, session_id: "s".into(), success: true, duration_ms: 100, error: None, context: HashMap::new() });
-        }
-        for _ in 0..10 {
-            analytics.record("skill-c", InvocationRecord { timestamp: 1, session_id: "s".into(), success: true, duration_ms: 100, error: None, context: HashMap::new() });
-        }
-        let top = analytics.top_skills(2);
-        assert_eq!(top[0].0, "skill-c");
-        assert_eq!(top[1].0, "skill-a");
     }
 
     #[test]
