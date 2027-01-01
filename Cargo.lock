@@ -4057,6 +4057,7 @@ dependencies = [
  "opaline-game3d",
  "opaline-model3d",
  "opaline-providers",
+ "opaline-skills",
  "opaline-storage",
  "opaline-studio",
  "opaline-tools",
@@ -4155,12 +4156,10 @@ dependencies = [
  "globset",
  "ignore",
  "regex",
- "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -5085,7 +5084,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
