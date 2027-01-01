@@ -118,7 +118,7 @@ async fn panel_fans_out_gates_dedups_and_preserves_unstructured() {
     let provider = Arc::new(PanelScriptedProvider { calls: AtomicUsize::new(0), inflight: AtomicUsize::new(0), max_inflight: AtomicUsize::new(0) });
     let runtime = panel_runtime(provider.clone(), dir.path());
 
-    let outcome = run_panel(runtime, None, DIFF, false).await;
+    let outcome = run_panel(runtime, None, DIFF, false, Vec::new()).await;
 
     // Parallelism: strict serialization can never lift the inflight
     // high-water mark past 1 — machine speed is irrelevant to the proof.
@@ -428,7 +428,7 @@ async fn dropped_panel_stops_specialists_mid_flight() {
     // drop kills only the Pin wrapper — the real future outlives the
     // assertion. Verified against tokio source: JoinSet::drop aborts,
     // and abort cancels idle tasks before their next poll.)
-    let panel = run_panel(runtime.clone(), None, DIFF, false);
+    let panel = run_panel(runtime.clone(), None, DIFF, false, Vec::new());
     tokio::select! {
         _ = panel => panic!("the panel cannot complete while the gate holds every completion"),
         _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}

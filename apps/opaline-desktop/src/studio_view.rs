@@ -1201,7 +1201,12 @@ impl OpalineApp {
                     workspace.clone(),
                 )
                 .with_context_window_opt(review_ctx));
-                let outcome = opaline_core::run_panel(runtime, None, &diff, truncated).await;
+                // O5-06: deterministic scan feeds the panel — admitted
+                // findings pass the unmodified evidence gate, the rest
+                // rides the report's out-of-diff section
+                let changed: Vec<String> = opaline_core::diff_new_side_lines(&diff).keys().cloned().collect();
+                let sec = opaline_tools::sec_scan_static::scan_for_review(&workspace, &changed).await;
+                let outcome = opaline_core::run_panel(runtime, None, &diff, truncated, sec).await;
                 let dir = workspace.join(".opaline").join("reviews");
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::fs::write(dir.join(format!("review-{}.md", crate::app::now_id())), &outcome.markdown);

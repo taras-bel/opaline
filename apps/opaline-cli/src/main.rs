@@ -157,6 +157,30 @@ enum Commands {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Install an external offline security scanner (gitleaks, osv-scanner,
+    /// trivy) into the managed bin dir — newest non-draft release, the
+    /// release's own checksums file verifies the asset byte-for-byte,
+    /// extraction through the system bsdtar, LICENSE bundled beside the
+    /// binary, runnability proven by a version probe. semgrep and bandit
+    /// are NOT binary-installed: they are Python packages, and the honest
+    /// answer is the pip instructions this command prints for them.
+    SecToolsInstall {
+        /// gitleaks | osv-scanner | trivy | semgrep | bandit
+        tool: String,
+    },
+    /// Statically scan the workspace for secrets, vulnerable dependencies
+    /// and dangerous patterns — the same engine the sec_scan tool uses.
+    /// With --update-baseline the current findings become the user's
+    /// acknowledged baseline (.opaline/sec-baseline.json) — an explicit
+    /// human action the model can never perform.
+    SecScan {
+        /// Write the current findings as the baseline instead of reporting.
+        #[arg(long)]
+        update_baseline: bool,
+        /// Workspace to scan (default: current directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Install ffmpeg+ffprobe into the managed bin dir — the legacy video
     /// studio's render backend, same external-binary discipline.
     FfmpegInstall,
@@ -642,6 +666,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::BrowserInstall { tag } => browser_install(tag).await,
         Commands::CqsInstall { tag } => cqs_install(tag).await,
         Commands::AstGrepInstall { tag } => ast_grep_install(tag).await,
+        Commands::SecToolsInstall { tool } => sec_tools_install(&tool).await,
+        Commands::SecScan { update_baseline, workspace } => sec_scan_cli(update_baseline, workspace).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
         Commands::OnyxineInstall { tag } => onyxine_install(tag).await,
@@ -1489,6 +1515,314 @@ async fn onyxine_install(tag: Option<String>) -> anyhow::Result<()> {
 /// run — missing runtime libraries, a stale exe the failed copy never
 /// replaced, a corrupt extraction. The old WARNING+Ok path reported all
 /// of those as a successful install; they are hard errors now.
+// ---------------------------------------------------------------------
+// O5-06 — sec-tools-install: external offline scanners under the repo's
+// managed-binary discipline. Floating newest-non-draft release (the
+// spec's explicit choice), integrity pinned to the release's own
+// checksums file — transport verification, honestly labeled as such.
+
+/// Parse a checksums file in the universal `<hex>  <filename>` shape
+/// (GNU coreutils format — what goreleaser and the osv-scanner publish).
+/// Exact filename match after stripping the binary-mode `*` prefix.
+fn parse_checksums_file(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let name = name.trim_start_matches('*');
+        // checksums files sometimes carry bare names, sometimes paths —
+        // the basename is the identity either way
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if base == asset && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+struct SecToolSpec {
+    repo: &'static str,
+    binary: &'static str,
+}
+
+fn sec_tool_spec(tool: &str) -> Option<SecToolSpec> {
+    match tool {
+        "gitleaks" => Some(SecToolSpec { repo: "gitleaks/gitleaks", binary: "gitleaks" }),
+        "osv-scanner" => Some(SecToolSpec { repo: "google/osv-scanner", binary: "osv-scanner" }),
+        "trivy" => Some(SecToolSpec { repo: "aquasecurity/trivy", binary: "trivy" }),
+        _ => None,
+    }
+}
+
+/// Asset names per platform, version without the leading `v`. Returns
+/// (asset, checksums-asset) — osv-scanner ships RAW executables (no
+/// archive), which `is_raw` in the caller keys off: raw assets have no
+/// archive extension.
+fn sec_asset_names(tool: &str, ver: &str) -> Option<(String, String)> {
+    let (os_part, arch_part) = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        ("windows", "x64")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ("linux", "x64")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        ("linux", "arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("macos", "arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        ("macos", "x64")
+    } else {
+        return None;
+    };
+    match tool {
+        "gitleaks" => {
+            let asset = match (os_part, arch_part) {
+                ("windows", "x64") => format!("gitleaks_{ver}_windows_x64.zip"),
+                ("linux", "x64") => format!("gitleaks_{ver}_linux_x64.tar.gz"),
+                ("linux", "arm64") => format!("gitleaks_{ver}_linux_arm64.tar.gz"),
+                ("macos", "arm64") => format!("gitleaks_{ver}_darwin_arm64.tar.gz"),
+                ("macos", "x64") => format!("gitleaks_{ver}_darwin_x64.tar.gz"),
+                _ => return None,
+            };
+            Some((asset, format!("gitleaks_{ver}_checksums.txt")))
+        }
+        "osv-scanner" => {
+            let asset = match (os_part, arch_part) {
+                ("windows", "x64") => "osv-scanner_windows_amd64.exe".to_string(),
+                ("linux", "x64") => "osv-scanner_linux_amd64".to_string(),
+                ("linux", "arm64") => "osv-scanner_linux_arm64".to_string(),
+                ("macos", "arm64") => "osv-scanner_darwin_arm64".to_string(),
+                ("macos", "x64") => "osv-scanner_darwin_amd64".to_string(),
+                _ => return None,
+            };
+            Some((asset, "osv-scanner_SHA256SUMS".to_string()))
+        }
+        "trivy" => {
+            let asset = match (os_part, arch_part) {
+                ("windows", "x64") => format!("trivy_{ver}_windows-64bit.zip"),
+                ("linux", "x64") => format!("trivy_{ver}_Linux-64bit.tar.gz"),
+                ("linux", "arm64") => format!("trivy_{ver}_Linux-ARM64.tar.gz"),
+                ("macos", "arm64") => format!("trivy_{ver}_macOS-ARM64.tar.gz"),
+                ("macos", "x64") => format!("trivy_{ver}_macOS-64bit.tar.gz"),
+                _ => return None,
+            };
+            Some((asset, format!("trivy_{ver}_checksums.txt")))
+        }
+        _ => None,
+    }
+}
+
+async fn sec_tools_install(tool: &str) -> anyhow::Result<()> {
+    // semgrep and bandit are Python packages — there is no honest zip to
+    // place. The spec is categorical: no standalone-binary pretending,
+    // and semgrep's rules license forbids redistributing rules anyway.
+    match tool {
+        "semgrep" => {
+            println!("semgrep is not binary-installed — it is a Python package with complex dependencies.");
+            println!("Install it into your own environment:");
+            println!("  pip install semgrep        (or: uv pip install semgrep)");
+            println!("Then place YOUR OWN rule config at .opaline/semgrep.yaml in the workspace");
+            println!("or point OPALINE_SEMGREP_CONFIG at it. Registry configs (p/..., auto) are");
+            println!("forbidden by design: network fetch plus metrics, and the semgrep-rules");
+            println!("license forbids redistribution — opaline ships no rules of its own.");
+            return Ok(());
+        }
+        "bandit" => {
+            println!("bandit is not binary-installed — it is a Python module.");
+            println!("Install it into the python sec_scan will probe:");
+            println!("  pip install bandit         (or: uv pip install bandit)");
+            println!("Or point OPALINE_BANDIT_PYTHON at a python that already has it.");
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(spec) = sec_tool_spec(tool) else {
+        anyhow::bail!("unknown security tool '{tool}' — supported: gitleaks, osv-scanner, trivy, semgrep, bandit");
+    };
+    let client = reqwest::Client::builder().user_agent("opaline-sec-tools-install").build()?;
+    let token = std::env::var("GH_TOKEN").ok().or_else(|| std::env::var("GITHUB_TOKEN").ok()).filter(|t| !t.is_empty());
+    let auth = |req: reqwest::RequestBuilder| match &token {
+        Some(t) => req.bearer_auth(t),
+        None => req,
+    };
+    // newest NON-DRAFT release — releases/latest silently skips
+    // prereleases AND can point backwards in repos that re-tag, the
+    // lesson already documented at browser_install; per_page=10 is the
+    // spec'd window
+    let api = format!("https://api.github.com/repos/{}/releases?per_page=10", spec.repo);
+    let releases: serde_json::Value = auth(client.get(&api)).send().await?.error_for_status()?.json().await?;
+    let release = releases
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false)))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no non-draft release found for {}", spec.repo))?;
+    let tag = release.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let ver = tag.trim_start_matches('v');
+    let Some((asset, checksums_asset)) = sec_asset_names(tool, ver) else {
+        anyhow::bail!("no {tool} asset mapping for this platform — install manually from https://github.com/{}/releases", spec.repo);
+    };
+    let asset_url = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                (a.get("name").and_then(|n| n.as_str()) == Some(asset.as_str()))
+                    .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+                    .flatten()
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("asset {asset} not found in {tool} release {tag}"))?;
+    let checksums_url = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                (a.get("name").and_then(|n| n.as_str()) == Some(checksums_asset.as_str()))
+                    .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+                    .flatten()
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("checksums asset {checksums_asset} missing in {tag} — refusing to place an unverified binary"))?;
+
+    println!("[sec-tools-install] downloading {asset} ({tag})");
+    let bytes = auth(client.get(&asset_url)).send().await?.error_for_status()?.bytes().await?;
+    let checksums_text = String::from_utf8_lossy(
+        &auth(client.get(&checksums_url)).send().await?.error_for_status()?.bytes().await?,
+    )
+    .to_string();
+    let expected = parse_checksums_file(&checksums_text, &asset)
+        .ok_or_else(|| anyhow::anyhow!("no checksum line for {asset} in {checksums_asset} — refusing to place an unverified binary"))?;
+    {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != expected {
+            anyhow::bail!("sha256 mismatch for {asset}: release checksums say {expected}, got {actual} — refusing to place it");
+        }
+    }
+    println!("[sec-tools-install] sha256 verified against the release checksums file");
+
+    let bin_dir = managed_bin_dir();
+    std::fs::create_dir_all(&bin_dir)?;
+    let exe_name = if cfg!(windows) { format!("{}.exe", spec.binary) } else { spec.binary.to_string() };
+    let exe = bin_dir.join(&exe_name);
+    let is_raw = !asset.ends_with(".zip") && !asset.ends_with(".tar.gz");
+
+    if is_raw {
+        // osv-scanner shape: the asset IS the executable
+        std::fs::write(&exe, &bytes).map_err(|e| anyhow::anyhow!("placing {exe_name} failed ({e}) — if the tool is running, kill it and re-run; the install is NOT verified"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+        }
+    } else {
+        let staging = std::env::temp_dir().join(format!("opaline-sec-install-{}", std::process::id()));
+        std::fs::create_dir_all(&staging)?;
+        let archive = staging.join(&asset);
+        std::fs::write(&archive, &bytes)?;
+        // bsdtar autodetects zip and tar.gz by content — the discipline
+        // established at browser_install, no archive crates
+        let out = std::process::Command::new("tar").arg("-xf").arg(&archive).current_dir(&staging).output()?;
+        if !out.status.success() {
+            anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let mut placed = false;
+        for entry in walk_files(&staging)? {
+            let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if name == exe_name || name == spec.binary {
+                std::fs::copy(&entry, &exe).map_err(|e| anyhow::anyhow!("copy of {name} failed ({e}) — if the tool is running, kill it and re-run; the install is NOT verified"))?;
+                placed = true;
+            } else if name.ends_with(".dll") {
+                // bundled runtime DLLs ride side by side — the adjacency
+                // lesson from obscura's vcruntime
+                let _ = std::fs::copy(&entry, bin_dir.join(&name));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        if !placed {
+            anyhow::bail!("{exe_name} not found inside {asset} — the archive layout may have changed in {tag}");
+        }
+    }
+
+    // LICENSE bundling — the license posture is the entire reason these
+    // tools are installable at all, and the file travels with the binary
+    let mut license_bundled = false;
+    for candidate in ["LICENSE", "LICENSE.md"] {
+        let url = format!("https://raw.githubusercontent.com/{}/{tag}/{candidate}", spec.repo);
+        if let Ok(resp) = auth(client.get(&url)).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if std::fs::write(bin_dir.join(format!("{}-LICENSE.txt", spec.binary)), &text).is_ok() {
+                        license_bundled = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !license_bundled {
+        eprintln!("[sec-tools-install] WARNING: LICENSE fetch failed — the binary is installed but its license file is not bundled; check https://github.com/{}", spec.repo);
+    }
+    // Apache-2.0 attribution includes NOTICE when the project ships one
+    // (osv-scanner and trivy are Apache) — absence is fine, presence is
+    // mandatory to carry
+    let notice_url = format!("https://raw.githubusercontent.com/{}/{tag}/NOTICE", spec.repo);
+    if let Ok(resp) = auth(client.get(&notice_url)).send().await {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                let _ = std::fs::write(bin_dir.join(format!("{}-NOTICE.txt", spec.binary)), &text);
+            }
+        }
+    }
+
+    let probe = verify_probe(&exe, "--version", tool)?;
+    println!("[sec-tools-install] installed into {} — verified: {}", bin_dir.display(), probe.lines().next().unwrap_or(&probe));
+    Ok(())
+}
+
+/// `opaline sec-scan` — the user-facing scan surface, host of the ONLY
+/// baseline-write path in the product. The model's sec_scan tool reads
+/// the baseline; this command alone writes it, behind an explicit flag.
+async fn sec_scan_cli(update_baseline: bool, workspace: Option<PathBuf>) -> anyhow::Result<()> {
+    let workspace = workspace
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let timeout = std::time::Duration::from_secs(120);
+    println!("[sec-scan] scanning {} …", workspace.display());
+    let (findings, statuses) = opaline_tools::sec_scan_static::scan_workspace(&workspace, timeout).await;
+    for (scanner, status) in &statuses {
+        println!("  {scanner}: {status}");
+    }
+    if update_baseline {
+        let fps: Vec<String> = findings.iter().map(|f| f.fingerprint.clone()).collect();
+        let path = opaline_tools::sec_scan_static::write_baseline(&workspace, &fps)?;
+        println!("[sec-scan] baseline written: {} fingerprints into {}", fps.len(), path.display());
+        println!("[sec-scan] these findings are now suppressed for the model's sec_scan — re-run without --update-baseline to verify");
+        return Ok(());
+    }
+    let baseline = opaline_tools::sec_scan_static::load_baseline(&workspace);
+    let visible: Vec<_> = match &baseline {
+        Some(base) => findings.iter().filter(|f| !base.contains(&f.fingerprint)).collect(),
+        None => findings.iter().collect(),
+    };
+    let suppressed = findings.len() - visible.len();
+    println!("[sec-scan] {} findings{}", visible.len(), if suppressed > 0 { format!(" ({suppressed} suppressed by baseline)") } else { String::new() });
+    for f in visible.iter().take(40) {
+        println!(
+            "[{}] {}:{} — {} ({}:{}){}",
+            f.severity.as_str(),
+            f.path,
+            f.line,
+            f.title,
+            f.scanner,
+            f.rule_id,
+            if f.is_secret { " — secret value redacted" } else { "" },
+        );
+    }
+    if visible.len() > 40 {
+        println!("… and {} more", visible.len() - 40);
+    }
+    Ok(())
+}
+
 fn verify_probe(exe: &Path, flag: &str, what: &str) -> anyhow::Result<String> {
     let out = std::process::Command::new(exe)
         .arg(flag)
@@ -1650,7 +1984,11 @@ async fn review(
 
     eprintln!("[review] panel in session — {} specialists{}", opaline_core::SPECIALISTS.len(),
         if outside.is_some() { " + outside voice" } else { "" });
-    let outcome = opaline_core::run_panel(runtime, outside, &diff, truncated).await;
+    // O5-06: deterministic scan feeds the panel — same evidence-gate
+    // discipline as every specialist, nothing fake-quoted
+    let changed: Vec<String> = opaline_core::diff_new_side_lines(&diff).keys().cloned().collect();
+    let sec = opaline_tools::sec_scan_static::scan_for_review(&workspace, &changed).await;
+    let outcome = opaline_core::run_panel(runtime, outside, &diff, truncated, sec).await;
 
     let reviews_dir = workspace.join(".opaline").join("reviews");
     std::fs::create_dir_all(&reviews_dir)?;
@@ -4365,6 +4703,73 @@ CORRECTIVE FEEDBACK from the orchestrator — your previous attempt failed exact
     }
     Ok(())
 }
+#[cfg(test)]
+mod sec_tools_install_tests {
+    use super::*;
+
+    #[test]
+    fn checksums_file_parses_goreleaser_shape() {
+        let text = concat!(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  gitleaks_8.30.1_windows_x64.zip\n",
+            "ffff567890abcdef0123456789abcdef0123456789abcdef0123456789abcdef  gitleaks_8.30.1_linux_x64.tar.gz\n",
+        );
+        let hit = parse_checksums_file(text, "gitleaks_8.30.1_windows_x64.zip");
+        assert_eq!(hit, Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()));
+    }
+
+    #[test]
+    fn checksums_star_prefix_and_path_basenames() {
+        let text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *osv-scanner_windows_amd64.exe
+";
+        assert!(parse_checksums_file(text, "osv-scanner_windows_amd64.exe").is_some());
+        let pathed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  dist/osv-scanner_linux_amd64
+";
+        assert!(parse_checksums_file(pathed, "osv-scanner_linux_amd64").is_some());
+    }
+
+    #[test]
+    fn checksums_rejects_malformed_and_missing() {
+        assert!(parse_checksums_file("nothex  tool.zip
+", "tool.zip").is_none());
+        assert!(parse_checksums_file("", "tool.zip").is_none());
+        // a DIFFERENT asset's hash must never match
+        let text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  other.zip
+";
+        assert!(parse_checksums_file(text, "tool.zip").is_none());
+    }
+
+    #[test]
+    fn asset_names_cover_this_platform_for_every_tool() {
+        for tool in ["gitleaks", "osv-scanner", "trivy"] {
+            let names = sec_asset_names(tool, "1.0.0");
+            assert!(names.is_some() || cfg!(not(any(
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos"),
+            ))), "{tool} has no asset mapping for a mainstream platform");
+            if let Some((asset, sums)) = names {
+                assert!(!asset.is_empty() && !sums.is_empty());
+                assert!(!asset.contains("{ver}"), "version interpolation broken: {asset}");
+            }
+        }
+        assert!(sec_asset_names("nonexistent-tool", "1.0.0").is_none());
+    }
+
+    #[tokio::test]
+    async fn semgrep_and_bandit_are_never_binary_installed() {
+        // the honest-refusal pin: both return Ok with printed pip
+        // instructions and NEVER touch the network or the bin dir
+        sec_tools_install("semgrep").await.expect("semgrep instructions are a success path");
+        sec_tools_install("bandit").await.expect("bandit instructions are a success path");
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_an_error_naming_the_supported_set() {
+        let err = sec_tools_install("codeql").await.unwrap_err();
+        assert!(format!("{err}").contains("gitleaks"), "{err}");
+    }
+}
+
 #[cfg(test)]
 mod install_probe_tests {
     //! O9-23 regression locks for the version/tag honesty half. The

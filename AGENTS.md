@@ -442,6 +442,13 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Hook ordering: engine-deny → pre-hooks → human ask** — automation before attention. Pre-tool hooks run on tokio::process with EOF-draining pipes (storage capped, stream never), tree-kill on timeout (taskkill /T, process-group on unix), and `fail_closed` as the security-policy opt-in.
 - **Config keys are references in the file, resolved in memory** — `keychain` sentinel or `${VAR}` spelling on disk, plaintext only in RAM with provenance. Migration runs at every save; headless-linux degradation keeps plaintext one more cycle with a loud warning rather than losing the key.
 
+## sec_scan (O5-06) operational facts
+
+- **gitleaks allowlists the AWS documentation example keys** — `AKIAIOSFODNN7EXAMPLE` is deliberately NOT detected (it appears in AWS docs everywhere). Secret-scan canaries must use non-documented random shapes (e.g. `AKIA` + 16 random alphanumerics), or the live verification hallucinates a product defect out of a fixture defect.
+- **Rust `\`-continuations in string literals strip leading whitespace on the next line** — diff fixtures written with continuations silently lose the context-line markers that ARE the diff format, and every hunk parse downstream is fiction. Write diff/patch fixtures with `concat!` line literals.
+- **External scanner honesty is per-scanner exit semantics, not zero-nonzero**: gitleaks exits 1 to mean "findings exist" — treating nonzero as failure inverts the product. stderr of security scanners may carry secrets: drain to a file, log only length+sha256, never content.
+- **trivy needs BOTH `--skip-db-update` AND `--offline-scan`** (the latter only stops dependency-identification API calls), plus `--skip-version-check --disable-telemetry` against check.trivy.dev phone-home. osv-scanner needs strict `--offline` — `--offline-vulnerabilities` still permits other network calls.
+
 ## Security patch ladder (O5-10) operational facts
 
 - **A red reproduction test is necessary, not sufficient**: gemma4 produced an oracle that pre-created the canary at the asserted escape path — red before patch and red forever after a correct patch. Authoring prompts must demand a positive control, exact one-level traversal geometry, and explicitly forbid pre-creating the oracle path; the exploit input must be the sole possible cause of the canary appearing. The machine can mechanically catch green-before-patch and post-patch red, but causality wording is still a model-contract boundary.

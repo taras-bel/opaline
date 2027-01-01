@@ -101,6 +101,11 @@ pub struct ReviewReport {
     /// correction retry — names surfaced because retries are cost and
     /// cost is a calibration signal about the model.
     pub retried: Vec<String>,
+    /// O5-06: deterministic sec_scan findings that fall OUTSIDE the
+    /// reviewed diff. They are never fake-quoted through the evidence
+    /// gate and never silently dropped — exact workspace positions ride
+    /// here, honestly labeled as not diff-evidence.
+    pub out_of_diff_findings: Vec<opaline_tools::sec_static::SecFinding>,
 }
 
 impl ReviewReport {
@@ -132,6 +137,27 @@ impl ReviewReport {
                 "## [{:?}] {} — {}:{}\n\n**{}**\n\n> {}\n\n{}\n\n",
                 f.severity, f.title, f.path, f.line, f.specialist, f.quote.trim(), f.detail,
             ));
+        }
+        if !self.out_of_diff_findings.is_empty() {
+            out.push_str("\n---\n\n# Out-of-diff security findings\n\n");
+            out.push_str("Deterministic scanner findings OUTSIDE the reviewed diff, at exact workspace positions. These never passed through the evidence gate — the diff is not their evidence — and they were never fake-quoted to pretend otherwise. Secret values are redacted by design.\n\n");
+            let mut sorted_out = self.out_of_diff_findings.clone();
+            sorted_out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
+            for f in sorted_out.iter().take(50) {
+                out.push_str(&format!(
+                    "- **[{}]** `{}:{}` — {} (`{}:{}`){}\n",
+                    f.severity.as_str(),
+                    f.path,
+                    f.line,
+                    f.title,
+                    f.scanner,
+                    f.rule_id,
+                    if f.is_secret { " — secret value redacted" } else { "" },
+                ));
+            }
+            if sorted_out.len() > 50 {
+                out.push_str(&format!("- … and {} more (truncated in markdown)\n", sorted_out.len() - 50));
+            }
         }
         if !self.unstructured.is_empty() {
             out.push_str("\n---\n\n# Appendix: unstructured specialist output\n\n");
@@ -385,6 +411,114 @@ pub fn derive_true_line(diff: &str, path: &str, quote: &str) -> Option<u32> {
     None
 }
 
+/// O5-06 — the new-side line coverage of a diff: for every file, the set
+/// of new-file line numbers that appear inside its hunks (`+` lines and
+/// context lines both count — both are diff evidence; `-` lines have no
+/// new-file existence). This is the deterministic answer to "is the
+/// scanner's line actually inside the reviewed change" — the question the
+/// evidence gate asks of machine findings exactly as of model ones.
+pub fn diff_new_side_lines(diff: &str) -> std::collections::HashMap<String, std::collections::HashSet<u32>> {
+    let mut out: std::collections::HashMap<String, std::collections::HashSet<u32>> = std::collections::HashMap::new();
+    let mut current: Option<String> = None;
+    let mut new_line: u32 = 0;
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            current = diff_git_b_path(line).map(|p| strip_diff_prefix(p).to_string());
+            continue;
+        }
+        let Some(path) = current.clone() else { continue };
+        if line.starts_with("@@") {
+            let mut new_n = 0u32;
+            for part in line.split_whitespace() {
+                if let Some(rest) = part.strip_prefix('+') {
+                    new_n = rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+                }
+            }
+            new_line = new_n;
+            continue;
+        }
+        if new_line == 0 {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                out.entry(path).or_default().insert(new_line);
+                new_line += 1;
+            }
+            Some(b' ') => {
+                out.entry(path).or_default().insert(new_line);
+                new_line += 1;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// O5-06 — integrate deterministic sec_scan findings into the review
+/// WITHOUT weakening the evidence gate. The discipline exactly as specced:
+///
+/// - a finding whose line is inside the diff's new-side coverage gets its
+///   quote as the EXACT workspace line — read from the file, never
+///   model-shaped — and is admitted ONLY if the unmodified evidence gate
+///   passes on it, with derive_true_line correcting the position;
+/// - everything else — outside the diff, unverifiable, unreadable — goes
+///   to the out-of-diff section. Demotion is honest, never silent, and
+///   nothing is ever fake-quoted to force admission.
+///
+/// Returns (admitted findings, out-of-diff findings).
+pub fn integrate_sec_findings(
+    workspace: &std::path::Path,
+    diff: &str,
+    sec: Vec<opaline_tools::sec_static::SecFinding>,
+) -> (Vec<Finding>, Vec<opaline_tools::sec_static::SecFinding>) {
+    let coverage = diff_new_side_lines(diff);
+    let mut admitted = Vec::new();
+    let mut out_of_diff = Vec::new();
+    for f in sec {
+        let in_diff = coverage.get(&f.path).map(|lines| lines.contains(&f.line)).unwrap_or(false);
+        if !in_diff {
+            out_of_diff.push(f);
+            continue;
+        }
+        // The quote is a fact read from the workspace, not a recollection.
+        let line_text = std::fs::read_to_string(workspace.join(&f.path))
+            .ok()
+            .and_then(|content| content.lines().nth(f.line.saturating_sub(1) as usize).map(|l| l.to_string()));
+        let Some(quote) = line_text.filter(|q| !q.trim().is_empty()) else {
+            out_of_diff.push(f);
+            continue;
+        };
+        let severity = match f.severity {
+            opaline_tools::sec_static::SecSeverity::Minor => Severity::Minor,
+            opaline_tools::sec_static::SecSeverity::Major => Severity::Major,
+            opaline_tools::sec_static::SecSeverity::Critical => Severity::Critical,
+        };
+        let mut finding = Finding {
+            severity,
+            specialist: format!("sec:{}", f.scanner),
+            path: f.path.clone(),
+            line: f.line,
+            quote,
+            title: f.title.clone(),
+            detail: f.detail.clone(),
+        };
+        // The SAME gate, unmodified: machine findings get zero leniency.
+        if passes_evidence_gate(&finding, diff) {
+            if let Some(true_line) = derive_true_line(diff, &finding.path, &finding.quote) {
+                finding.line = true_line;
+            }
+            admitted.push(finding);
+        } else {
+            // Gate rejection of a machine finding means the quote is not
+            // diff evidence after all (whitespace drift, truncation at the
+            // diff cap) — the honest bucket is out-of-diff, not force-feeding.
+            out_of_diff.push(f);
+        }
+    }
+    (admitted, out_of_diff)
+}
+
 /// Same root cause = one finding. Line numbers drift between specialists'
 /// counting — but proximity ALONE is not merge evidence: the seeded-bug
 /// measurement caught an SQL injection devoured by an inverted-validation
@@ -593,6 +727,7 @@ pub async fn run_panel(
     outside: Option<Arc<AgentRuntime>>,
     diff: &str,
     diff_truncated: bool,
+    sec_findings: Vec<opaline_tools::sec_static::SecFinding>,
 ) -> ReviewOutcome {
     let files_changed = diff.lines().filter(|l| l.starts_with("diff --git")).count();
     let diff_bytes = diff.len();
@@ -697,6 +832,14 @@ pub async fn run_panel(
             gate_rejected += 1;
         }
     }
+    // O5-06 — deterministic scanner findings join the pool AFTER passing
+    // the same unmodified gate inside integrate_sec_findings; the dedup
+    // merge then lets a model finding and a machine finding corroborate
+    // one root cause exactly as two model findings would. What the gate
+    // cannot honestly admit rides in the report's out-of-diff section.
+    let (sec_admitted, out_of_diff_findings) =
+        integrate_sec_findings(runtime.workspace(), diff, sec_findings);
+    gated.extend(sec_admitted);
     let findings = dedup(gated);
 
     let report = ReviewReport {
@@ -709,6 +852,7 @@ pub async fn run_panel(
         files_changed,
         outside_voice: outside_configured,
         retried,
+        out_of_diff_findings,
     };
     let markdown = report.to_markdown();
     ReviewOutcome { report, markdown, total_usage }

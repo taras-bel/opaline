@@ -15,6 +15,10 @@ pub mod sentinel;
 pub mod nuclei_scan;
 pub mod scope_precheck;
 pub mod sec_scan;
+pub mod sec_exec;
+pub mod sec_lint;
+pub mod sec_scan_static;
+pub mod sec_static;
 pub mod security_scope;
 
 pub mod browser;
@@ -68,5 +72,8 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
     if sec_scan::scan_tool_available() {
         tools.push(Arc::new(sec_scan::SecurityScan));
     }
+    // sec_scan (static) is always registered: the native lint layer is
+    // part of the binary, so the scan always has something honest to do.
+    tools.push(Arc::new(sec_scan_static::SecScanStatic));
     tools
 }

@@ -2523,6 +2523,7 @@ fn review_page_snapshot() {
             files_changed: 4,
             outside_voice: false,
             retried: vec![],
+            out_of_diff_findings: vec![],
         },
         markdown: String::new(),
         total_usage: opaline_providers::Usage { input: 13_000, output: 1_900, cache_read: 0, cache_write: 0 },

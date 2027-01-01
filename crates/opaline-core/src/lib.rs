@@ -30,7 +30,7 @@ pub use journal::Journal;
 pub use permission::{PermissionEngine, PermissionMode, Rule, Verdict};
 pub use session::SessionSummary;
 pub use session::SessionStore;
-pub use review::{compute_diff, dedup, parse_findings, passes_evidence_gate, run_panel, Finding, ReviewReport, Severity, SPECIALISTS};
+pub use review::{compute_diff, dedup, diff_new_side_lines, integrate_sec_findings, parse_findings, passes_evidence_gate, run_panel, Finding, ReviewReport, Severity, SPECIALISTS};
 pub use delegate::{DelegateTool, DELEGATE_TOOL_NAME};
 pub use subagent::{SubagentTool, TASK_TOOL_NAME};
 pub use mentor::{detect_cli_mentors, detect_cli_mentors_in, mentor_prompt_section, model_injection, CliMentor, ConsultMentorTool, Mentor, MentorBackend, ModelMech, CONSULT_TOOL_NAME};

@@ -26,7 +26,7 @@ fn fixture_workspace(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let fleet_dir = tmp.join("fleet");
     std::fs::create_dir_all(&fleet_dir).unwrap();
     let repo = tmp.join("proj");
-    std::fs::create_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
     // the fleet only registers genuine git repos — and the spec's
     // isolation claims are meaningless against anything less anyway
