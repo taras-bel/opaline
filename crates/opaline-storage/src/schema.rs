@@ -224,6 +224,25 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE evidence_evictions_new RENAME TO evidence_evictions;
     DELETE FROM evidence_evictions WHERE evicted_at < (unixepoch() - 30 * 86400) * 1000;
     "#,
+    // v11 — shadow-git checkpoint ledger (O5-05): per turn, the pre/post
+    // snapshot outcomes. `status` is one of committed/unchanged/
+    // skipped-too-large/failed — the honest metadata the spec demands,
+    // never absent when a checkpoint was attempted. detail carries the
+    // skip reason or the failure text; commit_hash is null exactly when
+    // no commit exists (skip/failure). The primary key makes the
+    // one-pre-per-turn dedup structural rather than remembered.
+    r#"
+    CREATE TABLE turn_checkpoints (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        commit_hash TEXT,
+        detail TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, turn_seq, kind)
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
@@ -325,11 +344,20 @@ mod tests {
         // eviction rows, then migrate forward: old rows are pruned, new
         // rows survive — for sessions that still exist.
         let conn = Connection::open_in_memory().unwrap();
-        // Reach the pre-O4-23 state: apply all migrations except the last.
-        for sql in MIGRATIONS.iter().take(MIGRATIONS.len() - 1) {
+        // Reach the pre-O4-23 state: apply every migration BEFORE the one
+        // carrying the eviction rebuild+prune. That migration is v9 — the
+        // index is pinned explicitly because "all except the last" went
+        // stale the day v10 landed behind it: the prune must run AFTER
+        // the seeding below, or the test verifies nothing at all.
+        const PRUNE_MIGRATION_INDEX: usize = 9; // zero-based: migrations v1..=v9 precede it
+        for sql in MIGRATIONS.iter().take(PRUNE_MIGRATION_INDEX) {
             conn.execute_batch(sql).unwrap();
         }
-        conn.pragma_update(None, "user_version", MIGRATIONS.len() as u32 - 1).unwrap();
+        assert!(
+            MIGRATIONS[PRUNE_MIGRATION_INDEX].contains("evidence_evictions_new"),
+            "the pinned index really is the rebuild+prune migration — move it when the array changes"
+        );
+        conn.pragma_update(None, "user_version", PRUNE_MIGRATION_INDEX as u32).unwrap();
         conn.execute(
             "INSERT INTO sessions (id, workspace, model, permission_mode, created_at, updated_at) VALUES ('s', 'w', 'm', 'ask', 0, 0)",
             [],

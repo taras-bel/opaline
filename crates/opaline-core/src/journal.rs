@@ -68,6 +68,21 @@ impl Journal {
     }
 
     /// Everything one session mutated, newest first.
+    /// Consume every row from a turn onward without rewinding — the
+    /// bookkeeping half of a SHADOW rewind (O5-05): the whole-tree
+    /// restore already reverted these mutations, before-bytes included,
+    /// so the rows only remain as double-revert traps. Conflicted files
+    /// lose their journal copy of before-bytes here — deliberately: the
+    /// shadow pre-commit is the complete before-state, and the conflict
+    /// list was shown to the human at decision time.
+    pub fn consume_from(&self, session_id: &str, turn_seq: i64) -> anyhow::Result<u64> {
+        let n = self.store.lock().execute(
+            "DELETE FROM edits WHERE session_id = ?1 AND turn_seq >= ?2",
+            rusqlite::params![session_id, turn_seq],
+        )?;
+        Ok(n as u64)
+    }
+
     pub fn entries(&self, session_id: &str) -> anyhow::Result<Vec<JournalEntry>> {
         let conn = self.store.lock();
         let mut stmt = conn.prepare(

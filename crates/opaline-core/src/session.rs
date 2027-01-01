@@ -306,6 +306,99 @@ impl SessionStore {
         )?;
         Ok(seq)
     }
+
+    /// Record one shadow-git checkpoint outcome for a turn (O5-05). The
+    /// primary key IS the dedup: INSERT OR IGNORE means the first attempt
+    /// of a kind wins and a repeated pre-checkpoint in the same turn is a
+    /// no-op — exactly the once-per-turn semantics the spec wants.
+    /// Returns true when the row was actually written.
+    pub fn record_checkpoint(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+        kind: &str,
+        status: &str,
+        commit_hash: Option<&str>,
+        detail: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let n = self.store.lock().execute(
+            "INSERT OR IGNORE INTO turn_checkpoints (session_id, turn_seq, kind, status, commit_hash, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![session_id, turn_seq, kind, status, commit_hash, detail, now_millis()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Whether a checkpoint of this kind already exists for the turn —
+    /// the pre/post pairing predicate: a post-checkpoint is meaningful
+    /// exactly when a pre-checkpoint was attempted.
+    pub fn has_checkpoint(&self, session_id: &str, turn_seq: i64, kind: &str) -> anyhow::Result<bool> {
+        let n: i64 = self.store.lock().query_row(
+            "SELECT COUNT(*) FROM turn_checkpoints WHERE session_id = ?1 AND turn_seq = ?2 AND kind = ?3",
+            rusqlite::params![session_id, turn_seq, kind],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// All checkpoint rows for a turn, pre first — rewind and the honest
+    /// metadata display both read through this.
+    pub fn checkpoints_for_turn(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+    ) -> anyhow::Result<Vec<(String, String, Option<String>, Option<String>)>> {
+        let lock = self.store.lock();
+        let mut stmt = lock.prepare(
+            "SELECT kind, status, commit_hash, detail FROM turn_checkpoints
+             WHERE session_id = ?1 AND turn_seq = ?2 ORDER BY kind DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, turn_seq], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The newest committed shadow snapshot in the session, across both
+    /// kinds — rewind's currency anchor. Any checkpoint row is a verified
+    /// machine snapshot of a turn boundary; the latest one is the honest
+    /// answer to "what did the agent's work leave behind", because post
+    /// of the last mutation turn and pre of the turn after it are the
+    /// same tree. Within one seq, post is later than pre — and 'post'
+    /// sorts before 'pre' ascending, which is exactly the tiebreak.
+    pub fn latest_checkpoint_hash(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let lock = self.store.lock();
+        let mut stmt = lock.prepare(
+            "SELECT commit_hash FROM turn_checkpoints
+             WHERE session_id = ?1 AND status IN ('committed', 'unchanged') AND commit_hash IS NOT NULL
+             ORDER BY turn_seq DESC, kind ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![session_id])?;
+        Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+    }
+
+    /// The latest turn that has any pre-checkpoint row — undo's default
+    /// target when the user does not name one.
+    pub fn latest_checkpointed_turn(&self, session_id: &str) -> anyhow::Result<Option<i64>> {
+        let v: Option<i64> = self.store.lock().query_row(
+            "SELECT MAX(turn_seq) FROM turn_checkpoints WHERE session_id = ?1 AND kind = 'pre'",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(v)
+    }
+
+    /// Consume checkpoint rows from a turn onward — rewind's bookkeeping
+    /// mirror of the journal's row consumption. Rows describing states
+    /// the rewind just erased must not survive to anchor a later
+    /// currency check against a tree that no longer exists.
+    pub fn delete_checkpoints_from(&self, session_id: &str, turn_seq: i64) -> anyhow::Result<u64> {
+        let n = self.store.lock().execute(
+            "DELETE FROM turn_checkpoints WHERE session_id = ?1 AND turn_seq >= ?2",
+            rusqlite::params![session_id, turn_seq],
+        )?;
+        Ok(n as u64)
+    }
 }
 
 #[cfg(test)]

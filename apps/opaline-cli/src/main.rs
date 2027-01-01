@@ -301,9 +301,17 @@ enum Commands {
         #[arg(long)]
         session: Option<String>,
         /// Rewind this turn and everything after it; default is the latest
-        /// journaled turn only.
+        /// checkpointed or journaled turn.
         #[arg(long)]
         turn: Option<i64>,
+        /// Skip the interactive confirmation — required in noninteractive
+        /// use, because a destructive revert never happens silently.
+        #[arg(long)]
+        yes: bool,
+        /// Overwrite even files whose bytes changed since the turn ended
+        /// (conflicts). Without this they are skipped, listed, and kept.
+        #[arg(long)]
+        force: bool,
     },
     /// Promote a vault procedure into a project skill (§3.3 promotion):
     /// the note's body becomes `.opaline/skills/<slug>/SKILL.md`, activatable
@@ -651,7 +659,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Reflect { workspace, session, mode, json } => {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
-        Commands::Undo { workspace, session, turn } => undo(&workspace, session, turn),
+        Commands::Undo { workspace, session, turn, yes, force } => undo(&workspace, session, turn, yes, force),
         Commands::Promote { workspace, note, slug, description, allow_episode, allow_tainted_promotion, json } => {
             promote(&workspace, &note, slug, description, allow_episode, allow_tainted_promotion, json)
         }
@@ -2280,12 +2288,17 @@ async fn send(
 /// procedure the vault holds IS the skill body, because a paraphrase would
 /// drift from what was actually verified. Editing for activation quality
 /// is a human pass over the resulting file, not the machine's guess.
-/// Rewind workspace files to their pre-turn state through the edit
-/// journal. The safety lives in the journal itself — currency-check by
-/// after-hash, conflicts instead of silent overwrites; this command is
-/// the thinnest possible shell over it: resolve, rewind, report.
-fn undo(address: &str, session: Option<String>, turn: Option<i64>) -> anyhow::Result<()> {
+/// Rewind workspace files to their pre-turn state. The shadow checkpoints
+/// (O5-05) are the primary mechanism — they see shell-driven mutation,
+/// creation and deletion, everything the edit journal is blind to; the
+/// journal is the fallback for turns that predate checkpointing. Either
+/// way the destructive part is never silent: the overwrite/delete list is
+/// printed before anything happens, interactive use confirms it,
+/// noninteractive use must pass --yes, and files whose bytes moved since
+/// the turn ended are conflicts — skipped unless --force means it.
+fn undo(address: &str, session: Option<String>, turn: Option<i64>, yes: bool, force: bool) -> anyhow::Result<()> {
     use anyhow::Context;
+    use std::io::IsTerminal as _;
     let (fleet, _) = fleet_cli::open_fleet()?;
     let ws = fleet_cli::resolve(&fleet, address)?;
     let ws_path = std::path::Path::new(&ws.path);
@@ -2303,13 +2316,114 @@ fn undo(address: &str, session: Option<String>, turn: Option<i64>) -> anyhow::Re
     let journal = opaline_core::Journal::new(store);
     let turn_seq = match turn {
         Some(t) => t,
-        None => journal
-            .entries(&session_id)?
-            .iter()
-            .map(|e| e.turn_seq)
-            .max()
-            .context("no journaled edits in this session — nothing to undo")?,
+        None => {
+            let checkpointed = sessions.latest_checkpointed_turn(&session_id)?;
+            let journaled = journal.entries(&session_id)?.iter().map(|e| e.turn_seq).max();
+            match (checkpointed, journaled) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => anyhow::bail!("no checkpoints or journaled edits in this session — nothing to undo"),
+            }
+        }
     };
+
+    // The shadow path (O5-05): a pre-turn whole-tree checkpoint exists,
+    // so the rewind covers shell-driven mutation, creation and deletion —
+    // everything the journal is blind to. The currency anchor is the
+    // session's NEWEST snapshot: undoing turn T means T and everything
+    // after it, and the honest "what the agent's work left behind" is the
+    // latest verified tree, not turn T's own post.
+    let rows = sessions.checkpoints_for_turn(&session_id, turn_seq)?;
+    let pre_row = rows.iter().find(|(kind, _, _, _)| kind == "pre");
+    let pre_hash = pre_row.and_then(|r| r.2.clone());
+    if let Some(pre_hash) = pre_hash {
+        let shadow = opaline_core::shadow::ShadowGit::for_workspace(ws_path);
+        let anchor = sessions.latest_checkpoint_hash(&session_id)?;
+        let plan = shadow.plan_rewind(&pre_hash, anchor.as_deref())?;
+        println!("rewind plan — session {session_id}, back to before turn {turn_seq}:");
+        for path in &plan.overwrite {
+            println!("  overwrite: {path}");
+        }
+        for path in &plan.delete {
+            println!("  delete:    {path}");
+        }
+        for path in &plan.conflicts {
+            println!("  conflict:  {path} (changed since the turn — skipped unless --force)");
+        }
+        if plan.is_noop() && plan.conflicts.is_empty() {
+            println!("nothing differs from the pre-turn state — nothing to undo");
+            return Ok(());
+        }
+        if plan.is_noop() && !plan.conflicts.is_empty() && !force {
+            println!("only conflicts — nothing rewound; re-run with --force to overwrite them explicitly");
+            return Ok(());
+        }
+        if !yes {
+            let noninteractive = !std::io::stdin().is_terminal() || std::env::var_os("OPALINE_NONINTERACTIVE").is_some();
+            if noninteractive {
+                anyhow::bail!(
+                    "refusing a destructive revert without confirmation in noninteractive use — re-run with --yes (and --force if the conflicts are intended)"
+                );
+            }
+            eprint!("proceed with this rewind? [y/N] ");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                println!("aborted — nothing was touched");
+                return Ok(());
+            }
+        }
+        let outcome = shadow.apply_rewind(&pre_hash, anchor.as_deref(), force)?;
+        for path in &outcome.restored {
+            println!("restored: {path}");
+        }
+        for path in &outcome.deleted {
+            println!("deleted:  {path}");
+        }
+        for path in &outcome.conflicts {
+            println!("conflict: {path} — kept as-is; merge by hand or re-run with --force");
+        }
+        for path in &outcome.forced {
+            println!("forced:   {path} — overwritten on explicit demand");
+        }
+        // Bookkeeping. The shadow plan is state-based, not event-based —
+        // re-running it after a clean pass is a natural noop — so rows are
+        // consumed exactly when nothing is left behind: a rewind with
+        // skipped conflicts KEEPS its rows, because the user re-running
+        // with --force after reading the list is the designed resolution
+        // path, and consuming would burn it. Journal rows go with the
+        // checkpoint rows — the shadow rewind already reverted write_file/
+        // edit_file mutations, and leftover journal rows are double-revert
+        // traps for any later journal-fallback undo.
+        if outcome.conflicts.is_empty() {
+            let consumed_ck = sessions.delete_checkpoints_from(&session_id, turn_seq)?;
+            let consumed_jl = journal.consume_from(&session_id, turn_seq)?;
+            println!(
+                "{} file(s) restored, {} deleted — rewound to before turn {turn_seq} (shadow checkpoint coverage, {consumed_ck} checkpoint rows and {consumed_jl} journal rows consumed).",
+                outcome.restored.len(),
+                outcome.deleted.len(),
+            );
+        } else {
+            println!(
+                "{} file(s) restored, {} deleted, {} conflicted — conflicts keep their bytes AND the checkpoint rows: resolve by hand or re-run with --force.",
+                outcome.restored.len(),
+                outcome.deleted.len(),
+                outcome.conflicts.len(),
+            );
+        }
+        return Ok(());
+    }
+
+    // Legacy path: the turn predates shadow checkpoints — or its pre
+    // checkpoint was skipped-too-large, in which case honesty demands
+    // saying so before falling back to the narrower journal coverage.
+    if let Some((_, status, _, detail)) = pre_row {
+        println!(
+            "note: turn {turn_seq} has no usable tree checkpoint ({status}{}) — coverage falls back to the edit journal, which never saw shell-driven mutations",
+            detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
+        );
+    }
     let outcome = journal.rewind_to_before_turn(&session_id, turn_seq, ws_path)?;
     for path in &outcome.restored {
         println!("restored: {path}");

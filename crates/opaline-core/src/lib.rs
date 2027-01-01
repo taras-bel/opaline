@@ -13,6 +13,7 @@ pub mod duo;
 pub mod orchestra;
 pub mod projection;
 pub mod journal;
+pub mod shadow;
 pub mod mentions;
 pub mod permission;
 pub use opaline_tools::process_tree;

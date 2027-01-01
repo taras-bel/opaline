@@ -598,7 +598,7 @@ impl OpalineConfig {
     }
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("OPALINE_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
