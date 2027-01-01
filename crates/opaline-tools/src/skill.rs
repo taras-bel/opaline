@@ -98,33 +98,96 @@ impl Tool for SkillUse {
                  If you are developing it, activate with allow_draft: true; otherwise pick a published skill."
             )));
         }
-        let deprecated_warning = if skill.is_deprecated() {
-            format!(
-                "\n\nWARNING: this skill is DEPRECATED — it fires because removal would strand sessions, \
-                 but prefer its replacement if the catalog offers one and do not crystallize new work on it."
-            )
-        } else {
+        // Dependency closure (O7-05): a skill that declares depends_on is
+        // a promise that its procedure only makes sense WITH its chain.
+        // Activating the target alone would inject a procedure whose
+        // premises are absent — the model improvises the missing parts and
+        // the crystallized knowledge defeats itself. The chain resolves
+        // dependencies-first and activates automatically, marked as
+        // dependencies so nothing in the transcript pretends the model
+        // asked for them. Closure-scoped resolution: a cycle elsewhere in
+        // the project does not strand a clean activation; a cycle IN the
+        // chain is a named, model-readable error.
+        let chain = match opaline_skills::resolve_activation(&skills, &skill.slug) {
+            Ok(c) => c,
+            Err(e) => return Ok(error_output(format!("cannot activate '{name}': {e}"))),
+        };
+        // The state gate rides the whole chain: a draft dependency is the
+        // same not-ready back door as a draft target — worse, because the
+        // model never even guessed its slug. Deprecated dependencies warn
+        // without blocking, same as the target.
+        if !allow_draft {
+            for member in &chain {
+                if member.is_draft() {
+                    return Ok(error_output(format!(
+                        "cannot activate '{name}': its dependency '{}' is a draft — deliberately excluded \
+                         as not-ready. If you are developing the chain, activate with allow_draft: true.",
+                        member.slug
+                    )));
+                }
+            }
+        }
+        // Deprecation warns chain-wide: the target and any dependency it
+        // pulled in — a deprecated dependency is the same migration debt,
+        // just hidden one level deeper.
+        let deprecated: Vec<&str> = chain.iter().filter(|m| m.is_deprecated()).map(|m| m.slug.as_str()).collect();
+        let deprecated_warning = if deprecated.is_empty() {
             String::new()
+        } else {
+            format!(
+                "\n\nWARNING: DEPRECATED skill(s) active in this chain: {} — they fire because removal \
+                 would strand sessions, but prefer replacements if the catalog offers them and do not \
+                 crystallize new work on them.",
+                deprecated.join(", ")
+            )
         };
         // Activation is a fact the machine keeps: the contract check at
         // turn end reads this record. Without it, enforcement would have
         // to guess which skills fired from the transcript — the record
         // is what makes the contract machine-checkable instead of
-        // prompt-impressionistic.
-        opaline_skills::record_activation(&_ctx.cwd, &_ctx.session_id, &skill.slug);
-        let contract_note = if skill.requires.is_empty() {
+        // prompt-impressionistic. Every chain member records: an active
+        // dependency's requires are session obligations exactly like the
+        // target's — the model IS following its procedure.
+        for member in &chain {
+            opaline_skills::record_activation(&_ctx.cwd, &_ctx.session_id, &member.slug);
+        }
+        let mut all_requires: Vec<&str> = Vec::new();
+        for member in &chain {
+            for r in &member.requires {
+                if !all_requires.contains(&r.as_str()) {
+                    all_requires.push(r.as_str());
+                }
+            }
+        }
+        let contract_note = if all_requires.is_empty() {
             String::new()
         } else {
             format!(
                 "\n\nCONTRACT — machine-enforced: when this turn ends, these outputs MUST exist in the workspace: {}. \
                  The machine checks, not your conscience — produce them or the turn does not pass.",
-                skill.requires.join(", ")
+                all_requires.join(", ")
             )
         };
+        // Dependencies render first in resolution order, each marked as
+        // automatic so the transcript never pretends the model asked for
+        // them; the target closes. Bodies concatenate deliberately — the
+        // whole point of the chain is that the procedure needs its premises
+        // in context, and the closure bound caps how much that can cost.
+        let mut sections = String::new();
+        for member in &chain {
+            if member.slug == skill.slug {
+                sections.push_str(&format!("# Skill: {}\n\n{}\n\n", member.name, member.body));
+            } else {
+                sections.push_str(&format!(
+                    "# Skill: {} (dependency of '{}' — activated automatically)\n\n{}\n\n",
+                    member.name, skill.slug, member.body
+                ));
+            }
+        }
         Ok(ok(format!(
-            "# Skill: {}\n\n{}\n\n---\nThis procedure is now active — follow it for the task at hand, \
+            "{}---\nThis procedure is now active — follow it for the task at hand, \
              and say where you deviate and why if you do.{contract_note}{deprecated_warning}",
-            skill.name, skill.body
+            sections
         )))
     }
 }
@@ -235,5 +298,135 @@ Body of {slug}.
             "no torn-write residue: {entries:?}");
         let slugs = opaline_skills::activated_slugs(ws.path(), "test");
         assert_eq!(slugs, vec!["solid"]);
+    }
+
+    fn write_skill_with_deps(dir: &std::path::Path, slug: &str, state: &str, deps: &[&str], requires: &[&str]) {
+        let d = dir.join(slug);
+        std::fs::create_dir_all(&d).unwrap();
+        let deps_yaml = if deps.is_empty() {
+            String::new()
+        } else {
+            let items = deps.iter().map(|x| format!("  - {x}\n")).collect::<String>();
+            format!("depends_on:\n{items}")
+        };
+        let req_yaml = if requires.is_empty() {
+            String::new()
+        } else {
+            let items = requires.iter().map(|x| format!("  - {x}\n")).collect::<String>();
+            format!("requires:\n{items}")
+        };
+        let fm = format!(
+            "---\nname: {slug}\ndescription: test skill {slug}\nstate: {state}\n{deps_yaml}{req_yaml}---\n\nBody of {slug}.\n"
+        );
+        std::fs::write(d.join("SKILL.md"), fm).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependencies_activate_automatically_before_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "base", "approved", &[], &[]);
+        write_skill_with_deps(tmp.path(), "mid", "approved", &["base"], &[]);
+        write_skill_with_deps(tmp.path(), "top", "approved", &["mid"], &[]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "top"}), &mut ctx).await.unwrap();
+        assert!(!out.is_error, "clean chain activates: {}", out.content);
+        // order: base before mid before top — the chain's premises precede
+        // the procedure that relies on them.
+        let base_at = out.content.find("Body of base.").unwrap();
+        let mid_at = out.content.find("Body of mid.").unwrap();
+        let top_at = out.content.find("Body of top.").unwrap();
+        assert!(base_at < mid_at && mid_at < top_at,
+            "dependencies render first: base@{base_at} mid@{mid_at} top@{top_at}");
+        // dependencies are marked as automatic — the transcript never
+        // pretends the model asked for them.
+        assert!(out.content.contains("(dependency of 'top' — activated automatically)"),
+            "provenance visible: {}", out.content);
+        // activation records cover the whole chain — every member's
+        // requires are session obligations now.
+        let slugs = opaline_skills::activated_slugs(ws.path(), "test");
+        assert_eq!(slugs.len(), 3, "the whole chain is recorded active: {slugs:?}");
+        for s in ["base", "mid", "top"] {
+            assert!(slugs.iter().any(|x| x == s), "{s} recorded: {slugs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cycle_in_the_chain_is_a_named_error_not_a_hang() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "x", "approved", &["y"], &[]);
+        write_skill_with_deps(tmp.path(), "y", "approved", &["x"], &[]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "x"}), &mut ctx).await.unwrap();
+        assert!(out.is_error, "a cycle must refuse, not hang or half-activate");
+        assert!(out.content.contains("circular"), "the cycle is named: {}", out.content);
+        // nothing activated — a failed activation leaves no phantom
+        // contract obligations behind.
+        assert!(opaline_skills::activated_slugs(ws.path(), "test").is_empty(),
+            "failed activation records nothing");
+    }
+
+    #[tokio::test]
+    async fn a_missing_dependency_is_a_named_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "lonely", "approved", &["ghost"], &[]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "lonely"}), &mut ctx).await.unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("ghost"), "the missing dep is named: {}", out.content);
+        assert!(out.content.contains("lonely"), "the dependent is named: {}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_draft_dependency_is_the_same_back_door_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "unready", "draft", &[], &[]);
+        write_skill_with_deps(tmp.path(), "shiny", "approved", &["unready"], &[]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "shiny"}), &mut ctx).await.unwrap();
+        assert!(out.is_error, "a draft dependency must block without explicit permission");
+        assert!(out.content.contains("unready"), "the draft dep is named: {}", out.content);
+        assert!(opaline_skills::activated_slugs(ws.path(), "test").is_empty(),
+            "nothing activates when the chain is refused");
+        // the deliberate development act still exists
+        let out = tool.execute(
+            serde_json::json!({"name": "shiny", "allow_draft": true}), &mut ctx,
+        ).await.unwrap();
+        assert!(!out.is_error, "allow_draft covers the chain: {}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_deprecated_dependency_warns_chain_wide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "legacy-base", "deprecated", &[], &[]);
+        write_skill_with_deps(tmp.path(), "modern-top", "approved", &["legacy-base"], &[]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "modern-top"}), &mut ctx).await.unwrap();
+        assert!(!out.is_error, "deprecated warns but does not block");
+        assert!(out.content.contains("legacy-base") && out.content.contains("DEPRECATED"),
+            "the warning names the deprecated dependency: {}", out.content);
+    }
+
+    #[tokio::test]
+    async fn contract_note_aggregates_requires_across_the_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write_skill_with_deps(tmp.path(), "foundation", "approved", &[], &["docs/spec.md"]);
+        write_skill_with_deps(tmp.path(), "capstone", "approved", &["foundation"], &["src/main.rs"]);
+        let tool = make_tool(tmp.path());
+        let mut ctx = test_ctx(ws.path());
+        let out = tool.execute(serde_json::json!({"name": "capstone"}), &mut ctx).await.unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("docs/spec.md") && out.content.contains("src/main.rs"),
+            "the contract covers every active member's requires: {}", out.content);
     }
 }

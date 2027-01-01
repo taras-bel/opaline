@@ -22,12 +22,14 @@ mod activation;
 mod analytics;
 mod graph;
 mod registry;
+mod resolve;
 mod skill;
 
 pub use activation::{activated_slugs, activation_file, missing_requires, record_activation};
 pub use analytics::{InvocationRecord, SkillAnalytics, SkillStats};
 pub use graph::SkillGraph;
 pub use registry::{RegistrySource, SkillMetadata, SkillRegistry, SourceKind};
+pub use resolve::{resolve_activation, ResolveError, MAX_ACTIVATION_SKILLS};
 pub use skill::{catalog, scan, write_skill, write_skill_full, Skill};
 
 #[cfg(test)]
