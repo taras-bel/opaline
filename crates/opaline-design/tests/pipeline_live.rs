@@ -136,6 +136,7 @@ async fn brief_to_verified_artifact_end_to_end() {
         session_id: "verify".into(),
         turn_seq: 0,
         evidence: opaline_storage::EvidenceStore::new(store2),
+        derived_from_untrusted: false,
     };
     let out = browser
         .execute(

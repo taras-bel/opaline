@@ -58,6 +58,13 @@ pub struct ToolContext {
     pub session_id: String,
     pub turn_seq: i64,
     pub evidence: EvidenceStore,
+    /// Provenance taint computed by the runtime (O7-06): untrusted content
+    /// influenced this context, so knowledge persisted from it is
+    /// attacker-derived until a human looks. NEVER model-influenced — the
+    /// whole point is that the model cannot declare itself clean.
+    /// Construction sites outside the agent runtime (tests, one-off CLI
+    /// drivers) default false: no untrusted reads happened there.
+    pub derived_from_untrusted: bool,
 }
 
 /// Explicit-secret path filter — the one restriction on otherwise-open
@@ -305,6 +312,15 @@ pub trait Tool: Send + Sync {
     fn untrusted_result_origin(&self) -> Option<&str> {
         None
     }
+    /// Dynamic provenance (O7-06): some results are untrusted depending on
+    /// WHAT was returned, not which tool returned it — a vault note is
+    /// tainted or clean per-note. The implementation must decide from
+    /// machine-written metadata (re-reading the stored provenance), never
+    /// from the content's own claims about itself. Default false: most
+    /// tools' provenance is fully described by the static origin.
+    fn untrusted_output(&self, _args: &Value, _output: &ToolOutput) -> bool {
+        false
+    }
     async fn execute(&self, args: Value, ctx: &mut ToolContext) -> anyhow::Result<ToolOutput>;
 }
 
@@ -399,6 +415,7 @@ mod tests {
             session_id: "test".into(),
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
+            derived_from_untrusted: false,
         }
     }
 

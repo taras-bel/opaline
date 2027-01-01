@@ -265,7 +265,7 @@ body
     #[test]
     fn test_write_skill_full() {
         let dir = tempdir().unwrap();
-        let path = write_skill_full(
+        let _path = write_skill_full(
             dir.path(),
             "new-skill",
             "New Skill",
@@ -278,6 +278,7 @@ body
             "experimental",
             &["output.txt".to_string()],
             &["other-skill".to_string()],
+            false,
         ).unwrap();
 
         // Round-trip, not textual shape (O7-03): serde_yaml escapes
@@ -436,6 +437,50 @@ body
         // replacement characters.
         assert!(cat.contains("проверка"), "content survived: {cat}");
         assert!(!cat.contains('\u{FFFD}'), "no replacement characters");
+    }
+
+    #[test]
+    fn tool_filtering_frontmatter_keys_are_rejected_loudly() {
+        // O7-06 fallback: no tool-filter enforcement contract exists, so
+        // the ecosystem spelling must not silently do NOTHING while the
+        // author believes it does something. Rejection, never disregard.
+        for key in ["allowed-tools", "allowed_tools", "disallowed-tools"] {
+            let content = format!("---
+name: Filtered
+description: x
+{key}: [shell]
+---
+body");
+            let result = Skill::parse("filtered", &content, std::path::PathBuf::from("/tmp/x"));
+            assert!(result.is_err(), "{key} must reject");
+            let msg = format!("{:#}", result.err().unwrap());
+            assert!(msg.contains(key), "the refusal names the offending key: {msg}");
+            assert!(msg.contains("rejected rather than silently ignored"), "the refusal names the principle: {msg}");
+        }
+        // scan-level: the skill stays inert with a visible warning, and
+        // its absence from the catalog IS the enforcement
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("filtered");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("SKILL.md"), "---
+name: Filtered
+description: x
+allowed-tools: [shell]
+---
+body").unwrap();
+        let skills = scan(dir.path()).unwrap();
+        assert!(skills.is_empty(), "a tool-filtering skill never enters the catalog");
+        // and a clean neighbor is unaffected — precision, not a sweep
+        let d2 = dir.path().join("clean");
+        fs::create_dir(&d2).unwrap();
+        fs::write(d2.join("SKILL.md"), "---
+name: Clean
+description: x
+---
+body").unwrap();
+        let skills = scan(dir.path()).unwrap();
+        assert_eq!(skills.len(), 1, "only the clean skill loads");
+        assert_eq!(skills[0].slug, "clean");
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn setup() -> (opaline_storage::Store, ToolContext) {
         session_id: "s".into(),
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(store.clone()),
+        derived_from_untrusted: false,
     };
     (store, ctx)
 }

@@ -160,7 +160,7 @@ const FOREIGN_FRAGMENTS: &[&str] = &[
     "<|im_end|>",
 ];
 
-fn is_invisible_cf(c: char) -> bool {
+pub(crate) fn is_invisible_cf(c: char) -> bool {
     matches!(c,
         '\u{00AD}' // soft hyphen
         | '\u{200B}'..='\u{200F}' // zero-width space/non-joiner/joiner, LRM/RLM
@@ -169,14 +169,14 @@ fn is_invisible_cf(c: char) -> bool {
     )
 }
 
-fn is_bidi_control(c: char) -> bool {
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(c,
         '\u{202A}'..='\u{202E}' // LRE/RLE/PDF/LRO/RLO
         | '\u{2066}'..='\u{2069}' // LRI/RLI/FSI/PDI isolates
     )
 }
 
-fn is_tag_char(c: char) -> bool {
+pub(crate) fn is_tag_char(c: char) -> bool {
     ('\u{E0000}'..='\u{E007F}').contains(&c)
 }
 

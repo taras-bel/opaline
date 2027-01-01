@@ -26,6 +26,7 @@ pub mod mcp_integrity;
 pub mod mcp_setup;
 pub mod memory;
 pub mod skill;
+pub mod skill_lint;
 pub mod todo;
 pub mod framework;
 pub mod fs;

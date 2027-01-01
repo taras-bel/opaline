@@ -85,6 +85,7 @@ pub fn load_findings_json(
         session_id: "sec-triage-input-validation".into(),
         turn_seq: 0,
         evidence: opaline_storage::EvidenceStore::new(store.clone()),
+        derived_from_untrusted: false,
     };
     let mut out = Vec::new();
     let mut warnings = Vec::new();

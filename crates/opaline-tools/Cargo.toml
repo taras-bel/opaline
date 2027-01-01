@@ -27,6 +27,7 @@ ipnet = "2.12.3"
 url = "2.5"
 zeroize = "1.9.2"
 getrandom = "0.4.4"
+serde_yaml = "0.9.34"
 
 [dev-dependencies]
 tempfile = "3"

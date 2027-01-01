@@ -327,6 +327,12 @@ enum Commands {
         /// silently become procedure (O7-03).
         #[arg(long)]
         allow_episode: bool,
+        /// Permit promoting a TAINTED note (derived_from_untrusted) without
+        /// the interactive confirmation — the noninteractive override for
+        /// deliberate, reviewed promotions (O7-06). Without it and without
+        /// a terminal, promotion of tainted notes refuses.
+        #[arg(long)]
+        allow_tainted_promotion: bool,
         #[arg(long)]
         json: bool,
     },
@@ -646,8 +652,8 @@ async fn main() -> anyhow::Result<()> {
             reflect(&workspace, session, &parse_mode(&mode)?, json).await
         }
         Commands::Undo { workspace, session, turn } => undo(&workspace, session, turn),
-        Commands::Promote { workspace, note, slug, description, allow_episode, json } => {
-            promote(&workspace, &note, slug, description, allow_episode, json)
+        Commands::Promote { workspace, note, slug, description, allow_episode, allow_tainted_promotion, json } => {
+            promote(&workspace, &note, slug, description, allow_episode, allow_tainted_promotion, json)
         }
         Commands::Repo { command } => match command {
             RepoCommands::Add { path, json } => fleet_cli::repo_add(&path, json),
@@ -2333,6 +2339,7 @@ fn promote(
     slug: Option<String>,
     description: Option<String>,
     allow_episode: bool,
+    allow_tainted_promotion: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let (fleet, _) = fleet_cli::open_fleet()?;
@@ -2357,6 +2364,69 @@ fn promote(
     let slug = slug.unwrap_or_else(|| {
         note_path.rsplit('/').next().unwrap_or(note_path).trim_end_matches(".md").to_string()
     });
+
+    // The taint gate (O7-06): a note derived from untrusted material is
+    // attacker-influenceable knowledge — promoting it into a skill turns
+    // one session's compromise into a standing procedure every future
+    // session is invited to follow. The gate never creates a partial
+    // skill: refusal happens before any file exists. Override paths are
+    // the interactive confirmation (a human looking at exactly what they
+    // are about to bless) or the explicit noninteractive flag.
+    let lint_hits = opaline_tools::skill_lint::lint_skill_body(&note.body);
+    let lint_lines: Vec<String> = lint_hits
+        .iter()
+        .map(|h| {
+            let sev = match h.severity {
+                opaline_tools::skill_lint::LintSeverity::High => "high",
+                opaline_tools::skill_lint::LintSeverity::Warn => "warn",
+            };
+            format!("  - [{sev}] {} line {}: {}", h.rule_id, h.line, h.excerpt)
+        })
+        .collect();
+    if !lint_lines.is_empty() {
+        eprintln!(
+            "[promote] deterministic lint findings in this body (the scan cannot read intent — documentation \
+             of an attack and the attack itself look alike; you judge):\n{}",
+            lint_lines.join("\n")
+        );
+    }
+    if note.frontmatter.provenance.derived_from_untrusted && !allow_tainted_promotion {
+        let hash = if note.frontmatter.provenance.body_sha256.is_empty() {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(note.body.as_bytes());
+            format!("{:x}", h.finalize())
+        } else {
+            note.frontmatter.provenance.body_sha256.clone()
+        };
+        let destination = PathBuf::from(&repo.path).join(".opaline").join("skills").join(&slug).join("SKILL.md");
+        let panel = format!(
+            "TAINTED PROMOTION\n  note: {note_path} — derived from untrusted material\n  origin session: {}\n  body sha256: {hash}\n  destination: {}\n  lint findings:\n{}",
+            if note.frontmatter.provenance.session.is_empty() { "unknown (pre-provenance note)".to_string() } else { note.frontmatter.provenance.session.clone() },
+            destination.display(),
+            if lint_lines.is_empty() { "  (none)".to_string() } else { lint_lines.join("\n") },
+        );
+        use std::io::IsTerminal as _;
+        let noninteractive = !std::io::stdin().is_terminal() || std::env::var_os("OPALINE_NONINTERACTIVE").is_some();
+        if noninteractive {
+            anyhow::bail!(
+                "{note_path} is derived from untrusted material — promoting it would bless \
+                 attacker-influenceable content into a standing procedure. Noninteractive use must not \
+                 decide this alone. Run interactively to review and confirm, or pass \
+                 --allow-tainted-promotion if you have already reviewed it.\n{panel}"
+            );
+        }
+        eprintln!("[promote] {panel}");
+        eprint!("[promote] promote this tainted note into a skill anyway? [y/N] ");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+            anyhow::bail!("promotion declined — nothing was written");
+        }
+    }
+
     // The activation surface decides whether the skill ever fires: the
     // first non-empty line is the honest default because episode/procedure
     // headlines are written as exactly that.
@@ -2378,9 +2448,15 @@ fn promote(
     // machine's proposal, approval is the user's step — the skill is
     // visible in the catalog marked experimental until someone decides
     // it earned the badge. Approval is editing one word in SKILL.md.
+    // Taint inheritance (O7-06): the skill IS the note in executable
+    // form — if the note was derived from untrusted material, the skill
+    // carries the stain in machine-written provenance. This is the one
+    // externality channel machinery can actually know, and it is what
+    // the catalog review gate reads.
     let file = opaline_skills::write_skill_full(
         &skills_dir, &slug, &title, &description, &note.body,
         &[], "1.0", "medium", "10m", "experimental", &[], &[],
+        note.frontmatter.provenance.derived_from_untrusted,
     )?;
     // The note stays in the vault as the memory record — but redirect it:
     // an agent that retrieves the procedure through memory instead of the
@@ -3743,6 +3819,7 @@ mod sec_patch_guard_tests {
             session_id: "guard-test".into(),
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
+            derived_from_untrusted: false,
         };
         assert!(protected_machine_path(&ctx, ".git/hooks/pre-commit"));
         assert!(protected_machine_path(&ctx, "vendor/submodule/.git/config"));
@@ -3796,6 +3873,7 @@ mod sec_patch_guard_tests {
             session_id: "guard-test".into(),
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
+            derived_from_untrusted: false,
         };
         let grep = opaline_tools::Tool::execute(
             &SecPatchGrep,

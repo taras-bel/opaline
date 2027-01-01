@@ -499,6 +499,7 @@ mod tests {
             session_id: "video-tool-test".into(),
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
+            derived_from_untrusted: false,
         }
     }
 

@@ -925,6 +925,7 @@ impl OpalineApp {
                 session_id: "studio-shot".into(),
                 turn_seq: 0,
                 evidence: opaline_storage::EvidenceStore::new(store),
+                derived_from_untrusted: false,
             };
             // Width-honest capture: chromium's --window-size IS the layout
             // viewport, media queries fire on it. obscura stays the fallback

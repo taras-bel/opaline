@@ -24,6 +24,13 @@ pub(crate) struct SkillFrontmatter {
     pub(crate) requires: Vec<String>,
     #[serde(default)]
     pub(crate) depends_on: Vec<String>,
+    /// Machine-stamped at promote time when the source note was derived
+    /// from untrusted material (O7-06). This is the ONLY externality
+    /// channel machinery can actually know: a hand-copied skill is
+    /// indistinguishable from a hand-written one, but a promoted one
+    /// passes through the gated write path that can carry the stain.
+    #[serde(default)]
+    pub(crate) derived_from_untrusted: bool,
 }
 
 /// A skill — the parsed, validated, executable unit.
@@ -54,6 +61,10 @@ pub struct Skill {
     /// Skill dependencies: other skill slugs that must be available.
     /// Enables composition — a skill can require other skills to be loaded first.
     pub depends_on: Vec<String>,
+    /// Machine provenance (O7-06): the promoting note was tainted.
+    /// Catalog policy uses it together with lint hits and approval state;
+    /// it is data, never a verdict by itself.
+    pub derived_from_untrusted: bool,
     /// Absolute path to the skill directory.
     pub path: PathBuf,
 }
@@ -77,6 +88,7 @@ impl Skill {
             state: if fm.state.is_empty() { "approved".to_string() } else { fm.state },
             requires: fm.requires,
             depends_on: fm.depends_on,
+            derived_from_untrusted: fm.derived_from_untrusted,
             path,
         };
 
@@ -173,6 +185,25 @@ pub(crate) fn parse_frontmatter(text: &str) -> Result<(SkillFrontmatter, String)
     let end = after.find("---").context("unterminated frontmatter")?;
     let fm_text = &after[..end].trim();
     let body = after[end + 3..].to_string();
+    // Tool-filtering keys are REJECTED, never ignored (O7-06): no
+    // tool-filter enforcement contract exists in this runtime, so a skill
+    // declaring `allowed-tools` would be making a promise nothing keeps —
+    // and the ecosystem spelling invites authors to believe it works.
+    // Loud refusal beats silent disregard: the skill fails validation,
+    // scan surfaces the reason, and the author either removes the key or
+    // the skill stays inert. If a filter is ever implemented it must be
+    // monotone (narrow-only) — that is a design task, not a key.
+    if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(fm_text) {
+        for key in ["allowed-tools", "allowed_tools", "disallowed-tools", "disallowed_tools"] {
+            if map.contains_key(serde_yaml::Value::String((*key).into())) {
+                anyhow::bail!(
+                    "frontmatter key '{key}' declares tool filtering, which this runtime does not implement — \
+                     the key is rejected rather than silently ignored. Remove it: skills activate with the \
+                     session's own toolset, and permission verdicts never read skill text."
+                );
+            }
+        }
+    }
     let fm: SkillFrontmatter = serde_yaml::from_str(fm_text).context("invalid YAML frontmatter")?;
     Ok((fm, body))
 }
@@ -298,7 +329,7 @@ pub fn catalog(skills: &[Skill], byte_budget: usize) -> String {
 /// Write a skill to disk — the promotion path's mechanical half. The body
 /// is the procedure; frontmatter carries the activation surface.
 pub fn write_skill(dir: &Path, slug: &str, name: &str, description: &str, body: &str) -> Result<PathBuf> {
-    write_skill_full(dir, slug, name, description, body, &[], "1.0", "medium", "10m", "approved", &[], &[])
+    write_skill_full(dir, slug, name, description, body, &[], "1.0", "medium", "10m", "approved", &[], &[], false)
 }
 
 /// Write a skill with full frontmatter including new fields.
@@ -315,6 +346,7 @@ pub fn write_skill_full(
     state: &str,
     requires: &[String],
     depends_on: &[String],
+    derived_from_untrusted: bool,
 ) -> Result<PathBuf> {
     let skill_dir = dir.join(slug);
     fs::create_dir_all(&skill_dir)?;
@@ -339,6 +371,11 @@ pub fn write_skill_full(
         requires: &'a [String],
         #[serde(skip_serializing_if = "empty_slice")]
         depends_on: &'a [String],
+        #[serde(skip_serializing_if = "is_false")]
+        derived_from_untrusted: bool,
+    }
+    fn is_false(v: &bool) -> bool {
+        !*v
     }
     let mut fm = format!(
         "---\n{}---\n\n",
@@ -352,6 +389,7 @@ pub fn write_skill_full(
             state,
             requires,
             depends_on,
+            derived_from_untrusted,
         })?
     );
     fm.push_str(body);

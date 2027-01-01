@@ -18,6 +18,7 @@ fn ctx(tmp: &tempfile::TempDir) -> opaline_tools::ToolContext {
         session_id: "s".into(),
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(store),
+        derived_from_untrusted: false,
     }
 }
 
