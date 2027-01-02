@@ -448,10 +448,14 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **libtest re-invocation fixtures cannot use custom flags** — libtest rejects unknown arguments, so fixture modes must be encoded in real test NAMES with --exact (zz_fixture_echo), env-gated or argv-shape-gated so they are vacuous passes in a normal run. Direct-argv PTY spawns cannot pass env either — the fixture communicates payloads through its own stdout (GRANDCHILD=<pid>) instead of env-var file paths.
 - **std::thread::sleep inside #[tokio::test] starves the single-threaded runtime** — manager tests that sleep-block the only worker thread freeze the very reader/waiter/watchdog tasks they measure. Poll cooperatively with tokio::time::sleep in a deadline loop.
 - terminal_input newline is `\r` (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `\n` directly breaks REPLs with their own line editing.
-` (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `
-` directly breaks REPLs with their own line editing.
- (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `
-` directly breaks REPLs with their own line editing.
+
+## process_inspect / witr / Restart Manager (O8-09) operational facts
+
+- **libtest fixture children can carry ANY payload argv through the `--` separator** — everything after `--` is positional for libtest, so even `--port 8080 --json` rides the child's real argv verbatim (without it, libtest exits "Unrecognized option" before the fixture runs). This unlocks end-to-end argv-verbatim pins: the fixture records std::env::args() to a file, the test compares everything after the separator byte-for-byte.
+- **libtest captures println! but NOT direct io::stdout() fd writes** — a fixture child signaling readiness through a pipe must write_all straight to the stdout handle; println! output lands in libtest's capture buffer and the parent never sees it (the test hangs at the deadline looking exactly like a product bug).
+- **Live verification catches wire-contract renames that source reading cannot** — witr v0.6.0 renamed the snapshot key `Results`→`Processes`; the v0.5.0 research clone said Results, every unit fixture was green, and only the real binary revealed that strict parsing would silently answer empty on `witr all`. serde alias accepts both spellings. The discipline: capture REAL tool output as committed .json fixtures and pin the parser against them.
+- **witr exit codes are semantics, not success** — exit 1 is found-with-warnings (not failure), exit 2 is a normal "port is free" answer with is_error=false (the model must not fall back to netstat), exit 6 is partial truth with source_untraced. A naive status.success() check corrupts all three.
+- Restart Manager discipline: session key is 32 hex chars + NUL, RmGetList two-pass with ERROR_MORE_DATA=234 as the EXPECTED first answer, fixed UTF-16 strAppName decoded by NUL position never by CStr, and the session closes in a Drop guard — installer-grade APIs leak kernel handles silently otherwise.
 
 ## sec_scan (O5-06) operational facts
 

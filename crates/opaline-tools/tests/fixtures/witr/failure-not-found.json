@@ -1,0 +1,11 @@
+{
+  "$schema": "https://pranshuparmar.github.io/witr/schema/1/failure.json",
+  "Target": {
+    "Type": "port",
+    "Value": "52390"
+  },
+  "Error": "no process found listening on port 52390",
+  "Notes": [
+    "Some containers weren't read: docker didn't answer within 2s"
+  ]
+}

@@ -168,6 +168,14 @@ enum Commands {
         /// gitleaks | osv-scanner | trivy | semgrep | bandit
         tool: String,
     },
+    /// Install witr — the external process-inspection CLI backing
+    /// process_inspect — into the managed bin dir. Newest non-draft
+    /// release, sha256 verified against the release's own SHA256SUMS
+    /// before anything is unpacked, LICENSE and witr-licenses.txt ride
+    /// into licenses/witr/ beside the binary, runnability proven by a
+    /// version probe. Never auto-downloaded: process_inspect answers an
+    /// honest install hint instead.
+    ProcessToolsInstall,
     /// Statically scan the workspace for secrets, vulnerable dependencies
     /// and dangerous patterns — the same engine the sec_scan tool uses.
     /// With --update-baseline the current findings become the user's
@@ -667,6 +675,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::CqsInstall { tag } => cqs_install(tag).await,
         Commands::AstGrepInstall { tag } => ast_grep_install(tag).await,
         Commands::SecToolsInstall { tool } => sec_tools_install(&tool).await,
+        Commands::ProcessToolsInstall => process_tools_install().await,
         Commands::SecScan { update_baseline, workspace } => sec_scan_cli(update_baseline, workspace).await,
         Commands::FfmpegInstall => ffmpeg_install().await,
         Commands::ConcatInstall { tag } => concat_install(tag).await,
@@ -1774,6 +1783,195 @@ async fn sec_tools_install(tool: &str) -> anyhow::Result<()> {
 
     let probe = verify_probe(&exe, "--version", tool)?;
     println!("[sec-tools-install] installed into {} — verified: {}", bin_dir.display(), probe.lines().next().unwrap_or(&probe));
+    Ok(())
+}
+
+
+/// `opaline process-tools-install` — witr into the managed bin dir,
+/// verified. The asset matrix is not symmetric across platforms and the
+/// spec facts were verified against the real v0.5.0 release: Windows
+/// ships zips whose ROOT is flat (witr.exe + LICENSE + README.md +
+/// witr-licenses.txt, no enclosing folder), Linux/macOS ship raw
+/// binaries with no archive at all. SHA256SUMS is the integrity
+/// contract on both paths and verification happens BEFORE unpacking.
+async fn process_tools_install() -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .user_agent("opaline-process-tools-install")
+        .build()?;
+    let token = std::env::var("GH_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+        .filter(|t| !t.is_empty());
+    let auth = |req: reqwest::RequestBuilder| match &token {
+        Some(t) => req.bearer_auth(t),
+        None => req,
+    };
+
+    // Newest non-draft release — releases/latest silently skips
+    // prereleases and can point backwards in repos that re-tag.
+    let api = "https://api.github.com/repos/pranshuparmar/witr/releases?per_page=10";
+    let releases: serde_json::Value = auth(client.get(api))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let release = releases
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false)))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no non-draft witr release found"))?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        anyhow::bail!("no witr asset mapping for this OS — install manually from https://github.com/pranshuparmar/witr/releases");
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        anyhow::bail!("no witr asset mapping for this architecture — install manually");
+    };
+    let asset = if os == "windows" {
+        format!("witr-windows-{arch}.zip")
+    } else {
+        format!("witr-{os}-{arch}")
+    };
+
+    let find_asset = |name: &str| {
+        release
+            .get("assets")
+            .and_then(|a| a.as_array())
+            .and_then(|assets| {
+                assets.iter().find_map(|a| {
+                    (a.get("name").and_then(|n| n.as_str()) == Some(name))
+                        .then(|| a.get("browser_download_url").and_then(|u| u.as_str()).map(str::to_string))
+                        .flatten()
+                })
+            })
+    };
+    let asset_url = find_asset(&asset)
+        .ok_or_else(|| anyhow::anyhow!("asset {asset} not found in witr release {tag}"))?;
+    let checksums_url = find_asset("SHA256SUMS").ok_or_else(|| {
+        anyhow::anyhow!("witr release {tag} has no SHA256SUMS asset — refusing to place an unverified binary")
+    })?;
+
+    println!("[process-tools-install] downloading {asset} ({tag})");
+    let bytes = auth(client.get(&asset_url)).send().await?.error_for_status()?.bytes().await?;
+    let checksums_text = String::from_utf8_lossy(
+        &auth(client.get(&checksums_url)).send().await?.error_for_status()?.bytes().await?,
+    )
+    .to_string();
+    let expected = parse_checksums_file(&checksums_text, &asset).ok_or_else(|| {
+        anyhow::anyhow!("no checksum line for {asset} in SHA256SUMS — refusing to place an unverified binary")
+    })?;
+    {
+        use sha2::Digest;
+        let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if actual != expected {
+            anyhow::bail!("sha256 mismatch for {asset}: SHA256SUMS says {expected}, got {actual} — refusing to place it");
+        }
+    }
+    println!("[process-tools-install] sha256 verified against the release SHA256SUMS");
+
+    let bin_dir = managed_bin_dir();
+    std::fs::create_dir_all(&bin_dir)?;
+    let exe_name = if cfg!(windows) { "witr.exe" } else { "witr" };
+    let exe = bin_dir.join(exe_name);
+
+    if os == "windows" {
+        // Zip path: extract with bsdtar, take witr.exe from the archive
+        // tree (flat root in v0.5.0, but search depth ≤2 so a future
+        // enclosing folder does not silently fail), and carry the
+        // license files into licenses/witr/ — Apache-2.0 requires the
+        // license to travel with the binary.
+        let staging = std::env::temp_dir().join(format!("opaline-witr-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging)?;
+        let archive = staging.join(&asset);
+        std::fs::write(&archive, &bytes)?;
+        let out = std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(&archive)
+            .current_dir(&staging)
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let mut placed = false;
+        let license_dir = bin_dir.join("licenses").join("witr");
+        std::fs::create_dir_all(&license_dir)?;
+        for entry in walk_files(&staging)? {
+            // Depth discipline: archive root or one enclosing folder —
+            // deeper nesting is not a layout this installer trusts.
+            let depth = entry.strip_prefix(&staging).map(|p| p.components().count()).unwrap_or(99);
+            if depth > 2 {
+                continue;
+            }
+            let name = entry.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            match name.as_str() {
+                n if n == exe_name => {
+                    std::fs::copy(&entry, &exe).map_err(|e| {
+                        anyhow::anyhow!("copy of {n} failed ({e}) — if witr is running, kill it and re-run; the install is NOT verified")
+                    })?;
+                    placed = true;
+                }
+                "LICENSE" | "LICENSE.txt" | "witr-licenses.txt" | "README.md" => {
+                    let _ = std::fs::copy(&entry, license_dir.join(&name));
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        if !placed {
+            anyhow::bail!("witr.exe not found inside {asset} — the archive layout may have changed in {tag}");
+        }
+    } else {
+        // Unix raw binary: write to a temp sibling then atomic rename —
+        // a half-downloaded witr must never masquerade as installed.
+        let tmp = bin_dir.join(format!(".witr-download-{}", std::process::id()));
+        std::fs::write(&tmp, &bytes)
+            .map_err(|e| anyhow::anyhow!("placing {exe_name} failed ({e}) — the install is NOT verified"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, &exe)
+            .map_err(|e| anyhow::anyhow!("atomic rename into place failed ({e}) — the install is NOT verified"))?;
+        // License bundling on the raw-binary path: the archive does not
+        // carry one, so fetch the tag's LICENSE and licenses file.
+        let license_dir = bin_dir.join("licenses").join("witr");
+        std::fs::create_dir_all(&license_dir)?;
+        for candidate in ["LICENSE", "witr-licenses.txt", "README.md"] {
+            let url = format!("https://raw.githubusercontent.com/pranshuparmar/witr/{tag}/{candidate}");
+            if let Ok(resp) = auth(client.get(&url)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        let _ = std::fs::write(license_dir.join(candidate), &text);
+                    }
+                }
+            }
+        }
+    }
+
+    let probe = verify_probe(&exe, "--version", "witr")?;
+    println!(
+        "[process-tools-install] installed into {} — verified: {}",
+        bin_dir.display(),
+        probe.lines().next().unwrap_or(&probe)
+    );
     Ok(())
 }
 

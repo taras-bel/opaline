@@ -8,6 +8,8 @@
 pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
+pub mod process_inspect;
+pub mod who_locks;
 pub mod proc_session;
 pub mod sandbox_policy;
 pub mod egress_proxy;
@@ -84,5 +86,9 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
     tools.push(Arc::new(proc_session::tools::TerminalClose));
     tools.push(Arc::new(proc_session::pty::TerminalOpen));
     tools.push(Arc::new(proc_session::pty::TerminalInput));
+    // process_inspect is always registered: file-lock inspection is
+    // native in the binary, and port/pid/name degrade to an honest
+    // install hint when witr is absent — never silent absence.
+    tools.push(Arc::new(process_inspect::ProcessInspect));
     tools
 }
