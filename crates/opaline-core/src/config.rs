@@ -129,6 +129,29 @@ pub fn subagent_budget_from_user_config() -> crate::agent::DelegationBudget {
     crate::agent::DelegationBudget { max_tokens_total: tokens, max_wall_secs: wall }
 }
 
+/// (O5-12): `agents.max_parallel_children` in `~/.opaline/config.json` —
+/// the cap on concurrent in-flight executions inside a parallel batch,
+/// which is what bounds mass subagent fan-out. User-side for the same
+/// reason as the budget: a workspace file that could widen parallelism
+/// is a resource-amplification lever. Absent/malformed degrades to None
+/// and the runtime default (8) stands; the runtime clamps [1, 32] so a
+/// hand-edited zero cannot silently serialize everything nor a huge
+/// number open a process-per-call amplification lever.
+pub fn max_parallel_children_from_user_config() -> Option<usize> {
+    let text = std::fs::read_to_string(config_dir().join("config.json")).ok()?;
+    let root = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    parse_max_parallel_children(&root)
+}
+
+/// The pure half — pathless, so tests never touch the real user config.
+pub fn parse_max_parallel_children(root: &serde_json::Value) -> Option<usize> {
+    root.get("agents")?
+        .get("max_parallel_children")?
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| n as usize)
+}
+
 /// The write half of the O5-02 budget setting. Rides the typed config's
 /// `extra` round-trip so every unknown key — security sections, future
 /// features — survives verbatim; empty inputs REMOVE the key, because

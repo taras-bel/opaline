@@ -328,6 +328,13 @@ pub struct CodeSearch;
 
 #[async_trait::async_trait]
 impl Tool for CodeSearch {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "code_search"
     }
@@ -405,6 +412,13 @@ pub struct CodeGather;
 
 #[async_trait::async_trait]
 impl Tool for CodeGather {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "code_gather"
     }
@@ -466,6 +480,13 @@ pub struct CodeImpact;
 
 #[async_trait::async_trait]
 impl Tool for CodeImpact {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "code_impact"
     }

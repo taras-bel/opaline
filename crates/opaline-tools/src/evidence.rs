@@ -10,6 +10,13 @@ pub struct EvidenceFetch;
 
 #[async_trait::async_trait]
 impl Tool for EvidenceFetch {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "evidence_fetch"
     }
@@ -76,6 +83,13 @@ pub struct EvidenceSearch;
 
 #[async_trait::async_trait]
 impl Tool for EvidenceSearch {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "evidence_search"
     }

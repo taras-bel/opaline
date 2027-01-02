@@ -74,6 +74,13 @@ pub struct Grep;
 
 #[async_trait::async_trait]
 impl Tool for Grep {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "grep"
     }
@@ -172,6 +179,13 @@ pub struct Glob;
 
 #[async_trait::async_trait]
 impl Tool for Glob {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "glob"
     }

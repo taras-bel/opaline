@@ -71,6 +71,13 @@ pub struct MemorySearch {
 
 #[async_trait::async_trait]
 impl Tool for MemorySearch {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "memory_search"
     }
@@ -167,6 +174,13 @@ pub struct MemoryRead {
 
 #[async_trait::async_trait]
 impl Tool for MemoryRead {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "memory_read"
     }
@@ -397,6 +411,13 @@ pub struct MemoryList {
 
 #[async_trait::async_trait]
 impl Tool for MemoryList {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "memory_list"
     }
@@ -462,6 +483,13 @@ pub struct MemoryRecent {
 
 #[async_trait::async_trait]
 impl Tool for MemoryRecent {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "memory_recent"
     }
@@ -713,6 +741,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vault = Arc::new(opaline_vault::Vault::open(tmp.path()).unwrap());
         (tmp, vault)
+    }
+
+    /// O5-12 audit pin: the four read paths are structurally read-only
+    /// (vault access is SQLite-synchronized), the write paths stay
+    /// fail-closed mutating. Reclassifying requires editing this test.
+    #[test]
+    fn can_mutate_audit_matches_memory_semantics() {
+        let (_tmp, vault) = fixture();
+        let reads: Vec<Box<dyn Tool>> = vec![
+            Box::new(MemorySearch { vault: vault.clone() }),
+            Box::new(MemoryRead { vault: vault.clone() }),
+            Box::new(MemoryList { vault: vault.clone() }),
+            Box::new(MemoryRecent { vault: vault.clone() }),
+        ];
+        for t in reads {
+            assert!(!t.can_mutate(), "{} audited read-only", t.name());
+        }
+        let writes: Vec<Box<dyn Tool>> = vec![
+            Box::new(MemoryWrite { vault: vault.clone() }),
+            Box::new(MemoryLink { vault: vault.clone() }),
+            Box::new(MemorySupersede { vault }),
+        ];
+        for t in writes {
+            assert!(t.can_mutate(), "{} must stay fail-closed mutating", t.name());
+        }
     }
 
     fn ctx(tmp: &tempfile::TempDir) -> ToolContext {

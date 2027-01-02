@@ -814,6 +814,7 @@ impl OpalineApp {
                     let handler_dyn: Arc<dyn opaline_core::PermissionHandler> = handler;
                     let hooks = opaline_core::HookSet::load(&workspace_path);
                     let trusted_out = opaline_core::config::trusted_output_servers_from_user_config();
+                        let parallel_fanout = opaline_core::config::max_parallel_children_from_user_config();
                     let mut driver_provider = provider.clone();
                     let mut driver_model = model.clone();
                     let mut driver_ctx = solo_ctx;
@@ -832,8 +833,12 @@ impl OpalineApp {
                         let pair = self.config.provider(&driver_ref.provider).cloned().and_then(|e| build_provider(&e, &self.config).map(|p| (p, e)))
                             .zip(self.config.provider(&ward_ref.provider).cloned().and_then(|e| build_provider(&e, &self.config).map(|p| (p, e))));
                         if let Some(((mentor_p, mentor_entry), (ward_p, ward_entry))) = pair {
+                            let mentor_ctx = window_bytes_for(mentor_entry.context_window_bytes(), &mentor_entry.base_url);
                             let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
                                 &tools,
+                                mentor_p.clone(),
+                                &driver_ref.model,
+                                mentor_ctx,
                                 ward_p,
                                 &ward_ref.model,
                                 &ward_ref.provider,
@@ -927,6 +932,7 @@ impl OpalineApp {
                             .with_trusted_output_servers(trusted_out.clone())
                             .with_exfil_context(exfil_ctx.clone())
                             .with_egress_trusted_destinations(egress_trusted.clone())
+                            .with_parallel_fanout_opt(parallel_fanout)
                             .with_context_window_opt(context_bytes);
                             opaline_core::duo::DuoSide { runtime: std::sync::Arc::new(runtime), author, label: model.to_string() }
                         };
@@ -953,6 +959,7 @@ impl OpalineApp {
                             .with_trusted_output_servers(trusted_out.clone())
                             .with_exfil_context(exfil_ctx.clone())
                             .with_egress_trusted_destinations(egress_trusted.clone())
+                            .with_parallel_fanout_opt(parallel_fanout)
                             .with_context_window_opt(driver_ctx),
                         );
                         wiring.tokio.block_on(async move { runtime.run(session_for_driver, full_prompt, events_tx).await })

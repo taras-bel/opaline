@@ -140,6 +140,11 @@ pub struct AgentRuntime {
     /// O5-02 delegation budgets — zero-valued (unbudgeted) for interactive
     /// runs; delegators set real limits through the builder.
     delegation_budget: DelegationBudget,
+    /// O5-12: cap on concurrent in-flight executions inside a parallel
+    /// batch — read fanout and, now, parallel explore children. Lives on
+    /// the runtime so user config can tune it; the default preserves the
+    /// O1-11 hardcoded fanout.
+    parallel_fanout: usize,
     /// User-configured hooks — empty by default, loaded from disk by the
     /// app wiring so tests stay hermetic unless they opt in.
     hooks: HookSet,
@@ -293,6 +298,7 @@ impl AgentRuntime {
             context_window: 32_768 * 4, // bytes-as-tokens overestimate guard; refined per-model later
             max_tool_iterations: 100,
             delegation_budget: DelegationBudget::default(),
+            parallel_fanout: 8,
             effort: None,
             transcript_editing: false,
             auto_compact: true,
@@ -340,6 +346,24 @@ impl AgentRuntime {
     /// exactly as before.
     pub fn with_delegation_budget(mut self, budget: DelegationBudget) -> Self {
         self.delegation_budget = budget;
+        self
+    }
+
+    /// O5-12: user-configured cap on parallel batch fanout
+    /// (`agents.max_parallel_children` in user config). Clamped — zero
+    /// would serialize everything silently, and an unbounded fanout opens
+    /// a process-per-call amplification lever.
+    pub fn with_parallel_fanout(mut self, n: usize) -> Self {
+        self.parallel_fanout = n.clamp(1, 32);
+        self
+    }
+
+    /// Option-flavoured for wiring chains that read user config — None
+    /// keeps the compiled-in default, mirroring with_context_window_opt.
+    pub fn with_parallel_fanout_opt(mut self, n: Option<usize>) -> Self {
+        if let Some(n) = n {
+            self.parallel_fanout = n.clamp(1, 32);
+        }
         self
     }
 
@@ -556,6 +580,21 @@ impl AgentRuntime {
             )
         } else {
             system_prompt.clone()
+        };
+        // O5-12: the delegation doctrine is machinery-injected, not
+        // prompt-author-recalled — exactly like the transcript-editing
+        // passage above, and for the same reason: a model cannot want a
+        // mechanism it does not know is expected of it, and a wiring
+        // without `task` (freehand, delegating children) must never carry
+        // the lie. One injection point covers every mode — solo, duo
+        // chairs, mentor drivers — because all of them assemble here.
+        let system_prompt = if self.tools.iter().any(|t| t.name() == crate::subagent::TASK_TOOL_NAME)
+            && crate::prompt::fanout_doctrine_enabled()
+            && !system_prompt.contains("Delegation is a first-class working mode")
+        {
+            format!("{system_prompt}{}", crate::prompt::DELEGATION_DOCTRINE)
+        } else {
+            system_prompt
         };
         // Restart coherence: the store is the append-only audit, the
         // projection file is the working context. A valid edited file
@@ -1853,7 +1892,9 @@ impl AgentRuntime {
         error_streak: &mut usize,
         schema_strikes: &mut std::collections::HashMap<String, usize>,
     ) -> anyhow::Result<()> {
-        const MAX_FANOUT: usize = 8;
+        // O5-12: the fanout cap rides the runtime — user-configurable via
+        // `agents.max_parallel_children`, default 8 as before.
+        let max_fanout = self.parallel_fanout;
         use futures::stream::FuturesUnordered;
 
         enum Slot {
@@ -1881,7 +1922,7 @@ impl AgentRuntime {
             }
         }
 
-        // Refill loop: keep up to MAX_FANOUT executions in flight, harvest
+        // Refill loop: keep up to max_fanout executions in flight, harvest
         // completions in ANY order into their positional slots. The
         // interrupt BREAKS the loop outright — results already harvested
         // are kept (a finished read is information), everything still in
@@ -1891,7 +1932,7 @@ impl AgentRuntime {
         // hang the flag exists to kill.
         let mut launched = 0usize;
         while launched < executable_positions.len() || !in_flight.is_empty() {
-            while !interrupted && launched < executable_positions.len() && in_flight.len() < MAX_FANOUT {
+            while !interrupted && launched < executable_positions.len() && in_flight.len() < max_fanout {
                 let pos = executable_positions[launched];
                 let (id, name, args) = &parsed_calls[pos];
                 let args_ref = args.as_ref().expect("refusal-free call has valid args");

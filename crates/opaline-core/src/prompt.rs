@@ -25,6 +25,27 @@ Working discipline:
 - Be concise in your final answers: report what changed and what you verified."
 }
 
+/// O5-12: the delegation doctrine pointer — machinery-injected by the
+/// runtime when (and only when) the session's toolset actually contains
+/// `task`, so freehand and task-less wirings never carry a lie. Kept
+/// short deliberately: the full doctrine lives in the task tool's own
+/// description, which the model reads at decision time; this paragraph's
+/// job is to make mass delegation the EXPECTED rhythm rather than an
+/// exotic capability the model discovers by accident.
+/// The doctrine kill-switch: `OPALINE_FANOUT_DOCTRINE=0` restores the
+/// pre-O5-12 passive surface — no runtime injection, passive tool
+/// description. Two legitimate uses: an escape hatch if mass delegation
+/// misbehaves against a provider, and the honest A/B baseline of the
+/// preregistered fan-out measurement (a baseline fabricated by editing
+/// prompts ad hoc would measure nothing reproducible).
+pub fn fanout_doctrine_enabled() -> bool {
+    std::env::var("OPALINE_FANOUT_DOCTRINE").ok().as_deref() != Some("0")
+}
+
+pub const DELEGATION_DOCTRINE: &str = "
+
+Delegation is a first-class working mode here, not a last resort. When the task in front of you contains several independent meaty subtasks — investigations of different areas, mappings, verifications — decompose it and emit one task call per subtask IN THE SAME TURN, several at a time: read-only explore subagents run concurrently, so wide scouting costs the wall-clock of one investigation. The expected rhythm for non-trivial work is fan out parallel explore agents first, synthesize their reports, then implement. The task tool's description carries the full doctrine — read it before delegating.";
+
 /// The full system prompt for a session in the given permission mode.
 /// Plan mode is intent layered on the same enforcement as readonly — the
 /// matrix denies the writes either way, but the prompt is what tells the

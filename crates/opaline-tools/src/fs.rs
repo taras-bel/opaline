@@ -13,6 +13,13 @@ pub struct ReadFile;
 
 #[async_trait::async_trait]
 impl Tool for ReadFile {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "read_file"
     }
@@ -569,6 +576,13 @@ pub struct ListDir;
 
 #[async_trait::async_trait]
 impl Tool for ListDir {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "list_dir"
     }

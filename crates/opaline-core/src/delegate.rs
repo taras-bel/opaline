@@ -313,6 +313,9 @@ mod tests {
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_mentor_driver(
     base_tools: &[Arc<dyn Tool>],
+    mentor_provider: Arc<dyn Provider>,
+    mentor_model: &str,
+    mentor_context_bytes: Option<usize>,
     ward_provider: Arc<dyn Provider>,
     ward_model: &str,
     ward_provider_id: &str,
@@ -330,6 +333,34 @@ pub fn assemble_mentor_driver(
         .filter(|t| is_mentor_inspection_tool(t.name()))
         .cloned()
         .collect();
+    // O5-12: the mentor fans out too — mass parallel scouting is the
+    // thinking chair's natural instrument. The child ceiling is the
+    // write-free subset of the mentor's own inspection surface, so EVERY
+    // child is a read-only scout by construction: implementer profiles
+    // cannot widen it (intersection only ever narrows), implementation
+    // stays the ward's topology, and every fan-out batch is parallel-safe.
+    // The ceiling self-maintains — newly audited read-only tools join it,
+    // anything unaudited stays out by the fail-closed default.
+    let scout_ceiling: Vec<Arc<dyn Tool>> = mentor_tools
+        .iter()
+        .filter(|t| !t.can_mutate())
+        .cloned()
+        .collect();
+    if !scout_ceiling.is_empty() {
+        mentor_tools.push(Arc::new(crate::subagent::SubagentTool::new(
+            mentor_provider,
+            scout_ceiling,
+            store.clone(),
+            permissions.clone(),
+            handler.clone(),
+            mentor_model.to_string(),
+            workspace.clone(),
+            base_prompt.to_string(),
+            hooks.clone(),
+        )
+        .with_context_window_opt(mentor_context_bytes)
+        .with_delegation_budget(crate::config::subagent_budget_from_user_config())));
+    }
     mentor_tools.push(Arc::new(DelegateTool::new(
         ward_provider,
         ward_tools,

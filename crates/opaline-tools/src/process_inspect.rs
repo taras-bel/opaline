@@ -650,6 +650,13 @@ pub struct ProcessInspect;
 
 #[async_trait::async_trait]
 impl Tool for ProcessInspect {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "process_inspect"
     }

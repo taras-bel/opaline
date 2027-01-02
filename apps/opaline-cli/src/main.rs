@@ -2351,6 +2351,7 @@ async fn run(
     // explicit user config means everything attacker-influenceable
     // rides framed, which is the correct strict default.
     let trusted_out = opaline_core::config::trusted_output_servers_from_user_config();
+    let parallel_fanout = opaline_core::config::max_parallel_children_from_user_config();
     let egress_trusted = opaline_core::config::egress_trusted_destinations_from_user_config();
     if let Some((driver_ref, ward_ref)) = &mentor_refs {
         if freehand {
@@ -2371,8 +2372,12 @@ async fn run(
         // consult-mentor — a mentor-driven session has no use for the
         // inverse topology's tool riding along.
         tools.retain(|t| t.name() != "consult_mentor");
+        let mentor_ctx_cli = window_bytes_for(mentor_ctx, &mentor_url).await;
         let (mentor_tools, mentor_prompt) = opaline_core::delegate::assemble_mentor_driver(
             &tools,
+            mentor_p.clone(),
+            &mentor_m,
+            mentor_ctx_cli,
             ward_p,
             &ward_m,
             &ward_pid,
@@ -2388,7 +2393,7 @@ async fn run(
         system_prompt = mentor_prompt;
         driver_provider = mentor_p;
         driver_model = mentor_m.clone();
-        driver_ctx_cli = window_bytes_for(mentor_ctx, &mentor_url).await;
+        driver_ctx_cli = mentor_ctx_cli;
         eprintln!("[arrangement] mentor — driver {driver_ref}, ward {ward_ref}");
     } else if !freehand {
         let child_tools = tools.clone();
@@ -2453,7 +2458,8 @@ async fn run(
             .with_context_window_opt(context_bytes)
             .with_trusted_output_servers(trusted_out.clone())
             .with_exfil_context(exfil_ctx.clone())
-            .with_egress_trusted_destinations(egress_trusted.clone());
+            .with_egress_trusted_destinations(egress_trusted.clone())
+            .with_parallel_fanout_opt(parallel_fanout);
             opaline_core::duo::DuoSide { runtime: Arc::new(runtime), author, label: model.to_string() }
         };
         let side_a = mk_side(provider_a, &model_a, "a", ctx_a);
@@ -2479,6 +2485,7 @@ async fn run(
         // Editable history INSTEAD of forced compaction is the thesis —
         // enabling one while keeping the other is two gardeners, one plot.
         .with_auto_compact(!freehand)
+        .with_parallel_fanout_opt(parallel_fanout)
         .with_context_window_opt(driver_ctx_cli));
         runtime
             .run(session_id.clone(), system_prompt, events_tx)

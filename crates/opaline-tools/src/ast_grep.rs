@@ -267,6 +267,13 @@ pub struct AstSearch;
 
 #[async_trait::async_trait]
 impl Tool for AstSearch {
+    /// Audited read-only (O5-12): no invocation of this tool mutates the
+    /// workspace, runs commands, or rewrites shared state outside
+    /// concurrency-safe synchronized stores.
+    fn can_mutate(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         "ast_search"
     }

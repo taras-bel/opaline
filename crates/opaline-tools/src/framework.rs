@@ -305,6 +305,22 @@ pub trait Tool: Send + Sync {
     fn parallel_safe(&self, args: &Value) -> bool {
         self.risk(args) == RiskClass::Read
     }
+    /// Whether ANY invocation of this tool can mutate shared state (O5-12):
+    /// workspace files, arbitrary command execution, rewrites of shared
+    /// config/state files, or unsynchronized external resources. Writes to
+    /// transactionally-synchronized stores (SQLite-backed evidence/memory,
+    /// a mutex-serialized index cache) do NOT count — those are already
+    /// safe under concurrency by their own construction. The default is
+    /// `true` — fail-closed: an unaudited tool is treated as mutating, so
+    /// a newly added tool can never silently widen the parallel-safe
+    /// surface. Read-only tools override to `false` only after audit.
+    /// Unlike `risk`/`parallel_safe` this takes no args — it answers the
+    /// structural question "can this tool mutate at all", which is what
+    /// subagent-toolset parallel-safety reasoning needs before any
+    /// concrete call exists.
+    fn can_mutate(&self) -> bool {
+        true
+    }
     /// Provenance class of this tool's RESULT content (O6-07): `Some(key)`
     /// means the output is attacker-controllable data — web pages, remote
     /// MCP server output — and the runtime wraps it in a nonce-delimited
