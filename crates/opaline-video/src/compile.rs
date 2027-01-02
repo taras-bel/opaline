@@ -154,6 +154,7 @@ pub fn compile(timeline: &Timeline, output: &Path) -> anyhow::Result<CompiledRen
     // (silence when the source has none). Uniformity is what makes the
     // concat/xfade stage legal at all.
     let mut streams: Vec<(String, String)> = Vec::new(); // (video_label, audio_label) per input index
+    let mut input_has_video: Vec<bool> = Vec::new(); // parallel to inputs — the overlay guard
     for (i, clip) in ordered.iter().enumerate() {
         let vlabel = format!("v{i}");
         let alabel = format!("a{i}");
@@ -165,6 +166,7 @@ pub fn compile(timeline: &Timeline, output: &Path) -> anyhow::Result<CompiledRen
             Some(p) => p.has_video,
             None => !matches!(ordered[i].source, Source::Tone { .. }),
         };
+        input_has_video.push(has_video);
         let duration_s = clip.duration as f64 / fps;
 
         if has_video {
@@ -175,9 +177,13 @@ pub fn compile(timeline: &Timeline, output: &Path) -> anyhow::Result<CompiledRen
                  trim=duration={},setpts=PTS-STARTPTS[{vlabel}]",
                 timeline.fps, fmt_secs(duration_s)
             ));
-        } else {
-            // audio-only input: the canvas shows black for its span —
-            // generated inside the graph so durations match exactly.
+        } else if clip.layer == 0 {
+            // Audio-only input IN THE PRIMARY SEQUENCE: the canvas shows
+            // black for its span — concat/xfade need uniform video shape,
+            // so the black is generated in-graph for exact durations.
+            // Overlay-layer audio-only clips get NO video chain at all:
+            // nothing may consume it (the overlay guard below), and an
+            // unconsumed black canvas is pure dead weight.
             graph.chain(format!(
                 "color=c=black:s={w}x{h}:r={},format=yuv420p,setsar=1,settb=AVTB,\
                  trim=duration={},setpts=PTS-STARTPTS[{vlabel}]",
@@ -268,6 +274,16 @@ pub fn compile(timeline: &Timeline, output: &Path) -> anyhow::Result<CompiledRen
     };
     for layer in overlay_layers {
         for (i, clip) in ordered.iter().enumerate().filter(|(_, c)| c.layer == layer) {
+            // The audio-only guard: a clip without a video stream has no
+            // pixels to composite. The pre-fix pipeline synthesized a
+            // black canvas for it and overlaid THAT — at default alpha 1
+            // an opaque black rectangle covering the primary video,
+            // while the clip's only real contribution (its audio) was
+            // already handled by the mix. Skipping here is not a visual
+            // regression: black-on-top was never a picture anyone authored.
+            if !input_has_video[i] {
+                continue;
+            }
             let start_s = clip.position as f64 / fps;
             let end_s = (clip.position + clip.duration) as f64 / fps;
             let (vin, _) = streams[i].clone();

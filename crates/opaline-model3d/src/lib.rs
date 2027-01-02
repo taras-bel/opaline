@@ -10,5 +10,5 @@ pub mod mesh;
 pub mod recipe;
 
 pub use fracture::{fracture_box, is_watertight, mesh_volume, Preset};
-pub use mesh::{box_mesh, cylinder_mesh, sphere_mesh, write_glb, write_glb_parts, Mesh, Part};
+pub use mesh::{box_mesh, cylinder_mesh, sphere_mesh, world_extent, write_glb, write_glb_parts, Mesh, Part};
 pub use recipe::{ModelRecipe, MODEL_FORMAT};

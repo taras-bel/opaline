@@ -201,22 +201,27 @@ impl ModelRecipe {
                     Some(v) => self.vec3(v)?,
                     None => [1.0; 3],
                 };
-                if size.iter().any(|s| *s <= 0.0) {
-                    bail!("part '{}' box size must be positive", part.name);
+                // Validate what actually enters the mesh: the f32 values.
+                // 1e300 is finite in f64 yet overflows the cast to
+                // f32::INFINITY — vertices would be poisoned behind a
+                // passing guard.
+                let size32 = [size[0] as f32, size[1] as f32, size[2] as f32];
+                if size32.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
+                    bail!("part '{}' box size must be positive and finite in mesh precision", part.name);
                 }
-                Ok(box_mesh([size[0] as f32, size[1] as f32, size[2] as f32], name))
+                Ok(box_mesh(size32, name))
             }
             "cylinder" => {
                 let radius = self.required(part.name.as_str(), &part.radius, "radius")? as f32;
                 let height = self.required(part.name.as_str(), &part.height, "height")? as f32;
-                if radius <= 0.0 || height <= 0.0 {
+                if !(radius.is_finite() && radius > 0.0) || !(height.is_finite() && height > 0.0) {
                     bail!("part '{}' cylinder needs positive radius/height", part.name);
                 }
                 Ok(cylinder_mesh(radius, height, part.sectors.unwrap_or(24) as usize, name))
             }
             "sphere" => {
                 let radius = self.required(part.name.as_str(), &part.radius, "radius")? as f32;
-                if radius <= 0.0 {
+                if !(radius.is_finite() && radius > 0.0) {
                     bail!("part '{}' sphere needs a positive radius", part.name);
                 }
                 Ok(sphere_mesh(radius, part.sectors.unwrap_or(24) as usize, part.rings.unwrap_or(12) as usize, name))
@@ -237,6 +242,20 @@ impl ModelRecipe {
     /// optional single operation follows outside (`{height}*6`,
     /// `{top}/2`, `{pad}+0.5`).
     fn number(&self, value: &Value) -> Result<f64> {
+        let result = self.number_unchecked(value)?;
+        // The single-point gate every path funnels through: direct wire
+        // values (serde_json rejects overflow literals at parse time, but
+        // programmatic construction does not), param substitution, and
+        // especially ARITHMETIC — finite inputs like 1e300*1e100 overflow
+        // to inf, inf-inf collapses to NaN, and a mesh built from either
+        // carries poisoned vertices into the GLB min/max downstream.
+        if !result.is_finite() {
+            bail!("non-finite number rejected: a finite recipe cannot contain infinity or NaN");
+        }
+        Ok(result)
+    }
+
+    fn number_unchecked(&self, value: &Value) -> Result<f64> {
         if let Some(n) = value.as_f64() {
             return Ok(n);
         }
@@ -390,6 +409,79 @@ mod tests {
         let parts = recipe.generate().unwrap();
         assert_eq!(parts.len(), 1);
         assert!((parts[0].translation[1] - 1.5).abs() < 1e-5, "the ranged value substitutes like a bare one");
+    }
+
+    /// O8-31 — non-finite numbers are rejected BEFORE a mesh is built.
+    /// serde_json saturates `1e400` to f64::INFINITY; a comparison-style
+    /// guard (`x <= 0.0`) is FALSE for NaN, so neither the input path
+    /// nor the validation path was safe before this fix.
+    #[test]
+    fn non_finite_numbers_are_rejected_before_any_mesh_is_built() {
+        // Direct inf literal in a size field.
+        // Research correction to the audit's premise: modern serde_json
+        // REJECTS `1e400` at parse time ("number out of range") — direct
+        // inf literals cannot arrive over the wire at all, and that parse
+        // error IS the honest early rejection. The real exposure is
+        // arithmetic overflow INSIDE number(): finite inputs, infinite
+        // results. Verify the parse-level fact once so a future serde
+        // regression is loud:
+        assert!(
+            serde_json::from_str::<serde_json::Value>("[1e400]").is_err(),
+            "serde_json itself is the first non-finite gate on the wire"
+        );
+
+        // Arithmetic overflow through a param: finite inputs, infinite result.
+        let overflow: ModelRecipe = serde_json::from_value(serde_json::json!({
+            "format": MODEL_FORMAT,
+            "params": { "big": 1e300 },
+            "parts": [{ "name": "x", "primitive": "cylinder", "radius": "{big}*1e100", "height": 1 }]
+        })).unwrap();
+        assert!(overflow.generate().is_err(), "finite inputs whose arithmetic overflows are still rejected");
+
+        // inf-inf = NaN through subtraction must not slip through '+'/'-' either.
+        let nan_path: ModelRecipe = serde_json::from_value(serde_json::json!({
+            "format": MODEL_FORMAT,
+            "params": { "big": 1e300 },
+            "parts": [{ "name": "x", "primitive": "sphere", "radius": "{big}*1e100-1e400" }]
+        })).unwrap();
+        assert!(nan_path.generate().is_err(), "the NaN produced mid-arithmetic is caught");
+
+        // Division by a zero divisor stays rejected; division producing
+        // inf (tiny divisor, huge base) is now ALSO rejected.
+        let inf_division: ModelRecipe = serde_json::from_value(serde_json::json!({
+            "format": MODEL_FORMAT,
+            "params": { "big": 1e300 },
+            "parts": [{ "name": "x", "primitive": "sphere", "radius": "{big}/1e-100" }]
+        })).unwrap();
+        assert!(inf_division.generate().is_err(), "overflow through division is caught");
+    }
+
+    #[test]
+    fn finite_in_f64_but_overflowing_f32_is_also_rejected() {
+        // 1e300 passes the f64 finite gate honestly — it IS finite — but
+        // the mesh is f32 precision, and `1e300 as f32` is infinity. The
+        // guard belongs on the values the mesh actually receives.
+        let huge: ModelRecipe = serde_json::from_value(serde_json::json!({
+            "format": MODEL_FORMAT,
+            "parts": [{ "name": "x", "primitive": "box", "size": [1e300, 1, 1] }]
+        })).unwrap();
+        assert!(huge.generate().is_err(), "f64-finite but f32-overflowing dimensions never enter a mesh");
+    }
+
+    #[test]
+    fn finite_valid_params_do_not_regress() {
+        // The guard form `!(x > 0.0)` must accept exactly what the old
+        // form accepted: every positive finite number.
+        let recipe: ModelRecipe = serde_json::from_value(table_recipe()).unwrap();
+        let parts = recipe.generate().unwrap();
+        assert_eq!(parts.len(), 5, "the doc example still generates fully");
+        // And every vertex coordinate of every part is finite — the GLB
+        // min/max downstream can never become null from these meshes.
+        for part in &parts {
+            for v in part.mesh.positions.iter().flatten() {
+                assert!(v.is_finite(), "every emitted vertex is finite");
+            }
+        }
     }
 
     /// params and parts byte-stable.

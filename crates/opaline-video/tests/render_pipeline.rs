@@ -246,3 +246,77 @@ async fn volume_automation_follows_the_authored_curve() {
         last.mean_db
     );
 }
+
+/// O8-32 — an audio-only clip in an overlay layer must never cover the
+/// primary video with its synthesized black canvas. Pure graph-shape
+/// pin: compile() is graph construction only (no ffmpeg execution), so
+/// this test runs everywhere without skips.
+#[test]
+fn audio_only_overlay_never_covers_primary_video_in_the_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+
+    // Red primary at layer 0, a tone (audio-only by construction) at
+    // layer 1 across the same span — the exact shape from the audit.
+    let mut tl = Timeline::new(64, 64, Rational::integer(8));
+    tl.clips.push(clip("red", "#ff0000", 0, 16));
+    let mut tone = clip("tone", "#00ff00", 0, 16);
+    tone.source = Source::Tone { frequency: 440.0 };
+    tone.layer = 1;
+    tl.clips.push(tone);
+
+    let job = compile(&tl, &out).expect("compiles");
+    let graph = &job.filter_graph;
+
+    // The core pin: nothing overlays the tone's synthesized black canvas
+    // onto the primary — with the only overlay candidate being audio-only,
+    // the graph contains no overlay chain at all.
+    assert!(
+        !graph.contains("overlay="),
+        "an audio-only clip must never enter the video overlay chain:
+{}",
+        graph.replace(';', ";
+")
+    );
+    // No dead weight either: the black canvas synthesis existed only to
+    // feed the overlay — with no consumer it is not even emitted.
+    assert!(
+        !graph.contains("color=c=black"),
+        "the black canvas for a layer>0 audio-only clip is dead weight:
+{}",
+        graph.replace(';', ";
+")
+    );
+    // …while the AUDIO half is fully preserved: the tone rides the mix.
+    assert!(
+        graph.contains("amix=inputs=2"),
+        "audio-only clips still participate in the audio mix:
+{}",
+        graph.replace(';', ";
+")
+    );
+}
+
+/// The regression half: a REAL video overlay still composites — the fix
+/// must not amputate the overlay path itself.
+#[test]
+fn video_overlay_still_composites_after_the_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+
+    let mut tl = Timeline::new(64, 64, Rational::integer(8));
+    tl.clips.push(clip("red", "#ff0000", 0, 16));
+    // A Color source generates video — as a layer-1 overlay it MUST composite.
+    let mut green = clip("green", "#00ff00", 4, 8);
+    green.layer = 1;
+    tl.clips.push(green);
+
+    let job = compile(&tl, &out).expect("compiles");
+    assert!(
+        job.filter_graph.contains("overlay="),
+        "video overlays survive the fix:
+{}",
+        job.filter_graph.replace(';', ";
+")
+    );
+}

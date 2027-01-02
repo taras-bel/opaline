@@ -127,13 +127,15 @@ impl GameStudio {
                 // convex-cell approximations of the whole model's bounds
                 // (doc §8.8 — convex cell cuts; mesh-exact fracture is a
                 // later increment).
+                // World-space cover through the FULL TRS of every part —
+                // the local-only math this replaces ignored translation
+                // and rotation, so fragments of a translated leg never
+                // reached the leg. The 0.2 floor keeps degenerate
+                // near-flat models cuttable.
+                let raw = opaline_model3d::world_extent(&parts);
                 let mut extent = [0.2f64; 3];
-                for part in &parts {
-                    for v in &part.mesh.positions {
-                        for a in 0..3 {
-                            extent[a] = extent[a].max((v[a] as f64 * part.scale[a] as f64).abs() * 2.0);
-                        }
-                    }
+                for a in 0..3 {
+                    extent[a] = extent[a].max(raw[a]);
                 }
                 opaline_model3d::write_glb_parts(&parts, &mesh_glb).context("mesh build from recipe")?;
                 extent

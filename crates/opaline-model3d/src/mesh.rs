@@ -349,6 +349,60 @@ fn quat_from_euler(rot: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+/// Rotate a vector by a quaternion — v′ = q ⊗ v ⊗ q̄ in the efficient
+/// two-cross-product form. Kept beside quat_from_euler so the TRS
+/// convention lives in exactly one place.
+fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let qv = [qx, qy, qz];
+    let t = {
+        let c = cross(qv, v);
+        [c[0] * 2.0, c[1] * 2.0, c[2] * 2.0]
+    };
+    let u = cross(qv, t);
+    [
+        v[0] + qw * t[0] + u[0],
+        v[1] + qw * t[1] + u[1],
+        v[2] + qw * t[2] + u[2],
+    ]
+}
+
+/// The smallest ORIGIN-CENTERED box covering every part of the model in
+/// world space — the full TRS (scale, then rotation, then translation,
+/// exactly as the glTF writer composes the node transform). This is the
+/// fracture input shape: fracture_box cuts around the origin, so the
+/// cover is `2·max|world coordinate|` per axis — conservative for
+/// off-center models, exact for centered ones. The pre-fix math
+/// (`|vertex × scale| × 2`) ignored translation and rotation entirely,
+/// so a leg translated out to x=−2.5 fractured into pieces that never
+/// reached it.
+pub fn world_extent(parts: &[Part]) -> [f64; 3] {
+    let mut half = [0.0f64; 3];
+    for part in parts {
+        let q = quat_from_euler(part.rotation);
+        for v in &part.mesh.positions {
+            let scaled = [
+                v[0] * part.scale[0],
+                v[1] * part.scale[1],
+                v[2] * part.scale[2],
+            ];
+            let rotated = quat_rotate(q, scaled);
+            for a in 0..3 {
+                let world = rotated[a] + part.translation[a];
+                half[a] = half[a].max((world as f64).abs());
+            }
+        }
+    }
+    [half[0] * 2.0, half[1] * 2.0, half[2] * 2.0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +521,69 @@ mod tests {
         let min = &json["accessors"][pos_accessor]["min"];
         assert!(min.is_array(), "min must be a real array, never null: {min}");
         assert!(min.as_array().unwrap().iter().all(|v| v.as_f64() == Some(0.0)), "zero bounds expected, got {min}");
+    }
+
+
+    /// O8-33 — world_extent wraps the model through the FULL TRS of every
+    /// part. The pre-fix math (`|vertex × scale| × 2`) ignored translation
+    /// and rotation entirely: a leg translated to x=−2.5 produced a
+    /// fracture box that never covered it.
+    #[test]
+    fn world_extent_covers_translated_and_rotated_parts() {
+        // A unit box at the origin: baseline — centered, unrotated,
+        // unscaled. The extent is the box size itself.
+        let centered = Part {
+            mesh: box_mesh([1.0, 1.0, 1.0], "c"),
+            translation: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            material_slot: "m".into(),
+        };
+        let base = world_extent(&[centered.clone()]);
+        for a in 0..3 {
+            assert!((base[a] - 1.0).abs() < 1e-4, "centered unit box extent is 1: {base:?}");
+        }
+
+        // THE pin: the same box translated to x=−2.5. Its world span is
+        // x ∈ [−3.0, −2.0] — an origin-centered cover needs extent x ≥ 6.
+        // Pre-fix math answers 1.0 (the box's local size) and the
+        // fragments never reach the leg.
+        let leg = Part {
+            translation: [-2.5, 0.0, 0.0],
+            ..centered.clone()
+        };
+        let ext = world_extent(&[leg]);
+        assert!(
+            ext[0] >= 6.0 - 1e-4,
+            "translated part x=−2.5 needs extent x ≥ 6 (world span [−3,−2] mirrored), got {ext:?}"
+        );
+
+        // Rotation: a 2×1×1 box rotated 90° about z swaps its x/y spans.
+        // The extent must reflect the ROTATED shape, not the local one.
+        let rotated = Part {
+            mesh: box_mesh([2.0, 1.0, 1.0], "r"),
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+            scale: [1.0; 3],
+            material_slot: "m".into(),
+        };
+        let ext = world_extent(&[rotated]);
+        assert!(
+            ext[1] >= 2.0 - 1e-3 && ext[0] <= 1.0 + 1e-3,
+            "90° rotation about z moves the long axis into y: {ext:?}"
+        );
+
+        // Scale composes, not replaces: scaled × translated together.
+        let scaled_leg = Part {
+            mesh: box_mesh([1.0, 1.0, 1.0], "s"),
+            translation: [2.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [2.0, 1.0, 1.0],
+            material_slot: "m".into(),
+        };
+        let ext = world_extent(&[scaled_leg]);
+        // world span x ∈ [1.0, 3.0] — cover needs extent x ≥ 6.
+        assert!(ext[0] >= 6.0 - 1e-4, "scaled+translated cover: {ext:?}");
     }
 
 }
