@@ -137,6 +137,7 @@ async fn brief_to_verified_artifact_end_to_end() {
         turn_seq: 0,
         evidence: opaline_storage::EvidenceStore::new(store2),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     let out = browser
         .execute(

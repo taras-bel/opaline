@@ -48,9 +48,12 @@ impl Tool for Shell {
                  git, package managers and data processing. Output is capped at 8KB with the full \
                  output stored as evidence; the middle is omitted and both ends shown. Set \
                  timeout_ms generously for long builds rather than killing and retrying. For a job \
-                 that should keep running, start it detached and poll its log: on Windows \
-                 `start /b CMD > LOG 2>&1`, in the sandbox `nohup CMD > LOG 2>&1 &` — then read LOG \
-                 in later calls. Set sandbox=true to run inside an isolated Linux \
+                 that should keep running — dev servers, watchers, long builds — use background=true: \
+                 the process is MANAGED (tree-killed on terminal_close, exit code captured, output \
+                 kept in a bounded ring you page with terminal_read), not an orphaned child you can \
+                 never stop or inspect. NEVER use `start /b` or `nohup ... &` to detach jobs: those \
+                 escape every discipline the managed path exists to enforce — no tree kill, no exit \
+                 status, no output paging. Set sandbox=true to run inside an isolated Linux \
                  container instead (kern): the workspace is mounted at /ws and the command is \
                  Linux sh inside the container — NOT the Windows toolchain, cargo/git/npm of the \
                  host are not in there. Isolation scope, honestly: kern isolates Linux processes \
@@ -67,6 +70,7 @@ impl Tool for Shell {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The command line to execute"},
+                    "background": {"type": "boolean", "description": "Start as a managed background session and return immediately with the session handle. Poll output with terminal_read, stop with terminal_close. Same permissions as a foreground call; stdin is /dev/null. Not combinable with sandbox in v1", "default": false},
                     "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds", "default": 120000},
                     "sandbox": {"type": "boolean", "description": "Run inside an isolated kern container instead of the host", "default": false},
                     "sandbox_workspace": {"type": "string", "enum": ["ro", "rw"], "description": "Sandbox only: workspace mount mode. Default ro for read-only commands, rw otherwise"},
@@ -105,6 +109,16 @@ impl Tool for Shell {
         crate::security_scope::apply_scope_input(&mut profile, &args);
         if let Some(error) = &profile.argument_error {
             return Ok(error_output(format!("invalid shell sandbox arguments: {error}")));
+        }
+
+        let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+        if background && profile.sandbox {
+            // The honest v1 line: a backgrounded sandbox job needs a
+            // container-side lifecycle the host registry cannot see into
+            // — kern.exe is only the host half of that process. Refuse
+            // the combination rather than pretend the weaker thing is
+            // the stronger one.
+            return Ok(error_output("background=true is not supported with sandbox=true in v1: run the command foreground inside the sandbox, or in background on the host (drop sandbox). A sandboxed job's lifecycle lives inside the container, which the host session registry cannot manage honestly yet"));
         }
 
         // Shell selection: POSIX sh everywhere it exists — including Windows
@@ -178,6 +192,34 @@ impl Tool for Shell {
             .env("EDITOR", "true")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
+
+        // The managed-background fork: identical command construction,
+        // identical env discipline, identical risk — the ONLY difference
+        // is that the lifecycle belongs to the session registry instead
+        // of this call. An explicit timeout_ms becomes the wall clock of
+        // the session (the model declaring how long the job may live);
+        // absent one, the registry default governs.
+        if background {
+            let wall = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .map(std::time::Duration::from_millis);
+            let display = command.to_string();
+            return match ctx.process_sessions.spawn_pipe(&ctx.session_id, display, child, ctx.cwd.clone(), wall) {
+                Ok(entry) => Ok(ToolOutput {
+                    content: format!(
+                        "started background session {} (pid {}, cwd {}) — read output with terminal_read(handle, optional from_offset), list with terminal_list, stop with terminal_close. The process is managed: it dies with the workspace session and never orphans.",
+                        entry.handle,
+                        entry.pid,
+                        ctx.cwd.display(),
+                    ),
+                    evidence: None,
+                    is_error: false,
+                    images: vec![],
+                }),
+                Err(e) => Ok(error_output(format!("failed to start background command: {e}"))),
+            };
+        }
 
         let mut spawned = match child.spawn() {
             Ok(c) => c,
@@ -881,7 +923,7 @@ fn substitution_payloads(segment: &str) -> Vec<String> {
 /// substitution at all, so `'$(x)'` is harmless. The check is quote-aware
 /// rather than a blunt substring search because echoing a literal dollar
 /// sign in single quotes is a read and must stay one.
-fn has_command_substitution(command: &str) -> bool {
+pub(crate) fn has_command_substitution(command: &str) -> bool {
     let bytes = command.as_bytes();
     let mut i = 0;
     let mut in_single = false;
@@ -915,7 +957,7 @@ fn has_command_substitution(command: &str) -> bool {
 /// Command separation is quote-aware and covers the full operator set:
 /// `\n` included, because `echo ok\nrm -rf x` is two commands to every
 /// shell on earth and was one segment to the old splitter.
-fn split_segments(command: &str) -> Vec<&str> {
+pub(crate) fn split_segments(command: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0;
     let bytes = command.as_bytes();
@@ -949,7 +991,7 @@ fn split_segments(command: &str) -> Vec<&str> {
 /// force flag and `bash -c 'payload'` never yielded a clean payload string.
 /// Returns Err on an unclosed quote — the caller treats that as
 /// uninspectable, and uninspectable is never a read.
-fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
+pub(crate) fn tokenize(segment: &str) -> Result<Vec<String>, ()> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut cur_started = false;

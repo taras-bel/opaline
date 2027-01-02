@@ -500,6 +500,7 @@ mod tests {
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
             derived_from_untrusted: false,
+            process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
         }
     }
 

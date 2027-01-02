@@ -185,6 +185,11 @@ pub struct AgentRuntime {
     /// Never reset within a driver lifetime.
     session_untrusted_ever: AtomicBool,
     compacted_ever: AtomicBool,
+    /// Terminal/background process sessions (O8-08) — shared into every
+    /// ToolContext of this runtime, so a terminal opened in one tool call
+    /// is readable in the next, and the Drop of the runtime is the
+    /// structural end of everything it ever started.
+    process_sessions: std::sync::Arc<opaline_tools::proc_session::manager::ProcessSessionManager>,
 }
 
 /// Where an input lands relative to a running turn. `Steer` is injected at
@@ -300,6 +305,9 @@ impl AgentRuntime {
             untrusted_this_turn: AtomicBool::new(false),
             session_untrusted_ever: AtomicBool::new(false),
             compacted_ever: AtomicBool::new(false),
+            process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::new(
+                opaline_tools::proc_session::manager::manager_config_from_user(),
+            ),
         }
     }
 
@@ -1543,6 +1551,24 @@ impl AgentRuntime {
                         " · {error_streak} consecutive tool errors — you are stuck; consider `consult_mentor` with a self-contained brief instead of retrying the same shape"
                     ));
                 }
+                // Background-session awareness (O8-08): the one sanctioned
+                // channel for "your background job finished" in v1 — the
+                // meter is already a per-iteration user-role note, so no
+                // wire-shape invariant is touched, and a model that never
+                // starts background jobs never pays the tokens.
+                {
+                    let sessions_list = self.process_sessions.list(session_id);
+                    if !sessions_list.is_empty() {
+                        let running = sessions_list
+                            .iter()
+                            .filter(|e| e.state_now() == opaline_tools::proc_session::manager::SessionState::Running)
+                            .count();
+                        let terminal = sessions_list.len() - running;
+                        meter.push_str(&format!(
+                            " · bg sessions: {running} running, {terminal} finished — poll with terminal_read"
+                        ));
+                    }
+                }
                 let msg = Message::user(meter);
                 self.persist(&sessions, session_id, seq, &msg)?;
                 history.push(msg);
@@ -2148,6 +2174,7 @@ impl AgentRuntime {
             derived_from_untrusted: self.untrusted_this_turn.load(Ordering::SeqCst)
                 || (self.compacted_ever.load(Ordering::SeqCst)
                     && self.session_untrusted_ever.load(Ordering::SeqCst)),
+            process_sessions: self.process_sessions.clone(),
         };
         let started = std::time::Instant::now();
         let output = {

@@ -21,6 +21,7 @@ fn ctx(tmp: &tempfile::TempDir) -> (opaline_storage::Store, opaline_tools::ToolC
         turn_seq: 1,
         evidence,
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     (store, context)
 }

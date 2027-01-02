@@ -51,6 +51,7 @@ fn ctx(tmp: &tempfile::TempDir) -> ToolContext {
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     }
 }
 
@@ -171,6 +172,7 @@ async fn verbatim_canonical_workspace_paths_mount_correctly() {
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     let out = Shell::default()
         .execute(

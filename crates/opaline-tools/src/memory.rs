@@ -722,6 +722,7 @@ mod tests {
             turn_seq: 1,
             evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
             derived_from_untrusted: false,
+            process_sessions: crate::proc_session::manager::ProcessSessionManager::detached(),
         }
     }
 
@@ -856,6 +857,7 @@ stuff").is_some());
             turn_seq: 1,
             evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
             derived_from_untrusted: false,
+            process_sessions: crate::proc_session::manager::ProcessSessionManager::detached(),
         };
         let out = tool
             .execute(
@@ -930,6 +932,7 @@ mod injection_tests {
             turn_seq: 1,
             evidence: opaline_storage::EvidenceStore::new(opaline_storage::Store::open_memory().unwrap()),
             derived_from_untrusted: false,
+            process_sessions: crate::proc_session::manager::ProcessSessionManager::detached(),
         }
     }
 

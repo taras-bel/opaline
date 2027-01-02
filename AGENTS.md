@@ -442,6 +442,17 @@ Opaline — a native Rust/cpui agentic development application. The workspace ho
 - **Hook ordering: engine-deny → pre-hooks → human ask** — automation before attention. Pre-tool hooks run on tokio::process with EOF-draining pipes (storage capped, stream never), tree-kill on timeout (taskkill /T, process-group on unix), and `fail_closed` as the security-policy opt-in.
 - **Config keys are references in the file, resolved in memory** — `keychain` sentinel or `${VAR}` spelling on disk, plaintext only in RAM with provenance. Migration runs at every save; headless-linux degradation keeps plaintext one more cycle with a loud warning rather than losing the key.
 
+## Process sessions / PTY (O8-08) operational facts
+
+- **Windows 11 conhost blocks every ConPTY child on an unanswered cursor-position query** — at console startup conhost emits ESC[6n (Device Status Report) into the master output and WAITS for the terminal emulator to answer before running anything. portable-pty is a pipe, not an emulator: nobody answers, and every child hangs at startup — even cmd /c echo hi never exits; output flushes only when the process is killed. The symptom fingerprint is exactly 4 bytes (ESC[6n) in the output stream and nothing else. The fix is the minimum honest slice of terminal emulation: scan the output stream for ESC[6n / ESC[5n and inject the answers (ESC[1;1R / ESC[0n) into the master INPUT side — TerminalResponder in proc_session/pty.rs, chunk-split safe. Verified live: answering unblocks instantly, exit 0 in 200ms. Real terminals (Windows Terminal, wezterm) answer transparently, which is why the bug is invisible outside embedded PTY consumers.
+- **libtest re-invocation fixtures cannot use custom flags** — libtest rejects unknown arguments, so fixture modes must be encoded in real test NAMES with --exact (zz_fixture_echo), env-gated or argv-shape-gated so they are vacuous passes in a normal run. Direct-argv PTY spawns cannot pass env either — the fixture communicates payloads through its own stdout (GRANDCHILD=<pid>) instead of env-var file paths.
+- **std::thread::sleep inside #[tokio::test] starves the single-threaded runtime** — manager tests that sleep-block the only worker thread freeze the very reader/waiter/watchdog tasks they measure. Poll cooperatively with tokio::time::sleep in a deadline loop.
+- terminal_input newline is `\r` (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `\n` directly breaks REPLs with their own line editing.
+` (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `
+` directly breaks REPLs with their own line editing.
+ (carriage return) — the faithful terminal byte; the line discipline (icrnl / console input layer) produces the newline programs read. Sending `
+` directly breaks REPLs with their own line editing.
+
 ## sec_scan (O5-06) operational facts
 
 - **gitleaks allowlists the AWS documentation example keys** — `AKIAIOSFODNN7EXAMPLE` is deliberately NOT detected (it appears in AWS docs everywhere). Secret-scan canaries must use non-documented random shapes (e.g. `AKIA` + 16 random alphanumerics), or the live verification hallucinates a product defect out of a fixture defect.

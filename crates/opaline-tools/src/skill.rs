@@ -326,6 +326,7 @@ mod tests {
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
             derived_from_untrusted: false,
+            process_sessions: crate::proc_session::manager::ProcessSessionManager::detached(),
         }
     }
 

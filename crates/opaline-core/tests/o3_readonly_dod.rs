@@ -75,3 +75,39 @@ fn skill_activation_record_is_bookkeeping_not_a_write_vector() {
         .collect();
     assert_eq!(top_entries, vec![".opaline"], "only runtime bookkeeping territory was touched");
 }
+
+#[test]
+fn readonly_closes_the_terminal_input_vector_with_zero_bytes_written() {
+    // O8-08 acceptance pin: terminal_input is Write-risk always — even a
+    // bare ctrl-c, because the child may interpret any byte as a trigger
+    // to write. The verdict-level pin IS the honest one: enforcement
+    // happens in the runtime BEFORE execute() is ever invoked, so a Deny
+    // here means literally zero bytes reach any terminal.
+    let e = engine();
+    use opaline_tools::{RiskClass, Tool};
+    let input = opaline_tools::proc_session::pty::TerminalInput;
+    for args in [
+        serde_json::json!({"handle": "proc_x", "input": "rm -rf /", "append_newline": true}),
+        serde_json::json!({"handle": "proc_x", "interrupt_ctrl_c": true}),
+    ] {
+        let risk = input.risk(&args);
+        assert_eq!(risk, RiskClass::Write, "terminal_input never classifies below Write");
+        let verdict = e.check("terminal_input", &args, risk);
+        assert!(matches!(verdict, Verdict::Deny(_)), "ReadOnly denies terminal_input: {verdict:?}");
+    }
+
+    // terminal_open shares the shell classifier exactly — a write-classed
+    // command denies in ReadOnly through the same engine.
+    let open = opaline_tools::proc_session::pty::TerminalOpen;
+    let args = serde_json::json!({"command": "cargo build"});
+    let verdict = e.check("terminal_open", &args, open.risk(&args));
+    assert!(matches!(verdict, Verdict::Deny(_)), "write-classed terminal_open denies in ReadOnly");
+
+    // Plan mode denies too — plan is strictly weaker than readonly.
+    let plan = PermissionEngine::new(PermissionMode::Plan);
+    let args = serde_json::json!({"handle": "proc_x", "input": "x"});
+    assert!(matches!(
+        plan.check("terminal_input", &args, input.risk(&args)),
+        Verdict::Deny(_)
+    ));
+}

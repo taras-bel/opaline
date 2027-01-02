@@ -65,6 +65,13 @@ pub struct ToolContext {
     /// Construction sites outside the agent runtime (tests, one-off CLI
     /// drivers) default false: no untrusted reads happened there.
     pub derived_from_untrusted: bool,
+    /// Terminal/background process sessions (O8-08). SHARED per agent
+    /// session through the runtime — a fresh manager per context would
+    /// make terminal_open sessions invisible to the next terminal_read,
+    /// which is precisely the orphan-with-extra-steps this surface
+    /// exists to end. One-off drivers construct their own and never use
+    /// the terminal tools.
+    pub process_sessions: std::sync::Arc<crate::proc_session::manager::ProcessSessionManager>,
 }
 
 /// Explicit-secret path filter — the one restriction on otherwise-open
@@ -416,6 +423,7 @@ mod tests {
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
             derived_from_untrusted: false,
+            process_sessions: crate::proc_session::manager::ProcessSessionManager::detached(),
         }
     }
 

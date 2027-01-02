@@ -109,6 +109,7 @@ async fn two_delegations_share_one_ward_transcript() {
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(store.clone()),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     let out1 = delegate
         .execute(serde_json::json!({"instruction": "build the frame", "description": "frame"}), &mut ctx)

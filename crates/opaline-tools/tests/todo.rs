@@ -18,6 +18,7 @@ fn setup() -> (opaline_storage::Store, ToolContext) {
         turn_seq: 1,
         evidence: opaline_storage::EvidenceStore::new(store.clone()),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     (store, ctx)
 }

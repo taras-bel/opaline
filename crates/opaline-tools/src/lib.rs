@@ -8,6 +8,7 @@
 pub mod ast_grep;
 pub mod child_env;
 pub mod process_tree;
+pub mod proc_session;
 pub mod sandbox_policy;
 pub mod egress_proxy;
 pub mod native_sandbox;
@@ -75,5 +76,13 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
     // sec_scan (static) is always registered: the native lint layer is
     // part of the binary, so the scan always has something honest to do.
     tools.push(Arc::new(sec_scan_static::SecScanStatic));
+    // Terminal sessions are always registered: the pipe-background half
+    // is part of the binary, and PTY degrades to an honest error where
+    // the OS cannot offer one — never silent absence.
+    tools.push(Arc::new(proc_session::tools::TerminalRead));
+    tools.push(Arc::new(proc_session::tools::TerminalList));
+    tools.push(Arc::new(proc_session::tools::TerminalClose));
+    tools.push(Arc::new(proc_session::pty::TerminalOpen));
+    tools.push(Arc::new(proc_session::pty::TerminalInput));
     tools
 }

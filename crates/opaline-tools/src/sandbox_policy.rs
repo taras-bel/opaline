@@ -380,7 +380,7 @@ pub fn home() -> PathBuf {
     }
 }
 
-fn config_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("OPALINE_CONFIG_DIR") {
         return PathBuf::from(dir);
     }

@@ -4272,6 +4272,7 @@ mod sec_patch_guard_tests {
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
             derived_from_untrusted: false,
+            process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
         };
         assert!(protected_machine_path(&ctx, ".git/hooks/pre-commit"));
         assert!(protected_machine_path(&ctx, "vendor/submodule/.git/config"));
@@ -4326,6 +4327,7 @@ mod sec_patch_guard_tests {
             turn_seq: 0,
             evidence: opaline_storage::EvidenceStore::new(store),
             derived_from_untrusted: false,
+            process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
         };
         let grep = opaline_tools::Tool::execute(
             &SecPatchGrep,

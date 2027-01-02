@@ -86,6 +86,7 @@ pub fn load_findings_json(
         turn_seq: 0,
         evidence: opaline_storage::EvidenceStore::new(store.clone()),
         derived_from_untrusted: false,
+        process_sessions: opaline_tools::proc_session::manager::ProcessSessionManager::detached(),
     };
     let mut out = Vec::new();
     let mut warnings = Vec::new();

@@ -53,6 +53,47 @@ pub fn assign_to_kill_job(pid: u32) {
     let _ = pid;
 }
 
+/// Is this pid a live process right now — the exact-syscall check, not
+/// text parsing of tasklist/ps output. Windows: open with limited query
+/// rights and ask the kernel for the exit code; STILL_ACTIVE is the
+/// honest answer, an open failure is death. Unix: kill(pid, 0) — no
+/// signal is ever sent, the error code IS the answer.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess};
+        // PROCESS_QUERY_LIMITED_INFORMATION — the weakest right that
+        // answers the question; works even across integrity levels where
+        // full query rights would be refused.
+        unsafe {
+            let proc = OpenProcess(0x1000, 0, pid);
+            if proc.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(proc, &mut code);
+            windows_sys::Win32::Foundation::CloseHandle(proc);
+            // 259 is STILL_ACTIVE — the kernel's own sentinel.
+            ok != 0 && code == 259
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // kill -0 sends no signal — the exit status is purely the answer
+        // to "could I signal this pid", which is liveness plus permission.
+        // A zombie still answers true; the reaping discipline is the
+        // parent's business, and the pins reap through the same path the
+        // product uses.
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::OnceLock;
